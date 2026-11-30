@@ -33,6 +33,134 @@ export const motionConfig = {
   subtitlePaddingHorizontalRatio: 0.9,
   subtitleOutlineWidthRatio: 0.07,
   subtitleOutlineWidthPx: 1.5,
+  editorialFormatPresets: {
+    ACTU_60S: {
+      id: "ACTU_60S",
+      label: "Actu 60s",
+      description: "Brève verticale percutante (20–45 s)",
+      minDurationSec: 20,
+      maxDurationSec: 45,
+      targetDurationSec: 35,
+      defaultMotionPreset: "Actu",
+      maxWordsPerSegment: 18,
+    },
+    ACTU_DECODEE: {
+      id: "ACTU_DECODEE",
+      label: "Actu Décodée",
+      description: "Décryptage avec cartes et graphiques (45–75 s)",
+      minDurationSec: 45,
+      maxDurationSec: 75,
+      targetDurationSec: 60,
+      defaultMotionPreset: "Actu",
+      maxWordsPerSegment: 24,
+    },
+    HISTOIRE_ACTU: {
+      id: "HISTOIRE_ACTU",
+      label: "Histoire d'Actu",
+      description: "Récit illustré et contextualisé (60–90 s)",
+      minDurationSec: 60,
+      maxDurationSec: 90,
+      targetDurationSec: 75,
+      defaultMotionPreset: "Mouvement réduit",
+      maxWordsPerSegment: 28,
+    },
+  },
+  editorialTheme: {
+    backdrop: {
+      neutralStops: ["#081329", "#0d1b3e", "#030712"],
+      dramaticStops: ["#2d080c", "#150305", "#050102"],
+      neutralGlow: "rgba(59, 130, 246, 0.22)",
+      dramaticGlow: "rgba(239, 68, 68, 0.22)",
+    },
+    accent: {
+      primary: "#2C4FE3",
+      brightBlue: "#38bdf8",
+      highlightYellow: "#facc15",
+      alertRed: "#ED1C24",
+      emerald: "#34d399",
+      violet: "#a78bfa",
+    },
+    chartSeriesColors: ["#38bdf8", "#facc15", "#34d399", "#f87171", "#a78bfa"],
+    whiteboard: {
+      paperBg: "#faf7f0",
+      gridLine: "rgba(148, 163, 184, 0.22)",
+      inkPrimary: "#111827",
+      inkSecondary: "#334155",
+      inkAccent: "#1d4ed8",
+      inkHighlight: "#d97706",
+    },
+    disclosureBadge: {
+      text: "Reconstitution visuelle",
+      background: "rgba(120, 53, 15, 0.88)",
+      border: "rgba(251, 191, 36, 0.85)",
+      foreground: "#fef3c7",
+    },
+    text: {
+      primary: "#ffffff",
+      secondary: "#e2e8f0",
+      muted: "#94a3b8",
+    },
+  },
 } as const;
 
 export type MotionPreset = keyof typeof motionConfig.presets;
+export type EditorialFormatPresetId = keyof typeof motionConfig.editorialFormatPresets;
+export type EditorialFormatPreset = (typeof motionConfig.editorialFormatPresets)[EditorialFormatPresetId];
+
+export interface SafeZoneRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export function getSafeZoneRect(canvasWidth: number, canvasHeight: number): SafeZoneRect {
+  const { topPercent, bottomPercent, leftPercent, rightPercent } = motionConfig.safeZones;
+  const left = Math.round((canvasWidth * leftPercent) / 100);
+  const top = Math.round((canvasHeight * topPercent) / 100);
+  const right = Math.round(canvasWidth * (1 - rightPercent / 100));
+  const bottom = Math.round(canvasHeight * (1 - bottomPercent / 100));
+  return {
+    left,
+    top,
+    right,
+    bottom,
+    width: Math.max(1, right - left),
+    height: Math.max(1, bottom - top),
+  };
+}
+
+const defaultFrNumberFormatter = new Intl.NumberFormat("fr-FR");
+
+export function formatFrenchNumber(
+  value: number,
+  options?: Intl.NumberFormatOptions
+): string {
+  if (!Number.isFinite(value)) return "0";
+  if (!options) return defaultFrNumberFormatter.format(value);
+  return new Intl.NumberFormat("fr-FR", options).format(value);
+}
+
+export function formatFrenchPercent(value: number, fractionDigits = 1): string {
+  if (!Number.isFinite(value)) return "0 %";
+  return new Intl.NumberFormat("fr-FR", {
+    minimumFractionDigits: Number.isInteger(value) ? 0 : fractionDigits,
+    maximumFractionDigits: fractionDigits,
+  }).format(value) + " %";
+}
+
+export function formatFrenchCurrency(
+  value: number,
+  currency = "EUR",
+  fractionDigits = 0
+): string {
+  if (!Number.isFinite(value)) return "0 €";
+  return new Intl.NumberFormat("fr-FR", {
+    style: "currency",
+    currency,
+    minimumFractionDigits: fractionDigits,
+    maximumFractionDigits: fractionDigits,
+  }).format(value);
+}

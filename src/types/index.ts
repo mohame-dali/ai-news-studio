@@ -157,6 +157,143 @@ export type MediaAssetType = z.infer<typeof mediaAssetSchema>;
 export const graphicModeEnum = z.enum(["none", "auto", "number", "quote", "map"]);
 export type GraphicMode = z.infer<typeof graphicModeEnum>;
 
+export const sceneProvenanceEnum = z.enum([
+  "VERIFIED_PRESS",
+  "PUBLIC_DATA",
+  "ORIGINAL_GRAPHIC",
+  "AI_RECONSTRUCTION",
+]);
+export type SceneProvenance = z.infer<typeof sceneProvenanceEnum>;
+
+export const editorialFormatIdEnum = z.enum([
+  "ACTU_60S",
+  "ACTU_DECODEE",
+  "HISTOIRE_ACTU",
+]);
+export type EditorialFormatId = z.infer<typeof editorialFormatIdEnum>;
+
+const baseSceneFields = {
+  provenance: sceneProvenanceEnum,
+  sourceLabel: z.string().optional(),
+  title: z.string().optional(),
+  subtitle: z.string().optional(),
+  accentColor: z.string().optional(),
+  seed: z.number().optional(),
+};
+
+export const bigNumberSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("big-number"),
+  value: z.number().optional(),
+  formattedValue: z.string().optional(),
+  unit: z.string().optional(),
+  badgeLabel: z.string().optional(),
+  contextText: z.string().optional(),
+});
+
+export const quoteSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("quote"),
+  quote: z.string(),
+  speaker: z.string().optional(),
+  role: z.string().optional(),
+  badgeLabel: z.string().optional(),
+});
+
+export const offlineMapSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("offline-map"),
+  location: locationSchema,
+  placeName: z.string().optional(),
+  countryCode: z.string().optional(),
+  regionFocus: z.enum(["france", "europe", "world"]).optional(),
+  secondaryLocation: locationSchema.optional(),
+  secondaryLabel: z.string().optional(),
+});
+
+export const d3ChartDatumSchema = z.object({
+  label: z.string(),
+  value: z.number(),
+  formattedValue: z.string().optional(),
+  highlight: z.boolean().optional(),
+  color: z.string().optional(),
+});
+
+export const d3ChartSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("d3-chart"),
+  chartKind: z.enum(["bar", "line", "comparison", "timeline"]),
+  unit: z.string().optional(),
+  data: z.array(d3ChartDatumSchema),
+  note: z.string().optional(),
+});
+
+export const whiteboardElementSchema = z.object({
+  kind: z.enum(["box", "circle", "arrow", "underline", "callout"]),
+  label: z.string().optional(),
+  xNorm: z.number(),
+  yNorm: z.number(),
+  wNorm: z.number().optional(),
+  hNorm: z.number().optional(),
+  toXNorm: z.number().optional(),
+  toYNorm: z.number().optional(),
+  color: z.string().optional(),
+});
+
+export const whiteboardSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("whiteboard"),
+  headline: z.string().optional(),
+  elements: z.array(whiteboardElementSchema),
+  paperStyle: z.enum(["warm", "grid", "blueprint"]).optional(),
+});
+
+export const illustrationLayerSchema = z.object({
+  id: z.string(),
+  shape: z.enum(["sky", "horizon", "silhouette", "prop", "badge", "caption-tag"]),
+  label: z.string().optional(),
+  xNorm: z.number(),
+  yNorm: z.number(),
+  scale: z.number().optional(),
+  parallaxSpeed: z.number().optional(),
+  color: z.string().optional(),
+});
+
+export const layeredIllustrationSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("layered-illustration"),
+  moodTone: moodEnum.optional(),
+  layers: z.array(illustrationLayerSchema),
+});
+
+export const kineticTypeSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("kinetic-type"),
+  kicker: z.string().optional(),
+  headline: z.string(),
+  highlightWords: z.array(z.string()).optional(),
+  alignment: z.enum(["center", "left"]).optional(),
+});
+
+export const actuDirectSceneSchema = z.object({
+  ...baseSceneFields,
+  type: z.literal("actu-direct"),
+  watermark: z.string().optional(),
+});
+
+export const newsSceneSpecSchema = z.discriminatedUnion("type", [
+  bigNumberSceneSchema,
+  quoteSceneSchema,
+  offlineMapSceneSchema,
+  d3ChartSceneSchema,
+  whiteboardSceneSchema,
+  layeredIllustrationSceneSchema,
+  kineticTypeSceneSchema,
+  actuDirectSceneSchema,
+]);
+
+export type NewsSceneSpec = z.infer<typeof newsSceneSpecSchema>;
+
 export const segmentSchema = z.object({
   id: z.union([z.number(), z.string()]),
   mood: moodEnum,
@@ -177,6 +314,7 @@ export const segmentSchema = z.object({
   end: z.number().optional(),
   licenseValidated: z.boolean().optional(),
   graphicMode: graphicModeEnum.optional(),
+  scene: newsSceneSpecSchema.optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
 });
 
@@ -191,6 +329,7 @@ export const manuscriptSchema = z.object({
     uniqueId: z.string().optional(),
     uniquId: z.string().optional(),
     durationOption: z.enum(["court", "standard", "long"]).optional(),
+    editorialFormat: editorialFormatIdEnum.optional(),
     isSensitive: z.boolean().optional(),
     sources: z.array(z.object({ name: z.string(), url: z.string().optional() })).optional(),
     prompt: z.array(z.any()).optional(),
@@ -387,6 +526,7 @@ export interface EditionMetadata {
   isDailyEdition?: boolean;
   editionDate?: string;
   editionTitle?: string;
+  editorialFormat?: EditorialFormatId;
   storyCount?: number;
   selectedCategories?: NewsCategory[];
   createdAt?: string;
