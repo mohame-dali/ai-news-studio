@@ -796,40 +796,41 @@ export async function extractFactsWithOllama(
   const prompt = `${systemPrompt}\n\nArticle source :\n${sourceText.slice(0, 4000)}\n\nExtraits 5 à 8 faits bruts vérifiables en JSON.`;
 
   try {
-    await assertOllamaRunning();
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 300000);
+    const status = await checkOllamaConnection(4000);
+    if (status.reachable) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 300000);
 
-    const res = await fetch("/api/ollama/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        model,
-        prompt,
-        stream: false,
-        format: "json",
-        options: { temperature: 0.1, num_predict: 1024 },
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
+      const res = await fetch("/api/ollama/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          model,
+          prompt,
+          stream: false,
+          format: "json",
+          options: { temperature: 0.1, num_predict: 1024 },
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
 
-    if (res.ok) {
-      const data = await res.json();
-      let text = typeof data === "string" ? data : data?.response || data?.message?.content || "";
-      text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+      if (res.ok) {
+        const data = await res.json();
+        let text = typeof data === "string" ? data : data?.response || data?.message?.content || "";
+        text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 
-      const jsonMatch = text.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        const validated = factsExtractionResponseSchema.safeParse(parsed);
-        if (validated.success) {
-          return validated.data.facts.slice(0, 8);
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          const validated = factsExtractionResponseSchema.safeParse(parsed);
+          if (validated.success) {
+            return validated.data.facts.slice(0, 8);
+          }
         }
       }
     }
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("Ollama n'est pas démarré.")) throw err;
     console.warn("[Fact Extraction] Échec Ollama :", err);
   }
 
@@ -902,6 +903,7 @@ Consigne de section : ${sectionRules}
 Produis une seule phrase pour cet emplacement, 12 mots maximum. N'ajoute aucun fait hors de la liste.
 Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle de douze mots maximum."]}`;
 
+  let skipRetry = false;
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 300000);
@@ -920,7 +922,9 @@ Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle de
     });
     clearTimeout(timeoutId);
 
-    if (res.ok) {
+    if (res.status === 503) {
+      skipRetry = true;
+    } else if (res.ok) {
       const data = await res.json();
       let text = typeof data === "string" ? data : data?.response || data?.message?.content || "";
       text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
@@ -941,8 +945,8 @@ Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle de
     console.warn(`[Section Script] Section "${sectionKey}" attempt ${attempt} error:`, err);
   }
 
-  // If first attempt failed, retry once (Step 4.8)
-  if (attempt < 2) {
+  // If first attempt failed, retry once (Step 4.8) unless Ollama is unreachable
+  if (!skipRetry && attempt < 2) {
     console.log(`[Section Script] Retrying section "${sectionKey}" once...`);
     return generateSectionWithOllama(sectionKey, sectionLabel, facts, wordBudget, isSensitive, model, attempt + 1);
   }

@@ -17,7 +17,6 @@ import { defaultBrands, defaultFetchers, buildDefaultConfig } from "@/lib/consta
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
 import { assembleDailyEdition, FailedEditionStory } from "@/lib/editionBuilder";
 import {
-  assertOllamaRunning,
   rankNewsWithOllama,
   resetOllamaFallbackStatus,
   wasOllamaFallbackUsed,
@@ -201,11 +200,9 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     setCreatedEditionId(null);
     setFallbackGenerationId(null);
     resetOllamaFallbackStatus();
-    setEditionProgress("Vérification d'Ollama...");
+    setEditionProgress("Préparation des sujets de l'édition...");
 
     try {
-      await assertOllamaRunning();
-
       const assembly = await assembleDailyEdition({
         stories: selectedStories,
         brand,
@@ -275,7 +272,6 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     setLoadingMessage(fr.start.fetchingArticle);
 
     try {
-      await assertOllamaRunning();
       setLoadingMessage(fr.start.applyingBrand);
       await new Promise((res) => setTimeout(res, 300));
 

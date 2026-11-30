@@ -25,7 +25,12 @@ export function viteOllamaProxyPlugin(): Plugin {
           return next();
         }
 
-        const baseUrl = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+        const baseUrl = (
+          process.env.OLLAMA_BASE_URL ||
+          process.env.OLLAMA_URL ||
+          process.env.OLLAMA_HOST ||
+          'http://127.0.0.1:11434'
+        ).replace(/\/+$/, '');
         const subPath = reqUrl.pathname.replace(/^\/api\/ollama/, '/api') + reqUrl.search;
         const targetUrl = `${baseUrl}${subPath}`;
         const isTagsProbe = reqUrl.pathname === '/api/ollama/tags';
