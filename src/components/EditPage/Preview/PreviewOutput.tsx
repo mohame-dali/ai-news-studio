@@ -172,7 +172,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
       {!isApproved && (
         <Alert
           type="warning"
-          message={
+          title={
             gate.totalCount > 1
               ? `${fr.editorial.approvalRequiredForDownload} (${gate.validCount}/${gate.totalCount} sujets validés)`
               : fr.editorial.approvalRequiredForDownload

@@ -68,13 +68,13 @@ export const EditConfig: FC = () => {
                 </Typography.Paragraph>
 
                 {validationError && (
-                  <Alert type="error" message={validationError} showIcon />
+                  <Alert type="error" title={validationError} showIcon />
                 )}
 
                 {saveSuccess && (
                   <Alert
                     type="success"
-                    message="Configuration enregistrée sur le projet actif."
+                    title="Configuration enregistrée sur le projet actif."
                     showIcon
                     icon={<CheckCircleOutlined />}
                   />

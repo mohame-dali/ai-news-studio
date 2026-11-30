@@ -283,7 +283,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         {loadError ? (
           <Alert
             type="error"
-            message="Erreur de chargement du sujet"
+            title="Erreur de chargement du sujet"
             description={loadError}
             action={
               <Button type="primary" onClick={onNavigateHome}>

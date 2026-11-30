@@ -435,7 +435,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             <Alert
               type="warning"
               showIcon
-              message="Édition du jour créée avec avertissements"
+              title="Édition du jour créée avec avertissements"
               description={
                 wasOllamaFallbackUsed()
                   ? "Certains passages ont utilisé le mode secours d'Ollama. Relisez attentivement chaque onglet avant validation."
@@ -461,7 +461,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             <Alert
               type="error"
               showIcon
-              message={`${editionFailures.length} sujet(s) n'ont pas pu être importés`}
+              title={`${editionFailures.length} sujet(s) n'ont pas pu être importés`}
               description={
                 <ul className="list-disc list-inside text-xs mt-1 space-y-1">
                   {editionFailures.map((fail) => (
@@ -526,7 +526,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             className="mb-4"
             type="warning"
             showIcon
-            message="Génération terminée en mode secours (Ollama trop lent). Veuillez vérifier le script manuellement."
+            title="Génération terminée en mode secours (Ollama trop lent). Veuillez vérifier le script manuellement."
             action={
               <Button
                 size="small"

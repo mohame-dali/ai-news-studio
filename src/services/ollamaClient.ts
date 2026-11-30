@@ -93,6 +93,18 @@ export async function checkOllamaConnection(timeoutMs = 5000): Promise<OllamaCon
     }
 
     const data = await response.json();
+    if (data && data.reachable === false) {
+      return {
+        reachable: false,
+        version: null,
+        modelsEndpointAccessible: false,
+        models: [],
+        modelsCount: 0,
+        error: typeof data.error === "string" ? data.error : "Ollama n'est pas joignable",
+        checkedAt: new Date().toISOString(),
+      };
+    }
+
     const modelNames = (data.models || [])
       .map((m: { name?: string }) => m.name)
       .filter((name: unknown): name is string => typeof name === "string" && name.length > 0);

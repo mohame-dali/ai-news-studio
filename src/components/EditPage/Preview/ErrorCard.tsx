@@ -12,7 +12,7 @@ export const ErrorCard: React.FC<Props> = ({ errorMessage, onRetry }) => {
     <div className="w-full aspect-[9/16] max-h-[75vh] bg-gray-50 dark:bg-gray-900 border border-red-200 dark:border-red-900 rounded-xl flex flex-col items-center justify-center p-6 text-center shadow-lg">
       <Alert
         type="error"
-        message={fr.preview.errorTitle}
+        title={fr.preview.errorTitle}
         description={errorMessage}
         showIcon
         className="mb-4 text-left"

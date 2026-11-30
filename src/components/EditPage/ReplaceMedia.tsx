@@ -90,7 +90,7 @@ export const ReplaceMedia: React.FC<Props> = ({
         type="warning"
         showIcon
         icon={<WarningOutlined />}
-        message="Droit à l'image & Conformité RGPD"
+        title="Droit à l'image & Conformité RGPD"
         description="Si le média contient des visages identifiables ou des plaques d'immatriculation sans consentement exprès, veillez à flouter les zones sensibles avant l'exportation."
         className="mb-4 text-xs"
       />

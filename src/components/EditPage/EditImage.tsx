@@ -195,7 +195,7 @@ export const EditImage: React.FC<Props> = ({
           <Alert
             type="info"
             showIcon
-            message="Mode Floutage Actif"
+            title="Mode Floutage Actif"
             description="Cliquez et glissez sur l'image pour tracer un rectangle sur un visage ou une plaque d'immatriculation. Le flou optique sera directement incrusté dans la vidéo."
             className="mb-3"
           />

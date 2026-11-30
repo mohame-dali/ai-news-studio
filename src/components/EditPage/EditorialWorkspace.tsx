@@ -320,7 +320,7 @@ export const EditorialWorkspace: FC<Props> = ({
                 <Alert
                   type="info"
                   showIcon
-                  message={
+                  title={
                     <span className="text-xs text-gray-600 dark:text-gray-300">
                       {fr.editorial.readOnlyNotice}
                     </span>
@@ -346,7 +346,7 @@ export const EditorialWorkspace: FC<Props> = ({
             ) : (
               <Alert
                 type="warning"
-                message="Aucune métadonnée d'article source rattachée à cette séquence."
+                title="Aucune métadonnée d'article source rattachée à cette séquence."
                 description="Importez un nouvel article via l'outil d'importation pour bénéficier de la comparaison directe en double-écran."
               />
             )}
@@ -376,7 +376,7 @@ export const EditorialWorkspace: FC<Props> = ({
             type="info"
             showIcon
             icon={<SafetyCertificateOutlined className="text-blue-600 text-base" />}
-            message={
+            title={
               <Flex align="center" gap="small">
                 <Text strong className="text-sm">Contrôle factuel et déontologique (Fact-Checking)</Text>
                 <Tag color="blue" className="text-[10px] font-semibold uppercase">Outil d'aide à la relecture</Tag>
@@ -451,7 +451,7 @@ export const EditorialWorkspace: FC<Props> = ({
         <div className="space-y-4 py-2">
           <Alert
             type="info"
-            message={
+            title={
               totalStories && totalStories > 1 && storyOrder
                 ? `Engagement de responsabilité éditoriale — Sujet #${storyOrder} : ${storyTitle}`
                 : `Engagement de responsabilité éditoriale — ${storyTitle}`

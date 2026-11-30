@@ -124,7 +124,7 @@ export const EditionTray: FC<Props> = ({
                       </Typography.Text>
                     </div>
 
-                    <Space direction="vertical" size={2}>
+                    <Space orientation="vertical" size={2}>
                       <Space size={2}>
                         <Tooltip title="Monter dans l'ordre du journal">
                           <Button
@@ -168,7 +168,7 @@ export const EditionTray: FC<Props> = ({
           type="info"
           showIcon
           className="text-xs"
-          message="Contrôle éditorial maintenu"
+          title="Contrôle éditorial maintenu"
           description="Chaque sujet généré démarre en statut « Script généré » et devra être relu et validé avant toute publication."
         />
 

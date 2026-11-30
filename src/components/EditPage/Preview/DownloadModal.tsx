@@ -423,7 +423,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
           type="error"
           showIcon
           icon={<LockOutlined />}
-          message="Droits d'auteur & licences non certifiés"
+          title="Droits d'auteur & licences non certifiés"
           description={
             <div className="space-y-1.5 mt-1">
               <p className="text-xs text-red-800 dark:text-red-300">
@@ -448,7 +448,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       {!isApproved && (
         <Alert
           type="warning"
-          message={
+          title={
             gate.totalCount > 1
               ? `${fr.editorial.approvalRequiredForDownload} (${gate.validCount}/${gate.totalCount} sujets validés)`
               : fr.editorial.approvalRequiredForDownload
@@ -580,7 +580,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         {downloadUrl && (
           <Alert
             type="success"
-            message={fr.download.renderSuccess}
+            title={fr.download.renderSuccess}
             description={
               <a href={downloadUrl} target="_blank" rel="noreferrer" className="text-blue-600 underline text-xs">
                 {fr.download.manualDownloadLink}

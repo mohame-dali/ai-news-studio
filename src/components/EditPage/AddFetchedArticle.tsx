@@ -74,7 +74,7 @@ export const AddFetchedArticle: FC<Props> = ({ open, setOpen, onChange }) => {
       title={fr.editor.addArticleTitle}
       onCancel={() => setOpen(false)}
       footer={null}
-      destroyOnClose
+      destroyOnHidden
     >
       <Form
         form={form}

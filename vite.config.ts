@@ -6,6 +6,7 @@ import { viteScrapingPlugin } from './plugins/viteScrapingPlugin.ts';
 import { viteTtsPlugin } from './plugins/viteTtsPlugin.ts';
 import { viteMediaPlugin } from './plugins/viteMediaPlugin.ts';
 import { viteTranscodePlugin } from './plugins/viteTranscodePlugin.ts';
+import { viteOllamaProxyPlugin } from './plugins/viteOllamaProxyPlugin.ts';
 
 export default defineConfig({
   plugins: [
@@ -15,6 +16,7 @@ export default defineConfig({
     viteTtsPlugin(),
     viteMediaPlugin(),
     viteTranscodePlugin(),
+    viteOllamaProxyPlugin(),
   ],
   resolve: {
     alias: {
@@ -25,12 +27,5 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 3000,
     allowedHosts: true,
-    proxy: {
-      '/api/ollama': {
-        target: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api\/ollama/, '/api'),
-      },
-    },
   },
 });

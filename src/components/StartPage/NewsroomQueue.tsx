@@ -289,13 +289,13 @@ export const NewsroomQueue: FC<Props> = ({
         </Flex>
       </Card>
 
-      {rankingNotice && <Alert className="mb-3" type="info" showIcon message={rankingNotice} />}
+      {rankingNotice && <Alert className="mb-3" type="info" showIcon title={rankingNotice} />}
       {error && (
         <Alert
           className="mb-3"
           type="warning"
           showIcon
-          message="Salle de rédaction partiellement indisponible"
+          title="Salle de rédaction partiellement indisponible"
           description={error}
         />
       )}
@@ -310,7 +310,7 @@ export const NewsroomQueue: FC<Props> = ({
         <Alert
           type="info"
           showIcon
-          message="Aucun article ne correspond aux filtres actuels."
+          title="Aucun article ne correspond aux filtres actuels."
           description="Modifiez la catégorie ou le mot-clé de recherche, ou actualisez les flux RSS."
         />
       ) : (
@@ -504,7 +504,7 @@ export const NewsroomQueue: FC<Props> = ({
             <Alert
               type="info"
               showIcon
-              message={clusterModalItem.title}
+              title={clusterModalItem.title}
               description="Vérifiez les sources d'origine et comparez les dates de publication avant de sélectionner ce sujet."
             />
             {clusterArticlesForModal.map((article, idx) => (
@@ -557,7 +557,7 @@ export const NewsroomQueue: FC<Props> = ({
         open={rssModalOpen}
         onCancel={() => setRssModalOpen(false)}
         footer={null}
-        destroyOnClose
+        destroyOnHidden
         title="Ajouter un flux RSS personnalisé"
       >
         <Form

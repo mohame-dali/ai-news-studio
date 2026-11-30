@@ -211,7 +211,7 @@ export const EditionStoryNav: FC<Props> = ({
             type="info"
             showIcon
             className="text-xs py-1.5"
-            message={`Export verrouillé : chaque sujet doit être validé individuellement (${gate.validCount}/${gate.totalCount} prêts).`}
+            title={`Export verrouillé : chaque sujet doit être validé individuellement (${gate.validCount}/${gate.totalCount} prêts).`}
           />
         )}
       </div>
