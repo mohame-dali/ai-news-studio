@@ -18,6 +18,16 @@ export interface OllamaConnectionStatus {
   checkedAt: string;
 }
 
+export interface OllamaHealthStatus {
+  ok: boolean;
+  reachable: boolean;
+  status: "active" | "offline";
+  models: string[];
+  baseUrl?: string;
+  error?: string;
+  checkedAt: string;
+}
+
 let ollamaFallbackUsed = false;
 
 const OLLAMA_FALLBACK_WARNING =
@@ -137,6 +147,53 @@ export async function checkOllamaConnection(timeoutMs = 5000): Promise<OllamaCon
       models: [],
       modelsCount: 0,
       error: message,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+}
+
+/**
+ * Fast pre-flight Ollama health check backed by /api/ollama/health (1500ms server timeout).
+ */
+export async function checkOllamaHealth(timeoutMs = 2000): Promise<OllamaHealthStatus> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch("/api/ollama/health", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    if (!response.ok) {
+      return {
+        ok: false,
+        reachable: false,
+        status: "offline",
+        models: [],
+        error: `HTTP ${response.status}`,
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    const data = (await response.json()) as Partial<OllamaHealthStatus>;
+    const reachable = Boolean(data?.reachable && data?.ok);
+    return {
+      ok: reachable,
+      reachable,
+      status: reachable ? "active" : "offline",
+      models: Array.isArray(data?.models) ? data.models : [],
+      baseUrl: data?.baseUrl,
+      error: data?.error,
+      checkedAt: data?.checkedAt || new Date().toISOString(),
+    };
+  } catch (err) {
+    clearTimeout(timeoutId);
+    return {
+      ok: false,
+      reachable: false,
+      status: "offline",
+      models: [],
+      error: err instanceof Error ? err.message : "Ollama hors ligne",
       checkedAt: new Date().toISOString(),
     };
   }
@@ -784,19 +841,56 @@ export function enforceMaxWordsPerSentence(lines: string[], maxWords = 12): stri
   return result;
 }
 
+const FILLER_TRANSITIONS_REGEX =
+  /\b(?:en effet|par ailleurs|il est à noter que|il convient de noter que|à cet égard|dans ce contexte|de surcroît|force est de constater que|il faut souligner que)\b[,:\s]*/gi;
+const ROBOTIC_GREETING_REGEX =
+  /^(?:voici les \d+\s+informations? à retenir aujourd'hui|bonjour à tous|bonjour|bienvenue|dans cette vidéo|aujourd'hui,?\s+nous allons voir|voici l'actualité)[.,:!\s-]*/i;
+
+/**
+ * Cleans a French spoken broadcast sentence: removes robotic intros & filler transitions,
+ * keeping 8 to 14 words for crisp Edge-TTS delivery.
+ */
+export function sanitizeSpokenFrenchSentence(raw: string, maxWords = 14): string {
+  let cleaned = (raw || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(ROBOTIC_GREETING_REGEX, "")
+    .replace(FILLER_TRANSITIONS_REGEX, " ")
+    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) return "";
+  cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length > maxWords) {
+    const truncated = words.slice(0, maxWords).join(" ").replace(/[,;:\-]+$/, "").trim();
+    return /[.?!…]$/.test(truncated) ? truncated : `${truncated}.`;
+  }
+  return /[.?!…]$/.test(cleaned) ? cleaned : `${cleaned}.`;
+}
+
+export interface ExtractFactsOptions {
+  allowPartialFallback?: boolean;
+}
+
 /**
  * Step 4.2.a — Fact Extraction with Ollama and strict Zod validation.
  */
 export async function extractFactsWithOllama(
   sourceText: string,
-  model = "jpacifico/chocolatine-2.1:q4_k_m"
+  model = "jpacifico/chocolatine-2.1:q4_k_m",
+  options: ExtractFactsOptions = {}
 ): Promise<ExtractedFact[]> {
+  const minRequiredFacts = options.allowPartialFallback ? 2 : 5;
   const systemPrompt = `Tu es un documentaliste de presse et vérificateur de faits (fact-checker). Lis l'article d'actualité et extrais entre 5 et 8 faits objectifs vérifiables sous forme de JSON strict. RÈGLE ABSOLUE : Zéro extrapolation, zéro déduction, zéro fait inventé. Si un protagoniste (who), un lieu (where), une date (when) ou un chiffre (number) est présent, renseigne-le précisément. Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description factuelle concise", "who": "Nom ou institution", "where": "Lieu", "when": "Date/Moment", "number": "Chiffre avec unité"}]}`;
 
   const prompt = `${systemPrompt}\n\nArticle source :\n${sourceText.slice(0, 4000)}\n\nExtraits 5 à 8 faits bruts vérifiables en JSON.`;
 
   try {
-    const status = await checkOllamaConnection(4000);
+    const status = await checkOllamaConnection(2000);
     if (status.reachable) {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 300000);
@@ -836,11 +930,11 @@ export async function extractFactsWithOllama(
 
   markOllamaFallback("[Fact Extraction] Utilisation de l'extraction heuristique.");
 
-  // Fallback: rule-based fact extraction from clean source sentences
+  // Fallback: rule-based fact extraction from clean source sentences or clauses
   const rawSentences = sourceText
-    .split(/(?<=[.?!])\s+/)
+    .split(/(?<=[.?!])\s+|\s*;\s*/)
     .map((s) => s.replace(/\s+/g, " ").trim())
-    .filter((s) => s.length > 25 && s.length < 220 && !s.toLowerCase().includes("abonnez"));
+    .filter((s) => s.length > 22 && s.length < 240 && !s.toLowerCase().includes("abonnez"));
 
   const extracted: ExtractedFact[] = [];
   for (const s of rawSentences.slice(0, 8)) {
@@ -851,7 +945,20 @@ export async function extractFactsWithOllama(
     });
   }
 
-  if (extracted.length >= 5) return extracted.slice(0, 8);
+  if (extracted.length >= minRequiredFacts) return extracted.slice(0, 8);
+
+  if (options.allowPartialFallback && sourceText.trim().length >= 80) {
+    const fragments = sourceText
+      .split(/[,;:\n]+/)
+      .map((f) => f.replace(/\s+/g, " ").trim())
+      .filter((f) => f.length >= 18);
+    if (fragments.length >= 2) {
+      return fragments.slice(0, 5).map((fragment) => ({
+        fact: /[.?!]$/.test(fragment) ? fragment : `${fragment}.`,
+      }));
+    }
+    return [{ fact: sourceText.trim() }];
+  }
 
   // Keep the fallback factual: repeat no invented fact, and make insufficient
   // source extraction explicit to the caller.
@@ -900,43 +1007,51 @@ Emplacement unique à rédiger pour ce passage : "${sectionLabel}" (${sectionKey
 Faits vérifiés disponibles :
 ${factsFormatted}
 Consigne de section : ${sectionRules}
-Produis une seule phrase pour cet emplacement, 12 mots maximum. N'ajoute aucun fait hors de la liste.
-Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle de douze mots maximum."]}`;
+Style oral TikTok : voix active, zéro transition creuse ("en effet", "par ailleurs", "il est à noter que"), zéro formule d'ouverture robotique ("Voici les 5 informations..."), une idée par phrase entre 8 et 14 mots maximum. N'ajoute aucun fait hors de la liste.
+Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle orale de 8 à 14 mots."]}`;
 
   let skipRetry = false;
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 300000);
-
-    const res = await fetch("/api/ollama/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        model,
-        prompt,
-        stream: false,
-        format: "json",
-        options: { temperature: 0.2, num_predict: 512 },
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (res.status === 503) {
+    const status = await checkOllamaConnection(2000);
+    if (!status.reachable) {
       skipRetry = true;
-    } else if (res.ok) {
-      const data = await res.json();
-      let text = typeof data === "string" ? data : data?.response || data?.message?.content || "";
-      text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    } else {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 300000);
 
-      const jsonMatch = text.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        const validated = sectionScriptSchema.safeParse(parsed);
-        if (validated.success && validated.data.lines.length > 0) {
-          const enforced = enforceMaxWordsPerSentence(validated.data.lines, 12);
-          if (enforced.length === 1) {
-            return enforced;
+      const res = await fetch("/api/ollama/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          model,
+          prompt,
+          stream: false,
+          format: "json",
+          options: { temperature: 0.2, num_predict: 512 },
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (res.status === 503) {
+        skipRetry = true;
+      } else if (res.ok) {
+        const data = await res.json();
+        let text = typeof data === "string" ? data : data?.response || data?.message?.content || "";
+        text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          const validated = sectionScriptSchema.safeParse(parsed);
+          if (validated.success && validated.data.lines.length > 0) {
+            const sanitized = validated.data.lines
+              .map((line) => sanitizeSpokenFrenchSentence(line, 14))
+              .filter(Boolean);
+            const enforced = enforceMaxWordsPerSentence(sanitized, 14);
+            if (enforced.length >= 1) {
+              return [enforced[0]];
+            }
           }
         }
       }
@@ -958,13 +1073,13 @@ Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle de
       : sectionKey === "contexte"
       ? facts[1]?.fact || facts[0]?.fact
       : sectionKey === "faits_cles"
-      ? facts[2]?.fact || facts[0]?.fact
+      ? facts[2]?.fact || facts[1]?.fact || facts[0]?.fact
       : sectionKey === "impact"
-      ? facts[3]?.fact || "Aucun impact citoyen n'est établi dans les faits fournis."
+      ? facts[3]?.fact || facts[facts.length - 1]?.fact || "Les retombées directes restent à confirmer selon la source."
       : isSensitive
-      ? "Aucune suite n'est précisée dans les faits fournis."
-      : "Quelle question neutre vous reste-t-il sur ces faits ?";
+      ? "Les autorités poursuivent le suivi de cette situation."
+      : "Quelle conséquence vous paraît la plus décisive ?";
 
-  const fallbackWords = (relevantFact || "").split(/\s+/).slice(0, 11).join(" ");
-  return [fallbackWords || "Information en cours de vérification par la rédaction."];
+  const cleanFallback = sanitizeSpokenFrenchSentence(relevantFact || "", 14);
+  return [cleanFallback || "Information vérifiée par la rédaction."];
 }

@@ -146,6 +146,8 @@ export interface RawNewsItem {
   sourceId: string;
   region: NewsCategory;
   category?: NewsCategory;
+  contentSnippet?: string;
+  description?: string;
 }
 
 export interface NewsGroupItem {
@@ -158,6 +160,8 @@ export interface NewsGroupItem {
   eventDate?: string;
   region: NewsCategory;
   category: NewsCategory;
+  contentSnippet?: string;
+  description?: string;
   relatedSources: string[];
   sourceCount: number;
   clusterArticles: ClusterArticle[];
@@ -290,6 +294,8 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): New
       eventDate: rep.eventDate || g.clusterArticles.find((a) => a.eventDate)?.eventDate,
       region: repCat,
       category: repCat,
+      contentSnippet: rep.contentSnippet,
+      description: rep.description,
       relatedSources: related,
       sourceCount: Math.max(1, uniqueSources.length),
       clusterArticles: g.clusterArticles,
@@ -553,12 +559,32 @@ export function viteScrapingPlugin(): Plugin {
             }
 
             if (!response.ok) {
+              if ([402, 403, 451].includes(response.status)) {
+                res.statusCode = response.status;
+                res.setHeader('Content-Type', 'application/json');
+                const message = `Source protégée ou paywall (HTTP ${response.status}).`;
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    success: false,
+                    errorCode: 'PAYWALL_BLOCKED',
+                    status: response.status,
+                    message,
+                    error: message,
+                  })
+                );
+                return;
+              }
               res.statusCode = response.status >= 400 && response.status < 600 ? response.status : 502;
               res.setHeader('Content-Type', 'application/json');
+              const message = `Échec d'accès au site web (HTTP ${response.status} : ${response.statusText}).`;
               res.end(
                 JSON.stringify({
+                  ok: false,
                   success: false,
-                  error: `Échec d'accès au site web (HTTP ${response.status} : ${response.statusText}).`,
+                  status: response.status,
+                  message,
+                  error: message,
                 })
               );
               return;
@@ -610,16 +636,36 @@ export function viteScrapingPlugin(): Plugin {
               $('time').first().text().trim() ||
               new Date().toISOString();
 
+            const metaFallbackDescription = (
+              $('meta[property="og:description"]').attr('content') ||
+              $('meta[name="description"]').attr('content') ||
+              $('meta[name="twitter:description"]').attr('content') ||
+              ''
+            )
+              .replace(/\s+/g, ' ')
+              .trim();
+
+            type ExtractionMethod = 'readability' | 'json-ld' | 'dom-paragraphs' | 'meta-fallback';
             let content = '';
             let paragraphs: string[] = [];
+            let extractionMethod: ExtractionMethod = 'readability';
+            let bestCandidate: { method: ExtractionMethod; text: string; paragraphs: string[] } | null = null;
 
-            // Primary extraction: Mozilla Readability via JSDOM
+            const recordCandidate = (method: ExtractionMethod, text: string, pList: string[]) => {
+              const cleaned = text.trim();
+              if (!cleaned) return;
+              if (!bestCandidate || cleaned.length > bestCandidate.text.length) {
+                bestCandidate = { method, text: cleaned, paragraphs: pList };
+              }
+            };
+
+            // Stage 1: Mozilla Readability via JSDOM
             try {
               const dom = new JSDOM(html, { url: targetUrl });
               const reader = new Readability(dom.window.document);
               const article = reader.parse();
 
-              if (article && article.textContent && article.textContent.trim().length > 100) {
+              if (article && article.textContent && article.textContent.trim().length > 50) {
                 if (article.title && (!title || title.length < 5)) {
                   title = article.title.replace(/\s+/g, ' ').trim();
                 }
@@ -627,9 +673,10 @@ export function viteScrapingPlugin(): Plugin {
                   author = article.byline.trim();
                 }
 
+                let rParagraphs: string[] = [];
                 if (article.content) {
                   const $art = cheerio.load(article.content);
-                  paragraphs = $art('p')
+                  rParagraphs = $art('p')
                     .map((_, el) => $art(el).text().replace(/\s+/g, ' ').trim())
                     .get()
                     .filter(
@@ -641,31 +688,91 @@ export function viteScrapingPlugin(): Plugin {
                     );
                 }
 
-                if (paragraphs.length < 2) {
-                  paragraphs = article.textContent
+                if (rParagraphs.length < 2) {
+                  rParagraphs = article.textContent
                     .split(/\n\s*\n/)
                     .map((p) => p.replace(/\s+/g, ' ').trim())
                     .filter((p) => p.length > 25);
                 }
 
-                content = paragraphs.length > 0 ? paragraphs.join('\n\n').trim() : article.textContent.trim();
+                const rText =
+                  rParagraphs.length > 0 ? rParagraphs.join('\n\n').trim() : article.textContent.trim();
+                if (rText.length >= 200) {
+                  content = rText;
+                  paragraphs = rParagraphs;
+                  extractionMethod = 'readability';
+                } else {
+                  recordCandidate('readability', rText, rParagraphs);
+                }
               }
             } catch (readabilityError) {
-              console.warn('[Scraper] Readability parsing error, falling back to Cheerio:', readabilityError);
+              console.warn('[Scraper] Readability parsing error, running fallback chain:', readabilityError);
             }
 
-            // Fallback: Cheerio selector extraction if Readability produced insufficient text
-            if (!content || content.length < 50) {
-              // Strip non-content scripts and banners
-              $(
+            // Stage 2: Cheerio JSON-LD (articleBody / description) when Readability < 200 chars
+            if (content.length < 200) {
+              const jsonLdTexts: string[] = [];
+              const collectJsonLdText = (node: unknown) => {
+                if (!node || typeof node !== 'object') return;
+                if (Array.isArray(node)) {
+                  node.forEach(collectJsonLdText);
+                  return;
+                }
+                const obj = node as Record<string, unknown>;
+                if (typeof obj.articleBody === 'string' && obj.articleBody.trim().length > 30) {
+                  jsonLdTexts.push(obj.articleBody.replace(/\s+/g, ' ').trim());
+                } else if (typeof obj.description === 'string' && obj.description.trim().length > 30) {
+                  jsonLdTexts.push(obj.description.replace(/\s+/g, ' ').trim());
+                }
+                if (obj['@graph']) {
+                  collectJsonLdText(obj['@graph']);
+                }
+              };
+
+              $('script[type="application/ld+json"]').each((_, el) => {
+                const rawJson = $(el).html();
+                if (!rawJson) return;
+                try {
+                  collectJsonLdText(JSON.parse(rawJson));
+                } catch {
+                  // ignore malformed JSON-LD blocks
+                }
+              });
+
+              const jsonLdCombined = Array.from(new Set(jsonLdTexts)).join('\n\n').trim();
+              if (jsonLdCombined.length >= 200) {
+                content = jsonLdCombined;
+                paragraphs = jsonLdCombined.split(/\n\s*\n/).filter(Boolean);
+                extractionMethod = 'json-ld';
+              } else {
+                recordCandidate('json-ld', jsonLdCombined, jsonLdTexts);
+              }
+            }
+
+            // Stage 3: Concatenated <p> inside <article> or <main> (filtering boilerplate)
+            if (content.length < 200) {
+              const $clean = cheerio.load(html);
+              $clean(
                 'script, style, noscript, iframe, svg, nav, header, footer, aside, .ad, .ads, .advertisement, .cookie-banner, .social-share, .share-buttons, .newsletter, .subscription-box'
               ).remove();
 
-              paragraphs = [];
+              const domParagraphs: string[] = [];
+              const isBoilerplate = (text: string) => {
+                const lower = text.toLowerCase();
+                return (
+                  lower.includes('cookie') ||
+                  lower.includes('droits réservés') ||
+                  lower.includes('abonn') ||
+                  lower.includes('newsletter') ||
+                  lower.includes('accepter et continuer') ||
+                  lower.includes('politique de confidentialité')
+                );
+              };
+
               const articleContainers = [
                 'article',
-                '[role="main"]',
                 'main',
+                '[role="main"]',
                 '.article-body',
                 '.story-body',
                 '.post-content',
@@ -675,62 +782,71 @@ export function viteScrapingPlugin(): Plugin {
               ];
 
               for (const selector of articleContainers) {
-                if ($(selector).length > 0) {
-                  $(selector)
+                if ($clean(selector).length > 0) {
+                  $clean(selector)
                     .find('p')
                     .each((_, el) => {
-                      const text = $(el).text().replace(/\s+/g, ' ').trim();
-                      if (
-                        text.length > 25 &&
-                        !text.toLowerCase().includes('cookie') &&
-                        !text.toLowerCase().includes('droits réservés') &&
-                        !text.toLowerCase().includes('abonn')
-                      ) {
-                        paragraphs.push(text);
+                      const text = $clean(el).text().replace(/\s+/g, ' ').trim();
+                      if (text.length > 25 && !isBoilerplate(text) && !domParagraphs.includes(text)) {
+                        domParagraphs.push(text);
                       }
                     });
-                  if (paragraphs.length >= 2) break;
+                  if (domParagraphs.join('\n\n').length >= 200) break;
                 }
               }
 
-              if (paragraphs.length < 2) {
-                paragraphs = [];
-                $('p').each((_, el) => {
-                  const text = $(el).text().replace(/\s+/g, ' ').trim();
-                  if (
-                    text.length > 35 &&
-                    !text.toLowerCase().includes('cookie') &&
-                    !text.toLowerCase().includes('abonn') &&
-                    !text.toLowerCase().includes('newsletter')
-                  ) {
-                    paragraphs.push(text);
-                  }
-                });
+              const domCombined = domParagraphs.join('\n\n').trim();
+              if (domCombined.length >= 200) {
+                content = domCombined;
+                paragraphs = domParagraphs;
+                extractionMethod = 'dom-paragraphs';
+              } else {
+                recordCandidate('dom-paragraphs', domCombined, domParagraphs);
               }
+            }
 
-              content = paragraphs.join('\n\n').trim();
+            // Stage 4: Meta og:description / meta[name="description"] fallback
+            if (content.length < 200 && metaFallbackDescription) {
+              recordCandidate('meta-fallback', metaFallbackDescription, [metaFallbackDescription]);
+            }
+
+            if (content.length < 200 && bestCandidate) {
+              const chosen = bestCandidate as {
+                method: ExtractionMethod;
+                text: string;
+                paragraphs: string[];
+              };
+              content = chosen.text;
+              paragraphs = chosen.paragraphs;
+              extractionMethod = chosen.method;
             }
 
             if (!content || content.length < 50) {
               res.statusCode = 422;
               res.setHeader('Content-Type', 'application/json');
+              const message =
+                "Aucun corps de texte substantiel n'a pu être extrait de cette page (possible mur d'abonnement, paywall ou rendu dynamique non accessible).";
               res.end(
                 JSON.stringify({
+                  ok: false,
                   success: false,
-                  error:
-                    "Aucun corps de texte substantiel n'a pu être extrait de cette page (possible mur d'abonnement, paywall ou rendu dynamique non accessible).",
+                  errorCode: 'EXTRACTION_INSUFFICIENT',
+                  message,
+                  error: message,
                 })
               );
               return;
             }
 
-            console.log('[Scraper] Extraction successful');
+            console.log(`[Scraper] Extraction successful (${extractionMethod}, ${content.length} chars)`);
 
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
             res.end(
               JSON.stringify({
+                ok: true,
                 success: true,
+                extractionMethod,
                 url: targetUrl,
                 title,
                 content,
@@ -1005,17 +1121,24 @@ export function viteScrapingPlugin(): Plugin {
               const srcCategory = normalizeNewsCategory(src.category || src.region);
               const items: RawNewsItem[] = (feed.items || []).map((item, idx) => {
                 const title = (item.title || 'Actualité sans titre').replace(/\s+/g, ' ').trim();
-                const snippet = item.contentSnippet || item.summary || '';
+                const rawDesc =
+                  (item as { description?: string }).description ||
+                  item.summary ||
+                  item.contentSnippet ||
+                  '';
+                const cleanSnippet = rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
                 return {
                   id: `${src.id}-${idx}-${Date.now().toString(36)}`,
                   title,
                   link: item.link || '',
                   pubDate: item.pubDate || item.isoDate || new Date().toISOString(),
-                  eventDate: extractEventDateHint(`${title} ${snippet}`),
+                  eventDate: extractEventDateHint(`${title} ${cleanSnippet}`),
                   source: src.name,
                   sourceId: src.id,
                   region: srcCategory,
                   category: srcCategory,
+                  contentSnippet: cleanSnippet || undefined,
+                  description: cleanSnippet || undefined,
                 };
               });
 

@@ -189,6 +189,16 @@ export const editorialBeatsSchema = z.object({
 });
 export type EditorialBeats = z.infer<typeof editorialBeatsSchema>;
 
+export const segmentSlotTypeEnum = z.enum([
+  "HOOK",
+  "QUOI",
+  "POURQUOI",
+  "FRANCE",
+  "FLASH",
+  "OUTRO",
+]);
+export type SegmentSlotType = z.infer<typeof segmentSlotTypeEnum>;
+
 const baseSceneFields = {
   provenance: sceneProvenanceEnum,
   sourceLabel: z.string().optional(),
@@ -341,6 +351,8 @@ export const segmentSchema = z.object({
   storyNumber: z.number().optional(),
   sourceDate: z.string().optional(),
   editorialBeats: editorialBeatsSchema.optional(),
+  slotType: segmentSlotTypeEnum.optional(),
+  slotLabel: z.string().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
 });
 
@@ -570,6 +582,14 @@ export interface ArticleSourceData {
   fetcherId: string;
   category?: NewsCategory;
   corroboratingSources?: ClusterArticle[];
+  extractionMethod?:
+    | "readability"
+    | "json-ld"
+    | "dom-paragraphs"
+    | "meta-fallback"
+    | "rss-fallback"
+    | "manual";
+  extractionWarning?: string;
 }
 
 export type EditorialStatus =
@@ -599,6 +619,8 @@ export interface NewsGroupItem {
   eventDate?: string;
   region: LegacyNewsRegion;
   category?: NewsCategory;
+  contentSnippet?: string;
+  description?: string;
   relatedSources: string[];
   sourceCount: number;
   clusterArticles?: ClusterArticle[];
@@ -628,9 +650,12 @@ export type Tab = {
   isSensitive?: boolean;
   sources?: Array<{ name: string; url?: string }>;
   category?: NewsCategory;
+  broadcastCategory?: BroadcastNewsCategory;
   eventDate?: string;
   clusterArticles?: ClusterArticle[];
   storyOrder?: number;
+  editorialBeats?: EditorialBeats;
+  extractionWarning?: string;
 };
 
 export type ProjectOption = {

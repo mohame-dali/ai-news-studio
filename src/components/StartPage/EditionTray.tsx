@@ -1,14 +1,18 @@
-import React, { FC, useMemo } from "react";
+import React, { FC, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Card, Empty, Flex, Input, Space, Tag, Tooltip, Typography } from "antd";
 import {
   ArrowDownOutlined,
   ArrowUpOutlined,
+  CheckCircleFilled,
   DeleteOutlined,
   FileTextOutlined,
   LoadingOutlined,
+  ReloadOutlined,
   ThunderboltOutlined,
+  WarningFilled,
 } from "@ant-design/icons";
 import { NewsCategory, RankedNewsItem, normalizeNewsCategory } from "@/types";
+import { checkOllamaHealth, OllamaHealthStatus } from "@/services/ollamaClient";
 import { CATEGORY_META } from "./NewsroomQueue";
 
 interface Props {
@@ -36,6 +40,23 @@ export const EditionTray: FC<Props> = ({
   generating,
   progressText,
 }) => {
+  const [ollamaHealth, setOllamaHealth] = useState<OllamaHealthStatus | null>(null);
+  const [checkingOllama, setCheckingOllama] = useState(true);
+
+  const refreshOllamaHealth = async () => {
+    setCheckingOllama(true);
+    try {
+      const status = await checkOllamaHealth(2000);
+      setOllamaHealth(status);
+    } finally {
+      setCheckingOllama(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshOllamaHealth();
+  }, []);
+
   const categorySummary = useMemo(() => {
     const counts: Partial<Record<NewsCategory, number>> = {};
     for (const story of selectedStories) {
@@ -65,6 +86,41 @@ export const EditionTray: FC<Props> = ({
       }
     >
       <Flex vertical gap="middle">
+        {/* Pre-flight Ollama Health Status Pill */}
+        <Flex justify="space-between" align="center" gap="small" className="px-2.5 py-1.5 rounded-lg bg-gray-50 dark:bg-gray-800/70 border border-gray-200 dark:border-gray-700">
+          <Tooltip
+            title={
+              ollamaHealth?.reachable
+                ? `Serveur Ollama actif (${ollamaHealth.models.length} modèle(s) disponible(s))`
+                : ollamaHealth?.error || "Serveur Ollama inaccessible — le générateur basculera sur la rédaction déterministe hors ligne."
+            }
+          >
+            {checkingOllama ? (
+              <Tag color="processing" icon={<LoadingOutlined spin />} className="!mr-0 text-[11px] font-medium">
+                Vérification Ollama...
+              </Tag>
+            ) : ollamaHealth?.reachable ? (
+              <Tag color="success" icon={<CheckCircleFilled />} className="!mr-0 text-[11px] font-semibold">
+                Ollama actif
+              </Tag>
+            ) : (
+              <Tag color="warning" icon={<WarningFilled />} className="!mr-0 text-[11px] font-semibold">
+                Ollama hors ligne — mode secours
+              </Tag>
+            )}
+          </Tooltip>
+          <Tooltip title="Revérifier la disponibilité d'Ollama">
+            <Button
+              size="small"
+              type="text"
+              icon={<ReloadOutlined spin={checkingOllama} />}
+              onClick={() => void refreshOllamaHealth()}
+              disabled={checkingOllama || generating}
+              aria-label="Actualiser le statut Ollama"
+            />
+          </Tooltip>
+        </Flex>
+
         <div>
           <Typography.Text strong className="text-xs block mb-1">
             Titre de l&apos;édition quotidienne

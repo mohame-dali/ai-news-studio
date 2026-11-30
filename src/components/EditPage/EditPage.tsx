@@ -9,7 +9,7 @@ import {
   ShareAltOutlined,
 } from "@ant-design/icons";
 import { Tab, useGlobalState } from "@/state/globalState";
-import { EditorialStatus } from "@/types";
+import { EditorialBeats, EditorialStatus } from "@/types";
 import PreviewOutput from "./Preview/PreviewOutput";
 import SortableTabs from "../SortableTabs";
 import SegmentList from "./SegmentList";
@@ -272,6 +272,34 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     setTabs(nextTabs);
   };
 
+  const handleUpdateEditorialBeats = (targetStoryId: string, nextBeats: EditorialBeats) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const nextTabs = currentTabs.map((tabItem, idx) => {
+      if (idx !== targetIdx) return tabItem;
+      return {
+        ...tabItem,
+        editorialBeats: nextBeats,
+        manuscript: {
+          ...tabItem.manuscript,
+          segments: (tabItem.manuscript?.segments || []).map((seg) => ({
+            ...seg,
+            editorialBeats: nextBeats,
+          })),
+        },
+      };
+    });
+
+    if (generationId) {
+      updateGenerationData(generationId, nextTabs);
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+  };
+
   const handleShare = () => {
     navigator.clipboard.writeText(window.location.href);
     message.success(fr.navigation.shareSuccess);
@@ -442,6 +470,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                     note,
                                     scriptSnapshot
                                   )
+                                }
+                                onUpdateEditorialBeats={(nextBeats) =>
+                                  handleUpdateEditorialBeats(uniqueId, nextBeats)
                                 }
                                 isSplitView={isSplitView}
                                 onToggleSplitView={() => setIsSplitView(!isSplitView)}

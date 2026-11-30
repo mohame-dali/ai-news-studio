@@ -30,7 +30,7 @@ import {
   SafetyCertificateOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { ArticleSourceData, EditorialStatus, SegmentType, Tab } from "@/types";
+import { ArticleSourceData, EditorialBeats, EditorialStatus, SegmentType, Tab } from "@/types";
 import { fr } from "@/lib/i18n";
 import { verifyScriptAgainstSource } from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
@@ -44,6 +44,7 @@ interface Props {
   storyOrder?: number;
   totalStories?: number;
   onUpdateStatus: (newStatus: EditorialStatus, note?: string, scriptSnapshot?: string[]) => void;
+  onUpdateEditorialBeats?: (beats: EditorialBeats) => void;
   isSplitView: boolean;
   onToggleSplitView: () => void;
 }
@@ -64,6 +65,7 @@ export const EditorialWorkspace: FC<Props> = ({
   storyOrder,
   totalStories,
   onUpdateStatus,
+  onUpdateEditorialBeats,
   isSplitView,
   onToggleSplitView,
 }) => {
@@ -79,6 +81,15 @@ export const EditorialWorkspace: FC<Props> = ({
   const hasValidScript = hasValidStoryScript(tab);
   const storyTitle = tab.manuscript?.meta?.title || "Article sans titre";
   const catMeta = tab.category ? CATEGORY_META[tab.category] : undefined;
+  const extractionWarning = tab.extractionWarning || source?.extractionWarning;
+  const activeBeats: EditorialBeats = useMemo(() => {
+    const segBeats = segments.find((s) => s.editorialBeats)?.editorialBeats;
+    return {
+      quoi: tab.editorialBeats?.quoi ?? segBeats?.quoi ?? "",
+      pourquoi: tab.editorialBeats?.pourquoi ?? segBeats?.pourquoi ?? "",
+      pourLaFrance: tab.editorialBeats?.pourLaFrance ?? segBeats?.pourLaFrance ?? "",
+    };
+  }, [tab.editorialBeats, segments]);
 
   const verificationReport = useMemo(() => {
     return verifyScriptAgainstSource(segments, source);
@@ -159,10 +170,16 @@ export const EditorialWorkspace: FC<Props> = ({
             </Tag>
           )}
 
-          {catMeta && (
-            <Tag color={catMeta.color} className="!mr-0 text-xs">
-              {catMeta.label}
+          {tab.broadcastCategory ? (
+            <Tag color="blue" className="!mr-0 text-xs font-semibold">
+              {tab.broadcastCategory}
             </Tag>
+          ) : (
+            catMeta && (
+              <Tag color={catMeta.color} className="!mr-0 text-xs">
+                {catMeta.label}
+              </Tag>
+            )
           )}
 
           <Text strong className="text-xs uppercase tracking-wider text-gray-500">
@@ -263,6 +280,121 @@ export const EditorialWorkspace: FC<Props> = ({
           )}
         </Flex>
       </Flex>
+
+      {/* Partial / Paywall Extraction Warning */}
+      {extractionWarning && (
+        <Alert
+          type="warning"
+          showIcon
+          className="mt-3 text-xs"
+          title={extractionWarning}
+          description="L'article complet était protégé par un mur payant ou incomplet ; le script s'appuie sur le résumé RSS officiel."
+        />
+      )}
+
+      {/* Storyboard Slot Badges & Editable QUOI / POURQUOI / ET POUR LA FRANCE Beats */}
+      <div className="mt-3 pt-3 border-t border-gray-100 dark:border-gray-800 space-y-2.5">
+        {segments.length > 0 && (
+          <Flex wrap="wrap" gap={6} align="center">
+            <Text strong className="text-[11px] uppercase tracking-wider text-gray-500 mr-1">
+              Séquences :
+            </Text>
+            {segments.map((seg, idx) => {
+              const fallbackCat = (tab.broadcastCategory || catMeta?.label || "ACTU").toUpperCase();
+              const numLabel = String(seg.storyNumber || storyOrder || 1).padStart(2, "0");
+              const badgeLabel =
+                seg.slotLabel || `${numLabel} • ${fallbackCat} • SÉQUENCE ${idx + 1}`;
+              const dur =
+                typeof seg.start === "number" && typeof seg.end === "number"
+                  ? `${Math.max(0.1, seg.end - seg.start).toFixed(1)}s`
+                  : null;
+              const segDate =
+                seg.sourceDate ||
+                (source?.pubdate && !Number.isNaN(Date.parse(source.pubdate))
+                  ? new Date(source.pubdate).toLocaleDateString("fr-FR")
+                  : undefined);
+              return (
+                <Tag
+                  key={String(seg.id ?? idx)}
+                  color={
+                    seg.slotType === "HOOK"
+                      ? "volcano"
+                      : seg.slotType === "POURQUOI"
+                      ? "purple"
+                      : seg.slotType === "FRANCE"
+                      ? "geekblue"
+                      : seg.slotType === "OUTRO"
+                      ? "cyan"
+                      : "blue"
+                  }
+                  className="!mr-0 text-[11px] font-semibold"
+                >
+                  {badgeLabel}
+                  {dur ? ` (${dur})` : ""}
+                  {segDate ? ` · ${segDate}` : ""}
+                </Tag>
+              );
+            })}
+          </Flex>
+        )}
+
+        <Row gutter={[8, 8]}>
+          <Col xs={24} md={8}>
+            <Text strong className="text-[11px] uppercase tracking-wider text-gray-500 block mb-1">
+              QUOI ?
+            </Text>
+            <Input.TextArea
+              rows={2}
+              size="small"
+              value={activeBeats.quoi}
+              placeholder="Fait central vérifié (date, acteur, chiffre)"
+              disabled={currentStatus === "approved"}
+              onChange={(e) =>
+                onUpdateEditorialBeats?.({
+                  ...activeBeats,
+                  quoi: e.target.value,
+                })
+              }
+            />
+          </Col>
+          <Col xs={24} md={8}>
+            <Text strong className="text-[11px] uppercase tracking-wider text-gray-500 block mb-1">
+              POURQUOI ?
+            </Text>
+            <Input.TextArea
+              rows={2}
+              size="small"
+              value={activeBeats.pourquoi}
+              placeholder="Cause racine ou mécanisme confirmé"
+              disabled={currentStatus === "approved"}
+              onChange={(e) =>
+                onUpdateEditorialBeats?.({
+                  ...activeBeats,
+                  pourquoi: e.target.value,
+                })
+              }
+            />
+          </Col>
+          <Col xs={24} md={8}>
+            <Text strong className="text-[11px] uppercase tracking-wider text-gray-500 block mb-1">
+              ET POUR LA FRANCE ?
+            </Text>
+            <Input.TextArea
+              rows={2}
+              size="small"
+              value={activeBeats.pourLaFrance || ""}
+              placeholder="Impact direct pour les Français ou l'économie"
+              disabled={currentStatus === "approved"}
+              onChange={(e) =>
+                onUpdateEditorialBeats?.({
+                  ...activeBeats,
+                  pourLaFrance: e.target.value,
+                })
+              }
+            />
+          </Col>
+        </Row>
+      </div>
 
       {/* Side-by-Side Source View Pane (Expanded on Demand) */}
       {isSplitView && (

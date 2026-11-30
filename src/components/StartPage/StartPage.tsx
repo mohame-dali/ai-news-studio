@@ -210,9 +210,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         durationOption,
         editionTitle,
         onProgress: setEditionProgress,
-        generateStory: async (story, baseConfig, idx, total) => {
+        generateStory: async (story, baseConfig, idx, total, storyOptions) => {
           return generateManuscriptFromInput("web", { url: story.link }, baseConfig, {
             durationOption,
+            ...storyOptions,
             onProgress: (stepMsg) => {
               setEditionProgress(`Sujet ${idx + 1}/${total} : ${stepMsg}`);
             },
@@ -241,10 +242,16 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
       setSelectedProject(record.project);
       setEdition(record.edition);
 
-      if (assembly.failedStories.length > 0 || wasOllamaFallbackUsed()) {
+      if (
+        assembly.failedStories.length > 0 ||
+        assembly.partialWarningCount > 0 ||
+        wasOllamaFallbackUsed()
+      ) {
         setCreatedEditionId(record.id);
         message.warning(
-          `Édition générée avec ${assembly.succeededCount}/${selectedStories.length} sujet(s). Consultez le bilan ci-dessus.`
+          assembly.partialWarningCount > 0
+            ? `Édition générée (${assembly.succeededCount} sujets) dont ${assembly.partialWarningCount} source(s) protégée(s) en extrait RSS partiel — vérification requise.`
+            : `Édition générée avec ${assembly.succeededCount}/${selectedStories.length} sujet(s). Consultez le bilan ci-dessus.`
         );
       } else {
         message.success(`Édition du jour créée (${assembly.succeededCount} sujets) !`);

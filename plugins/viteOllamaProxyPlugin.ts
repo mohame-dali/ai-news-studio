@@ -31,6 +31,65 @@ export function viteOllamaProxyPlugin(): Plugin {
           process.env.OLLAMA_HOST ||
           'http://127.0.0.1:11434'
         ).replace(/\/+$/, '');
+
+        if (reqUrl.pathname === '/api/ollama/health') {
+          const checkedAt = new Date().toISOString();
+          try {
+            const healthRes = await fetch(`${baseUrl}/api/tags`, {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+              signal: AbortSignal.timeout(1500),
+            });
+            if (!healthRes.ok) {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  reachable: false,
+                  status: 'offline',
+                  models: [],
+                  baseUrl,
+                  error: `Ollama HTTP ${healthRes.status}`,
+                  checkedAt,
+                })
+              );
+              return;
+            }
+            const data = (await healthRes.json()) as { models?: Array<{ name?: string }> };
+            const models = Array.isArray(data?.models)
+              ? data.models.map((m) => m?.name).filter((n): n is string => typeof n === 'string' && n.length > 0)
+              : [];
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(
+              JSON.stringify({
+                ok: true,
+                reachable: true,
+                status: 'active',
+                models,
+                baseUrl,
+                checkedAt,
+              })
+            );
+          } catch (err) {
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(
+              JSON.stringify({
+                ok: false,
+                reachable: false,
+                status: 'offline',
+                models: [],
+                baseUrl,
+                error: err instanceof Error ? err.message : `Ollama hors ligne sur ${baseUrl}`,
+                checkedAt,
+              })
+            );
+          }
+          return;
+        }
+
         const subPath = reqUrl.pathname.replace(/^\/api\/ollama/, '/api') + reqUrl.search;
         const targetUrl = `${baseUrl}${subPath}`;
         const isTagsProbe = reqUrl.pathname === '/api/ollama/tags';
