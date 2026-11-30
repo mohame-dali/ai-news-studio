@@ -169,8 +169,25 @@ export const editorialFormatIdEnum = z.enum([
   "ACTU_60S",
   "ACTU_DECODEE",
   "HISTOIRE_ACTU",
+  "LE_JOUR_EN_CLAIR",
 ]);
 export type EditorialFormatId = z.infer<typeof editorialFormatIdEnum>;
+
+export const newsCategoryEnum = z.enum([
+  "France",
+  "Europe",
+  "International",
+  "Économie",
+  "À ne pas manquer",
+]);
+export type BroadcastNewsCategory = z.infer<typeof newsCategoryEnum>;
+
+export const editorialBeatsSchema = z.object({
+  quoi: z.string(),
+  pourquoi: z.string(),
+  pourLaFrance: z.string().optional(),
+});
+export type EditorialBeats = z.infer<typeof editorialBeatsSchema>;
 
 const baseSceneFields = {
   provenance: sceneProvenanceEnum,
@@ -315,6 +332,15 @@ export const segmentSchema = z.object({
   licenseValidated: z.boolean().optional(),
   graphicMode: graphicModeEnum.optional(),
   scene: newsSceneSpecSchema.optional(),
+  category: z
+    .union([
+      newsCategoryEnum,
+      z.enum(["france", "europe", "international", "economie", "technologie", "societe"]),
+    ])
+    .optional(),
+  storyNumber: z.number().optional(),
+  sourceDate: z.string().optional(),
+  editorialBeats: editorialBeatsSchema.optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
 });
 

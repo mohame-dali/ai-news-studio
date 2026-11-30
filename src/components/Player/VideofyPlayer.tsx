@@ -9,7 +9,8 @@ import {
   ReloadOutlined,
   SoundOutlined,
 } from "@ant-design/icons";
-import MapComponent from "../Map/MapComponent";
+import { resolveSceneFromSegment } from "@/scenes/registry";
+import SceneCanvasLayer from "./SceneCanvasLayer";
 
 interface Props {
   manuscripts: ProcessedManuscript[];
@@ -32,6 +33,8 @@ function getMediaUrl(media?: MediaAssetType): string | undefined {
 
 export const VideofyPlayer: React.FC<Props> = ({
   manuscripts,
+  width = 1080,
+  height = 1920,
   playerConfig,
   style,
   voice = true,
@@ -59,11 +62,21 @@ export const VideofyPlayer: React.FC<Props> = ({
   // Flatten all segments across manuscripts
   const allSegments = useMemo(() => {
     let offset = 0;
-    const segments: (SegmentType & { globalStart: number; globalEnd: number; manuscriptIndex: number; uniqueId?: string; uniquId?: string })[] = [];
+    const isMultiStory = (manuscripts || []).length > 1;
+    const segments: (SegmentType & {
+      globalStart: number;
+      globalEnd: number;
+      manuscriptIndex: number;
+      uniqueId?: string;
+      uniquId?: string;
+    })[] = [];
 
     (manuscripts || []).forEach((m, mIdx) => {
       if (!m) return;
-      const mId = m.meta?.uniqueId || (m.meta as any)?.uniquId || (m as any).uniqueId || (m as any).uniquId || `m-${mIdx}`;
+      const storySourceDate =
+        m.meta?.pubdate && !Number.isNaN(Date.parse(m.meta.pubdate))
+          ? new Date(m.meta.pubdate).toLocaleDateString("fr-FR")
+          : undefined;
       (m.segments || []).forEach((s, sIdx) => {
         if (!s) return;
         const segDuration = Math.max(2, (s.end ?? 4) - (s.start ?? 0));
@@ -77,6 +90,8 @@ export const VideofyPlayer: React.FC<Props> = ({
           id: segId,
           uniqueId: String(segId),
           uniquId: String(segId),
+          storyNumber: s.storyNumber ?? (isMultiStory ? mIdx + 1 : undefined),
+          sourceDate: s.sourceDate ?? storySourceDate,
           globalStart,
           globalEnd,
           manuscriptIndex: mIdx,
@@ -393,12 +408,6 @@ export const VideofyPlayer: React.FC<Props> = ({
 
   const rawText = currentSegment?.text || (currentSegment?.texts && currentSegment.texts[0]?.displayText) || "";
   const [cleanCaption] = parsePronunciationText(rawText);
-  // Number extraction regex: strictly requires units (%, pour cent, €, euros, dollars, millions, milliards) to prevent false positives on years
-  const numberMatch = cleanCaption.match(
-    /\b(\d+(?:[.,]\d+)?\s*(?:%|pour cent|€|euros?|dollars?|millions?|milliards?))(?!\w)/i
-  );
-  const quoteMatch = cleanCaption.match(/[«"“]([^»"”]+)[»"”]/);
-  const isDramatic = /mort|décès|crise|baisse|guerre|danger|chute|alerte|perte|victime|attentat|sanction/i.test(cleanCaption);
 
   const textColor = playerConfig?.colors?.text?.text || "#ffffff";
   const textBgColor = playerConfig?.colors?.text?.background || "#2C4FE3";
@@ -414,26 +423,22 @@ export const VideofyPlayer: React.FC<Props> = ({
   const isMap = activeMedia?.type === "map";
   const isFallbackDataUrl = Boolean(mediaUrl && mediaUrl.startsWith("data:image/svg+xml"));
   const isImage = !isVideo && !isMap && Boolean(mediaUrl) && !isFallbackDataUrl;
+  const hasRealExternalMedia = (isVideo || isImage) && !isFallbackDataUrl;
 
-  // Determine effective graphic fallback mode
-  let effectiveGraphicMode: "none" | "number" | "quote" | "map" = "none";
-  if (currentSegment?.graphicMode && currentSegment.graphicMode !== "auto") {
-    effectiveGraphicMode = currentSegment.graphicMode;
-  } else {
-    // Auto mode: if no real external image or video
-    const hasRealMedia = (isVideo || isImage) && !isFallbackDataUrl;
-    if (!hasRealMedia) {
-      if (isMap) {
-        effectiveGraphicMode = "map";
-      } else if (numberMatch) {
-        effectiveGraphicMode = "number";
-      } else if (quoteMatch) {
-        effectiveGraphicMode = "quote";
-      }
-    }
-  }
+  const currentSegKey = currentSegment
+    ? String(currentSegment.id ?? currentSegment.uniqueId ?? currentSegment.uniquId ?? "seg-0")
+    : "seg-0";
+  const currentSegSpeech = ttsMap[currentSegKey] || currentSpeech;
 
-  const isFallback = effectiveGraphicMode === "none" && !isImage && !isVideo && !isMap;
+  const resolvedScene = useMemo(() => {
+    if (!currentSegment) return null;
+    return resolveSceneFromSegment(currentSegment, {
+      cleanCaption,
+      hasRealExternalMedia,
+    });
+  }, [currentSegment, cleanCaption, hasRealExternalMedia]);
+
+  const showMediaLayer = !resolvedScene && (isImage || isVideo);
 
   // Text placement positioning classes
   const placementClass = useMemo(() => {
@@ -486,72 +491,8 @@ export const VideofyPlayer: React.FC<Props> = ({
 
       {/* Media Canvas Area */}
       <div className="relative w-full h-full overflow-hidden flex items-center justify-center">
-        {/* 1. GRAPHIC FALLBACK CARD: BIG NUMBER */}
-        {effectiveGraphicMode === "number" && (
-          <div
-            className={`w-full h-full absolute inset-0 flex flex-col items-center justify-center p-6 text-center select-none ${
-              isDramatic
-                ? "bg-gradient-to-br from-red-950 via-neutral-950 to-black"
-                : "bg-gradient-to-br from-blue-950 via-slate-950 to-black"
-            }`}
-          >
-            <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(59,130,246,0.18),transparent_70%)] pointer-events-none" />
-            <span
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black uppercase tracking-wider mb-2 shadow-md border ${
-                isDramatic
-                  ? "bg-red-900/60 border-red-500/40 text-red-200"
-                  : "bg-blue-900/60 border-blue-500/40 text-blue-200"
-              }`}
-            >
-              {isDramatic ? "⚠️ CHIFFRE MARQUANT" : "📊 LE CHIFFRE CLÉ"}
-            </span>
-
-            <span
-              className="font-black text-6xl sm:text-7xl md:text-8xl text-yellow-400 tracking-tight transition-transform duration-300 drop-shadow-[0_4px_12px_rgba(0,0,0,0.9)]"
-              style={{
-                WebkitTextStroke: "2.5px #000000",
-                textShadow: "0 0 20px rgba(250, 204, 21, 0.4)",
-              }}
-            >
-              {numberMatch ? numberMatch[1] : "100%"}
-            </span>
-
-            <p className="mt-3 text-xs sm:text-sm font-semibold text-gray-200 max-w-[85%] line-clamp-2 drop-shadow-md">
-              {cleanCaption}
-            </p>
-          </div>
-        )}
-
-        {/* 2. GRAPHIC FALLBACK CARD: QUOTE */}
-        {effectiveGraphicMode === "quote" && (
-          <div
-            className={`w-full h-full absolute inset-0 flex flex-col items-center justify-center p-6 text-center select-none ${
-              isDramatic
-                ? "bg-gradient-to-br from-red-950/90 via-slate-950 to-black"
-                : "bg-gradient-to-br from-slate-950 via-indigo-950/80 to-black"
-            }`}
-          >
-            <span className="text-sky-400/25 font-serif text-8xl -mb-10 select-none">“</span>
-            <span className="inline-flex items-center gap-1 px-3 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider mb-3 bg-sky-950/70 border border-sky-400/40 text-sky-300">
-              💬 DÉCLARATION
-            </span>
-            <blockquote className="text-base sm:text-lg font-bold italic text-white max-w-[85%] leading-snug drop-shadow-lg">
-              « {quoteMatch ? quoteMatch[1] : cleanCaption} »
-            </blockquote>
-          </div>
-        )}
-
-        {/* 3. SOLID EDITORIAL BACKGROUND FALLBACK */}
-        {isFallback && (
-          <div className="w-full h-full absolute inset-0 bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 flex flex-col items-center justify-center select-none">
-            <span className="text-white/10 font-black text-3xl sm:text-4xl tracking-widest uppercase">
-              ACTU DIRECT
-            </span>
-          </div>
-        )}
-
         {/* IMAGE ASSET */}
-        {effectiveGraphicMode === "none" && isImage && mediaUrl && (
+        {showMediaLayer && isImage && mediaUrl && (
           <div
             className="w-full h-full absolute inset-0 bg-cover bg-center transition-transform ease-linear duration-100"
             style={{
@@ -583,7 +524,7 @@ export const VideofyPlayer: React.FC<Props> = ({
         )}
 
         {/* VIDEO ASSET */}
-        {effectiveGraphicMode === "none" && isVideo && mediaUrl && (
+        {showMediaLayer && isVideo && mediaUrl && (
           <div className="w-full h-full absolute inset-0">
             <video
               ref={videoElementRef}
@@ -615,15 +556,25 @@ export const VideofyPlayer: React.FC<Props> = ({
           </div>
         )}
 
-        {/* MAP ASSET */}
-        {activeMedia?.type === "map" && activeMedia.location && (
-          <div className="w-full h-full absolute inset-0">
-            <MapComponent
-              location={activeMedia.location}
-              zoom={activeMedia.location.zoomStart || 6}
-              styles={{ width: "100%", height: "100%", borderRadius: 0 }}
-            />
-          </div>
+        {/* UNIFIED CANVAS 2D SCENE LAYER (Graphic cards, offline d3-geo map, TV chrome & provenance badge) */}
+        {currentSegment && (
+          <SceneCanvasLayer
+            segmentId={currentSegKey}
+            segment={currentSegment}
+            spec={resolvedScene}
+            width={width}
+            height={height}
+            currentTime={currentTime}
+            segmentStart={currentSegment.globalStart}
+            segmentEnd={currentSegment.globalEnd}
+            cleanCaption={cleanCaption}
+            words={currentSegSpeech?.words}
+            playerConfig={playerConfig}
+            category={currentSegment.category}
+            storyNumber={currentSegment.storyNumber}
+            sourceDate={currentSegment.sourceDate}
+            editorialBeats={currentSegment.editorialBeats}
+          />
         )}
 
         {/* Dark subtle vignette / gradient for text readability */}
@@ -697,7 +648,7 @@ export const VideofyPlayer: React.FC<Props> = ({
         )}
 
         {/* Photo / Footage Legal Attribution Badge (TOP-LEFT safe zone, avoiding TikTok overlay) */}
-        {effectiveGraphicMode === "none" &&
+        {showMediaLayer &&
           (activeMedia?.author || activeMedia?.byline || activeMedia?.source) && (
             <div className="absolute top-7 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/85 backdrop-blur-xs border border-white/15 text-[10px] font-medium tracking-wide text-gray-200 drop-shadow-md pointer-events-none max-w-[55%] truncate">
               <span>

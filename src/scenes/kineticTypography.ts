@@ -228,6 +228,154 @@ export function drawKineticSubtitles(
   ctx.restore();
 }
 
+export function formatBroadcastCategoryLabel(
+  category?: string
+): { label: string; accent: string } | null {
+  if (!category) return null;
+  const trimmed = category.trim();
+  if (!trimmed) return null;
+
+  const accents = motionConfig.editorialTheme.tvChrome.categoryAccents;
+  const normalized = trimmed.toLowerCase();
+
+  if (normalized === "france") {
+    return { label: "FRANCE", accent: accents.France };
+  }
+  if (normalized === "europe") {
+    return { label: "EUROPE", accent: accents.Europe };
+  }
+  if (normalized === "international") {
+    return { label: "INTERNATIONAL", accent: accents.International };
+  }
+  if (normalized === "economie" || normalized === "économie") {
+    return { label: "ÉCONOMIE", accent: accents.Économie };
+  }
+  if (normalized === "à ne pas manquer" || normalized === "a ne pas manquer") {
+    return { label: "À NE PAS MANQUER", accent: accents["À ne pas manquer"] };
+  }
+  if (normalized === "technologie") {
+    return { label: "TECH", accent: accents.Europe };
+  }
+  if (normalized === "societe" || normalized === "société") {
+    return { label: "SOCIÉTÉ", accent: accents.France };
+  }
+
+  return { label: trimmed.toUpperCase(), accent: accents.France };
+}
+
+/**
+ * Renders the modern TV-broadcast header pill (e.g. `01 • FRANCE`) and optional
+ * source/date attribution tag inside the 9:16 safe zone.
+ * Returns the pixel height consumed at the top of `safeZone` so subsequent
+ * badges stack cleanly without overlap.
+ */
+export function drawBroadcastTvChrome(
+  ctx: CanvasRenderingContext2D,
+  context: Pick<
+    SceneRenderContext,
+    "safeZone" | "width" | "isVertical" | "category" | "storyNumber" | "sourceDate"
+  >
+): number {
+  const { safeZone, width, isVertical, category, storyNumber, sourceDate } = context;
+  const catInfo = formatBroadcastCategoryLabel(category);
+  const hasStoryNum = typeof storyNumber === "number" && Number.isFinite(storyNumber) && storyNumber > 0;
+  const cleanDate = sourceDate?.trim();
+
+  if (!catInfo && !hasStoryNum && !cleanDate) {
+    return 0;
+  }
+
+  const tv = motionConfig.editorialTheme.tvChrome;
+  const fontSize = Math.max(13, Math.round(width * (isVertical ? 0.024 : 0.0145)));
+  const pillH = Math.round(fontSize * 1.95);
+  const padX = Math.round(fontSize * 0.85);
+  const baseY = safeZone.top + Math.round(fontSize * 0.35);
+  let cursorX = safeZone.left;
+  let maxRowBottom = baseY;
+
+  ctx.save();
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+
+  if (catInfo || hasStoryNum) {
+    const numPart = hasStoryNum ? String(storyNumber).padStart(2, "0") : "";
+    const textPart =
+      numPart && catInfo
+        ? `${numPart} • ${catInfo.label}`
+        : numPart
+        ? `SUJET ${numPart}`
+        : catInfo!.label;
+
+    ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const dotSize = Math.round(fontSize * 0.45);
+    const dotGap = Math.round(fontSize * 0.55);
+    const textW = ctx.measureText(textPart).width;
+    const pillW = Math.min(safeZone.width * 0.82, padX * 2 + dotSize + dotGap + textW);
+
+    ctx.fillStyle = tv.pillBg;
+    ctx.beginPath();
+    ctx.roundRect(cursorX, baseY, pillW, pillH, pillH / 2);
+    ctx.fill();
+
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = tv.pillBorder;
+    ctx.stroke();
+
+    // Accent indicator dot
+    ctx.fillStyle = catInfo?.accent || tv.storyNumberBg;
+    ctx.beginPath();
+    ctx.arc(cursorX + padX + dotSize / 2, baseY + pillH / 2, dotSize / 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cursorX, baseY, pillW - padX * 0.5, pillH);
+    ctx.clip();
+    ctx.fillStyle = tv.pillText;
+    ctx.fillText(textPart, cursorX + padX + dotSize + dotGap, baseY + pillH / 2 + 0.5);
+    ctx.restore();
+
+    cursorX += pillW + Math.round(fontSize * 0.6);
+    maxRowBottom = Math.max(maxRowBottom, baseY + pillH);
+  }
+
+  if (cleanDate) {
+    const dateFontSize = Math.max(11, Math.round(fontSize * 0.82));
+    const datePadX = Math.round(dateFontSize * 0.75);
+    const datePillH = Math.round(dateFontSize * 1.85);
+    ctx.font = `600 ${dateFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const dateW = Math.min(safeZone.width * 0.65, ctx.measureText(cleanDate).width + datePadX * 2);
+
+    const fitsSameRow = cursorX + dateW <= safeZone.right;
+    const dateX = fitsSameRow ? cursorX : safeZone.left;
+    const dateY = fitsSameRow
+      ? baseY + (pillH - datePillH) / 2
+      : maxRowBottom + Math.round(fontSize * 0.45);
+
+    ctx.fillStyle = tv.sourceDateBg;
+    ctx.beginPath();
+    ctx.roundRect(dateX, dateY, dateW, datePillH, datePillH / 2);
+    ctx.fill();
+
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.32)";
+    ctx.stroke();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(dateX, dateY, dateW - datePadX * 0.4, datePillH);
+    ctx.clip();
+    ctx.fillStyle = tv.sourceDateText;
+    ctx.fillText(cleanDate, dateX + datePadX, dateY + datePillH / 2 + 0.5);
+    ctx.restore();
+
+    maxRowBottom = Math.max(maxRowBottom, dateY + datePillH);
+  }
+
+  ctx.restore();
+  return Math.max(0, maxRowBottom - safeZone.top + Math.round(fontSize * 0.45));
+}
+
 /**
  * Mandatory editorial disclosure pill rendered inside the 9:16 safe zone
  * whenever a scene uses AI-assisted visual reconstruction.
@@ -237,7 +385,8 @@ export function drawProvenanceDisclosureBadge(
   provenance: SceneProvenance,
   safeZone: SafeZoneRect,
   canvasWidth: number,
-  sourceLabel?: string
+  sourceLabel?: string,
+  topOffsetPx = 0
 ): void {
   const isAi = provenance === "AI_RECONSTRUCTION";
   const label = isAi
@@ -261,7 +410,7 @@ export function drawProvenanceDisclosureBadge(
   const badgeW = Math.min(safeZone.width * 0.86, textWidth + padX * 2);
   const badgeH = fontSize + padY * 2;
   const badgeX = safeZone.left;
-  const badgeY = safeZone.top + Math.round(fontSize * 0.4);
+  const badgeY = safeZone.top + Math.max(Math.round(fontSize * 0.4), topOffsetPx);
 
   ctx.fillStyle = isAi
     ? motionConfig.editorialTheme.disclosureBadge.background

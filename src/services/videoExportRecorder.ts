@@ -9,6 +9,14 @@ import { BlurRegion, MediaAssetType, PlayerConfig, ProcessedManuscript, SegmentT
 import { parsePronunciationText } from "@/lib/manuscriptProcessor";
 import { fetchEdgeTts, decodeAudioBase64, TtsWord } from "@/services/ttsService";
 import { motionConfig } from "@/config/motionConfig";
+import {
+  buildSceneRenderContext,
+  createSceneGeometryCache,
+  renderBroadcastOverlayChrome,
+  renderVisualSceneFrame,
+  resolveSceneFromSegment,
+} from "@/scenes/registry";
+import { drawKineticSubtitles } from "@/scenes/kineticTypography";
 
 function getMediaUrl(media?: MediaAssetType): string | undefined {
   if (!media) return undefined;
@@ -146,9 +154,14 @@ export async function recordPlayerVideo(
 ): Promise<{ blob: Blob; url: string; filename: string }> {
   // 1. Flatten segments
   let offset = 0;
+  const isMultiStory = manuscripts.length > 1;
   const allSegments: (SegmentType & { globalStart: number; globalEnd: number })[] = [];
 
-  manuscripts.forEach((m) => {
+  manuscripts.forEach((m, mIdx) => {
+    const storySourceDate =
+      m.meta?.pubdate && !Number.isNaN(Date.parse(m.meta.pubdate))
+        ? new Date(m.meta.pubdate).toLocaleDateString("fr-FR")
+        : undefined;
     (m.segments || []).forEach((s) => {
       const segDuration = Math.max(2, (s.end ?? 4) - (s.start ?? 0));
       const globalStart = offset;
@@ -157,6 +170,8 @@ export async function recordPlayerVideo(
 
       allSegments.push({
         ...s,
+        storyNumber: s.storyNumber ?? (isMultiStory ? mIdx + 1 : undefined),
+        sourceDate: s.sourceDate ?? storySourceDate,
         globalStart,
         globalEnd,
       });
@@ -418,6 +433,7 @@ export async function recordPlayerVideo(
     pausedDurationMs += performance.now() - pauseStart;
   };
 
+  const sceneCache = createSceneGeometryCache();
   let frame = 0;
   while (true) {
     await pauseWhileHidden();
@@ -442,18 +458,11 @@ export async function recordPlayerVideo(
     ctx.fillStyle = "#0a0a0a";
     ctx.fillRect(0, 0, width, height);
 
-    // Parse segment caption for text extraction and fallback cards
+    // Parse segment caption
     const rawSegText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
     const [cleanCaption] = parsePronunciationText(rawSegText);
 
-    // Number extraction regex: strictly requires units (%, pour cent, €, euros, dollars, millions, milliards) to prevent false positives on years
-    const numberMatch = cleanCaption.match(
-      /\b(\d+(?:[.,]\d+)?\s*(?:%|pour cent|€|euros?|dollars?|millions?|milliards?))(?!\w)/i
-    );
-    // Quote extraction regex: e.g. « ... » or " ... " or " ... "
-    const quoteMatch = cleanCaption.match(/[«"“]([^»"”]+)[»"”]/);
-
-    // DRAW MEDIA (Video B-roll, Scraped Image, or High-Quality Graphic Fallback Card)
+    // DRAW MEDIA (Video B-roll, Scraped Image, or Unified Canvas 2D Visual Scene)
     const media = seg.mainMedia || (seg.images && seg.images[0]);
     const mediaUrl = getMediaUrl(media);
     const isVideoMedia = media?.type === "video" || (mediaUrl && (mediaUrl.includes(".mp4") || mediaUrl.includes(".webm")));
@@ -461,28 +470,30 @@ export async function recordPlayerVideo(
     const videoElem = isVideoMedia && mediaUrl ? preloadedVideos.get(mediaUrl) : null;
     const imgElem = !isVideoMedia && mediaUrl && !isFallbackDataUrl ? preloadedImages.get(mediaUrl) : null;
 
-    // Determine effective graphic fallback mode
-    let effectiveGraphicMode: "none" | "number" | "quote" | "map" = "none";
-    if (seg.graphicMode && seg.graphicMode !== "auto") {
-      effectiveGraphicMode = seg.graphicMode;
-    } else {
-      // Auto mode: if no real external image or video is available
-      const hasRealMedia = (videoElem && videoElem.videoWidth > 0) || (imgElem && imgElem.naturalWidth > 0);
-      if (!hasRealMedia) {
-        if (media?.type === "map") {
-          effectiveGraphicMode = "map";
-        } else if (numberMatch) {
-          effectiveGraphicMode = "number";
-        } else if (quoteMatch) {
-          effectiveGraphicMode = "quote";
-        }
-      }
-    }
+    const hasRealExternalMedia = Boolean(
+      (videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) ||
+        (imgElem && imgElem.naturalWidth > 0)
+    );
+    const resolvedScene = resolveSceneFromSegment(seg, {
+      cleanCaption,
+      hasRealExternalMedia,
+    });
+    const speech = segmentSpeechMap.get(segIdx);
+    const sceneContext = buildSceneRenderContext({
+      segmentId: String(seg.id ?? `seg-${segIdx}`),
+      segment: seg,
+      width,
+      height,
+      currentTime,
+      segmentStart: seg.globalStart,
+      segmentEnd: seg.globalEnd,
+      cleanCaption,
+      words: speech?.words,
+      cache: sceneCache,
+      playerConfig,
+    });
 
-    const hasActiveMediaRender =
-      effectiveGraphicMode === "none" &&
-      ((videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) ||
-        (imgElem && imgElem.naturalWidth > 0));
+    const hasActiveMediaRender = !resolvedScene && hasRealExternalMedia;
 
     if (hasActiveMediaRender && videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) {
       ctx.save();
@@ -643,186 +654,13 @@ export async function recordPlayerVideo(
       }
 
       ctx.restore();
+      renderBroadcastOverlayChrome(ctx, sceneContext, null);
     } else {
-      // HIGH-QUALITY GRAPHIC FALLBACK CARD (Big Numbers, Quotes, Maps, Animated Gradients)
-      const isDramatic = /mort|décès|crise|baisse|guerre|danger|chute|alerte|perte|victime|attentat|sanction/i.test(cleanCaption);
-      
-      // Dynamic animated gradient based on editorial tone
-      const gradient = ctx.createLinearGradient(0, 0, width, height);
-      if (isDramatic) {
-        gradient.addColorStop(0, "#2d080c");
-        gradient.addColorStop(0.5, "#150305");
-        gradient.addColorStop(1, "#050102");
-      } else {
-        gradient.addColorStop(0, "#081329");
-        gradient.addColorStop(0.45, "#0d1b3e");
-        gradient.addColorStop(1, "#030712");
-      }
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, 0, width, height);
-
-      // Dynamic ambient radial glow
-      const radialGlow = ctx.createRadialGradient(
-        width / 2,
-        height * 0.38,
-        10,
-        width / 2,
-        height * 0.38,
-        width * 0.65
+      renderVisualSceneFrame(
+        ctx,
+        resolvedScene || { type: "actu-direct", provenance: "ORIGINAL_GRAPHIC" },
+        sceneContext
       );
-      radialGlow.addColorStop(0, isDramatic ? "rgba(239, 68, 68, 0.22)" : "rgba(59, 130, 246, 0.22)");
-      radialGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = radialGlow;
-      ctx.fillRect(0, 0, width, height);
-
-      ctx.save();
-
-      if (effectiveGraphicMode === "number") {
-        // --- 1. BIG NUMBER CARD ---
-        const numberVal = numberMatch ? numberMatch[1] : "100%";
-        const pulse = 1.0 + Math.sin(progress * Math.PI) * 0.04;
-
-        ctx.translate(width / 2, height * 0.38);
-        ctx.scale(pulse, pulse);
-
-        // Tag pill "LE CHIFFRE CLÉ"
-        const tagFontSize = Math.round(isVertical ? width * 0.03 : width * 0.02);
-        const tagText = isDramatic ? "⚠️ CHIFFRE MARQUANT" : "📊 LE CHIFFRE CLÉ";
-        ctx.font = `800 ${tagFontSize}px sans-serif`;
-        const tagW = ctx.measureText(tagText).width + tagFontSize * 2;
-        const tagH = tagFontSize * 1.8;
-        const tagY = -(isVertical ? width * 0.16 : width * 0.1);
-
-        ctx.fillStyle = isDramatic ? "rgba(185, 28, 28, 0.6)" : "rgba(30, 58, 138, 0.6)";
-        ctx.beginPath();
-        ctx.roundRect(-tagW / 2, tagY, tagW, tagH, tagH / 2);
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = isDramatic ? "rgba(252, 165, 165, 0.4)" : "rgba(147, 197, 253, 0.4)";
-        ctx.stroke();
-
-        ctx.fillStyle = "#ffffff";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(tagText, 0, tagY + tagH / 2);
-
-        // Giant yellow number with thick black outline
-        const numFontSize = Math.round(isVertical ? width * 0.19 : width * 0.13);
-        ctx.font = `900 ${numFontSize}px -apple-system, BlinkMacSystemFont, "Impact", "Arial Black", sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-
-        ctx.lineJoin = "round";
-        ctx.lineWidth = Math.round(width * 0.024);
-        ctx.strokeStyle = "#000000";
-        ctx.strokeText(numberVal, 0, 0);
-
-        ctx.fillStyle = "#facc15"; // Vibrant yellow
-        ctx.fillText(numberVal, 0, 0);
-
-        // Context / headline summary text below number
-        ctx.restore();
-        ctx.save();
-        const ctxFontSize = Math.round(isVertical ? width * 0.04 : width * 0.024);
-        ctx.font = `700 ${ctxFontSize}px sans-serif`;
-        ctx.fillStyle = "#e2e8f0";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "top";
-        ctx.shadowColor = "rgba(0, 0, 0, 0.8)";
-        ctx.shadowBlur = 10;
-
-        const maxContextW = width * 0.82;
-        const contextLines = wrapCanvasText(ctx, cleanCaption, maxContextW).slice(0, 2);
-        const lineH = ctxFontSize * 1.35;
-        const startY = height * 0.47;
-        contextLines.forEach((l, idx) => {
-          ctx.fillText(l, width / 2, startY + idx * lineH);
-        });
-
-      } else if (effectiveGraphicMode === "quote") {
-        // --- 2. QUOTE CARD ---
-        const quoteText = quoteMatch ? quoteMatch[1] : cleanCaption;
-
-        // Big decorative quote glyph
-        ctx.font = `bold ${Math.round(width * 0.32)}px Georgia, serif`;
-        ctx.fillStyle = isDramatic ? "rgba(248, 113, 113, 0.18)" : "rgba(56, 189, 248, 0.22)";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText("“", width / 2, height * 0.26);
-
-        // Category Tag
-        const tagFontSize = Math.round(isVertical ? width * 0.03 : width * 0.02);
-        const tagText = "💬 DÉCLARATION";
-        ctx.font = `800 ${tagFontSize}px sans-serif`;
-        const tagW = ctx.measureText(tagText).width + tagFontSize * 2;
-        const tagH = tagFontSize * 1.8;
-        const tagY = height * 0.21;
-
-        ctx.fillStyle = "rgba(15, 23, 42, 0.8)";
-        ctx.beginPath();
-        ctx.roundRect(width / 2 - tagW / 2, tagY, tagW, tagH, tagH / 2);
-        ctx.fill();
-        ctx.lineWidth = 1.5;
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.5)";
-        ctx.stroke();
-
-        ctx.fillStyle = "#38bdf8";
-        ctx.fillText(tagText, width / 2, tagY + tagH / 2);
-
-        // Italic quote block
-        const qFontSize = Math.round(isVertical ? width * 0.046 : width * 0.028);
-        ctx.font = `italic 700 ${qFontSize}px Georgia, -apple-system, sans-serif`;
-        ctx.fillStyle = "#ffffff";
-        ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
-        ctx.shadowBlur = 12;
-
-        const maxQuoteW = width * 0.8;
-        const qLines = wrapCanvasText(ctx, `« ${quoteText} »`, maxQuoteW).slice(0, 4);
-        const qLineH = qFontSize * 1.4;
-        const qStartY = height * 0.31;
-        qLines.forEach((l, idx) => {
-          ctx.fillText(l, width / 2, qStartY + idx * qLineH);
-        });
-
-      } else if (effectiveGraphicMode === "map" || media?.type === "map") {
-        // --- 3. MAP CARD ---
-        ctx.fillStyle = "#ffffff";
-        ctx.font = `bold ${Math.round(width * 0.04)}px sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText("📍 REPÈRE GÉOGRAPHIQUE", width / 2, height * 0.30);
-
-        // Draw compass radar circles
-        ctx.strokeStyle = "rgba(59, 130, 246, 0.3)";
-        ctx.lineWidth = 2;
-        [0.15, 0.25, 0.35].forEach((r) => {
-          ctx.beginPath();
-          ctx.arc(width / 2, height * 0.42, width * r, 0, Math.PI * 2);
-          ctx.stroke();
-        });
-
-        if (media?.type === "map" && media.location) {
-          ctx.font = `bold ${Math.round(width * 0.048)}px sans-serif`;
-          ctx.fillStyle = "#facc15";
-          ctx.fillText("Localisation", width / 2, height * 0.40);
-
-          ctx.font = `${Math.round(width * 0.024)}px monospace`;
-          ctx.fillStyle = "#94a3b8";
-          ctx.fillText(
-            `Coordonnées : ${media.location.lat.toFixed(4)}° N, ${media.location.lon.toFixed(4)}° E`,
-            width / 2,
-            height * 0.46
-          );
-        }
-      } else {
-        // Subtle editorial branded fallback
-        ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
-        ctx.font = `900 ${Math.round(width * 0.11)}px sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText("ACTU DIRECT", width / 2, height * 0.42);
-      }
-      ctx.restore();
     }
 
     // DRAW VIGNETTE GRADIENTS
@@ -876,90 +714,19 @@ export async function recordPlayerVideo(
       ctx.drawImage(preloadedLogo, logoX, logoY, logoW, logoH);
     }
 
-    // DRAW CAPTION CARTOUCHE WITH WORD-LEVEL SYNCHRONIZATION
+    // DRAW CAPTION CARTOUCHE WITH WORD-LEVEL SYNCHRONIZATION (shared safe-zone renderer)
     if (cleanCaption.trim()) {
-      const fontSize = Math.round(isVertical ? width * 0.048 : width * 0.028);
-      ctx.font = `bold ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-
-      const maxCaptionW = width * 0.85;
-      const captionLines = wrapCanvasText(ctx, cleanCaption, maxCaptionW);
-      const lineHeight = fontSize * 1.35;
-      const boxPadY = fontSize * 0.65;
-      const boxPadX = fontSize * 0.9;
-      const boxHeight = captionLines.length * lineHeight + boxPadY * 2;
-
-      let maxLineW = 0;
-      captionLines.forEach((l) => {
-        maxLineW = Math.max(maxLineW, ctx.measureText(l).width);
-      });
-      const boxWidth = Math.min(width * 0.92, maxLineW + boxPadX * 2);
-
-      let boxY = height * 0.82 - boxHeight; // default bottom
-      if (seg.style === "top") {
-        boxY = height * 0.15;
-      } else if (seg.style === "middle") {
-        boxY = (height - boxHeight) / 2;
-      }
-
-      const boxX = (width - boxWidth) / 2;
-
-      // Draw rounded background cartouche
-      ctx.save();
-      ctx.shadowColor = "rgba(0,0,0,0.45)";
-      ctx.shadowBlur = 14;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = textBgColor;
-      ctx.beginPath();
-      ctx.roundRect(boxX, boxY, boxWidth, boxHeight, 14);
-      ctx.fill();
-      ctx.restore();
-
-      // Check current active word for highlight
-      const speech = segmentSpeechMap.get(segIdx);
-      const relTime = currentTime - seg.globalStart;
-      let currentWordText = "";
-
-      if (speech && speech.words && speech.words.length > 0) {
-        const found = speech.words.find(
-          (w) => relTime >= w.offsetSec && relTime < w.offsetSec + w.durationSec + 0.12
-        );
-        if (found) currentWordText = found.text.toLowerCase().replace(/[.,!?;:]/g, "");
-      }
-
-      // Draw caption text lines
-      captionLines.forEach((lineText, lineIdx) => {
-        const textY = boxY + boxPadY + lineIdx * lineHeight + lineHeight / 2;
-
-        if (currentWordText) {
-          // Render words with highlighting for the active word
-          const wordsInLine = lineText.split(" ");
-          const lineTotalW = ctx.measureText(lineText).width;
-          let currentX = width / 2 - lineTotalW / 2;
-
-          wordsInLine.forEach((word) => {
-            const cleanW = word.toLowerCase().replace(/[.,!?;:]/g, "");
-            const isMatch = cleanW === currentWordText;
-
-            ctx.save();
-            if (isMatch) {
-              ctx.fillStyle = "#facc15"; // Vibrant yellow highlight
-              ctx.shadowColor = "rgba(250, 204, 21, 0.7)";
-              ctx.shadowBlur = 8;
-            } else {
-              ctx.fillStyle = textColor;
-            }
-            ctx.textAlign = "left";
-            ctx.fillText(word, currentX, textY);
-            ctx.restore();
-
-            currentX += ctx.measureText(word + " ").width;
-          });
-        } else {
-          ctx.fillStyle = textColor;
-          ctx.fillText(lineText, width / 2, textY);
-        }
+      drawKineticSubtitles(ctx, {
+        text: cleanCaption,
+        words: speech?.words,
+        segmentTime: currentTime - seg.globalStart,
+        segmentDuration: segDuration,
+        canvasWidth: width,
+        canvasHeight: height,
+        placement: seg.style || "bottom",
+        motionPreset: "Actu",
+        backgroundColor: textBgColor,
+        textColor,
       });
     }
 
@@ -981,7 +748,7 @@ export async function recordPlayerVideo(
       legalBadge = `Source : ${mediaSource}`;
     }
 
-    if (legalBadge && effectiveGraphicMode === "none") {
+    if (legalBadge && hasActiveMediaRender) {
       // Small 14px readable badge (top-left, below progress bar)
       const badgeFontSize = Math.max(13, Math.round(isVertical ? width * 0.016 : width * 0.012));
       ctx.font = `600 ${badgeFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;

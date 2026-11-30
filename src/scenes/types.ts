@@ -1,5 +1,8 @@
 import type {
+  BroadcastNewsCategory,
+  EditorialBeats,
   EditorialFormatId,
+  NewsCategory,
   NewsSceneSpec,
   PlayerConfig,
   SceneProvenance,
@@ -9,7 +12,10 @@ import type { MotionPreset, SafeZoneRect } from "@/config/motionConfig";
 import type { TimedWord } from "@/lib/wordHighlight";
 
 export type {
+  BroadcastNewsCategory,
+  EditorialBeats,
   EditorialFormatId,
+  NewsCategory,
   NewsSceneSpec,
   SceneProvenance,
   SafeZoneRect,
@@ -60,6 +66,10 @@ export interface SceneRenderContext {
   isDramatic: boolean;
   cache: SceneGeometryCache;
   playerConfig?: PlayerConfig;
+  category?: BroadcastNewsCategory | NewsCategory;
+  storyNumber?: number;
+  sourceDate?: string;
+  editorialBeats?: EditorialBeats;
 }
 
 export interface SceneTemplateRenderer<

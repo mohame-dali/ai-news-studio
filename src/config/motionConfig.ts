@@ -64,6 +64,18 @@ export const motionConfig = {
       defaultMotionPreset: "Mouvement réduit",
       maxWordsPerSegment: 28,
     },
+    LE_JOUR_EN_CLAIR: {
+      id: "LE_JOUR_EN_CLAIR",
+      label: "Le Jour en Clair",
+      description: "Journal quotidien 5 sujets (90–120 s, ouverture & clôture)",
+      minDurationSec: 90,
+      maxDurationSec: 120,
+      targetDurationSec: 105,
+      defaultMotionPreset: "Actu",
+      maxWordsPerSegment: 24,
+      storyCount: 5,
+      hasOpeningAndClosing: true,
+    },
   },
   editorialTheme: {
     backdrop: {
@@ -88,6 +100,21 @@ export const motionConfig = {
       inkSecondary: "#334155",
       inkAccent: "#1d4ed8",
       inkHighlight: "#d97706",
+    },
+    tvChrome: {
+      pillBg: "rgba(10, 18, 36, 0.86)",
+      pillBorder: "rgba(255, 255, 255, 0.24)",
+      pillText: "#ffffff",
+      storyNumberBg: "#2C4FE3",
+      sourceDateBg: "rgba(15, 23, 42, 0.78)",
+      sourceDateText: "#cbd5e1",
+      categoryAccents: {
+        France: "#2563eb",
+        Europe: "#0284c7",
+        International: "#7c3aed",
+        Économie: "#d97706",
+        "À ne pas manquer": "#dc2626",
+      },
     },
     disclosureBadge: {
       text: "Reconstitution visuelle",

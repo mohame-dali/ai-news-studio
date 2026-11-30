@@ -5,10 +5,12 @@ import {
 } from "@/config/motionConfig";
 import type { NewsSceneSpec, SegmentType } from "@/types";
 import {
+  drawBroadcastTvChrome,
   drawKineticHeadlineStage,
   drawProvenanceDisclosureBadge,
   wrapCanvasLines,
 } from "./kineticTypography";
+import { offlineMapRenderer } from "./templates/OfflineMapScene";
 import type {
   ActuDirectSceneSpec,
   BigNumberSceneSpec,
@@ -266,66 +268,7 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
   },
 };
 
-const offlineMapFallbackRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
-  type: "offline-map",
-  label: "Repère Cartographique",
-  render(ctx, spec, context) {
-    const { width, height, safeZone, progress, isDramatic } = context;
-    const theme = motionConfig.editorialTheme;
-
-    drawEditorialBackdrop(ctx, width, height, isDramatic);
-
-    const centerX = safeZone.left + safeZone.width / 2;
-    const centerY = safeZone.top + safeZone.height * 0.45;
-    const pulseOffset = (progress * 1.5) % 1;
-
-    ctx.save();
-    ctx.fillStyle = theme.text.primary;
-    ctx.font = `bold ${Math.round(width * 0.04)}px sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(
-      spec.title || "📍 REPÈRE GÉOGRAPHIQUE",
-      centerX,
-      safeZone.top + safeZone.height * 0.22
-    );
-
-    ctx.strokeStyle = "rgba(59, 130, 246, 0.32)";
-    ctx.lineWidth = 2;
-    [0.14, 0.24, 0.34].forEach((r) => {
-      ctx.beginPath();
-      ctx.arc(centerX, centerY, width * r, 0, Math.PI * 2);
-      ctx.stroke();
-    });
-
-    // Subtle radar pulse ring
-    ctx.strokeStyle = `rgba(250, 204, 21, ${(1 - pulseOffset) * 0.65})`;
-    ctx.beginPath();
-    ctx.arc(centerX, centerY, width * (0.05 + pulseOffset * 0.2), 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.font = `bold ${Math.round(width * 0.046)}px sans-serif`;
-    ctx.fillStyle = spec.accentColor || theme.accent.highlightYellow;
-    ctx.fillText(spec.placeName || "Localisation", centerX, centerY - width * 0.02);
-
-    ctx.font = `${Math.round(width * 0.024)}px monospace`;
-    ctx.fillStyle = theme.text.muted;
-    const latLabel = formatFrenchNumber(spec.location.lat, {
-      minimumFractionDigits: 4,
-      maximumFractionDigits: 4,
-    });
-    const lonLabel = formatFrenchNumber(spec.location.lon, {
-      minimumFractionDigits: 4,
-      maximumFractionDigits: 4,
-    });
-    ctx.fillText(
-      `Coordonnées : ${latLabel}° N, ${lonLabel}° E`,
-      centerX,
-      centerY + width * 0.045
-    );
-    ctx.restore();
-  },
-};
+// offlineMapRenderer imported from ./templates/OfflineMapScene
 
 const d3ChartPreviewFallbackRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
   type: "d3-chart",
@@ -539,7 +482,7 @@ const actuDirectRenderer: SceneTemplateRenderer<ActuDirectSceneSpec> = {
 const sceneRegistry = new Map<SceneTemplateType, SceneTemplateRenderer<any>>([
   ["big-number", bigNumberRenderer],
   ["quote", quoteRenderer],
-  ["offline-map", offlineMapFallbackRenderer],
+  ["offline-map", offlineMapRenderer],
   ["d3-chart", d3ChartPreviewFallbackRenderer],
   ["whiteboard", whiteboardFallbackRenderer],
   ["layered-illustration", layeredIllustrationFallbackRenderer],
@@ -651,6 +594,10 @@ export function buildSceneRenderContext(params: {
   motionPreset?: SceneRenderContext["motionPreset"];
   cache: SceneGeometryCache;
   playerConfig?: SceneRenderContext["playerConfig"];
+  category?: SceneRenderContext["category"];
+  storyNumber?: number;
+  sourceDate?: string;
+  editorialBeats?: SceneRenderContext["editorialBeats"];
 }): SceneRenderContext {
   const segmentDuration = Math.max(0.1, params.segmentEnd - params.segmentStart);
   const segmentTime = Math.max(0, params.currentTime - params.segmentStart);
@@ -674,11 +621,38 @@ export function buildSceneRenderContext(params: {
       params.segment.mood === "dramatic" || DRAMATIC_REGEX.test(params.cleanCaption),
     cache: params.cache,
     playerConfig: params.playerConfig,
+    category: params.category ?? params.segment.category,
+    storyNumber: params.storyNumber ?? params.segment.storyNumber,
+    sourceDate: params.sourceDate ?? params.segment.sourceDate,
+    editorialBeats: params.editorialBeats ?? params.segment.editorialBeats,
   };
 }
 
 /**
- * Renders any registered NewsSceneSpec onto a Canvas 2D context and enforces
+ * Renders Broadcast TV Chrome overlay on top of photo/video segments when no
+ * procedural scene background is drawn.
+ */
+export function renderBroadcastOverlayChrome(
+  ctx: CanvasRenderingContext2D,
+  context: SceneRenderContext,
+  spec?: NewsSceneSpec | null
+): void {
+  const chromeOffset = drawBroadcastTvChrome(ctx, context);
+  if (spec) {
+    drawProvenanceDisclosureBadge(
+      ctx,
+      spec.provenance,
+      context.safeZone,
+      context.width,
+      spec.sourceLabel,
+      chromeOffset
+    );
+  }
+}
+
+/**
+ * Renders any registered NewsSceneSpec onto a Canvas 2D context, adds Broadcast
+ * TV Chrome when category/storyNumber/sourceDate are present, and enforces
  * the mandatory "Reconstitution visuelle" disclosure pill when provenance === "AI_RECONSTRUCTION".
  */
 export function renderVisualSceneFrame(
@@ -704,11 +678,13 @@ export function renderVisualSceneFrame(
     );
   }
 
+  const chromeOffset = drawBroadcastTvChrome(ctx, context);
   drawProvenanceDisclosureBadge(
     ctx,
     spec.provenance,
     context.safeZone,
     context.width,
-    spec.sourceLabel
+    spec.sourceLabel,
+    chromeOffset
   );
 }
