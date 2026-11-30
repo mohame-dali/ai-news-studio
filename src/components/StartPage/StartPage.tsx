@@ -4,6 +4,7 @@ import {
   App,
   Button,
   Card,
+  Divider,
   Flex,
   Form,
   Input,
@@ -14,16 +15,19 @@ import {
 import { LoadingOutlined, PlayCircleOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { defaultBrands, defaultFetchers, buildDefaultConfig } from "@/lib/constants";
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
+import { assembleDailyEdition, FailedEditionStory } from "@/lib/editionBuilder";
 import {
   assertOllamaRunning,
   rankNewsWithOllama,
   resetOllamaFallbackStatus,
   wasOllamaFallbackUsed,
 } from "@/services/ollamaClient";
-import { DurationOption, NewsGroupItem, RankedNewsItem } from "@/types";
+import { DurationOption, NewsGroupItem, ProjectOption, RankedNewsItem, normalizeNewsCategory } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import { getProjectList, saveGeneration, GenerationRecord } from "@/lib/storage";
 import { fr } from "@/lib/i18n";
+import NewsroomQueue, { SourceStatus } from "./NewsroomQueue";
+import EditionTray from "./EditionTray";
 
 const { Title, Paragraph } = Typography;
 
@@ -35,11 +39,11 @@ type FormType = {
   durationOption: DurationOption;
 };
 
-type SourceStatus = { id: string; name: string; ok: boolean; count: number; error?: string };
-
 interface Props {
   onNavigateToEditor: (generationId: string) => void;
 }
+
+const MAX_EDITION_STORIES = 5;
 
 export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const { message } = App.useApp();
@@ -47,8 +51,18 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [loading, setLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState(fr.start.generating);
   const [fallbackGenerationId, setFallbackGenerationId] = useState<string | null>(null);
-  const [recentProjects, setRecentProjects] = useState<{ id: string; name: string }[]>([]);
+  const [recentProjects, setRecentProjects] = useState<ProjectOption[]>([]);
   const [newsItems, setNewsItems] = useState<RankedNewsItem[]>([]);
+  const [suggestedIds, setSuggestedIds] = useState<string[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [editionTitle, setEditionTitle] = useState(
+    () => `Édition du ${new Date().toLocaleDateString("fr-FR")}`
+  );
+  const [editionGenerating, setEditionGenerating] = useState(false);
+  const [editionProgress, setEditionProgress] = useState("");
+  const [editionFailures, setEditionFailures] = useState<FailedEditionStory[]>([]);
+  const [createdEditionId, setCreatedEditionId] = useState<string | null>(null);
+
   const [sourceStatuses, setSourceStatuses] = useState<SourceStatus[]>([]);
   const [newsLoading, setNewsLoading] = useState(true);
   const [newsError, setNewsError] = useState<string | null>(null);
@@ -62,6 +76,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     setCurrentTabIndex,
     setGenerationId,
     setSelectedProject,
+    setEdition,
   } = useGlobalState();
 
   const selectedFetcherId = Form.useWatch("fetcherId", form) || defaultFetchers[0].id;
@@ -76,6 +91,11 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     () => defaultBrands.find((b) => b.id === selectedBrandId),
     [selectedBrandId]
   );
+
+  const selectedStories = useMemo(() => {
+    const byId = new Map(newsItems.map((item) => [item.id, item]));
+    return selectedIds.map((id) => byId.get(id)).filter((item): item is RankedNewsItem => Boolean(item));
+  }, [newsItems, selectedIds]);
 
   const lastSyncedBrandId = useRef<string | undefined>(undefined);
 
@@ -111,9 +131,12 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     try {
       const response = await fetch(`/api/news/trending${refresh ? "?refresh=true" : ""}`);
       const data = await response.json();
-      if (!response.ok || !data.success) throw new Error(data.error || "Impossible de charger les sources d'actualité.");
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Impossible de charger les sources d'actualité.");
+      }
       const ranking = await rankNewsWithOllama((data.items || []) as NewsGroupItem[], refresh);
       setNewsItems(ranking.items);
+      setSuggestedIds(ranking.suggestedIds || ranking.items.slice(0, MAX_EDITION_STORIES).map((i) => i.id));
       setSourceStatuses(data.sources || []);
       setNewsCachedAt(data.cachedAt || ranking.cachedAt);
       setRankingNotice(ranking.notice || null);
@@ -128,7 +151,121 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     void loadNewsroom();
   }, []);
 
-  const loadManuscript = async (values: FormType) => {
+  const handleToggleSelectStory = (item: RankedNewsItem) => {
+    setSelectedIds((prev) => {
+      if (prev.includes(item.id)) {
+        return prev.filter((id) => id !== item.id);
+      }
+      if (prev.length >= MAX_EDITION_STORIES) {
+        message.warning(`Vous pouvez sélectionner au maximum ${MAX_EDITION_STORIES} sujets par édition.`);
+        return prev;
+      }
+      return [...prev, item.id];
+    });
+  };
+
+  const handleSelectSuggested = () => {
+    if (suggestedIds.length === 0) return;
+    setSelectedIds(suggestedIds.slice(0, MAX_EDITION_STORIES));
+    message.info(`${Math.min(MAX_EDITION_STORIES, suggestedIds.length)} sujets pré-sélectionnés dans l'édition.`);
+  };
+
+  const handleMoveStory = (index: number, direction: "up" | "down") => {
+    setSelectedIds((prev) => {
+      const targetIndex = direction === "up" ? index - 1 : index + 1;
+      if (targetIndex < 0 || targetIndex >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIndex, 0, moved);
+      return next;
+    });
+  };
+
+  const handleRemoveStory = (id: string) => {
+    setSelectedIds((prev) => prev.filter((itemId) => itemId !== id));
+  };
+
+  const handleCreateDailyEdition = async () => {
+    if (selectedStories.length === 0) {
+      message.warning("Sélectionnez au moins un sujet avant de créer l'édition.");
+      return;
+    }
+
+    const brandId = form.getFieldValue("brandId") || defaultBrands[0].id;
+    const brand = defaultBrands.find((b) => b.id === brandId) || defaultBrands[0];
+    const prompt = form.getFieldValue("prompt") || brand.scriptPrompt;
+    const durationOption: DurationOption = form.getFieldValue("durationOption") || "standard";
+
+    setEditionGenerating(true);
+    setEditionFailures([]);
+    setCreatedEditionId(null);
+    setFallbackGenerationId(null);
+    resetOllamaFallbackStatus();
+    setEditionProgress("Vérification d'Ollama...");
+
+    try {
+      await assertOllamaRunning();
+
+      const assembly = await assembleDailyEdition({
+        stories: selectedStories,
+        brand,
+        prompt,
+        durationOption,
+        editionTitle,
+        onProgress: setEditionProgress,
+        generateStory: async (story, baseConfig, idx, total) => {
+          return generateManuscriptFromInput("web", { url: story.link }, baseConfig, {
+            durationOption,
+            onProgress: (stepMsg) => {
+              setEditionProgress(`Sujet ${idx + 1}/${total} : ${stepMsg}`);
+            },
+          });
+        },
+      });
+
+      setEditionFailures(assembly.failedStories);
+
+      if (!assembly.generationRecord || assembly.succeededCount === 0) {
+        message.error(
+          "Aucun sujet sélectionné n'a pu être extrait et généré. Vérifiez les liens sources ci-dessous.",
+          7
+        );
+        return;
+      }
+
+      const record = assembly.generationRecord;
+      saveGeneration(record);
+      setRecentProjects(getProjectList());
+      setConfig({ projectId: record.projectId, config: record.config });
+      setTabs(record.data);
+      setCustomPrompt(prompt);
+      setCurrentTabIndex(0);
+      setGenerationId(record.id);
+      setSelectedProject(record.project);
+      setEdition(record.edition);
+
+      if (assembly.failedStories.length > 0 || wasOllamaFallbackUsed()) {
+        setCreatedEditionId(record.id);
+        message.warning(
+          `Édition générée avec ${assembly.succeededCount}/${selectedStories.length} sujet(s). Consultez le bilan ci-dessus.`
+        );
+      } else {
+        message.success(`Édition du jour créée (${assembly.succeededCount} sujets) !`);
+        onNavigateToEditor(record.id);
+      }
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Erreur lors de la création de l'édition du jour.",
+        7
+      );
+    } finally {
+      setEditionGenerating(false);
+      setEditionProgress("");
+    }
+  };
+
+  // Preserved single-story creation flow
+  const loadManuscript = async (values: FormType, sourceNewsItem?: RankedNewsItem) => {
     const { fetcherId, brandId, prompt } = values;
     const brand = defaultBrands.find((b) => b.id === brandId) || defaultBrands[0];
 
@@ -159,6 +296,12 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         { durationOption: values.durationOption || "standard", onProgress: setLoadingMessage }
       );
 
+      const category = sourceNewsItem
+        ? normalizeNewsCategory(sourceNewsItem.category || sourceNewsItem.region)
+        : undefined;
+      const clusterArticles = sourceNewsItem?.clusterArticles;
+      const eventDate = sourceNewsItem?.eventDate;
+
       const cleanedManuscript = {
         ...result.manuscript,
         meta: {
@@ -168,16 +311,29 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         },
       };
 
+      const enrichedSource = result.sourceArticle
+        ? {
+            ...result.sourceArticle,
+            ...(eventDate ? { eventDate } : {}),
+            ...(category ? { category } : {}),
+            ...(clusterArticles ? { corroboratingSources: clusterArticles } : {}),
+          }
+        : undefined;
+
       const tabsData = [
         {
+          storyId: cleanedManuscript.meta.uniqueId,
           articleUrl: result.projectId,
           projectId: result.projectId,
           manuscript: cleanedManuscript,
           editorialStatus: "script_generated" as const,
-          originalArticle: result.sourceArticle,
+          originalArticle: enrichedSource,
           durationOption: values.durationOption || "standard",
           isSensitive: cleanedManuscript.meta.isSensitive,
           sources: cleanedManuscript.meta.sources,
+          ...(category ? { category } : {}),
+          ...(eventDate ? { eventDate } : {}),
+          ...(clusterArticles ? { clusterArticles } : {}),
           originalScriptSnapshot: cleanedManuscript.segments.map((s) => s.text || ""),
           revisions: [
             {
@@ -190,12 +346,11 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         },
       ];
 
-      const projectOption = {
+      const projectOption: ProjectOption = {
         id: result.projectId,
         name: cleanedManuscript.meta.title,
       };
 
-      // Save to storage
       const generationRecord: GenerationRecord = {
         id: result.projectId,
         projectId: result.projectId,
@@ -204,19 +359,20 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         project: projectOption,
         data: tabsData,
         editorialStatus: "script_generated",
-        originalArticle: result.sourceArticle,
+        originalArticle: enrichedSource,
         createdDate: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
       saveGeneration(generationRecord);
+      setRecentProjects(getProjectList());
 
-      // Update global state
       setConfig({ projectId: result.projectId, config: baseConfig });
       setTabs(tabsData);
       setCustomPrompt(prompt);
       setCurrentTabIndex(0);
       setGenerationId(result.projectId);
       setSelectedProject(projectOption);
+      setEdition(undefined);
 
       if (wasOllamaFallbackUsed()) {
         setFallbackGenerationId(result.projectId);
@@ -238,22 +394,27 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
       return;
     }
     form.setFieldsValue({ fetcherId: "web", inputs: { url: item.link } });
-    void loadManuscript({
-      fetcherId: "web",
-      brandId: form.getFieldValue("brandId") || defaultBrands[0].id,
-      prompt: form.getFieldValue("prompt") || defaultBrands[0].scriptPrompt,
-      inputs: { url: item.link },
-      durationOption: form.getFieldValue("durationOption") || "standard",
-    });
+    void loadManuscript(
+      {
+        fetcherId: "web",
+        brandId: form.getFieldValue("brandId") || defaultBrands[0].id,
+        prompt: form.getFieldValue("prompt") || defaultBrands[0].scriptPrompt,
+        inputs: { url: item.link },
+        durationOption: form.getFieldValue("durationOption") || "standard",
+      },
+      item
+    );
   };
+
+  const anyBusy = loading || editionGenerating;
 
   return (
     <Flex vertical align="center" className="mt-8 mb-16 px-4">
       {/* Brand Header */}
-      <div className="text-center max-w-2xl mb-8">
+      <div className="text-center max-w-3xl mb-8">
         <Title
           style={{
-            fontSize: "3.25rem",
+            fontSize: "3rem",
             marginBottom: "0.5rem",
             fontWeight: 800,
             letterSpacing: "-0.04em",
@@ -262,56 +423,104 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         >
           {fr.start.heroTitle}
         </Title>
-        <Paragraph className="text-lg text-gray-600 dark:text-gray-400">
-          {fr.start.heroSubtitle}
+        <Paragraph className="text-base sm:text-lg text-gray-600 dark:text-gray-400">
+          Composez votre édition quotidienne française (~5 sujets vérifiés) ou générez un sujet vidéo à l&apos;unité.
         </Paragraph>
       </div>
 
-      <section className="w-full max-w-[80ch] mb-8" aria-label="Actualités à traiter">
-        <Flex justify="space-between" align="center" className="mb-3" wrap="wrap" gap="small">
-          <div>
-            <Title level={3} className="!mb-0">Actualités à traiter</Title>
-            <Typography.Text type="secondary">Suggestions IA — à valider par le rédacteur</Typography.Text>
-          </div>
-          <Flex gap="small" align="center">
-            {newsCachedAt && <Typography.Text type="secondary" className="text-xs">résultat en cache depuis {Math.max(0, Math.floor((Date.now() - new Date(newsCachedAt).getTime()) / 60000))} min</Typography.Text>}
-            <Button onClick={() => void loadNewsroom(true)} loading={newsLoading}>Actualiser</Button>
-          </Flex>
-        </Flex>
-        {rankingNotice && <Alert className="mb-3" type="info" showIcon message={rankingNotice} />}
-        {newsError && <Alert className="mb-3" type="warning" showIcon message="Salle de rédaction indisponible" description={newsError} />}
-        {newsLoading ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {Array.from({ length: 5 }).map((_, index) => <Card key={index} loading size="small" />)}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {newsItems.map((item) => (
-              <Card key={item.id} hoverable size="small" onClick={() => startFromNewsCard(item)} className="h-full">
-                <Flex vertical gap="small">
-                  <Flex justify="space-between" gap="small">
-                    <Tag color={item.category === "france" ? "blue" : item.category === "europe" ? "purple" : "gold"}>{item.category}</Tag>
-                    <Typography.Text type="secondary" className="text-xs">{new Date(item.pubDate).toLocaleDateString("fr-FR")}</Typography.Text>
-                  </Flex>
-                  <Typography.Text strong>{item.title}</Typography.Text>
-                  <Typography.Text type="secondary" className="text-xs">{item.source} · {item.sourceCount} source{item.sourceCount > 1 ? "s" : ""}</Typography.Text>
-                  <Typography.Text className="text-xs italic">{item.reason}</Typography.Text>
-                </Flex>
-              </Card>
-            ))}
-          </div>
-        )}
-        {sourceStatuses.length > 0 && (
-          <Flex wrap="wrap" gap="small" className="mt-3">
-            {sourceStatuses.map((source) => <Tag key={source.id} color={source.ok ? "success" : "error"}>{source.name}: {source.ok ? `${source.count} articles` : source.error || "indisponible"}</Tag>)}
-          </Flex>
-        )}
-      </section>
+      {/* Partial failure / fallback alerts for Daily Edition */}
+      {(createdEditionId || editionFailures.length > 0) && (
+        <div className="w-full max-w-6xl mb-6 space-y-3">
+          {createdEditionId && (
+            <Alert
+              type="warning"
+              showIcon
+              message="Édition du jour créée avec avertissements"
+              description={
+                wasOllamaFallbackUsed()
+                  ? "Certains passages ont utilisé le mode secours d'Ollama. Relisez attentivement chaque onglet avant validation."
+                  : "Les sujets extraits avec succès ont été conservés dans l'ordre sélectionné."
+              }
+              action={
+                <Button
+                  type="primary"
+                  size="small"
+                  onClick={() => {
+                    const id = createdEditionId;
+                    setCreatedEditionId(null);
+                    onNavigateToEditor(id);
+                  }}
+                >
+                  Ouvrir l&apos;édition
+                </Button>
+              }
+            />
+          )}
 
+          {editionFailures.length > 0 && (
+            <Alert
+              type="error"
+              showIcon
+              message={`${editionFailures.length} sujet(s) n'ont pas pu être importés`}
+              description={
+                <ul className="list-disc list-inside text-xs mt-1 space-y-1">
+                  {editionFailures.map((fail) => (
+                    <li key={fail.story.id}>
+                      <strong>{fail.story.title}</strong> : {fail.error}
+                    </li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
+        </div>
+      )}
+
+      {/* Newsroom Queue + Daily Edition Tray */}
+      <div className="w-full max-w-6xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-start mb-10">
+        <div className="lg:col-span-8">
+          <NewsroomQueue
+            items={newsItems}
+            suggestedIds={suggestedIds}
+            selectedIds={selectedIds}
+            maxSelection={MAX_EDITION_STORIES}
+            loading={newsLoading}
+            error={newsError}
+            rankingNotice={rankingNotice}
+            cachedAt={newsCachedAt}
+            sourceStatuses={sourceStatuses}
+            disabled={anyBusy}
+            onRefresh={() => void loadNewsroom(true)}
+            onToggleSelect={handleToggleSelectStory}
+            onSelectSuggested={handleSelectSuggested}
+            onStartSingleStory={startFromNewsCard}
+            onSourceAdded={() => void loadNewsroom(true)}
+          />
+        </div>
+
+        <div className="lg:col-span-4">
+          <EditionTray
+            selectedStories={selectedStories}
+            maxStories={MAX_EDITION_STORIES}
+            editionTitle={editionTitle}
+            onEditionTitleChange={setEditionTitle}
+            onMoveStory={handleMoveStory}
+            onRemoveStory={handleRemoveStory}
+            onClearAll={() => setSelectedIds([])}
+            onCreateEdition={() => void handleCreateDailyEdition()}
+            generating={editionGenerating}
+            progressText={editionProgress}
+          />
+        </div>
+      </div>
+
+      {/* Preserved Single-Article Import & Configuration Form */}
       <Card
         className="w-full max-w-[80ch] shadow-xl border-gray-200 dark:border-gray-800"
         styles={{ body: { padding: "2rem" } }}
       >
+        <Divider className="!mt-0">Importation unitaire &amp; paramètres éditoriaux</Divider>
+
         {fallbackGenerationId && (
           <Alert
             className="mb-4"
@@ -332,8 +541,8 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             }
           />
         )}
-        <Form form={form} onFinish={loadManuscript} layout="vertical">
-          {/* Fetcher Selection */}
+
+        <Form form={form} onFinish={(vals) => void loadManuscript(vals)} layout="vertical">
           <Form.Item name="fetcherId" label={fr.start.fetcherLabel} rules={[{ required: true }]}>
             <Select
               size="large"
@@ -350,7 +559,6 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             </Paragraph>
           )}
 
-          {/* Dynamic input fields based on fetcher */}
           {(selectedFetcher?.fields || [])
             .filter((field) => field.name !== "project_id")
             .map((field) => (
@@ -372,7 +580,6 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
               </Form.Item>
             ))}
 
-          {/* Brand Selection */}
           <Form.Item name="brandId" label={fr.start.brandLabel} rules={[{ required: true }]}>
             <Select
               size="large"
@@ -394,10 +601,9 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             />
           </Form.Item>
 
-          {/* Custom Prompt */}
           <Form.Item label={fr.start.customPromptLabel} name="prompt">
             <Input.TextArea
-              rows={8}
+              rows={6}
               className="font-mono text-xs"
               placeholder={fr.start.customPromptPlaceholder}
             />
@@ -427,6 +633,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
                 type="primary"
                 size="large"
                 icon={<ThunderboltOutlined />}
+                disabled={editionGenerating}
                 block
                 className="h-12 text-base font-semibold"
               >
@@ -437,7 +644,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         </Form>
       </Card>
 
-      {/* Preloaded Demo Stories / Quick Launch */}
+      {/* Preloaded Demo Stories / Recent Editions & Projects */}
       {recentProjects.length > 0 && (
         <div className="w-full max-w-[80ch] mt-10">
           <Typography.Title level={5} className="text-gray-500 uppercase tracking-wider text-xs mb-3">
@@ -451,9 +658,16 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
                 className="p-3.5 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 hover:border-blue-500 hover:shadow-md cursor-pointer transition-all flex items-center justify-between group"
               >
                 <div className="truncate mr-3">
-                  <span className="font-semibold text-sm text-gray-800 dark:text-gray-200 block truncate group-hover:text-blue-600">
-                    {proj.name}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {proj.isDailyEdition && (
+                      <Tag color="blue" className="!mr-0 text-[10px]">
+                        Édition {proj.storyCount ? `${proj.storyCount} sujets` : "du jour"}
+                      </Tag>
+                    )}
+                    <span className="font-semibold text-sm text-gray-800 dark:text-gray-200 block truncate group-hover:text-blue-600">
+                      {proj.name}
+                    </span>
+                  </div>
                   <span className="text-xs text-gray-400 font-mono">{proj.id}</span>
                 </div>
                 <Button

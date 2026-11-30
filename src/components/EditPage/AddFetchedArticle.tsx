@@ -30,10 +30,20 @@ export const AddFetchedArticle: FC<Props> = ({ open, setOpen, onChange }) => {
         config.config
       );
 
+      const uniqueId =
+        res.manuscript?.meta?.uniqueId || `tab-${res.projectId}-${Date.now()}`;
+
       const newTab: Tab = {
+        storyId: uniqueId,
         articleUrl: res.projectId,
         projectId: res.projectId,
-        manuscript: res.manuscript,
+        manuscript: {
+          ...res.manuscript,
+          meta: {
+            ...res.manuscript.meta,
+            uniqueId,
+          },
+        },
         editorialStatus: "script_generated",
         originalArticle: res.sourceArticle,
         originalScriptSnapshot: res.manuscript.segments.map((s) => s.text || ""),

@@ -1,0 +1,610 @@
+import React, { FC, useMemo, useState } from "react";
+import {
+  Alert,
+  App,
+  Button,
+  Card,
+  Checkbox,
+  Collapse,
+  Flex,
+  Form,
+  Input,
+  Modal,
+  Select,
+  Space,
+  Tag,
+  Tooltip,
+  Typography,
+} from "antd";
+import {
+  CalendarOutlined,
+  CheckCircleFilled,
+  CloseCircleOutlined,
+  LinkOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  ThunderboltOutlined,
+  UnorderedListOutlined,
+} from "@ant-design/icons";
+import {
+  ClusterArticle,
+  NEWS_CATEGORIES,
+  NewsCategory,
+  RankedNewsItem,
+  normalizeNewsCategory,
+} from "@/types";
+
+export interface SourceStatus {
+  id: string;
+  name: string;
+  region?: string;
+  category?: NewsCategory;
+  ok: boolean;
+  count: number;
+  error?: string;
+}
+
+export const CATEGORY_META: Record<NewsCategory, { label: string; color: string }> = {
+  france: { label: "France", color: "blue" },
+  europe: { label: "Europe", color: "purple" },
+  international: { label: "International", color: "gold" },
+  economie: { label: "Économie", color: "green" },
+  technologie: { label: "Technologie", color: "cyan" },
+  societe: { label: "Société", color: "magenta" },
+};
+
+interface Props {
+  items: RankedNewsItem[];
+  suggestedIds: string[];
+  selectedIds: string[];
+  maxSelection?: number;
+  loading: boolean;
+  error: string | null;
+  rankingNotice: string | null;
+  cachedAt: string | null;
+  sourceStatuses: SourceStatus[];
+  disabled?: boolean;
+  onRefresh: () => void;
+  onToggleSelect: (item: RankedNewsItem) => void;
+  onSelectSuggested: () => void;
+  onStartSingleStory: (item: RankedNewsItem) => void;
+  onSourceAdded: () => void;
+}
+
+function formatDateFr(raw?: string): string {
+  if (!raw) return "Date inconnue";
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleString("fr-FR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export const NewsroomQueue: FC<Props> = ({
+  items,
+  suggestedIds,
+  selectedIds,
+  maxSelection = 5,
+  loading,
+  error,
+  rankingNotice,
+  cachedAt,
+  sourceStatuses,
+  disabled = false,
+  onRefresh,
+  onToggleSelect,
+  onSelectSuggested,
+  onStartSingleStory,
+  onSourceAdded,
+}) => {
+  const { message } = App.useApp();
+  const [activeCategory, setActiveCategory] = useState<"all" | NewsCategory>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [clusterModalItem, setClusterModalItem] = useState<RankedNewsItem | null>(null);
+  const [rssModalOpen, setRssModalOpen] = useState(false);
+  const [addingRss, setAddingRss] = useState(false);
+  const [rssForm] = Form.useForm<{ name: string; url: string; category: NewsCategory }>();
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<NewsCategory, number> = {
+      france: 0,
+      europe: 0,
+      international: 0,
+      economie: 0,
+      technologie: 0,
+      societe: 0,
+    };
+    for (const item of items) {
+      const cat = normalizeNewsCategory(item.category || item.region);
+      counts[cat] += 1;
+    }
+    return counts;
+  }, [items]);
+
+  const filteredItems = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      const cat = normalizeNewsCategory(item.category || item.region);
+      if (activeCategory !== "all" && cat !== activeCategory) {
+        return false;
+      }
+      if (!query) return true;
+      const clusterMatches = (item.clusterArticles || []).some(
+        (article) =>
+          article.title.toLowerCase().includes(query) ||
+          article.source.toLowerCase().includes(query)
+      );
+      return (
+        item.title.toLowerCase().includes(query) ||
+        item.source.toLowerCase().includes(query) ||
+        item.relatedSources.some((s) => s.toLowerCase().includes(query)) ||
+        clusterMatches
+      );
+    });
+  }, [items, activeCategory, searchQuery]);
+
+  const handleAddRssSource = async (values: { name: string; url: string; category: NewsCategory }) => {
+    setAddingRss(true);
+    try {
+      const response = await fetch("/api/news/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: values.name?.trim(),
+          url: values.url?.trim(),
+          category: values.category,
+          region: values.category,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Impossible d'ajouter ce flux RSS.");
+      }
+      message.success(
+        `Flux « ${data.source?.name || values.url} » validé et enregistré (${data.itemCount || 0} articles).`
+      );
+      setRssModalOpen(false);
+      rssForm.resetFields();
+      onSourceAdded();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "Erreur lors de l'ajout du flux RSS.");
+    } finally {
+      setAddingRss(false);
+    }
+  };
+
+  const clusterArticlesForModal: ClusterArticle[] = useMemo(() => {
+    if (!clusterModalItem) return [];
+    if (clusterModalItem.clusterArticles && clusterModalItem.clusterArticles.length > 0) {
+      return clusterModalItem.clusterArticles;
+    }
+    return [
+      {
+        id: clusterModalItem.id,
+        title: clusterModalItem.title,
+        link: clusterModalItem.link,
+        source: clusterModalItem.source,
+        sourceId: clusterModalItem.sourceId,
+        pubDate: clusterModalItem.pubDate,
+        eventDate: clusterModalItem.eventDate,
+        category: normalizeNewsCategory(clusterModalItem.category || clusterModalItem.region),
+      },
+    ];
+  }, [clusterModalItem]);
+
+  return (
+    <section className="w-full" aria-label="Salle de rédaction — Actualités à traiter">
+      <Flex justify="space-between" align="center" className="mb-3" wrap="wrap" gap="small">
+        <div>
+          <Flex align="center" gap="small" wrap="wrap">
+            <Typography.Title level={3} className="!mb-0">
+              Salle de rédaction — Actualités du jour
+            </Typography.Title>
+            <Tag color="blue">{items.length} sujets dédupliqués</Tag>
+          </Flex>
+          <Typography.Text type="secondary" className="text-xs sm:text-sm">
+            Sélectionnez jusqu&apos;à {maxSelection} sujets vérifiés pour composer l&apos;édition du jour, ou lancez un sujet seul.
+          </Typography.Text>
+        </div>
+
+        <Flex gap="small" align="center" wrap="wrap">
+          {cachedAt && (
+            <Typography.Text type="secondary" className="text-xs">
+              Cache : {Math.max(0, Math.floor((Date.now() - new Date(cachedAt).getTime()) / 60000))} min
+            </Typography.Text>
+          )}
+          <Button
+            size="small"
+            onClick={onSelectSuggested}
+            disabled={loading || disabled || suggestedIds.length === 0}
+          >
+            Pré-sélectionner {Math.min(maxSelection, suggestedIds.length)} sujets
+          </Button>
+          <Button
+            size="small"
+            icon={<PlusOutlined />}
+            onClick={() => setRssModalOpen(true)}
+            disabled={disabled}
+          >
+            Ajouter un flux RSS
+          </Button>
+          <Button
+            icon={<ReloadOutlined />}
+            onClick={onRefresh}
+            loading={loading}
+            disabled={disabled}
+          >
+            Actualiser
+          </Button>
+        </Flex>
+      </Flex>
+
+      {/* Six category filters + search */}
+      <Card size="small" className="mb-4 border-gray-200 dark:border-gray-800">
+        <Flex vertical gap="middle">
+          <Flex wrap="wrap" gap="small" align="center">
+            <Button
+              size="small"
+              type={activeCategory === "all" ? "primary" : "default"}
+              onClick={() => setActiveCategory("all")}
+            >
+              Toutes ({items.length})
+            </Button>
+            {NEWS_CATEGORIES.map((category) => {
+              const meta = CATEGORY_META[category];
+              const isSelected = activeCategory === category;
+              return (
+                <Button
+                  key={category}
+                  size="small"
+                  type={isSelected ? "primary" : "default"}
+                  onClick={() => setActiveCategory(category)}
+                >
+                  {meta.label} ({categoryCounts[category]})
+                </Button>
+              );
+            })}
+          </Flex>
+
+          <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+            <Input
+              allowClear
+              prefix={<SearchOutlined className="text-gray-400" />}
+              placeholder="Rechercher par titre ou source..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="max-w-md"
+              aria-label="Rechercher par titre"
+            />
+            <Typography.Text type="secondary" className="text-xs">
+              {filteredItems.length} sujet{filteredItems.length > 1 ? "s" : ""} affiché
+              {filteredItems.length > 1 ? "s" : ""} (liste complète sans troncature)
+            </Typography.Text>
+          </Flex>
+        </Flex>
+      </Card>
+
+      {rankingNotice && <Alert className="mb-3" type="info" showIcon message={rankingNotice} />}
+      {error && (
+        <Alert
+          className="mb-3"
+          type="warning"
+          showIcon
+          message="Salle de rédaction partiellement indisponible"
+          description={error}
+        />
+      )}
+
+      {loading ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {Array.from({ length: 6 }).map((_, index) => (
+            <Card key={index} loading size="small" />
+          ))}
+        </div>
+      ) : filteredItems.length === 0 ? (
+        <Alert
+          type="info"
+          showIcon
+          message="Aucun article ne correspond aux filtres actuels."
+          description="Modifiez la catégorie ou le mot-clé de recherche, ou actualisez les flux RSS."
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {filteredItems.map((item) => {
+            const selectedIdx = selectedIds.indexOf(item.id);
+            const isSelected = selectedIdx >= 0;
+            const selectionFull = !isSelected && selectedIds.length >= maxSelection;
+            const cat = normalizeNewsCategory(item.category || item.region);
+            const catMeta = CATEGORY_META[cat];
+            const clusterCount = item.clusterArticles?.length || item.sourceCount || 1;
+            const isSuggested = suggestedIds.includes(item.id);
+
+            return (
+              <Card
+                key={item.id}
+                size="small"
+                className={`h-full transition-all ${
+                  isSelected
+                    ? "border-blue-500 ring-1 ring-blue-500 bg-blue-50/40 dark:bg-blue-950/20"
+                    : "border-gray-200 dark:border-gray-800 hover:border-gray-300"
+                }`}
+              >
+                <Flex vertical gap="small" className="h-full justify-between">
+                  <div>
+                    <Flex justify="space-between" align="center" gap="small" wrap="wrap" className="mb-1.5">
+                      <Space size={4} wrap>
+                        <Tag color={catMeta.color} className="!mr-0">
+                          {catMeta.label}
+                        </Tag>
+                        <Tag color={item.isAiRanked ? "geekblue" : "default"} className="!mr-0">
+                          {item.score}/10 · {item.isAiRanked ? "IA" : "Auto"}
+                        </Tag>
+                        {isSuggested && (
+                          <Tag color="processing" className="!mr-0">
+                            Recommandé
+                          </Tag>
+                        )}
+                        {isSelected && (
+                          <Tag color="blue" icon={<CheckCircleFilled />} className="!mr-0 font-semibold">
+                            Sélection #{selectedIdx + 1}
+                          </Tag>
+                        )}
+                      </Space>
+
+                      <Typography.Text type="secondary" className="text-[11px] flex items-center gap-1">
+                        <CalendarOutlined />
+                        {formatDateFr(item.pubDate)}
+                      </Typography.Text>
+                    </Flex>
+
+                    <Typography.Text strong className="block text-sm leading-snug mb-1.5">
+                      {item.title}
+                    </Typography.Text>
+
+                    <Flex wrap="wrap" gap="small" align="center" className="mb-1.5 text-xs">
+                      <Typography.Text type="secondary" className="text-xs">
+                        {item.source}
+                      </Typography.Text>
+                      {item.eventDate && (
+                        <Tag color="orange" className="text-[11px] !mr-0">
+                          Événement : {item.eventDate}
+                        </Tag>
+                      )}
+                    </Flex>
+
+                    <Typography.Text type="secondary" className="text-xs italic block">
+                      {item.reason}
+                    </Typography.Text>
+                  </div>
+
+                  <div className="pt-2 mt-2 border-t border-gray-100 dark:border-gray-800 space-y-2">
+                    <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+                      <Space size="small" wrap>
+                        {item.link && (
+                          <a
+                            href={item.link}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-xs text-blue-600 hover:underline inline-flex items-center gap-1"
+                          >
+                            <LinkOutlined /> Source d&apos;origine
+                          </a>
+                        )}
+                        <Button
+                          type="link"
+                          size="small"
+                          className="!p-0 !h-auto text-xs"
+                          icon={<UnorderedListOutlined />}
+                          onClick={() => setClusterModalItem(item)}
+                        >
+                          {item.sourceCount} média{item.sourceCount > 1 ? "s" : ""} ({clusterCount} article
+                          {clusterCount > 1 ? "s" : ""})
+                        </Button>
+                      </Space>
+                    </Flex>
+
+                    <Flex justify="space-between" align="center" gap="small" wrap="wrap">
+                      <Tooltip
+                        title={
+                          selectionFull
+                            ? `Maximum ${maxSelection} sujets atteint dans l'édition du jour`
+                            : isSelected
+                            ? "Retirer de l'édition du jour"
+                            : "Ajouter à l'édition du jour"
+                        }
+                      >
+                        <Checkbox
+                          checked={isSelected}
+                          disabled={disabled || selectionFull}
+                          onChange={() => onToggleSelect(item)}
+                        >
+                          <span className="text-xs font-medium">
+                            {isSelected ? `Retenir (#${selectedIdx + 1})` : "Sélectionner pour l'édition"}
+                          </span>
+                        </Checkbox>
+                      </Tooltip>
+
+                      <Button
+                        size="small"
+                        type="default"
+                        icon={<ThunderboltOutlined />}
+                        disabled={disabled || !item.link}
+                        onClick={() => onStartSingleStory(item)}
+                      >
+                        Sujet seul
+                      </Button>
+                    </Flex>
+                  </div>
+                </Flex>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {sourceStatuses.length > 0 && (
+        <Collapse
+          size="small"
+          className="mt-4"
+          items={[
+            {
+              key: "sources-health",
+              label: (
+                <span className="text-xs font-medium">
+                  État des flux RSS ({sourceStatuses.filter((s) => s.ok).length}/{sourceStatuses.length} actifs)
+                </span>
+              ),
+              children: (
+                <Flex wrap="wrap" gap="small">
+                  {sourceStatuses.map((source) => (
+                    <Tag
+                      key={source.id}
+                      color={source.ok ? "success" : "error"}
+                      icon={!source.ok ? <CloseCircleOutlined /> : undefined}
+                    >
+                      {source.name}
+                      {source.category ? ` [${CATEGORY_META[normalizeNewsCategory(source.category)]?.label}]` : ""}:{" "}
+                      {source.ok ? `${source.count} articles` : source.error || "indisponible"}
+                    </Tag>
+                  ))}
+                </Flex>
+              ),
+            },
+          ]}
+        />
+      )}
+
+      {/* Modal: Inspect all articles inside duplicate cluster */}
+      <Modal
+        open={Boolean(clusterModalItem)}
+        onCancel={() => setClusterModalItem(null)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setClusterModalItem(null)}>
+            Fermer
+          </Button>,
+        ]}
+        width={680}
+        title={
+          <Space>
+            <UnorderedListOutlined className="text-blue-600" />
+            <span>
+              Sources du groupe ({clusterArticlesForModal.length} article
+              {clusterArticlesForModal.length > 1 ? "s" : ""})
+            </span>
+          </Space>
+        }
+      >
+        {clusterModalItem && (
+          <div className="space-y-3 max-h-[60vh] overflow-y-auto">
+            <Alert
+              type="info"
+              showIcon
+              message={clusterModalItem.title}
+              description="Vérifiez les sources d'origine et comparez les dates de publication avant de sélectionner ce sujet."
+            />
+            {clusterArticlesForModal.map((article, idx) => (
+              <Card key={`${article.link}-${idx}`} size="small" className="border-gray-200 dark:border-gray-700">
+                <Flex vertical gap={4}>
+                  <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+                    <Space size="small">
+                      <Tag color="blue">{article.source}</Tag>
+                      {article.category && (
+                        <Tag color={CATEGORY_META[normalizeNewsCategory(article.category)].color}>
+                          {CATEGORY_META[normalizeNewsCategory(article.category)].label}
+                        </Tag>
+                      )}
+                    </Space>
+                    <Typography.Text type="secondary" className="text-xs">
+                      Publié le {formatDateFr(article.pubDate)}
+                    </Typography.Text>
+                  </Flex>
+                  <Typography.Text strong className="text-sm">
+                    {article.title}
+                  </Typography.Text>
+                  {article.eventDate && (
+                    <Typography.Text type="secondary" className="text-xs">
+                      Date d&apos;événement détectée : {article.eventDate}
+                    </Typography.Text>
+                  )}
+                  {article.link ? (
+                    <a
+                      href={article.link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-xs text-blue-600 hover:underline break-all inline-flex items-center gap-1"
+                    >
+                      <LinkOutlined /> {article.link}
+                    </a>
+                  ) : (
+                    <Typography.Text type="secondary" className="text-xs">
+                      URL non fournie par le flux
+                    </Typography.Text>
+                  )}
+                </Flex>
+              </Card>
+            ))}
+          </div>
+        )}
+      </Modal>
+
+      {/* Modal: Add persistent custom RSS source */}
+      <Modal
+        open={rssModalOpen}
+        onCancel={() => setRssModalOpen(false)}
+        footer={null}
+        destroyOnClose
+        title="Ajouter un flux RSS personnalisé"
+      >
+        <Form
+          form={rssForm}
+          layout="vertical"
+          initialValues={{ category: "france" }}
+          onFinish={handleAddRssSource}
+        >
+          <Form.Item
+            name="name"
+            label="Nom du média / flux"
+            rules={[{ required: true, message: "Veuillez saisir un nom de média." }]}
+          >
+            <Input placeholder="Ex: Franceinfo Culture ou La Tribune" />
+          </Form.Item>
+          <Form.Item
+            name="url"
+            label="Adresse URL du flux RSS (HTTPS)"
+            rules={[
+              { required: true, message: "Veuillez saisir l'URL du flux RSS." },
+              { type: "url", message: "Format d'URL invalide." },
+            ]}
+          >
+            <Input placeholder="https://www.exemple.fr/rss.xml" />
+          </Form.Item>
+          <Form.Item
+            name="category"
+            label="Catégorie éditoriale"
+            rules={[{ required: true }]}
+          >
+            <Select
+              options={NEWS_CATEGORIES.map((cat) => ({
+                value: cat,
+                label: CATEGORY_META[cat].label,
+              }))}
+            />
+          </Form.Item>
+          <div className="flex justify-end gap-2 mt-4">
+            <Button onClick={() => setRssModalOpen(false)}>Annuler</Button>
+            <Button type="primary" htmlType="submit" loading={addingRss}>
+              Valider et enregistrer le flux
+            </Button>
+          </div>
+        </Form>
+      </Modal>
+    </section>
+  );
+};
+
+export default NewsroomQueue;

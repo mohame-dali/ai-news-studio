@@ -1,6 +1,13 @@
-import React, { FC, useEffect, useState } from "react";
-import { Alert, Button, Flex, Form, Spin, Tooltip, Typography, message } from "antd";
-import { SettingOutlined, ShareAltOutlined, ArrowLeftOutlined } from "@ant-design/icons";
+import React, { FC, useEffect, useRef, useState } from "react";
+import { Alert, Button, Flex, Form, Spin, Tag, Tooltip, Typography, message } from "antd";
+import {
+  ArrowLeftOutlined,
+  CheckCircleFilled,
+  ClockCircleOutlined,
+  ExclamationCircleOutlined,
+  SettingOutlined,
+  ShareAltOutlined,
+} from "@ant-design/icons";
 import { Tab, useGlobalState } from "@/state/globalState";
 import { EditorialStatus } from "@/types";
 import PreviewOutput from "./Preview/PreviewOutput";
@@ -9,8 +16,17 @@ import SegmentList from "./SegmentList";
 import EditConfig from "./EditConfig";
 import AddFetchedArticle from "./AddFetchedArticle";
 import EditorialWorkspace from "./EditorialWorkspace";
-import { getGeneration, saveGeneration, updateEditorialStatus } from "@/lib/storage";
-import { generateScriptFingerprint, createScriptSnapshot } from "@/lib/scriptFingerprint";
+import EditionStoryNav from "./EditionStoryNav";
+import {
+  applyTabEditorialStatus,
+  findTabIndexByTarget,
+  getGeneration,
+  revalidateApprovedTabs,
+  saveGeneration,
+  updateGenerationData,
+} from "@/lib/storage";
+import { ensureUniqueTabStoryIds, getTabStoryId } from "@/lib/scriptFingerprint";
+import { evaluateEditionGate, evaluateStoryReadiness } from "@/lib/editorialGate";
 import { fr } from "@/lib/i18n";
 
 interface Props {
@@ -22,56 +38,71 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const {
     config,
     tabs,
+    edition,
     setConfig,
     setTabs,
+    setCurrentTabIndex,
     setSelectedProject,
     setGenerationId,
+    setEdition,
     generationId,
   } = useGlobalState();
 
   const [editTheme, setEditTheme] = useState(false);
-  const [selectedTabKey, setSelectedTabKey] = useState<string | undefined>(
-    tabs?.[0]?.manuscript?.meta?.uniqueId ||
-      (tabs?.[0]?.manuscript?.meta as any)?.uniquId ||
-      (tabs?.[0] as any)?.uniqueId ||
-      (tabs?.[0] as any)?.uniquId
+  const [selectedTabKey, setSelectedTabKey] = useState<string | undefined>(() =>
+    tabs?.[0] ? getTabStoryId(tabs[0], 0) : undefined
   );
   const [openArticleModal, setOpenArticleModal] = useState(false);
   const [loadingGeneration, setLoadingGeneration] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSplitView, setIsSplitView] = useState(false);
 
+  const loadedTargetIdRef = useRef<string | null>(null);
   const [form] = Form.useForm();
 
   useEffect(() => {
     const targetId = generationParamId || generationId || "arctic-climate-summit";
+    if (loadedTargetIdRef.current === targetId && tabs.length > 0 && config) {
+      setLoadingGeneration(false);
+      return;
+    }
+
     setLoadingGeneration(true);
     setLoadError(null);
 
     try {
       const record = getGeneration(targetId);
       if (!record) {
+        loadedTargetIdRef.current = null;
         setLoadError("Projet ou sujet vidéo introuvable.");
         setLoadingGeneration(false);
         return;
       }
 
+      const normalizedTabs = ensureUniqueTabStoryIds(record.data || []);
+      const { tabs: validatedTabs, invalidatedStories } = revalidateApprovedTabs(normalizedTabs);
+
+      if (invalidatedStories.length > 0) {
+        record.data = validatedTabs;
+        record.editorialStatus = evaluateEditionGate(validatedTabs).derivedEditorialStatus;
+        saveGeneration(record);
+      }
+
+      loadedTargetIdRef.current = record.id;
+
       setConfig({
         projectId: record.projectId,
         config: record.config,
       });
-      setTabs(record.data);
+      setTabs(validatedTabs);
+      setCurrentTabIndex(0);
       setSelectedProject(record.project);
+      setEdition(record.edition);
       setGenerationId(record.id);
-      setSelectedTabKey(
-        record.data?.[0]?.manuscript?.meta?.uniqueId ||
-          (record.data?.[0]?.manuscript?.meta as any)?.uniquId ||
-          (record.data?.[0] as any)?.uniqueId ||
-          (record.data?.[0] as any)?.uniquId
-      );
+      setSelectedTabKey(validatedTabs[0] ? getTabStoryId(validatedTabs[0], 0) : undefined);
 
       form.setFieldsValue({
-        tabs: record.data,
+        tabs: validatedTabs,
         config: record.config,
       });
     } catch (err) {
@@ -79,71 +110,166 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     } finally {
       setLoadingGeneration(false);
     }
-  }, [generationParamId, generationId, setConfig, setTabs, setSelectedProject, setGenerationId, form]);
+  }, [
+    generationParamId,
+    generationId,
+    tabs.length,
+    config,
+    setConfig,
+    setTabs,
+    setCurrentTabIndex,
+    setSelectedProject,
+    setEdition,
+    setGenerationId,
+    form,
+  ]);
 
   useEffect(() => {
-    if (!selectedTabKey && tabs && tabs.length > 0) {
-      setSelectedTabKey(
-        tabs[0]?.manuscript?.meta?.uniqueId ||
-          (tabs[0]?.manuscript?.meta as any)?.uniquId ||
-          (tabs[0] as any)?.uniqueId ||
-          (tabs[0] as any)?.uniquId
-      );
+    if (!tabs || tabs.length === 0) return;
+
+    const existingIdx = selectedTabKey
+      ? findTabIndexByTarget(tabs, selectedTabKey)
+      : -1;
+
+    if (existingIdx < 0) {
+      const fallbackKey = getTabStoryId(tabs[0], 0);
+      setSelectedTabKey(fallbackKey);
+      setCurrentTabIndex(0);
+    } else {
+      setCurrentTabIndex(existingIdx);
     }
-  }, [tabs, selectedTabKey]);
+  }, [tabs, selectedTabKey, setCurrentTabIndex]);
 
-  // Keep form tabs synchronized when store changes
+  // Auto-save & per-tab approval invalidation whenever tabs change
   useEffect(() => {
-    form.setFieldsValue({ tabs });
-  }, [tabs, form]);
+    if (!generationId || loadedTargetIdRef.current !== generationId || tabs.length === 0) {
+      return;
+    }
 
-  // Auto-save when tabs change (debounced could be added)
-  useEffect(() => {
-    if (generationId && tabs.length > 0) {
+    const normalizedTabs = ensureUniqueTabStoryIds(tabs);
+    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(normalizedTabs);
+
+    if (invalidatedStories.length > 0) {
+      const firstInvalid = invalidatedStories[0];
+      const prefix =
+        revalidatedTabs.length > 1
+          ? `Sujet #${firstInvalid.index + 1} (« ${firstInvalid.title} »)`
+          : `« ${firstInvalid.title} »`;
+      message.warning(`${prefix} : ${fr.editorial.approvalInvalidatedOnEdit}`);
+
+      invalidatedStories.forEach((story) => {
+        const updatedTab = revalidatedTabs[story.index];
+        if (updatedTab) {
+          form.setFieldValue(["tabs", story.index, "editorialStatus"], updatedTab.editorialStatus);
+          form.setFieldValue(["tabs", story.index, "approvedFingerprint"], updatedTab.approvedFingerprint);
+          form.setFieldValue(["tabs", story.index, "approvedAt"], updatedTab.approvedAt);
+          form.setFieldValue(["tabs", story.index, "revisions"], updatedTab.revisions);
+        }
+      });
+
+      setTabs(revalidatedTabs);
+      updateGenerationData(generationId, revalidatedTabs);
+      return;
+    }
+
+    updateGenerationData(generationId, revalidatedTabs);
+  }, [tabs, generationId, setTabs, form]);
+
+  const getLatestTabsSnapshot = (): Tab[] => {
+    const formTabs = form.getFieldValue("tabs") as Tab[] | undefined;
+    const sourceTabs = Array.isArray(formTabs) && formTabs.length > 0 ? formTabs : tabs;
+    return ensureUniqueTabStoryIds(sourceTabs || []);
+  };
+
+  const handleSelectStory = (storyId: string) => {
+    const latest = getLatestTabsSnapshot();
+    const idx = findTabIndexByTarget(latest, storyId);
+    setSelectedTabKey(storyId);
+    setCurrentTabIndex(idx >= 0 ? idx : 0);
+  };
+
+  const handleMoveStory = (fromIndex: number, toIndex: number) => {
+    const latest = getLatestTabsSnapshot();
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= latest.length ||
+      toIndex >= latest.length ||
+      fromIndex === toIndex
+    ) {
+      return;
+    }
+
+    const next = [...latest];
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+
+    const reordered = next.map((tab, idx) => ({
+      ...tab,
+      storyOrder: idx + 1,
+    }));
+
+    form.setFieldValue("tabs", reordered);
+    setTabs(reordered);
+
+    if (selectedTabKey) {
+      const nextActiveIdx = findTabIndexByTarget(reordered, selectedTabKey);
+      if (nextActiveIdx >= 0) {
+        setCurrentTabIndex(nextActiveIdx);
+      }
+    }
+  };
+
+  const handleAddArticle = (newTab: Tab) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const uniqueId = getTabStoryId(newTab, currentTabs.length);
+    const enrichedTab: Tab = {
+      ...newTab,
+      storyId: uniqueId,
+      storyOrder: currentTabs.length + 1,
+      manuscript: {
+        ...newTab.manuscript,
+        meta: {
+          ...newTab.manuscript.meta,
+          uniqueId,
+        },
+      },
+    };
+    const nextTabs = ensureUniqueTabStoryIds([...currentTabs, enrichedTab]);
+    const finalKey = getTabStoryId(nextTabs[nextTabs.length - 1], nextTabs.length - 1);
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+    setSelectedTabKey(finalKey);
+    setCurrentTabIndex(nextTabs.length - 1);
+  };
+
+  const handleUpdateEditorialStatus = (
+    targetStoryId: string,
+    newStatus: EditorialStatus,
+    note?: string,
+    scriptSnapshot?: string[]
+  ) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const nextTabs = applyTabEditorialStatus(
+      currentTabs,
+      targetStoryId,
+      newStatus,
+      note,
+      scriptSnapshot
+    );
+
+    if (generationId) {
       const existing = getGeneration(generationId);
       if (existing) {
-        // Invalidate approval if script was edited after approval
-        if (existing.editorialStatus === "approved" && existing.data) {
-          // Check if any tab's script changed using fingerprint
-          const approvedSnapshot = existing.data[0]?.approvedScriptSnapshot || [];
-          const currentFingerprint = generateScriptFingerprint(tabs);
-          const approvedFingerprint = approvedSnapshot.join("|||");
-
-          if (currentFingerprint !== approvedFingerprint) {
-            updateEditorialStatus(generationId, "under_review", "Validation annulée suite à modification du script");
-            message.warning(fr.editorial.approvalInvalidatedOnEdit);
-          }
-        }
-        
-        existing.data = tabs;
+        existing.data = nextTabs;
+        existing.editorialStatus = evaluateEditionGate(nextTabs).derivedEditorialStatus;
         saveGeneration(existing);
       }
     }
-  }, [tabs, generationId]);
 
-  const handleAddArticle = (newTab: Tab) => {
-    const currentTabs = (form.getFieldValue("tabs") || tabs || []) as Tab[];
-    const nextTabs = [...currentTabs, newTab];
     form.setFieldValue("tabs", nextTabs);
     setTabs(nextTabs);
-    const newTabKey =
-      newTab?.manuscript?.meta?.uniqueId ||
-      (newTab?.manuscript?.meta as any)?.uniquId ||
-      (newTab as any)?.uniqueId ||
-      (newTab as any)?.uniquId ||
-      `tab-${Date.now()}`;
-    setSelectedTabKey(newTabKey);
-  };
-
-  const handleUpdateEditorialStatus = (newStatus: EditorialStatus, note?: string, scriptSnapshot?: string[]) => {
-    if (generationId) {
-      updateEditorialStatus(generationId, newStatus, note, scriptSnapshot);
-      const existing = getGeneration(generationId);
-      if (existing && existing.data) {
-        setTabs(existing.data);
-        form.setFieldValue("tabs", existing.data);
-      }
-    }
   };
 
   const handleShare = () => {
@@ -168,12 +294,16 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         ) : (
           <Flex vertical align="center" gap="middle">
             <Spin size="large" />
-            <Typography.Text className="text-gray-500">Chargement du sujet vidéo d'actualité...</Typography.Text>
+            <Typography.Text className="text-gray-500">
+              Chargement du sujet vidéo d&apos;actualité...
+            </Typography.Text>
           </Flex>
         )}
       </Flex>
     );
   }
+
+  const isMultiStoryWorkspace = tabs.length > 1 || Boolean(edition?.isDailyEdition);
 
   return (
     <Form
@@ -189,7 +319,11 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     >
       <div className="max-w-[1440px] mx-auto px-4 py-3">
         {/* Top Navbar */}
-        <Flex justify="space-between" align="center" className="py-2.5 mb-4 border-b border-gray-200 dark:border-gray-800">
+        <Flex
+          justify="space-between"
+          align="center"
+          className="py-2.5 mb-4 border-b border-gray-200 dark:border-gray-800"
+        >
           <Flex align="center" gap="middle">
             <Button
               type="text"
@@ -207,6 +341,11 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             >
               {fr.app.title}
             </Typography.Title>
+            {edition?.isDailyEdition && (
+              <Tag color="blue" className="!mr-0 hidden sm:inline-flex">
+                Édition du jour · {tabs.length} sujet{tabs.length > 1 ? "s" : ""}
+              </Tag>
+            )}
           </Flex>
 
           <Flex gap="small" align="center">
@@ -239,57 +378,87 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             </Form.Item>
           </div>
 
-          {/* Right Column: Article Tabs & Segment Editors OR Theme Config */}
+          {/* Right Column: Story Navigation + Article Tabs & Segment Editors OR Theme Config */}
           <div className="lg:col-span-7 w-full">
             {!editTheme ? (
-              <Form.List name={["tabs"]}>
-                {(tabItems, { move }) => (
-                  <SortableTabs
-                    allowAdd
-                    onAdd={() => setOpenArticleModal(true)}
-                    activeKey={selectedTabKey}
-                    onChange={(val) => setSelectedTabKey(val)}
-                    onReorder={(from, to) => move(from, to)}
-                    items={tabItems.map((t) => {
-                      const tab = form.getFieldValue(["tabs", t.name]) || tabs[t.name];
-                      const uniqueId =
-                        tab?.manuscript?.meta?.uniqueId ||
-                        (tab?.manuscript?.meta as any)?.uniquId ||
-                        (tab as any)?.uniqueId ||
-                        (tab as any)?.uniquId ||
-                        `tab-${t.name}`;
-                      const title = tab?.manuscript?.meta?.title || "Article sans titre";
-
-                      return {
-                        key: uniqueId,
-                        label: (
-                          <span
-                            className="max-w-[180px] sm:max-w-[220px] truncate block select-none text-xs font-semibold"
-                            title={title}
-                          >
-                            {title}
-                          </span>
-                        ),
-                        children: tab ? (
-                          <div className="space-y-4">
-                            <EditorialWorkspace
-                              tab={tab}
-                              onUpdateStatus={handleUpdateEditorialStatus}
-                              isSplitView={isSplitView}
-                              onToggleSplitView={() => setIsSplitView(!isSplitView)}
-                            />
-                            <SegmentList
-                              index={t.name}
-                              manuscript={tab.manuscript}
-                            />
-                          </div>
-                        ) : null,
-                        forceRender: true,
-                      };
-                    })}
+              <div>
+                {isMultiStoryWorkspace && (
+                  <EditionStoryNav
+                    tabs={tabs}
+                    activeStoryId={selectedTabKey}
+                    edition={edition}
+                    onSelectStory={handleSelectStory}
+                    onMoveStory={handleMoveStory}
                   />
                 )}
-              </Form.List>
+
+                <Form.List name={["tabs"]}>
+                  {(tabItems) => (
+                    <SortableTabs
+                      allowAdd
+                      onAdd={() => setOpenArticleModal(true)}
+                      activeKey={selectedTabKey}
+                      onChange={handleSelectStory}
+                      onReorder={handleMoveStory}
+                      items={tabItems.map((t, idx) => {
+                        const tab: Tab | undefined =
+                          form.getFieldValue(["tabs", t.name]) || tabs[t.name];
+                        const uniqueId = getTabStoryId(tab, idx);
+                        const title = tab?.manuscript?.meta?.title || `Article #${idx + 1}`;
+                        const evaluation = tab ? evaluateStoryReadiness(tab, idx) : null;
+
+                        return {
+                          key: uniqueId,
+                          label: (
+                            <span
+                              className="max-w-[190px] sm:max-w-[240px] flex items-center gap-1.5 select-none text-xs font-semibold"
+                              title={title}
+                            >
+                              {evaluation?.isReadyForExport ? (
+                                <CheckCircleFilled className="text-emerald-600 shrink-0" />
+                              ) : evaluation && !evaluation.hasValidScript ? (
+                                <ExclamationCircleOutlined className="text-red-500 shrink-0" />
+                              ) : (
+                                <ClockCircleOutlined className="text-amber-500 shrink-0" />
+                              )}
+                              {isMultiStoryWorkspace && (
+                                <span className="text-[11px] font-bold text-gray-500 shrink-0">
+                                  #{idx + 1}
+                                </span>
+                              )}
+                              <span className="truncate">{title}</span>
+                            </span>
+                          ),
+                          children: tab ? (
+                            <div className="space-y-4">
+                              <EditorialWorkspace
+                                tab={tab}
+                                storyOrder={isMultiStoryWorkspace ? idx + 1 : undefined}
+                                totalStories={isMultiStoryWorkspace ? tabItems.length : undefined}
+                                onUpdateStatus={(newStatus, note, scriptSnapshot) =>
+                                  handleUpdateEditorialStatus(
+                                    uniqueId,
+                                    newStatus,
+                                    note,
+                                    scriptSnapshot
+                                  )
+                                }
+                                isSplitView={isSplitView}
+                                onToggleSplitView={() => setIsSplitView(!isSplitView)}
+                              />
+                              <SegmentList
+                                index={t.name}
+                                manuscript={tab.manuscript}
+                              />
+                            </div>
+                          ) : null,
+                          forceRender: true,
+                        };
+                      })}
+                    />
+                  )}
+                </Form.List>
+              </div>
             ) : (
               <EditConfig />
             )}

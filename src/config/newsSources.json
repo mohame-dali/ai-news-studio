@@ -4,6 +4,7 @@
     "name": "Le Monde (La Une)",
     "url": "https://www.lemonde.fr/rss/une.xml",
     "region": "france",
+    "category": "france",
     "enabled": true,
     "notes": "Édition principale et grands titres d'actualité nationale"
   },
@@ -12,6 +13,7 @@
     "name": "BFMTV (Fil Continu)",
     "url": "https://www.bfmtv.com/rss/news-24-7/",
     "region": "france",
+    "category": "france",
     "enabled": true,
     "notes": "Fil d'information en temps réel 24/7"
   },
@@ -20,6 +22,7 @@
     "name": "Google Actualités France",
     "url": "https://news.google.com/rss?hl=fr&gl=FR&ceid=FR:fr",
     "region": "france",
+    "category": "france",
     "enabled": true,
     "notes": "Couverture multi-sources de l'actualité française"
   },
@@ -28,14 +31,25 @@
     "name": "Toute l'Europe",
     "url": "https://www.touteleurope.eu/feed/",
     "region": "europe",
+    "category": "europe",
     "enabled": true,
     "notes": "Actualités des institutions et politiques européennes"
+  },
+  {
+    "id": "franceinfo-europe",
+    "name": "franceinfo (Europe)",
+    "url": "https://www.francetvinfo.fr/monde/europe.rss",
+    "region": "europe",
+    "category": "europe",
+    "enabled": true,
+    "notes": "Actualités européennes et décisions de l'UE"
   },
   {
     "id": "lemonde-monde",
     "name": "Le Monde International",
     "url": "https://www.lemonde.fr/international/rss_full.xml",
-    "region": "monde",
+    "region": "international",
+    "category": "international",
     "enabled": true,
     "notes": "Actualités internationales et géopolitique"
   },
@@ -43,8 +57,91 @@
     "id": "france24-fr",
     "name": "France 24 (FR)",
     "url": "https://www.france24.com/fr/rss",
-    "region": "france",
+    "region": "international",
+    "category": "international",
     "enabled": true,
-    "notes": "Chaîne d'information internationale française (bloque souvent les datacenters avec HTTP 403)"
+    "notes": "Chaîne d'information internationale française (peut renvoyer HTTP 403 selon les IP)"
+  },
+  {
+    "id": "lemonde-economie",
+    "name": "Le Monde Économie",
+    "url": "https://www.lemonde.fr/economie/rss_full.xml",
+    "region": "economie",
+    "category": "economie",
+    "enabled": true,
+    "notes": "Économie française, entreprises, emploi et pouvoir d'achat"
+  },
+  {
+    "id": "franceinfo-economie",
+    "name": "franceinfo Éco / Conso",
+    "url": "https://www.francetvinfo.fr/economie.rss",
+    "region": "economie",
+    "category": "economie",
+    "enabled": true,
+    "notes": "Pouvoir d'achat, consommation, fiscalité et emploi"
+  },
+  {
+    "id": "bfmtv-economie",
+    "name": "BFM Économie",
+    "url": "https://www.bfmtv.com/rss/economie/",
+    "region": "economie",
+    "category": "economie",
+    "enabled": true,
+    "notes": "Actualité économique et financière en continu"
+  },
+  {
+    "id": "lemonde-pixels",
+    "name": "Le Monde Pixels (Tech)",
+    "url": "https://www.lemonde.fr/pixels/rss_full.xml",
+    "region": "technologie",
+    "category": "technologie",
+    "enabled": true,
+    "notes": "Numérique, intelligence artificielle, cybersécurité et culture tech"
+  },
+  {
+    "id": "numerama",
+    "name": "Numerama",
+    "url": "https://www.numerama.com/feed/",
+    "region": "technologie",
+    "category": "technologie",
+    "enabled": true,
+    "notes": "Technologies, IA, science et société numérique"
+  },
+  {
+    "id": "franceinfo-tech",
+    "name": "franceinfo Tech / Web",
+    "url": "https://www.francetvinfo.fr/internet.rss",
+    "region": "technologie",
+    "category": "technologie",
+    "enabled": true,
+    "notes": "Actualités tech, internet et régulation numérique"
+  },
+  {
+    "id": "lemonde-societe",
+    "name": "Le Monde Société",
+    "url": "https://www.lemonde.fr/societe/rss_full.xml",
+    "region": "societe",
+    "category": "societe",
+    "enabled": true,
+    "notes": "Justice, éducation, santé, transports et faits de société"
+  },
+  {
+    "id": "franceinfo-societe",
+    "name": "franceinfo Société",
+    "url": "https://www.francetvinfo.fr/societe.rss",
+    "region": "societe",
+    "category": "societe",
+    "enabled": true,
+    "notes": "Services publics, santé, éducation et débats de société"
+  },
+  {
+    "id": "bfmtv-societe",
+    "name": "BFMTV Société",
+    "url": "https://www.bfmtv.com/rss/societe/",
+    "region": "societe",
+    "category": "societe",
+    "enabled": true,
+    "notes": "Actualités sociales et vie quotidienne en France"
   }
 ]
+

@@ -346,15 +346,64 @@ export type BrandOption = {
   config?: Partial<Config>;
 };
 
+export const NEWS_CATEGORIES = [
+  "france",
+  "europe",
+  "international",
+  "economie",
+  "technologie",
+  "societe",
+] as const;
+
+export type NewsCategory = (typeof NEWS_CATEGORIES)[number];
+export type LegacyNewsRegion = NewsCategory | "monde";
+
+export function normalizeNewsCategory(raw?: string | null): NewsCategory {
+  if (!raw) return "france";
+  const normalized = raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+  if (normalized === "monde") return "international";
+  if ((NEWS_CATEGORIES as readonly string[]).includes(normalized)) {
+    return normalized as NewsCategory;
+  }
+  return "france";
+}
+
+export interface ClusterArticle {
+  id?: string;
+  title: string;
+  link: string;
+  source: string;
+  sourceId?: string;
+  pubDate: string;
+  eventDate?: string;
+  category?: NewsCategory;
+}
+
+export interface EditionMetadata {
+  isDailyEdition?: boolean;
+  editionDate?: string;
+  editionTitle?: string;
+  storyCount?: number;
+  selectedCategories?: NewsCategory[];
+  createdAt?: string;
+}
+
 export interface ArticleSourceData {
   title: string;
   publisher?: string;
   author?: string;
   pubdate?: string;
+  eventDate?: string;
   url?: string;
   content: string;
   importedAt: string;
   fetcherId: string;
+  category?: NewsCategory;
+  corroboratingSources?: ClusterArticle[];
 }
 
 export type EditorialStatus =
@@ -381,19 +430,23 @@ export interface NewsGroupItem {
   source: string;
   sourceId: string;
   pubDate: string;
-  region: "france" | "europe" | "monde";
+  eventDate?: string;
+  region: LegacyNewsRegion;
+  category?: NewsCategory;
   relatedSources: string[];
   sourceCount: number;
+  clusterArticles?: ClusterArticle[];
 }
 
 export interface RankedNewsItem extends NewsGroupItem {
   score: number;
-  category: "france" | "europe" | "monde";
+  category: NewsCategory;
   reason: string;
   isAiRanked: boolean;
 }
 
 export type Tab = {
+  storyId?: string;
   articleUrl: string;
   manuscript: ManuscriptType;
   projectId?: string;
@@ -403,13 +456,22 @@ export type Tab = {
   revisions?: EditorialRevision[];
   originalScriptSnapshot?: string[];
   approvedScriptSnapshot?: string[]; // Snapshot of script when approved, for comparison
+  approvedFingerprint?: string; // Canonical script + source metadata fingerprint at approval
+  approvedAt?: string;
   durationOption?: DurationOption;
   isSensitive?: boolean;
   sources?: Array<{ name: string; url?: string }>;
+  category?: NewsCategory;
+  eventDate?: string;
+  clusterArticles?: ClusterArticle[];
+  storyOrder?: number;
 };
 
 export type ProjectOption = {
   id: string;
   name: string;
+  isDailyEdition?: boolean;
+  storyCount?: number;
+  editionDate?: string;
 };
 

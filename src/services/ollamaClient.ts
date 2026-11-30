@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { NewsGroupItem, RankedNewsItem } from "@/types";
+import {
+  NewsCategory,
+  NewsGroupItem,
+  RankedNewsItem,
+  normalizeNewsCategory,
+} from "@/types";
 import { EDITORIAL_RULES_PROMPT } from "@/lib/constants";
 import { seoConfig } from "@/config/seoConfig";
 
@@ -319,7 +324,7 @@ export async function generateScriptWithOllama(
 export const ollamaNewsItemRankingSchema = z.object({
   id: z.string(),
   score: z.number().min(1).max(10),
-  category: z.enum(["france", "europe", "monde"]),
+  category: z.string().transform((value) => normalizeNewsCategory(value)),
   reason: z.string().refine((value) => value.trim().split(/\s+/).filter(Boolean).length <= 15, {
     message: "La raison ne doit pas dépasser 15 mots",
   }),
@@ -331,6 +336,7 @@ export const ollamaNewsRankingResponseSchema = z.object({
 
 export interface RankingResult {
   items: RankedNewsItem[];
+  suggestedIds: string[];
   isAiRanked: boolean;
   notice?: string;
   cachedAt: string;
@@ -345,11 +351,50 @@ export function ignoreUnknownRankingIds<T extends { id: string }>(
   return ratings.filter((rating) => knownIds.has(rating.id));
 }
 
+function pickDiverseSuggestions(items: RankedNewsItem[], limit = 5): string[] {
+  const selected: RankedNewsItem[] = [];
+  const counts: Record<NewsCategory, number> = {
+    france: 0,
+    europe: 0,
+    international: 0,
+    economie: 0,
+    technologie: 0,
+    societe: 0,
+  };
+
+  for (const item of items) {
+    if (selected.length >= limit) break;
+    const cat = normalizeNewsCategory(item.category);
+    const otherCategoriesAvailable = items.some(
+      (cand) =>
+        !selected.some((s) => s.id === cand.id) &&
+        normalizeNewsCategory(cand.category) !== cat &&
+        counts[normalizeNewsCategory(cand.category)] < 2
+    );
+    if (counts[cat] < 2 || !otherCategoriesAvailable) {
+      selected.push(item);
+      counts[cat] += 1;
+    }
+  }
+
+  for (const item of items) {
+    if (selected.length >= limit) break;
+    if (!selected.some((s) => s.id === item.id)) {
+      selected.push(item);
+    }
+  }
+
+  return selected.map((s) => s.id);
+}
+
 // 30-minute in-memory ranking cache
 const rankingCache = new Map<string, { result: RankingResult; timestamp: number }>();
 const RANKING_CACHE_TTL_MS = 30 * 60 * 1000;
 
-export function fallbackRanking(items: NewsGroupItem[]): RankingResult {
+export function fallbackRanking(
+  items: NewsGroupItem[],
+  notice = "Classement déterministe sans IA (Ollama indisponible ou ignoré)"
+): RankingResult {
   // Rank primarily by sourceCount (cross-media corroboration), then by pubDate recency
   const sorted = [...items].sort((a, b) => {
     if (b.sourceCount !== a.sourceCount) {
@@ -360,55 +405,27 @@ export function fallbackRanking(items: NewsGroupItem[]): RankingResult {
     return timeB - timeA;
   });
 
-  // Guarantee diversity: at most 2 of the same category when other categories are available
-  const selected: RankedNewsItem[] = [];
-  const categoryCounts: Record<string, number> = { france: 0, europe: 0, monde: 0 };
-
-  for (const item of sorted) {
-    if (selected.length >= 5) break;
-    const cat = item.region || "france";
-    const count = categoryCounts[cat] || 0;
-
-    const otherCategoriesAvailable = sorted.some(
-      (r) =>
-        !selected.some((s) => s.id === r.id) &&
-        (r.region || "france") !== cat &&
-        (categoryCounts[r.region || "france"] || 0) < 2
-    );
-
-    if (count < 2 || !otherCategoriesAvailable) {
-      selected.push({
-        ...item,
-        score: Math.min(10, Math.max(5, item.sourceCount * 2.5)),
-        category: cat,
-        reason:
-          item.sourceCount > 1
-            ? `Couvert simultanément par ${item.sourceCount} rédactions majeures.`
-            : "Actualité majeure retenue d'après la fraîcheur éditoriale.",
-        isAiRanked: false,
-      });
-      categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
-    }
-  }
-
-  // Backfill if needed
-  for (const item of sorted) {
-    if (selected.length >= 5) break;
-    if (!selected.some((s) => s.id === item.id)) {
-      selected.push({
-        ...item,
-        score: 6,
-        category: item.region || "france",
-        reason: "Sélection d'actualité en continu.",
-        isAiRanked: false,
-      });
-    }
-  }
+  const rankedAll: RankedNewsItem[] = sorted.map((item) => {
+    const category = normalizeNewsCategory(item.category || item.region);
+    const recencyBoost =
+      Date.now() - (new Date(item.pubDate).getTime() || 0) < 24 * 60 * 60 * 1000 ? 1 : 0;
+    return {
+      ...item,
+      category,
+      score: Math.min(10, Math.max(4, item.sourceCount * 2 + recencyBoost)),
+      reason:
+        item.sourceCount > 1
+          ? `Corroboré par ${item.sourceCount} rédactions.`
+          : "Classé selon l'actualité récente.",
+      isAiRanked: false,
+    };
+  });
 
   return {
-    items: selected,
+    items: rankedAll,
+    suggestedIds: pickDiverseSuggestions(rankedAll, 5),
     isAiRanked: false,
-    notice: "Classement automatique sans IA",
+    notice,
     cachedAt: new Date().toISOString(),
   };
 }
@@ -421,6 +438,7 @@ export async function rankNewsWithOllama(
   if (!items || items.length === 0) {
     return {
       items: [],
+      suggestedIds: [],
       isAiRanked: false,
       notice: "Aucun sujet d'actualité disponible",
       cachedAt: new Date().toISOString(),
@@ -428,7 +446,7 @@ export async function rankNewsWithOllama(
   }
 
   const topItems = items.slice(0, 40);
-  const cacheKey = topItems.map((i) => i.id).sort().join("|");
+  const cacheKey = items.map((i) => i.id).sort().join("|");
 
   if (!forceRefresh && rankingCache.has(cacheKey)) {
     const entry = rankingCache.get(cacheKey)!;
@@ -439,13 +457,32 @@ export async function rankNewsWithOllama(
 
   const idMap = new Map<string, NewsGroupItem>(topItems.map((i) => [i.id, i]));
   // Do not disclose article snippets, URLs or bodies to the ranking model.
-  const simplifiedPayload = topItems.map((i) => ({ id: i.id, title: i.title }));
+  const simplifiedPayload = topItems.map((i) => ({
+    id: i.id,
+    title: i.title,
+    sourceCategory: normalizeNewsCategory(i.category || i.region),
+  }));
 
-  const systemPrompt = `Tu es rédacteur en chef d'une rédaction d'information. Évalue chaque sujet selon : importance pour les citoyens français et européens, nouveauté, portée générale, nombre de sources qui le couvrent. Pénalise les rumeurs non confirmées, le sensationnalisme et les faits divers sans portée générale. Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exact", "score": 8, "category": "france", "reason": "Impact direct pour les usagers."}]}`;
-  const userPrompt = `Voici la liste des sujets d'actualité détectés aujourd'hui :\n${JSON.stringify(simplifiedPayload)}\n\nÉvalue chaque identifiant avec une note de 1 à 10, la catégorie ("france" | "europe" | "monde") et une raison explicative en français de 15 mots maximum. Réponds UNIQUEMENT en JSON strict.`;
+  const systemPrompt = `Tu es rédacteur en chef d'un JT quotidien français. Évalue chaque sujet selon sa pertinence pour les citoyens en France :
+- Pouvoir d'achat et coût de la vie
+- Politique française et services publics
+- Économie et emploi
+- Décisions européennes affectant la France
+- Développements majeurs en technologie et IA
+- Crises internationales ayant des conséquences françaises ou européennes
+Pénalise les rumeurs non confirmées, le sensationnalisme et les faits divers sans portée générale.
+Catégories autorisées : "france", "europe", "international", "economie", "technologie", "societe".
+Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exact", "score": 8, "category": "economie", "reason": "Impact direct sur le pouvoir d'achat."}]}`;
+
+  const userPrompt = `Voici les sujets d'actualité détectés aujourd'hui :\n${JSON.stringify(simplifiedPayload)}\n\nÉvalue chaque identifiant avec une note de 1 à 10, la catégorie ("france" | "europe" | "international" | "economie" | "technologie" | "societe") et une raison explicative en français de 15 mots maximum. Réponds UNIQUEMENT en JSON strict.`;
 
   try {
-    await assertOllamaRunning();
+    const status = await checkOllamaConnection(4000);
+    if (!status.reachable) {
+      markOllamaFallback("[Ollama Ranking] Serveur Ollama hors ligne — bascule déterministe.", false);
+      return fallbackRanking(items, "Ollama indisponible — classement déterministe appliqué (sélection manuelle active)");
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 300000);
 
@@ -462,7 +499,7 @@ export async function rankNewsWithOllama(
         format: "json",
         options: {
           temperature: 0.1,
-          num_predict: 1200,
+          num_predict: 1600,
         },
       }),
       signal: controller.signal,
@@ -479,8 +516,7 @@ export async function rankNewsWithOllama(
     let rawContent = typeof data === "string" ? data : data?.response || data?.message?.content || "";
     rawContent = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 
-    // Parse JSON
-    let jsonMatch = rawContent.match(/\{[\s\S]*\}/);
+    const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
       markOllamaFallback("[Ollama Ranking] Aucun JSON dans la réponse.", false);
       return fallbackRanking(items);
@@ -490,11 +526,13 @@ export async function rankNewsWithOllama(
     const validated = ollamaNewsRankingResponseSchema.safeParse(parsedJson);
 
     if (!validated.success || !validated.data.items || validated.data.items.length === 0) {
-      markOllamaFallback(`[Ollama Ranking] Réponse invalide : ${validated.error?.message || "validation invalide"}`, false);
+      markOllamaFallback(
+        `[Ollama Ranking] Réponse invalide : ${validated.error?.message || "validation invalide"}`,
+        false
+      );
       return fallbackRanking(items);
     }
 
-    // Post-processing in code (Step 2.3):
     // 1. Ignore unknown ids
     const validRatings = ignoreUnknownRankingIds(topItems, validated.data.items);
     if (validRatings.length === 0) {
@@ -502,63 +540,53 @@ export async function rankNewsWithOllama(
       return fallbackRanking(items);
     }
 
-    // 2. Boost groups covered by more sources
-    const scoredList = validRatings.map((r) => {
-      const orig = idMap.get(r.id)!;
+    // 2. Apply ratings and boost groups covered by multiple sources
+    const ratedById = new Map<string, RankedNewsItem>();
+    for (const r of validRatings) {
+      if (ratedById.has(r.id)) continue;
+      const orig = idMap.get(r.id);
+      if (!orig) continue;
       const boost = Math.min(2.5, ((orig.sourceCount || 1) - 1) * 0.75);
       const finalScore = Math.min(10, Math.round((r.score + boost) * 10) / 10);
-      const category = (["france", "europe", "monde"].includes(r.category) ? r.category : orig.region || "france") as
-        | "france"
-        | "europe"
-        | "monde";
-      const cleanReason = (r.reason || "Sujet majeur retenu par la rédaction")
+      const category = normalizeNewsCategory(r.category || orig.category || orig.region);
+      const cleanReason = (r.reason || "Sujet retenu par la rédaction")
         .replace(/^["'\s]+|["'\s]+$/g, "")
         .slice(0, 150);
 
-      return {
+      ratedById.set(r.id, {
         ...orig,
         score: finalScore,
         category,
         reason: cleanReason,
         isAiRanked: true,
-      };
+      });
+    }
+
+    // 3. Preserve EVERY deduplicated item (never truncate the newsroom feed to 5)
+    const fallbackAll = fallbackRanking(items);
+    const mergedAll: RankedNewsItem[] = items.map((orig) => {
+      const aiItem = ratedById.get(orig.id);
+      if (aiItem) return aiItem;
+      const fb = fallbackAll.items.find((f) => f.id === orig.id);
+      return (
+        fb || {
+          ...orig,
+          score: Math.min(10, Math.max(4, orig.sourceCount * 2)),
+          category: normalizeNewsCategory(orig.category || orig.region),
+          reason: "Classé selon la date et les sources.",
+          isAiRanked: false,
+        }
+      );
     });
 
-    // Sort by score descending
-    scoredList.sort((a, b) => b.score - a.score);
-
-    // 3. Keep top 5 with diversity rule: at most 2 of the same category when others available
-    const top5: RankedNewsItem[] = [];
-    const catCounts: Record<string, number> = { france: 0, europe: 0, monde: 0 };
-
-    for (const item of scoredList) {
-      if (top5.length >= 5) break;
-      const cat = item.category;
-      const currentCatCount = catCounts[cat] || 0;
-
-      const otherCategoriesAvailable = scoredList.some(
-        (cand) =>
-          !top5.some((t) => t.id === cand.id) &&
-          cand.category !== cat &&
-          (catCounts[cand.category] || 0) < 2
-      );
-
-      if (currentCatCount < 2 || !otherCategoriesAvailable) {
-        top5.push(item);
-        catCounts[cat] = (catCounts[cat] || 0) + 1;
-      }
-    }
-
-    // Backfill up to 5 if needed
-    for (const item of scoredList) {
-      if (top5.length >= 5) break;
-      if (!top5.some((t) => t.id === item.id)) {
-        top5.push(item);
-      }
-    }
+    mergedAll.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return (new Date(b.pubDate).getTime() || 0) - (new Date(a.pubDate).getTime() || 0);
+    });
 
     const finalResult: RankingResult = {
-      items: top5,
+      items: mergedAll,
+      suggestedIds: pickDiverseSuggestions(mergedAll, 5),
       isAiRanked: true,
       cachedAt: new Date().toISOString(),
     };
@@ -570,12 +598,11 @@ export async function rankNewsWithOllama(
 
     return finalResult;
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("Ollama n'est pas démarré.")) throw err;
     markOllamaFallback(
       `[Ollama Ranking] Erreur de génération : ${err instanceof Error ? err.message : String(err)}`,
       false
     );
-    return fallbackRanking(items);
+    return fallbackRanking(items, "Ollama indisponible — classement déterministe appliqué (sélection manuelle active)");
   }
 }
 

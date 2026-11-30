@@ -1,5 +1,12 @@
 import { create } from "zustand";
-import { Config, EditorialStatus, ManuscriptType, ProcessedManuscript, ProjectOption, Tab } from "@/types";
+import {
+  Config,
+  EditionMetadata,
+  EditorialStatus,
+  ProcessedManuscript,
+  ProjectOption,
+  Tab,
+} from "@/types";
 import { buildDefaultConfig } from "@/lib/constants";
 import { sampleNewsStories } from "@/lib/sampleStories";
 
@@ -21,6 +28,8 @@ export interface GlobalStoreState {
   setGenerationId: (id: string) => void;
   selectedProject?: ProjectOption;
   setSelectedProject: (project?: ProjectOption) => void;
+  edition?: EditionMetadata;
+  setEdition: (edition?: EditionMetadata) => void;
 }
 
 const initialStory = sampleNewsStories["arctic-climate-summit"];
@@ -65,4 +74,7 @@ export const useGlobalState = create<GlobalStoreState>((set, get) => ({
     name: "Station Arctique du Spitzberg (Climat)",
   },
   setSelectedProject: (selectedProject) => set({ selectedProject }),
+  edition: undefined,
+  setEdition: (edition) => set({ edition }),
 }));
+

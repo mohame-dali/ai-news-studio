@@ -28,7 +28,7 @@ projects/*
 !projects/.project-structure/
 !projects/.project-structure/**
 
-# Exclusions ajoutées
+# Exclusions ajoutï¿½es
 _backups/
 .output/
 .site-import/

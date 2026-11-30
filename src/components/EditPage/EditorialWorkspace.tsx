@@ -34,11 +34,15 @@ import { ArticleSourceData, EditorialStatus, SegmentType, Tab } from "@/types";
 import { fr } from "@/lib/i18n";
 import { verifyScriptAgainstSource } from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
+import { hasValidStoryScript } from "@/lib/editorialGate";
+import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
 
 const { Title, Text, Paragraph } = Typography;
 
 interface Props {
   tab: Tab;
+  storyOrder?: number;
+  totalStories?: number;
   onUpdateStatus: (newStatus: EditorialStatus, note?: string, scriptSnapshot?: string[]) => void;
   isSplitView: boolean;
   onToggleSplitView: () => void;
@@ -57,6 +61,8 @@ const statusConfig: Record<
 
 export const EditorialWorkspace: FC<Props> = ({
   tab,
+  storyOrder,
+  totalStories,
   onUpdateStatus,
   isSplitView,
   onToggleSplitView,
@@ -70,6 +76,9 @@ export const EditorialWorkspace: FC<Props> = ({
   const currentStatus: EditorialStatus = tab.editorialStatus || "under_review";
   const source: ArticleSourceData | undefined = tab.originalArticle;
   const segments: SegmentType[] = tab.manuscript?.segments || [];
+  const hasValidScript = hasValidStoryScript(tab);
+  const storyTitle = tab.manuscript?.meta?.title || "Article sans titre";
+  const catMeta = tab.category ? CATEGORY_META[tab.category] : undefined;
 
   const verificationReport = useMemo(() => {
     return verifyScriptAgainstSource(segments, source);
@@ -118,12 +127,20 @@ export const EditorialWorkspace: FC<Props> = ({
   };
 
   const handleConfirmApproval = () => {
-    // Capture the current script snapshot when approving
+    if (!hasValidScript) {
+      message.error("Ce sujet ne contient aucun script valide à certifier.");
+      return;
+    }
+    // Capture the current script snapshot when approving this story
     const scriptSnapshot = createScriptSnapshot([tab]);
     onUpdateStatus("approved", approvalNote || "Validation éditoriale certifiée par le journaliste", scriptSnapshot);
     setShowApprovalModal(false);
     setApprovalNote("");
-    message.success("Sujet certifié et validé pour production vidéo !");
+    message.success(
+      totalStories && totalStories > 1 && storyOrder
+        ? `Sujet #${storyOrder}/${totalStories} certifié et validé !`
+        : "Sujet certifié et validé pour production vidéo !"
+    );
   };
 
   const handleRevokeApproval = () => {
@@ -136,6 +153,18 @@ export const EditorialWorkspace: FC<Props> = ({
       {/* Top Editorial Toolbar */}
       <Flex justify="space-between" align="center" wrap="wrap" gap="small">
         <Flex align="center" gap="small" wrap="wrap">
+          {typeof storyOrder === "number" && (
+            <Tag color="geekblue" className="!mr-0 font-bold text-xs">
+              Sujet #{storyOrder}{totalStories ? `/${totalStories}` : ""}
+            </Tag>
+          )}
+
+          {catMeta && (
+            <Tag color={catMeta.color} className="!mr-0 text-xs">
+              {catMeta.label}
+            </Tag>
+          )}
+
           <Text strong className="text-xs uppercase tracking-wider text-gray-500">
             {fr.editorial.statusLabel} :
           </Text>
@@ -209,15 +238,24 @@ export const EditorialWorkspace: FC<Props> = ({
 
           {/* Mandatory Human Approval Action */}
           {currentStatus !== "approved" ? (
-            <Button
-              size="small"
-              type="primary"
-              className="bg-emerald-600 hover:bg-emerald-500 font-semibold"
-              icon={<SafetyCertificateOutlined />}
-              onClick={() => setShowApprovalModal(true)}
+            <Tooltip
+              title={
+                !hasValidScript
+                  ? "Ajoutez au moins une séquence de narration non vide avant de valider ce sujet."
+                  : undefined
+              }
             >
-              {fr.editorial.approveButton}
-            </Button>
+              <Button
+                size="small"
+                type="primary"
+                disabled={!hasValidScript}
+                className="bg-emerald-600 hover:bg-emerald-500 font-semibold"
+                icon={<SafetyCertificateOutlined />}
+                onClick={() => setShowApprovalModal(true)}
+              >
+                {fr.editorial.approveButton}
+              </Button>
+            </Tooltip>
           ) : (
             <Tag color="success" className="px-2.5 py-1 font-semibold text-xs flex items-center gap-1">
               <CheckCircleOutlined /> {fr.editorial.status.approved}
@@ -413,7 +451,11 @@ export const EditorialWorkspace: FC<Props> = ({
         <div className="space-y-4 py-2">
           <Alert
             type="info"
-            message="Engagement de responsabilité éditoriale"
+            message={
+              totalStories && totalStories > 1 && storyOrder
+                ? `Engagement de responsabilité éditoriale — Sujet #${storyOrder} : ${storyTitle}`
+                : `Engagement de responsabilité éditoriale — ${storyTitle}`
+            }
             description={fr.editorial.approvalModalDesc}
             showIcon
           />

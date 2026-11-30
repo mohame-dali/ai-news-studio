@@ -1,6 +1,23 @@
-import { ArticleSourceData, Config, EditorialStatus, ManuscriptType, Tab } from "@/types";
+import {
+  ArticleSourceData,
+  Config,
+  EditionMetadata,
+  EditorialStatus,
+  NewsCategory,
+  ProjectOption,
+  Tab,
+  normalizeNewsCategory,
+} from "@/types";
 import { buildDefaultConfig, defaultBrands } from "./constants";
 import { sampleNewsStories, sampleSourceArticles } from "./sampleStories";
+import { evaluateEditionGate } from "./editorialGate";
+import {
+  computeTabApprovalFingerprint,
+  createScriptSnapshot,
+  ensureUniqueTabStoryIds,
+  getTabStoryId,
+  isTabApprovalValid,
+} from "./scriptFingerprint";
 
 export type GenerationRecord = {
   id: string;
@@ -8,18 +25,141 @@ export type GenerationRecord = {
   brandId: string;
   config: Config;
   data: Tab[];
-  project: {
-    id: string;
-    name: string;
-  };
+  project: ProjectOption;
+  edition?: EditionMetadata;
   createdDate: string;
   updatedAt: string;
   editorialStatus?: EditorialStatus;
   originalArticle?: ArticleSourceData;
 };
 
+export interface InvalidatedStoryInfo {
+  storyId: string;
+  index: number;
+  title: string;
+  reason: "script_changed" | "metadata_changed" | "missing_snapshot";
+}
+
 const STORAGE_KEY_GENERATIONS = "videofy_generations";
 const STORAGE_KEY_PROJECTS = "videofy_projects";
+
+export function findTabIndexByTarget(tabs: Tab[], target: string | number = 0): number {
+  if (!tabs || tabs.length === 0) return -1;
+  if (typeof target === "number") {
+    return target >= 0 && target < tabs.length ? target : -1;
+  }
+  const byStoryId = tabs.findIndex((tab, idx) => getTabStoryId(tab, idx) === target);
+  if (byStoryId >= 0) return byStoryId;
+  return -1;
+}
+
+export function applyTabEditorialStatus(
+  tabs: Tab[],
+  target: string | number,
+  status: EditorialStatus,
+  note?: string,
+  scriptSnapshot?: string[]
+): Tab[] {
+  const targetIdx = findTabIndexByTarget(tabs, target);
+  if (targetIdx < 0) return tabs;
+
+  const nowIso = new Date().toISOString();
+
+  return tabs.map((tab, idx) => {
+    if (idx !== targetIdx) {
+      return tab;
+    }
+
+    const segmentTexts = (tab.manuscript?.segments || []).map((s) => s.text || "");
+    const revisions = [...(tab.revisions || [])];
+    revisions.push({
+      timestamp: nowIso,
+      status,
+      note: note || `Statut passé à : ${status}`,
+      snapshotTexts: segmentTexts,
+    });
+
+    if (status === "approved") {
+      return {
+        ...tab,
+        storyId: getTabStoryId(tab, idx),
+        editorialStatus: "approved",
+        approvedScriptSnapshot:
+          scriptSnapshot && scriptSnapshot.length > 0 ? scriptSnapshot : createScriptSnapshot([tab]),
+        approvedFingerprint: computeTabApprovalFingerprint(tab),
+        approvedAt: nowIso,
+        revisions,
+      };
+    }
+
+    return {
+      ...tab,
+      storyId: getTabStoryId(tab, idx),
+      editorialStatus: status,
+      approvedFingerprint: undefined,
+      approvedAt: undefined,
+      revisions,
+    };
+  });
+}
+
+export function revalidateApprovedTabs(tabs: Tab[]): {
+  tabs: Tab[];
+  invalidatedStories: InvalidatedStoryInfo[];
+} {
+  const invalidatedStories: InvalidatedStoryInfo[] = [];
+  let changed = false;
+
+  const nextTabs = tabs.map((tab, idx) => {
+    if (tab.editorialStatus !== "approved") {
+      return tab;
+    }
+
+    const check = isTabApprovalValid(tab);
+    if (check.valid || !check.reason || check.reason === "not_approved") {
+      return tab;
+    }
+
+    changed = true;
+    const storyId = getTabStoryId(tab, idx);
+    const title = tab.manuscript?.meta?.title?.trim() || `Sujet #${idx + 1}`;
+    invalidatedStories.push({
+      storyId,
+      index: idx,
+      title,
+      reason: check.reason,
+    });
+
+    const note =
+      check.reason === "metadata_changed"
+        ? "Validation annulée suite à modification des métadonnées ou sources"
+        : check.reason === "missing_snapshot"
+        ? "Validation réinitialisée : empreinte de validation absente"
+        : "Validation annulée suite à modification du script";
+
+    return {
+      ...tab,
+      storyId,
+      editorialStatus: "under_review" as EditorialStatus,
+      approvedFingerprint: undefined,
+      approvedAt: undefined,
+      revisions: [
+        ...(tab.revisions || []),
+        {
+          timestamp: new Date().toISOString(),
+          status: "under_review" as EditorialStatus,
+          note,
+          snapshotTexts: (tab.manuscript?.segments || []).map((s) => s.text || ""),
+        },
+      ],
+    };
+  });
+
+  return {
+    tabs: changed ? nextTabs : tabs,
+    invalidatedStories,
+  };
+}
 
 export function initializeStorage(): void {
   try {
@@ -49,6 +189,7 @@ export function initializeStorage(): void {
         },
         data: [
           {
+            storyId: defaultStory.meta.uniqueId || "arctic-climate-summit",
             articleUrl: "arctic-climate-summit",
             projectId: "arctic-climate-summit",
             manuscript: defaultStory,
@@ -90,7 +231,13 @@ export function getAllGenerations(): Record<string, GenerationRecord> {
 
 export function getGeneration(id: string): GenerationRecord | null {
   const all = getAllGenerations();
-  if (all[id]) return all[id];
+  if (all[id]) {
+    const record = all[id];
+    if (Array.isArray(record.data)) {
+      record.data = ensureUniqueTabStoryIds(record.data);
+    }
+    return record;
+  }
 
   // If id is in sample stories, construct it on the fly
   if (sampleNewsStories[id]) {
@@ -107,6 +254,7 @@ export function getGeneration(id: string): GenerationRecord | null {
       project: { id, name: defaultStory.meta.title },
       data: [
         {
+          storyId: defaultStory.meta.uniqueId || id,
           articleUrl: id,
           projectId: id,
           manuscript: defaultStory,
@@ -122,78 +270,108 @@ export function getGeneration(id: string): GenerationRecord | null {
     return record;
   }
 
-  // Fallback to first available generation if any
-  const keys = Object.keys(all);
-  if (keys.length > 0) return all[keys[0]];
-
   return null;
 }
 
 export function saveGeneration(record: GenerationRecord): void {
   try {
+    const normalizedData = ensureUniqueTabStoryIds(record.data || []);
+    const gate = evaluateEditionGate(normalizedData);
+
+    const selectedCategories: NewsCategory[] = [];
+    for (const tab of normalizedData) {
+      if (tab.category) {
+        const normalizedCat = normalizeNewsCategory(tab.category);
+        if (!selectedCategories.includes(normalizedCat)) {
+          selectedCategories.push(normalizedCat);
+        }
+      }
+    }
+
+    const updatedEdition: EditionMetadata | undefined = record.edition
+      ? {
+          ...record.edition,
+          storyCount: normalizedData.length,
+          selectedCategories:
+            selectedCategories.length > 0
+              ? selectedCategories
+              : record.edition.selectedCategories,
+        }
+      : undefined;
+
     const all = getAllGenerations();
     all[record.id] = {
       ...record,
+      data: normalizedData,
+      edition: updatedEdition,
+      editorialStatus: gate.derivedEditorialStatus,
       updatedAt: new Date().toISOString(),
     };
     localStorage.setItem(STORAGE_KEY_GENERATIONS, JSON.stringify(all));
 
-    // Also register in projects list if not present
+    // Also register or update metadata in projects list
     const projects = getProjectList();
-    if (!projects.some((p) => p.id === record.projectId)) {
-      projects.push(record.project);
-      localStorage.setItem(STORAGE_KEY_PROJECTS, JSON.stringify(projects));
+    const projectEntry: ProjectOption = {
+      ...record.project,
+      isDailyEdition: updatedEdition?.isDailyEdition ?? record.project.isDailyEdition,
+      storyCount:
+        updatedEdition?.storyCount ??
+        (normalizedData.length > 1 ? normalizedData.length : record.project.storyCount),
+      editionDate: updatedEdition?.editionDate ?? record.project.editionDate,
+    };
+    const existingIdx = projects.findIndex((p) => p.id === record.projectId);
+    if (existingIdx >= 0) {
+      projects[existingIdx] = projectEntry;
+    } else {
+      projects.unshift(projectEntry);
     }
+    localStorage.setItem(STORAGE_KEY_PROJECTS, JSON.stringify(projects));
   } catch (err) {
     console.error("Failed to save generation to localStorage:", err);
   }
 }
 
-export function updateGenerationData(id: string, data: Tab[]): void {
+export function updateGenerationData(id: string, data: Tab[]): GenerationRecord | null {
   const existing = getGeneration(id);
-  if (existing) {
-    existing.data = data;
-    if (data[0]?.editorialStatus) {
-      existing.editorialStatus = data[0].editorialStatus;
-    }
-    if (data[0]?.originalArticle) {
-      existing.originalArticle = data[0].originalArticle;
-    }
-    saveGeneration(existing);
+  if (!existing) return null;
+
+  const { tabs: revalidatedTabs } = revalidateApprovedTabs(ensureUniqueTabStoryIds(data));
+  existing.data = revalidatedTabs;
+  existing.editorialStatus = evaluateEditionGate(revalidatedTabs).derivedEditorialStatus;
+
+  if (revalidatedTabs.length === 1 && revalidatedTabs[0]?.originalArticle) {
+    existing.originalArticle = revalidatedTabs[0].originalArticle;
   }
+
+  saveGeneration(existing);
+  return getGeneration(id);
 }
 
 export function updateEditorialStatus(
   id: string,
   status: EditorialStatus,
   note?: string,
-  scriptSnapshot?: string[]
-): void {
+  scriptSnapshot?: string[],
+  targetStoryKeyOrIndex: string | number = 0
+): GenerationRecord | null {
   const existing = getGeneration(id);
-  if (existing) {
-    existing.editorialStatus = status;
-    if (existing.data && existing.data[0]) {
-      existing.data[0].editorialStatus = status;
-      
-      // Store approved script snapshot when status becomes approved
-      if (status === "approved" && scriptSnapshot) {
-        existing.data[0].approvedScriptSnapshot = scriptSnapshot;
-      }
-      
-      const revisions = existing.data[0].revisions || [];
-      revisions.push({
-        timestamp: new Date().toISOString(),
-        status,
-        note: note || `Statut passé à : ${status}`,
-        snapshotTexts: existing.data[0].manuscript.segments.map((s) => s.text || ""),
-      });
-      existing.data[0].revisions = revisions;
-    }
-    saveGeneration(existing);
-  }
+  if (!existing) return null;
+
+  const nextTabs = applyTabEditorialStatus(
+    existing.data || [],
+    targetStoryKeyOrIndex,
+    status,
+    note,
+    scriptSnapshot
+  );
+
+  existing.data = nextTabs;
+  existing.editorialStatus = evaluateEditionGate(nextTabs).derivedEditorialStatus;
+  saveGeneration(existing);
+  return getGeneration(id);
 }
 
-export function getProjectList(): { id: string; name: string }[] {
+export function getProjectList(): ProjectOption[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_PROJECTS);
     if (raw) return JSON.parse(raw);
@@ -205,4 +383,3 @@ export function getProjectList(): { id: string; name: string }[] {
     { id: "mars-water-discovery", name: "Mission Martienne — Eau Liquide" },
   ];
 }
-

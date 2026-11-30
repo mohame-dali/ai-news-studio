@@ -1,0 +1,221 @@
+import {
+  BrandOption,
+  Config,
+  DurationOption,
+  EditionMetadata,
+  NewsCategory,
+  RankedNewsItem,
+  Tab,
+  normalizeNewsCategory,
+} from "@/types";
+import { buildDefaultConfig, defaultBrands } from "@/lib/constants";
+import type { GenerationRecord } from "@/lib/storage";
+import type { generateManuscriptFromInput } from "@/lib/articleGenerator";
+
+export type SingleStoryGenerationResult = Awaited<ReturnType<typeof generateManuscriptFromInput>>;
+
+export interface FailedEditionStory {
+  story: RankedNewsItem;
+  index: number;
+  error: string;
+}
+
+export interface DailyEditionAssemblyResult {
+  generationRecord: GenerationRecord | null;
+  succeededCount: number;
+  failedStories: FailedEditionStory[];
+}
+
+export function buildStoryTabFromResult(
+  story: RankedNewsItem,
+  result: SingleStoryGenerationResult,
+  orderIndex: number,
+  durationOption: DurationOption
+): Tab {
+  const category = normalizeNewsCategory(story.category || story.region);
+  const eventDate = story.eventDate;
+  const clusterArticles =
+    story.clusterArticles && story.clusterArticles.length > 0
+      ? story.clusterArticles
+      : [
+          {
+            id: story.id,
+            title: story.title,
+            link: story.link,
+            source: story.source,
+            sourceId: story.sourceId,
+            pubDate: story.pubDate,
+            eventDate: story.eventDate,
+            category,
+          },
+        ];
+
+  const uniqueId = `tab-${result.projectId}-${orderIndex}-${Date.now()}`;
+  const cleanedManuscript = {
+    ...result.manuscript,
+    meta: {
+      ...result.manuscript.meta,
+      articleUrl: result.projectId,
+      uniqueId,
+      sources: [
+        ...(result.manuscript.meta.sources || []),
+        ...clusterArticles
+          .filter(
+            (c) =>
+              c.link &&
+              !(result.manuscript.meta.sources || []).some((existing) => existing.url === c.link)
+          )
+          .map((c) => ({ name: c.source, url: c.link })),
+      ],
+    },
+  };
+
+  const enrichedSource = result.sourceArticle
+    ? {
+        ...result.sourceArticle,
+        eventDate: result.sourceArticle.eventDate || eventDate,
+        category,
+        corroboratingSources: clusterArticles,
+      }
+    : undefined;
+
+  return {
+    storyId: uniqueId,
+    articleUrl: result.projectId,
+    projectId: result.projectId,
+    manuscript: cleanedManuscript,
+    editorialStatus: "script_generated",
+    originalArticle: enrichedSource,
+    durationOption,
+    isSensitive: cleanedManuscript.meta.isSensitive,
+    sources: cleanedManuscript.meta.sources,
+    category,
+    eventDate,
+    clusterArticles,
+    storyOrder: orderIndex + 1,
+    originalScriptSnapshot: cleanedManuscript.segments.map((s) => s.text || ""),
+    revisions: [
+      {
+        timestamp: new Date().toISOString(),
+        status: "script_generated",
+        note: `Sujet #${orderIndex + 1} importé dans l'édition du jour (${story.source})`,
+        snapshotTexts: cleanedManuscript.segments.map((s) => s.text || ""),
+      },
+    ],
+  };
+}
+
+export async function assembleDailyEdition(params: {
+  stories: RankedNewsItem[];
+  brand?: BrandOption;
+  prompt?: string;
+  durationOption?: DurationOption;
+  editionTitle?: string;
+  generateStory: (
+    story: RankedNewsItem,
+    config: Config,
+    index: number,
+    total: number
+  ) => Promise<SingleStoryGenerationResult>;
+  onProgress?: (message: string) => void;
+}): Promise<DailyEditionAssemblyResult> {
+  const {
+    stories,
+    brand = defaultBrands[0],
+    prompt,
+    durationOption = "standard",
+    editionTitle,
+    generateStory,
+    onProgress,
+  } = params;
+
+  const editionId = `edition-${Date.now().toString(36)}`;
+  const baseConfig = buildDefaultConfig(editionId);
+  if (brand.config?.player) {
+    baseConfig.player = {
+      ...baseConfig.player,
+      ...brand.config.player,
+    };
+  }
+  baseConfig.manuscript.script_prompt = prompt || brand.scriptPrompt || baseConfig.manuscript.script_prompt;
+
+  const succeededTabs: Tab[] = [];
+  const failedStories: FailedEditionStory[] = [];
+  const selectedCategories: NewsCategory[] = [];
+
+  for (let i = 0; i < stories.length; i++) {
+    const story = stories[i];
+    onProgress?.(`Sujet ${i + 1}/${stories.length} : ${story.title.slice(0, 60)}...`);
+
+    if (!story.link) {
+      failedStories.push({
+        story,
+        index: i,
+        error: "URL de l'article manquante.",
+      });
+      continue;
+    }
+
+    try {
+      const result = await generateStory(story, baseConfig, i, stories.length);
+      const tab = buildStoryTabFromResult(story, result, succeededTabs.length, durationOption);
+      succeededTabs.push(tab);
+      if (tab.category && !selectedCategories.includes(tab.category)) {
+        selectedCategories.push(tab.category);
+      }
+    } catch (err) {
+      failedStories.push({
+        story,
+        index: i,
+        error: err instanceof Error ? err.message : "Échec de génération du sujet",
+      });
+    }
+  }
+
+  if (succeededTabs.length === 0) {
+    return {
+      generationRecord: null,
+      succeededCount: 0,
+      failedStories,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const formattedDate = new Date().toLocaleDateString("fr-FR");
+  const finalTitle = editionTitle?.trim() || `Édition du ${formattedDate}`;
+
+  const editionMeta: EditionMetadata = {
+    isDailyEdition: true,
+    editionDate: nowIso,
+    editionTitle: finalTitle,
+    storyCount: succeededTabs.length,
+    selectedCategories,
+    createdAt: nowIso,
+  };
+
+  const generationRecord: GenerationRecord = {
+    id: editionId,
+    projectId: editionId,
+    brandId: brand.id,
+    config: baseConfig,
+    project: {
+      id: editionId,
+      name: `${finalTitle} (${succeededTabs.length} sujets)`,
+      isDailyEdition: true,
+      storyCount: succeededTabs.length,
+      editionDate: nowIso,
+    },
+    edition: editionMeta,
+    data: succeededTabs,
+    editorialStatus: "script_generated",
+    originalArticle: succeededTabs[0]?.originalArticle,
+    createdDate: nowIso,
+    updatedAt: nowIso,
+  };
+
+  return {
+    generationRecord,
+    succeededCount: succeededTabs.length,
+    failedStories,
+  };
+}

@@ -89,14 +89,51 @@ async function isUrlForbidden(rawUrl: string): Promise<boolean> {
   return false;
 }
 
+export const NEWS_CATEGORIES = [
+  'france',
+  'europe',
+  'international',
+  'economie',
+  'technologie',
+  'societe',
+] as const;
+
+export type NewsCategory = (typeof NEWS_CATEGORIES)[number];
+
+export function normalizeNewsCategory(raw?: string | null): NewsCategory {
+  if (!raw) return 'france';
+  const normalized = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (normalized === 'monde') return 'international';
+  if ((NEWS_CATEGORIES as readonly string[]).includes(normalized)) {
+    return normalized as NewsCategory;
+  }
+  return 'france';
+}
+
 export interface NewsSourceConfig {
   id: string;
   name: string;
   url: string;
-  region: 'france' | 'europe' | 'monde';
+  region: NewsCategory | 'monde';
+  category?: NewsCategory;
   enabled: boolean;
   notes?: string;
   custom?: boolean;
+}
+
+export interface ClusterArticle {
+  id?: string;
+  title: string;
+  link: string;
+  source: string;
+  sourceId?: string;
+  pubDate: string;
+  eventDate?: string;
+  category?: NewsCategory;
 }
 
 export interface RawNewsItem {
@@ -104,9 +141,11 @@ export interface RawNewsItem {
   title: string;
   link: string;
   pubDate: string;
+  eventDate?: string;
   source: string;
   sourceId: string;
-  region: 'france' | 'europe' | 'monde';
+  region: NewsCategory;
+  category?: NewsCategory;
 }
 
 export interface NewsGroupItem {
@@ -116,9 +155,34 @@ export interface NewsGroupItem {
   source: string;
   sourceId: string;
   pubDate: string;
-  region: 'france' | 'europe' | 'monde';
+  eventDate?: string;
+  region: NewsCategory;
+  category: NewsCategory;
   relatedSources: string[];
   sourceCount: number;
+  clusterArticles: ClusterArticle[];
+}
+
+export function extractEventDateHint(text: string): string | undefined {
+  if (!text) return undefined;
+  const monthDateMatch = text.match(
+    /\b(\d{1,2}(?:er)?\s+(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|août|aout|septembre|octobre|novembre|décembre|decembre)(?:\s+20\d{2})?)\b/i
+  );
+  if (monthDateMatch) return monthDateMatch[1];
+
+  const numericDateMatch = text.match(/\b(\d{2}\/\d{2}\/20\d{2})\b/);
+  if (numericDateMatch) return numericDateMatch[1];
+
+  return undefined;
+}
+
+function isAggregatorUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'news.google.com' || host.endsWith('.news.google.com');
+  } catch {
+    return false;
+  }
 }
 
 function normalizeTitleTokens(t: string): string[] {
@@ -151,15 +215,26 @@ function computeTokenSimilarity(tokens1: string[], tokens2: string[]): number {
 export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): NewsGroupItem[] {
   const groups: {
     representative: RawNewsItem;
-    relatedSources: Set<string>;
+    clusterArticles: ClusterArticle[];
     tokens: string[];
   }[] = [];
 
   for (const item of rawItems) {
-    const tokens = normalizeTitleTokens(item.title);
+    const normalizedCategory = normalizeNewsCategory(item.category || item.region);
+    const normalizedItem: RawNewsItem = {
+      ...item,
+      region: normalizedCategory,
+      category: normalizedCategory,
+      eventDate: item.eventDate || extractEventDateHint(item.title),
+    };
+    const tokens = normalizeTitleTokens(normalizedItem.title);
     let matchedGroup: (typeof groups)[0] | null = null;
 
     for (const g of groups) {
+      if (normalizedItem.link && g.clusterArticles.some((a) => a.link === normalizedItem.link)) {
+        matchedGroup = g;
+        break;
+      }
       const sim = computeTokenSimilarity(tokens, g.tokens);
       if (sim >= threshold) {
         matchedGroup = g;
@@ -167,14 +242,34 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): New
       }
     }
 
+    const clusterEntry: ClusterArticle = {
+      id: normalizedItem.id,
+      title: normalizedItem.title,
+      link: normalizedItem.link,
+      source: normalizedItem.source,
+      sourceId: normalizedItem.sourceId,
+      pubDate: normalizedItem.pubDate,
+      eventDate: normalizedItem.eventDate,
+      category: normalizedCategory,
+    };
+
     if (matchedGroup) {
-      if (item.source !== matchedGroup.representative.source) {
-        matchedGroup.relatedSources.add(item.source);
+      const alreadyIncluded = matchedGroup.clusterArticles.some(
+        (existing) => existing.link === clusterEntry.link && existing.sourceId === clusterEntry.sourceId
+      );
+      if (!alreadyIncluded) {
+        matchedGroup.clusterArticles.push(clusterEntry);
+      }
+      // Prefer a direct publisher link over aggregator links like news.google.com
+      if (isAggregatorUrl(matchedGroup.representative.link) && !isAggregatorUrl(normalizedItem.link)) {
+        matchedGroup.representative = { ...normalizedItem };
+      } else if (!matchedGroup.representative.eventDate && normalizedItem.eventDate) {
+        matchedGroup.representative.eventDate = normalizedItem.eventDate;
       }
     } else {
       groups.push({
-        representative: { ...item },
-        relatedSources: new Set(),
+        representative: { ...normalizedItem },
+        clusterArticles: [clusterEntry],
         tokens,
       });
     }
@@ -182,7 +277,9 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): New
 
   return groups.map((g, idx) => {
     const rep = g.representative;
-    const related = Array.from(g.relatedSources);
+    const repCat = normalizeNewsCategory(rep.category || rep.region);
+    const uniqueSources = Array.from(new Set(g.clusterArticles.map((a) => a.source).filter(Boolean)));
+    const related = uniqueSources.filter((s) => s !== rep.source);
     return {
       id: `group-${idx + 1}-${rep.id.slice(0, 12)}`,
       title: rep.title,
@@ -190,33 +287,94 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): New
       source: rep.source,
       sourceId: rep.sourceId,
       pubDate: rep.pubDate,
-      region: rep.region,
+      eventDate: rep.eventDate || g.clusterArticles.find((a) => a.eventDate)?.eventDate,
+      region: repCat,
+      category: repCat,
       relatedSources: related,
-      sourceCount: 1 + related.length,
+      sourceCount: Math.max(1, uniqueSources.length),
+      clusterArticles: g.clusterArticles,
     };
   });
 }
 
-// In-memory runtime state & cache
-const customSources: NewsSourceConfig[] = [];
+// Persistent custom RSS sources + 15-minute runtime trending cache
+export function getCustomSourcesFilePath(): string {
+  return process.env.NEWS_CUSTOM_SOURCES_FILE
+    ? path.resolve(process.env.NEWS_CUSTOM_SOURCES_FILE)
+    : path.resolve(process.cwd(), 'data/custom-sources.json');
+}
+
+export function loadCustomSources(filePath = getCustomSourcesFilePath()): NewsSourceConfig[] {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => item && typeof item.url === 'string' && typeof item.name === 'string')
+      .map((item) => {
+        const category = normalizeNewsCategory(item.category || item.region);
+        return {
+          ...item,
+          region: category,
+          category,
+          custom: true,
+          enabled: item.enabled !== false,
+        };
+      });
+  } catch (err) {
+    console.warn('[NewsSources] Error reading custom-sources.json:', err);
+    return [];
+  }
+}
+
+export function saveCustomSource(
+  newSource: NewsSourceConfig,
+  filePath = getCustomSourcesFilePath()
+): NewsSourceConfig[] {
+  const existing = loadCustomSources(filePath);
+  const category = normalizeNewsCategory(newSource.category || newSource.region);
+  const normalizedSource: NewsSourceConfig = {
+    ...newSource,
+    region: category,
+    category,
+    custom: true,
+    enabled: newSource.enabled !== false,
+  };
+  const filtered = existing.filter((s) => s.url !== normalizedSource.url && s.id !== normalizedSource.id);
+  const updated = [...filtered, normalizedSource];
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(updated, null, 2), 'utf-8');
+  return updated;
+}
+
 let trendingCache: {
   data: {
     items: NewsGroupItem[];
-    sources: Array<{ id: string; name: string; region: string; ok: boolean; count: number; error?: string }>;
+    sources: Array<{ id: string; name: string; region: string; category: NewsCategory; ok: boolean; count: number; error?: string }>;
     cachedAt: string;
   };
   timestamp: number;
 } | null = null;
 const CACHE_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
-function loadConfiguredSources(): NewsSourceConfig[] {
+export function loadConfiguredSources(customFilePath = getCustomSourcesFilePath()): NewsSourceConfig[] {
+  const custom = loadCustomSources(customFilePath);
   try {
     const configPath = path.resolve(process.cwd(), 'src/config/newsSources.json');
     if (fs.existsSync(configPath)) {
       const raw = fs.readFileSync(configPath, 'utf-8');
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return [...parsed, ...customSources];
+        const normalizedBase: NewsSourceConfig[] = parsed.map((src) => {
+          const category = normalizeNewsCategory(src.category || src.region);
+          return {
+            ...src,
+            region: category,
+            category,
+          };
+        });
+        return [...normalizedBase, ...custom];
       }
     }
   } catch (err) {
@@ -228,6 +386,7 @@ function loadConfiguredSources(): NewsSourceConfig[] {
       name: 'Le Monde (La Une)',
       url: 'https://www.lemonde.fr/rss/une.xml',
       region: 'france',
+      category: 'france',
       enabled: true,
     },
     {
@@ -235,6 +394,7 @@ function loadConfiguredSources(): NewsSourceConfig[] {
       name: 'BFMTV (Fil Continu)',
       url: 'https://www.bfmtv.com/rss/news-24-7/',
       region: 'france',
+      category: 'france',
       enabled: true,
     },
     {
@@ -242,16 +402,18 @@ function loadConfiguredSources(): NewsSourceConfig[] {
       name: 'Google Actualités France',
       url: 'https://news.google.com/rss?hl=fr&gl=FR&ceid=FR:fr',
       region: 'france',
+      category: 'france',
       enabled: true,
     },
     {
-      id: 'euronews-fr',
-      name: 'Euronews (Europe)',
-      url: 'https://fr.euronews.com/rss',
+      id: 'touteleurope',
+      name: "Toute l'Europe",
+      url: 'https://www.touteleurope.eu/feed/',
       region: 'europe',
+      category: 'europe',
       enabled: true,
     },
-    ...customSources,
+    ...custom,
   ];
 }
 
@@ -752,23 +914,24 @@ export function viteScrapingPlugin(): Plugin {
               return;
             }
 
-            const region = (['france', 'europe', 'monde'].includes(body.region) ? body.region : 'france') as
-              | 'france'
-              | 'europe'
-              | 'monde';
-            const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : parsedFeed.title || 'Flux personnalisé';
+            const category = normalizeNewsCategory(body.category || body.region);
+            const name =
+              typeof body.name === 'string' && body.name.trim()
+                ? body.name.trim()
+                : parsedFeed.title || 'Flux personnalisé';
 
             const newSource: NewsSourceConfig = {
               id: `custom-${Date.now()}`,
               name,
               url: rawUrl,
-              region,
+              region: category,
+              category,
               enabled: true,
               notes: `Ajouté manuellement par la rédaction (${parsedFeed.items.length} articles)`,
               custom: true,
             };
 
-            customSources.push(newSource);
+            saveCustomSource(newSource);
             // Invalidate cache so the new feed appears in trending
             trendingCache = null;
 
@@ -839,15 +1002,20 @@ export function viteScrapingPlugin(): Plugin {
               // 2. Fetch with 8s timeout and 2MB limit
               const xml = await fetchFeedLimited(src.url, 2 * 1024 * 1024, 8000);
               const feed = await parser.parseString(xml);
+              const srcCategory = normalizeNewsCategory(src.category || src.region);
               const items: RawNewsItem[] = (feed.items || []).map((item, idx) => {
+                const title = (item.title || 'Actualité sans titre').replace(/\s+/g, ' ').trim();
+                const snippet = item.contentSnippet || item.summary || '';
                 return {
                   id: `${src.id}-${idx}-${Date.now().toString(36)}`,
-                  title: (item.title || 'Actualité sans titre').replace(/\s+/g, ' ').trim(),
+                  title,
                   link: item.link || '',
                   pubDate: item.pubDate || item.isoDate || new Date().toISOString(),
+                  eventDate: extractEventDateHint(`${title} ${snippet}`),
                   source: src.name,
                   sourceId: src.id,
-                  region: src.region,
+                  region: srcCategory,
+                  category: srcCategory,
                 };
               });
 
@@ -862,6 +1030,7 @@ export function viteScrapingPlugin(): Plugin {
             id: string;
             name: string;
             region: string;
+            category: NewsCategory;
             ok: boolean;
             count: number;
             error?: string;
@@ -871,11 +1040,13 @@ export function viteScrapingPlugin(): Plugin {
 
           feedResults.forEach((resItem, i) => {
             const src = enabledSources[i];
+            const srcCategory = normalizeNewsCategory(src.category || src.region);
             if (resItem.status === 'fulfilled') {
               sourcesReport.push({
                 id: src.id,
                 name: src.name,
-                region: src.region,
+                region: srcCategory,
+                category: srcCategory,
                 ok: true,
                 count: resItem.value.items.length,
               });
@@ -884,7 +1055,8 @@ export function viteScrapingPlugin(): Plugin {
               sourcesReport.push({
                 id: src.id,
                 name: src.name,
-                region: src.region,
+                region: srcCategory,
+                category: srcCategory,
                 ok: false,
                 count: 0,
                 error: resItem.reason instanceof Error ? resItem.reason.message : String(resItem.reason),

@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ProcessedManuscript, Tab } from "@/types";
 import { processManuscriptLocally } from "@/lib/manuscriptProcessor";
 import VideofyPlayer from "../../Player/VideofyPlayer";
@@ -8,9 +8,9 @@ import { useGlobalState } from "@/state/globalState";
 import { DesktopOutlined, MobileOutlined, DownloadOutlined, SyncOutlined } from "@ant-design/icons";
 import { Button, Segmented, Tooltip, message, Alert } from "antd";
 import DownloadModal from "./DownloadModal";
-import { updateGenerationData, getGeneration } from "@/lib/storage";
+import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
+import { evaluateEditionGate } from "@/lib/editorialGate";
 import { fr } from "@/lib/i18n";
-import { generateScriptFingerprint } from "@/lib/scriptFingerprint";
 
 interface Props {
   tabs: Tab[];
@@ -27,12 +27,12 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
     config: { config },
     processedManuscripts,
     setProcessedManuscripts,
+    setTabs,
     generationId,
   } = useGlobalState();
 
-  // Get editorial status from the first tab
-  const editorialStatus = tabs[0]?.editorialStatus || "under_review";
-  const isApproved = editorialStatus === "approved";
+  const gate = useMemo(() => evaluateEditionGate(tabs), [tabs]);
+  const isApproved = gate.canExport;
 
   const fetchData = useCallback(
     async (isUpdate = false) => {
@@ -68,36 +68,30 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
     }
   };
 
-  const handleDownloadClick = () => {
-    if (!isApproved) {
-      message.warning(fr.editorial.approvalRequiredForDownload);
+  const handleDownloadClick = async () => {
+    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(tabs);
+
+    if (invalidatedStories.length > 0) {
+      setTabs(revalidatedTabs);
+      if (generationId) {
+        updateGenerationData(generationId, revalidatedTabs);
+      }
+      const first = invalidatedStories[0];
+      message.error(
+        `${
+          revalidatedTabs.length > 1 ? `Sujet #${first.index + 1} : ` : ""
+        }${fr.editorial.scriptChangedSinceApproval}`
+      );
       return;
     }
 
-    // Immediate validation: check if script matches approved snapshot
-    // This prevents race condition where edit happens between approval and export
-    if (generationId) {
-      const existing = getGeneration(generationId);
-      if (existing && existing.data && existing.data[0]) {
-        const approvedSnapshot = existing.data[0]?.approvedScriptSnapshot || [];
-        const currentFingerprint = generateScriptFingerprint(tabs);
-        const approvedFingerprint = approvedSnapshot.join("|||");
-
-        if (currentFingerprint !== approvedFingerprint) {
-          message.error(fr.editorial.scriptChangedSinceApproval);
-          // Invalidate approval to reflect reality
-          existing.editorialStatus = "under_review";
-          existing.data[0].editorialStatus = "under_review";
-          localStorage.setItem("videofy_generations", JSON.stringify({
-            ...localStorage.getItem("videofy_generations") ? JSON.parse(localStorage.getItem("videofy_generations") as string) : {},
-            [generationId]: existing,
-          }));
-          return;
-        }
-      }
+    const freshGate = evaluateEditionGate(revalidatedTabs);
+    if (!freshGate.canExport) {
+      message.warning(freshGate.blockingReasons[0] || fr.editorial.approvalRequiredForDownload);
+      return;
     }
 
-    updatePreview();
+    await updatePreview();
     setDownloadOpen(true);
   };
 
@@ -169,7 +163,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
           disabled={loading || updating || !!error || !processedManuscripts.length || !isApproved}
           type="primary"
           icon={<DownloadOutlined />}
-          onClick={handleDownloadClick}
+          onClick={() => void handleDownloadClick()}
         >
           {fr.editor.download}
         </Button>
@@ -178,10 +172,24 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
       {!isApproved && (
         <Alert
           type="warning"
-          message={fr.editorial.approvalRequiredForDownload}
-          description={fr.editorial.approvalRequiredForDownloadDesc}
+          message={
+            gate.totalCount > 1
+              ? `${fr.editorial.approvalRequiredForDownload} (${gate.validCount}/${gate.totalCount} sujets validés)`
+              : fr.editorial.approvalRequiredForDownload
+          }
+          description={
+            gate.totalCount > 1 && gate.blockingReasons.length > 0 ? (
+              <ul className="list-disc list-inside text-xs mt-1 space-y-0.5">
+                {gate.blockingReasons.map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
+            ) : (
+              gate.blockingReasons[0] || fr.editorial.approvalRequiredForDownloadDesc
+            )
+          }
           showIcon
-          className="mt-3 text-xs"
+          className="mt-3 text-xs w-full"
         />
       )}
 

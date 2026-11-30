@@ -8,6 +8,8 @@ import { fetchEdgeTts } from "@/services/ttsService";
 import { parsePronunciationText } from "@/lib/manuscriptProcessor";
 import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from "@/services/ollamaClient";
 import type { MediaAssetType, SegmentType } from "@/types";
+import { evaluateEditionGate, validateExportExecution } from "@/lib/editorialGate";
+import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
 
 const videoTypes = [
   {
@@ -52,7 +54,7 @@ function getAllRenderedMedia(segment: SegmentType): MediaAssetType[] {
 }
 
 export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
-  const { tabs, processedManuscripts, config } = useGlobalState();
+  const { tabs, processedManuscripts, config, edition, generationId, setTabs } = useGlobalState();
   const [downloadForm] = Form.useForm<FormType>();
   const [isProcessing, setIsProcessing] = useState(false);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
@@ -130,9 +132,10 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     manuscript.meta.sources?.map((source) => source.name) || []
   ))];
 
-  // Get editorial status from the first tab
-  const editorialStatus = tabs[0]?.editorialStatus || "under_review";
-  const isApproved = editorialStatus === "approved";
+  // Strict multi-story / single-story edition approval gate
+  const gate = useMemo(() => evaluateEditionGate(tabs), [tabs]);
+  const editorialStatus = gate.derivedEditorialStatus;
+  const isApproved = gate.canExport;
 
   const downloadAsJsonProject = (title: string) => {
     const data = {
@@ -237,7 +240,8 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     });
 
     const auditData = {
-      projectTitle: processedManuscripts[0]?.meta?.title || "Projet AI News Studio",
+      projectTitle:
+        edition?.editionTitle || processedManuscripts[0]?.meta?.title || "Projet AI News Studio",
       auditExportedAt: new Date().toISOString(),
       legalJurisdiction: "Union Européenne / France (Code de la propriété intellectuelle & RGPD)",
       editorialStatus,
@@ -282,15 +286,36 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         return;
       }
 
-      // All other exports require approval and media rights certification
-      if (!isApproved) {
-        message.error(fr.editorial.approvalRequiredForDownload);
+      // All publication exports enforce strict edition gate (UI + execution path)
+      const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(tabs);
+      if (invalidatedStories.length > 0) {
+        setTabs(revalidatedTabs);
+        if (generationId) {
+          updateGenerationData(generationId, revalidatedTabs);
+        }
+        const first = invalidatedStories[0];
+        message.error(
+          `${
+            revalidatedTabs.length > 1 ? `Sujet #${first.index + 1} : ` : ""
+          }${fr.editorial.scriptChangedSinceApproval}`
+        );
         setIsProcessing(false);
         return;
       }
 
-      if (hasUnvalidatedRights) {
-        message.error("Export bloqué : certifiez la licence de tous les médias rendus avant l'export.");
+      const executionCheck = validateExportExecution({
+        tabs: revalidatedTabs,
+        exportType: values.exportType,
+        hasUnvalidatedRights,
+      });
+      if (!executionCheck.allowed) {
+        message.error(executionCheck.errorMessage || fr.editorial.approvalRequiredForDownload);
+        setIsProcessing(false);
+        return;
+      }
+
+      if (!processedManuscripts || processedManuscripts.length === 0) {
+        message.error("Aucune prévisualisation prête pour l'exportation.");
         setIsProcessing(false);
         return;
       }
@@ -423,8 +448,22 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       {!isApproved && (
         <Alert
           type="warning"
-          message={fr.editorial.approvalRequiredForDownload}
-          description={fr.editorial.approvalRequiredForDownloadDesc}
+          message={
+            gate.totalCount > 1
+              ? `${fr.editorial.approvalRequiredForDownload} (${gate.validCount}/${gate.totalCount} sujets validés)`
+              : fr.editorial.approvalRequiredForDownload
+          }
+          description={
+            gate.totalCount > 1 && gate.blockingReasons.length > 0 ? (
+              <ul className="list-disc list-inside text-xs mt-1 space-y-0.5">
+                {gate.blockingReasons.map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
+            ) : (
+              gate.blockingReasons[0] || fr.editorial.approvalRequiredForDownloadDesc
+            )
+          }
           showIcon
           icon={<LockOutlined />}
           className="mb-4"
@@ -436,7 +475,10 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         onFinish={handleDownload}
         layout="vertical"
         initialValues={{
-          title: processedManuscripts[0]?.meta?.title || "sujet-actualite",
+          title:
+            edition?.editionTitle ||
+            processedManuscripts[0]?.meta?.title ||
+            "sujet-actualite",
           exportType: "Vertical",
           logo: true,
           audio: true,
