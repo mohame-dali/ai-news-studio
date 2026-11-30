@@ -1,0 +1,505 @@
+import { motionConfig } from "@/config/motionConfig";
+import { wrapCanvasLines } from "../kineticTypography";
+import type {
+  LayeredIllustrationSceneSpec,
+  SceneRenderContext,
+  SceneTemplateRenderer,
+} from "../types";
+
+type IllustrationLayer = LayeredIllustrationSceneSpec["layers"][number];
+
+interface CachedLayerGeometry {
+  layer: IllustrationLayer;
+  depthOrder: number;
+  baseX: number;
+  baseY: number;
+  scale: number;
+  parallaxSpeed: number;
+  resolvedColor: string;
+  labelLines: string[];
+  badgeWidth: number;
+  badgeHeight: number;
+  fontSize: number;
+  silhouettePath: Path2D | null;
+  propPath: Path2D | null;
+}
+
+interface CachedLayeredScene {
+  titleLines: string[];
+  titleFontSize: number;
+  titleX: number;
+  titleY: number;
+  layers: CachedLayerGeometry[];
+}
+
+const SHAPE_DEPTH_ORDER: Record<IllustrationLayer["shape"], number> = {
+  sky: 0,
+  horizon: 1,
+  silhouette: 2,
+  prop: 3,
+  badge: 4,
+  "caption-tag": 5,
+};
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function getBackdropStops(
+  spec: LayeredIllustrationSceneSpec,
+  isDramaticContext: boolean
+): { stops: [string, string, string]; glow: string; accent: string } {
+  const tone = spec.moodTone;
+  if (tone === "dramatic" || tone === "sad" || (!tone && isDramaticContext)) {
+    return {
+      stops: ["#240b18", "#16112d", "#070914"],
+      glow: "rgba(239, 68, 68, 0.24)",
+      accent: "#f87171",
+    };
+  }
+  if (tone === "hopeful" || tone === "upbeat") {
+    return {
+      stops: ["#0b2545", "#134074", "#081c36"],
+      glow: "rgba(56, 189, 248, 0.26)",
+      accent: "#facc15",
+    };
+  }
+  if (tone === "mellow") {
+    return {
+      stops: ["#181f38", "#232e4d", "#0e1322"],
+      glow: "rgba(167, 139, 250, 0.22)",
+      accent: "#a78bfa",
+    };
+  }
+  return {
+    stops: [...motionConfig.editorialTheme.backdrop.neutralStops],
+    glow: motionConfig.editorialTheme.backdrop.neutralGlow,
+    accent: motionConfig.editorialTheme.accent.brightBlue,
+  };
+}
+
+/**
+ * Generates stylized vector SVG Path2D silhouettes anchored around (0, 0) within ~[-100..100] coords.
+ */
+function buildSilhouetteVectorPath(seedText: string): Path2D {
+  const lower = seedText.toLowerCase();
+  if (/parlement|assembl|palais|institution|mairie|sénat|europe|état/.test(lower)) {
+    // Classical colonnade / institutional facade silhouette
+    return new Path2D(
+      "M -95 70 L 95 70 L 95 54 L 82 54 L 82 -12 L 90 -12 L 0 -64 L -90 -12 L -82 -12 L -82 54 L -95 54 Z M -58 54 L -40 54 L -40 -6 L -58 -6 Z M -14 54 L 14 54 L 14 -6 L -14 -6 Z M 40 54 L 58 54 L 58 -6 L 40 -6 Z"
+    );
+  }
+  if (/ville|urbain|tour|industrie|énergie|usine|bâtiment/.test(lower)) {
+    // Urban skyline & industrial silhouette
+    return new Path2D(
+      "M -100 72 L -100 -18 L -64 -18 L -64 16 L -48 16 L -48 -68 L -4 -68 L -4 6 L 14 6 L 14 -42 L 56 -42 L 56 -4 L 74 -4 L 74 -28 L 100 -28 L 100 72 Z"
+    );
+  }
+  // Stylized editorial observer / citizen figure silhouette
+  return new Path2D(
+    "M 0 -70 A 22 22 0 1 1 0 -26 A 22 22 0 1 1 0 -70 Z M -52 72 C -52 16 -32 -12 0 -12 C 32 -12 52 16 52 72 Z"
+  );
+}
+
+function buildPropVectorPath(seedText: string): Path2D {
+  const lower = seedText.toLowerCase();
+  if (/globe|monde|climat|planète|territoire/.test(lower)) {
+    return new Path2D(
+      "M 0 -54 A 54 54 0 1 0 0 54 A 54 54 0 1 0 0 -54 Z M -52 0 L 52 0 M 0 -54 C -26 -30 -26 30 0 54 M 0 -54 C 26 -30 26 30 0 54"
+    );
+  }
+  if (/loi|rapport|budget|document|décret|accord/.test(lower)) {
+    return new Path2D(
+      "M -42 -56 L 18 -56 L 42 -32 L 42 56 L -42 56 Z M 18 -56 L 18 -32 L 42 -32 M -24 -10 L 24 -10 M -24 12 L 24 12 M -24 34 L 10 34"
+    );
+  }
+  // Default editorial emblem / megaphone-broadcast card vector
+  return new Path2D(
+    "M -46 -34 L 46 -34 A 12 12 0 0 1 58 -22 L 58 22 A 12 12 0 0 1 46 34 L -46 34 A 12 12 0 0 1 -58 22 L -58 -22 A 12 12 0 0 1 -46 -34 Z M -30 -8 L 14 -8 M -30 12 L 32 12"
+  );
+}
+
+function buildCachedLayeredScene(
+  ctx: CanvasRenderingContext2D,
+  spec: LayeredIllustrationSceneSpec,
+  context: SceneRenderContext
+): CachedLayeredScene {
+  const { safeZone, isVertical, isDramatic } = context;
+  const palette = getBackdropStops(spec, isDramatic);
+
+  const chromeHeadroom = Math.round(
+    isVertical
+      ? Math.max(82, safeZone.height * 0.125)
+      : Math.max(58, safeZone.height * 0.115)
+  );
+  const titleFontSize = Math.round(
+    clamp(safeZone.width * (isVertical ? 0.048 : 0.032), 18, 42)
+  );
+
+  ctx.save();
+  ctx.font = `800 ${titleFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  const titleText = (spec.title || "").trim();
+  const titleLines = titleText
+    ? wrapCanvasLines(ctx, titleText, safeZone.width * 0.94).slice(0, 2)
+    : [];
+
+  const titleX = safeZone.left;
+  const titleY = safeZone.top + chromeHeadroom;
+  const titleBlockH = titleLines.length * titleFontSize * 1.2;
+
+  const stageTop = titleY + titleBlockH + (titleLines.length > 0 ? 18 : 6);
+  const stageHeight = Math.max(160, safeZone.bottom - stageTop);
+
+  const rawLayers: IllustrationLayer[] =
+    spec.layers.length > 0
+      ? spec.layers
+      : [
+          {
+            id: "default-sky",
+            shape: "sky",
+            xNorm: 0.5,
+            yNorm: 0.25,
+            scale: 1,
+            parallaxSpeed: 0.25,
+          },
+          {
+            id: "default-horizon",
+            shape: "horizon",
+            xNorm: 0.5,
+            yNorm: 0.78,
+            scale: 1,
+            parallaxSpeed: 0.5,
+          },
+          {
+            id: "default-silhouette",
+            shape: "silhouette",
+            label: spec.title || "Illustration éditoriale",
+            xNorm: 0.5,
+            yNorm: 0.58,
+            scale: 1.05,
+            parallaxSpeed: 0.9,
+          },
+        ];
+
+  const sortedLayers = rawLayers
+    .map((layer, originalIndex) => ({
+      layer,
+      originalIndex,
+      depthOrder: SHAPE_DEPTH_ORDER[layer.shape] ?? 2,
+    }))
+    .sort((a, b) =>
+      a.depthOrder !== b.depthOrder
+        ? a.depthOrder - b.depthOrder
+        : a.originalIndex - b.originalIndex
+    );
+
+  const cachedLayers: CachedLayerGeometry[] = sortedLayers.map(
+    ({ layer, depthOrder }) => {
+      const baseScale = clamp(layer.scale ?? 1, 0.4, 2.4);
+      const speed = clamp(layer.parallaxSpeed ?? (0.25 + depthOrder * 0.25), 0, 2.5);
+      const baseX = safeZone.left + clamp(layer.xNorm, 0.05, 0.95) * safeZone.width;
+      const baseY = stageTop + clamp(layer.yNorm, 0.08, 0.94) * stageHeight;
+
+      const resolvedColor =
+        layer.color ||
+        (layer.shape === "sky"
+          ? palette.glow
+          : layer.shape === "horizon"
+          ? "rgba(15, 23, 42, 0.72)"
+          : layer.shape === "silhouette"
+          ? "rgba(30, 58, 138, 0.78)"
+          : layer.shape === "prop"
+          ? palette.accent
+          : layer.shape === "badge"
+          ? motionConfig.editorialTheme.accent.primary
+          : "rgba(15, 23, 42, 0.88)");
+
+      const fontSize = Math.round(
+        clamp(safeZone.width * (isVertical ? 0.033 : 0.021), 13, 28)
+      );
+      ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+
+      const maxLabelW = safeZone.width * 0.56;
+      const labelLines = layer.label
+        ? wrapCanvasLines(ctx, layer.label, maxLabelW).slice(0, 2)
+        : [];
+      const textW =
+        labelLines.length > 0
+          ? Math.max(...labelLines.map((l) => ctx.measureText(l).width))
+          : 0;
+      const badgeWidth = Math.min(safeZone.width * 0.74, textW + fontSize * 1.9);
+      const badgeHeight = Math.max(
+        fontSize * 1.9,
+        labelLines.length * fontSize * 1.25 + fontSize * 0.7
+      );
+
+      return {
+        layer,
+        depthOrder,
+        baseX,
+        baseY,
+        scale: baseScale,
+        parallaxSpeed: speed,
+        resolvedColor,
+        labelLines,
+        badgeWidth,
+        badgeHeight,
+        fontSize,
+        silhouettePath:
+          layer.shape === "silhouette"
+            ? buildSilhouetteVectorPath(`${layer.id} ${layer.label ?? ""}`)
+            : null,
+        propPath:
+          layer.shape === "prop"
+            ? buildPropVectorPath(`${layer.id} ${layer.label ?? ""}`)
+            : null,
+      };
+    }
+  );
+
+  ctx.restore();
+
+  return {
+    titleLines,
+    titleFontSize,
+    titleX,
+    titleY,
+    layers: cachedLayers,
+  };
+}
+
+export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrationSceneSpec> = {
+  type: "layered-illustration",
+  label: "Illustration 2D Multicouche",
+  render(ctx, spec, context) {
+    const { width, height, safeZone, progress, isDramatic, cache, segmentId } =
+      context;
+    const palette = getBackdropStops(spec, isDramatic);
+
+    // 1. Studio atmospheric gradient backdrop
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
+    bgGrad.addColorStop(0, palette.stops[0]);
+    bgGrad.addColorStop(0.52, palette.stops[1]);
+    bgGrad.addColorStop(1, palette.stops[2]);
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    const cacheKey = [
+      "layered-illustration-v2",
+      width,
+      height,
+      spec.moodTone ?? (isDramatic ? "dramatic" : "neutral"),
+      spec.title ?? "",
+      spec.layers
+        .map(
+          (l) =>
+            `${l.id}|${l.shape}|${l.label ?? ""}|${l.xNorm}|${l.yNorm}|${l.scale ?? 1}|${l.parallaxSpeed ?? 1}|${l.color ?? ""}`
+        )
+        .join(";"),
+    ].join("::");
+
+    const cached = cache.get(segmentId, cacheKey, () =>
+      buildCachedLayeredScene(ctx, spec, context)
+    );
+
+    // 2. Render each layer back-to-front with subtle depth parallax
+    cached.layers.forEach((item) => {
+      const { layer } = item;
+      const parallaxX =
+        (progress - 0.5) * safeZone.width * 0.08 * item.parallaxSpeed;
+      const parallaxY =
+        Math.sin(progress * Math.PI) * safeZone.height * 0.014 * item.parallaxSpeed;
+      const cx = item.baseX + parallaxX;
+      const cy = item.baseY + parallaxY;
+
+      ctx.save();
+
+      if (layer.shape === "sky") {
+        const radius = safeZone.width * 0.44 * item.scale;
+        const orb = ctx.createRadialGradient(cx, cy, 8, cx, cy, radius);
+        orb.addColorStop(0, item.resolvedColor);
+        orb.addColorStop(0.55, "rgba(56, 189, 248, 0.14)");
+        orb.addColorStop(1, "rgba(0, 0, 0, 0)");
+        ctx.fillStyle = orb;
+        ctx.fillRect(0, 0, width, height);
+
+        // Soft drifting editorial light ring
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius * 0.48, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (layer.shape === "horizon") {
+        // Layered rolling horizon ridge spanning across full canvas width
+        const amp = Math.round(height * 0.055 * item.scale);
+        ctx.fillStyle = item.resolvedColor;
+        ctx.beginPath();
+        ctx.moveTo(-40, height);
+        ctx.lineTo(-40, cy);
+        ctx.bezierCurveTo(
+          width * 0.25 + parallaxX * 0.4,
+          cy - amp,
+          width * 0.55 + parallaxX * 0.6,
+          cy + amp * 0.65,
+          width + 40,
+          cy - amp * 0.35
+        );
+        ctx.lineTo(width + 40, height);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else if (layer.shape === "silhouette" && item.silhouettePath) {
+        const unitScale = (safeZone.width * 0.0042) * item.scale;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(unitScale, unitScale);
+        ctx.shadowColor = "rgba(0, 0, 0, 0.48)";
+        ctx.shadowBlur = 22;
+        ctx.fillStyle = item.resolvedColor;
+        ctx.fill(item.silhouettePath);
+        ctx.lineWidth = 2.5 / Math.max(0.5, unitScale);
+        ctx.strokeStyle = "rgba(226, 232, 240, 0.38)";
+        ctx.stroke(item.silhouettePath);
+        ctx.restore();
+      } else if (layer.shape === "prop" && item.propPath) {
+        const unitScale = (safeZone.width * 0.0028) * item.scale;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(unitScale, unitScale);
+        ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+        ctx.shadowBlur = 16;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+        ctx.fill(item.propPath);
+        ctx.lineWidth = 3 / Math.max(0.5, unitScale);
+        ctx.strokeStyle = item.resolvedColor;
+        ctx.stroke(item.propPath);
+        ctx.restore();
+      } else if (layer.shape === "badge" && item.labelLines.length > 0) {
+        const bx = clamp(
+          cx - item.badgeWidth / 2,
+          safeZone.left,
+          safeZone.right - item.badgeWidth
+        );
+        const by = clamp(
+          cy - item.badgeHeight / 2,
+          safeZone.top + 60,
+          safeZone.bottom - item.badgeHeight
+        );
+
+        ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = item.resolvedColor;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, item.badgeWidth, item.badgeHeight, item.badgeHeight / 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.36)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = motionConfig.editorialTheme.text.primary;
+        ctx.font = `800 ${item.fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const lineH = item.fontSize * 1.22;
+        const startTextY =
+          by + item.badgeHeight / 2 - ((item.labelLines.length - 1) * lineH) / 2;
+        item.labelLines.forEach((lineText, lIdx) => {
+          ctx.fillText(lineText, bx + item.badgeWidth / 2, startTextY + lIdx * lineH);
+        });
+      } else if (layer.shape === "caption-tag" && item.labelLines.length > 0) {
+        const bx = clamp(
+          cx - item.badgeWidth / 2,
+          safeZone.left,
+          safeZone.right - item.badgeWidth
+        );
+        const by = clamp(
+          cy - item.badgeHeight / 2,
+          safeZone.top + 64,
+          safeZone.bottom - item.badgeHeight
+        );
+
+        // Editorial pointer dot + stem
+        ctx.strokeStyle = palette.accent;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cx, by + item.badgeHeight);
+        ctx.lineTo(cx, Math.min(safeZone.bottom, by + item.badgeHeight + 22));
+        ctx.stroke();
+
+        ctx.fillStyle = palette.accent;
+        ctx.beginPath();
+        ctx.arc(cx, Math.min(safeZone.bottom, by + item.badgeHeight + 22), 5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = item.resolvedColor;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, item.badgeWidth, item.badgeHeight, 10);
+        ctx.fill();
+        ctx.strokeStyle = palette.accent;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        ctx.fillStyle = motionConfig.editorialTheme.text.primary;
+        ctx.font = `700 ${item.fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const lineH = item.fontSize * 1.22;
+        const startTextY =
+          by + item.badgeHeight / 2 - ((item.labelLines.length - 1) * lineH) / 2;
+        item.labelLines.forEach((lineText, lIdx) => {
+          ctx.fillText(lineText, bx + item.badgeWidth / 2, startTextY + lIdx * lineH);
+        });
+      }
+
+      // Optional caption under silhouette or prop
+      if (
+        (layer.shape === "silhouette" || layer.shape === "prop") &&
+        item.labelLines.length > 0
+      ) {
+        const captionY = clamp(
+          cy + safeZone.width * 0.14 * item.scale,
+          safeZone.top + 80,
+          safeZone.bottom - item.fontSize * 2.2
+        );
+        ctx.fillStyle = motionConfig.editorialTheme.text.secondary;
+        ctx.font = `700 ${item.fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+        ctx.shadowBlur = 10;
+        item.labelLines.forEach((lineText, lIdx) => {
+          ctx.fillText(
+            lineText,
+            clamp(cx, safeZone.left + 80, safeZone.right - 80),
+            captionY + lIdx * item.fontSize * 1.25
+          );
+        });
+      }
+
+      ctx.restore();
+    });
+
+    // 3. Optional scene title rendered crisply below chrome/disclosure zone
+    if (cached.titleLines.length > 0) {
+      ctx.save();
+      ctx.fillStyle = motionConfig.editorialTheme.text.primary;
+      ctx.font = `800 ${cached.titleFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
+      ctx.shadowBlur = 10;
+      cached.titleLines.forEach((lineText, idx) => {
+        ctx.fillText(
+          lineText,
+          cached.titleX,
+          cached.titleY + idx * cached.titleFontSize * 1.2
+        );
+      });
+      ctx.restore();
+    }
+  },
+};

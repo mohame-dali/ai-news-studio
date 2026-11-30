@@ -11,19 +11,19 @@ import {
   wrapCanvasLines,
 } from "./kineticTypography";
 import { offlineMapRenderer } from "./templates/OfflineMapScene";
+import { d3ChartRenderer } from "./templates/D3ChartScene";
+import { whiteboardRenderer } from "./templates/WhiteboardScene";
+import { layeredIllustrationRenderer } from "./templates/LayeredIllustrationScene";
 import type {
   ActuDirectSceneSpec,
   BigNumberSceneSpec,
-  D3ChartSceneSpec,
   KineticTypeSceneSpec,
-  LayeredIllustrationSceneSpec,
   OfflineMapSceneSpec,
   QuoteSceneSpec,
   SceneGeometryCache,
   SceneRenderContext,
   SceneTemplateRenderer,
   SceneTemplateType,
-  WhiteboardSceneSpec,
 } from "./types";
 
 const NUMBER_UNIT_REGEX =
@@ -268,189 +268,8 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
   },
 };
 
-// offlineMapRenderer imported from ./templates/OfflineMapScene
-
-const d3ChartPreviewFallbackRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
-  type: "d3-chart",
-  label: "Graphique Animé (D3)",
-  render(ctx, spec, context) {
-    const { width, height, safeZone, progress, isDramatic, cache, segmentId } = context;
-    const theme = motionConfig.editorialTheme;
-
-    drawEditorialBackdrop(ctx, width, height, isDramatic);
-
-    const maxValue = cache.get(
-      segmentId,
-      `d3-chart-max:${spec.data.map((d) => d.value).join(",")}`,
-      () => Math.max(1, ...spec.data.map((d) => Math.abs(d.value)))
-    );
-
-    const eased = 1 - Math.pow(1 - Math.min(1, progress * 1.45), 3);
-    const barCount = Math.max(1, spec.data.length);
-    const plotTop = safeZone.top + safeZone.height * 0.22;
-    const plotHeight = safeZone.height * 0.56;
-    const rowStep = plotHeight / barCount;
-    const barHeight = Math.min(48, rowStep * 0.52);
-    const labelSize = Math.round(safeZone.width * 0.036);
-
-    ctx.save();
-    if (spec.title) {
-      ctx.font = `800 ${Math.round(safeZone.width * 0.052)}px sans-serif`;
-      ctx.fillStyle = theme.text.primary;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.fillText(spec.title, safeZone.left, safeZone.top + safeZone.height * 0.1);
-    }
-
-    spec.data.forEach((datum, idx) => {
-      const y = plotTop + idx * rowStep;
-      const barRatio = (Math.abs(datum.value) / maxValue) * eased;
-      const barMaxW = safeZone.width * 0.92;
-      const fillColor =
-        datum.color ||
-        (datum.highlight
-          ? theme.accent.highlightYellow
-          : theme.chartSeriesColors[idx % theme.chartSeriesColors.length]);
-
-      ctx.font = `700 ${labelSize}px sans-serif`;
-      ctx.fillStyle = theme.text.secondary;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(datum.label, safeZone.left, y + barHeight * 0.15);
-
-      ctx.fillStyle = "rgba(255, 255, 255, 0.1)";
-      ctx.beginPath();
-      ctx.roundRect(safeZone.left, y + barHeight * 0.28, barMaxW, barHeight, 8);
-      ctx.fill();
-
-      ctx.fillStyle = fillColor;
-      ctx.beginPath();
-      ctx.roundRect(
-        safeZone.left,
-        y + barHeight * 0.28,
-        Math.max(8, barMaxW * barRatio),
-        barHeight,
-        8
-      );
-      ctx.fill();
-
-      const valueLabel =
-        datum.formattedValue ||
-        `${formatFrenchNumber(datum.value * eased, {
-          maximumFractionDigits: Number.isInteger(datum.value) ? 0 : 1,
-        })}${spec.unit ? ` ${spec.unit}` : ""}`;
-      ctx.fillStyle = theme.text.primary;
-      ctx.textAlign = "right";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(valueLabel, safeZone.left + barMaxW, y + barHeight * 0.15);
-    });
-    ctx.restore();
-  },
-};
-
-const whiteboardFallbackRenderer: SceneTemplateRenderer<WhiteboardSceneSpec> = {
-  type: "whiteboard",
-  label: "Tableau Blanc (Whiteboard)",
-  render(ctx, spec, context) {
-    const { width, height, safeZone, progress } = context;
-    const wb = motionConfig.editorialTheme.whiteboard;
-
-    ctx.save();
-    ctx.fillStyle = wb.paperBg;
-    ctx.fillRect(0, 0, width, height);
-
-    if (spec.paperStyle !== "warm") {
-      ctx.strokeStyle = wb.gridLine;
-      ctx.lineWidth = 1;
-      const step = Math.round(width * 0.06);
-      for (let x = 0; x < width; x += step) {
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, height);
-        ctx.stroke();
-      }
-      for (let y = 0; y < height; y += step) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(width, y);
-        ctx.stroke();
-      }
-    }
-
-    if (spec.headline || spec.title) {
-      ctx.fillStyle = wb.inkPrimary;
-      ctx.font = `800 ${Math.round(safeZone.width * 0.06)}px sans-serif`;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.fillText(spec.headline || spec.title || "", safeZone.left, safeZone.top + 36);
-    }
-
-    spec.elements.forEach((el, idx) => {
-      const threshold = idx / Math.max(1, spec.elements.length);
-      const alpha = Math.max(0, Math.min(1, (progress - threshold * 0.6) / 0.25));
-      if (alpha <= 0) return;
-
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = el.color || wb.inkAccent;
-      ctx.fillStyle = wb.inkPrimary;
-      ctx.lineWidth = 4;
-
-      const x = safeZone.left + el.xNorm * safeZone.width;
-      const y = safeZone.top + el.yNorm * safeZone.height;
-      const w = (el.wNorm ?? 0.32) * safeZone.width;
-      const h = (el.hNorm ?? 0.12) * safeZone.height;
-
-      if (el.kind === "box" || el.kind === "callout") {
-        ctx.strokeRect(x, y, w, h);
-      } else if (el.kind === "circle") {
-        ctx.beginPath();
-        ctx.arc(x + w / 2, y + h / 2, Math.min(w, h) / 2, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      if (el.label) {
-        ctx.font = `700 ${Math.round(safeZone.width * 0.036)}px sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(el.label, x + w / 2, y + h / 2);
-      }
-      ctx.restore();
-    });
-
-    ctx.restore();
-  },
-};
-
-const layeredIllustrationFallbackRenderer: SceneTemplateRenderer<LayeredIllustrationSceneSpec> = {
-  type: "layered-illustration",
-  label: "Illustration 2D Multicouche",
-  render(ctx, spec, context) {
-    const { width, height, safeZone, progress, isDramatic } = context;
-    drawEditorialBackdrop(ctx, width, height, isDramatic);
-
-    spec.layers.forEach((layer) => {
-      const speed = layer.parallaxSpeed ?? 1;
-      const driftX = (progress - 0.5) * 28 * speed;
-      const x = safeZone.left + layer.xNorm * safeZone.width + driftX;
-      const y = safeZone.top + layer.yNorm * safeZone.height;
-
-      ctx.save();
-      ctx.fillStyle = layer.color || "rgba(56, 189, 248, 0.28)";
-      ctx.beginPath();
-      ctx.arc(x, y, safeZone.width * 0.14 * (layer.scale ?? 1), 0, Math.PI * 2);
-      ctx.fill();
-      if (layer.label) {
-        ctx.fillStyle = motionConfig.editorialTheme.text.primary;
-        ctx.font = `700 ${Math.round(safeZone.width * 0.034)}px sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(layer.label, x, y);
-      }
-      ctx.restore();
-    });
-  },
-};
+// offlineMapRenderer, d3ChartRenderer, whiteboardRenderer, and layeredIllustrationRenderer
+// are imported from ./templates/*
 
 const kineticTypeRenderer: SceneTemplateRenderer<KineticTypeSceneSpec> = {
   type: "kinetic-type",
@@ -483,9 +302,9 @@ const sceneRegistry = new Map<SceneTemplateType, SceneTemplateRenderer<any>>([
   ["big-number", bigNumberRenderer],
   ["quote", quoteRenderer],
   ["offline-map", offlineMapRenderer],
-  ["d3-chart", d3ChartPreviewFallbackRenderer],
-  ["whiteboard", whiteboardFallbackRenderer],
-  ["layered-illustration", layeredIllustrationFallbackRenderer],
+  ["d3-chart", d3ChartRenderer],
+  ["whiteboard", whiteboardRenderer],
+  ["layered-illustration", layeredIllustrationRenderer],
   ["kinetic-type", kineticTypeRenderer],
   ["actu-direct", actuDirectRenderer],
 ]);

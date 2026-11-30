@@ -23,6 +23,7 @@ import { cameraMovements, moods, textPlacements } from "@/lib/constants";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import MediaAsset from "./MediaAsset";
+import SceneConfigPanel from "./SceneConfigPanel";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
 import { fr } from "@/lib/i18n";
 
@@ -66,6 +67,19 @@ export const Segment: FC<SegmentProps> = ({
     "manuscript",
     "media",
   ]) || [];
+
+  const watchedText = Form.useWatch(
+    ["tabs", manuscriptIndex, "manuscript", "segments", position, "text"],
+    form
+  );
+  const watchedGraphicMode = Form.useWatch(
+    ["tabs", manuscriptIndex, "manuscript", "segments", position, "graphicMode"],
+    form
+  );
+  const watchedScene = Form.useWatch(
+    ["tabs", manuscriptIndex, "manuscript", "segments", position, "scene"],
+    form
+  );
 
   return (
     <div ref={setNodeRef} style={style}>
@@ -148,7 +162,20 @@ export const Segment: FC<SegmentProps> = ({
               </Col>
 
               <Col xs={24} sm={12} key="graphicMode">
-                <Form.Item label="Mode Graphique / Visuel" name={[position, "graphicMode"]} className="mb-2">
+                <Form.Item
+                  label={
+                    <Flex align="center" gap={6}>
+                      <span>Mode Graphique / Visuel</span>
+                      {watchedScene && (
+                        <Tag color="blue" className="text-[10px] m-0">
+                          Scène active
+                        </Tag>
+                      )}
+                    </Flex>
+                  }
+                  name={[position, "graphicMode"]}
+                  className="mb-2"
+                >
                   <Select
                     defaultValue="auto"
                     options={[
@@ -187,6 +214,13 @@ export const Segment: FC<SegmentProps> = ({
                 </div>
               </Col>
             </Row>
+
+            <Form.Item name={[position, "scene"]} className="mb-2 mt-1">
+              <SceneConfigPanel
+                segmentText={watchedText}
+                legacyGraphicMode={watchedGraphicMode}
+              />
+            </Form.Item>
 
             <Flex justify="space-between" align="center" className="mt-2 pt-2 border-t border-gray-100 dark:border-gray-800">
               <Form.Item name={[position, "customAudio"]} className="mb-0">
