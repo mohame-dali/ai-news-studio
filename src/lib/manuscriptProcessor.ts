@@ -25,6 +25,7 @@ export interface EditionAudioCue {
   start: number;
   end: number;
   duration: number;
+  effectiveDuration: number;
   tabStart: number;
   tabEnd: number;
   audioDuration?: number;
@@ -268,6 +269,7 @@ function syncManuscriptListCore(
         start: editionStart,
         end: editionEnd,
         duration: effectiveDuration,
+        effectiveDuration,
         tabStart,
         tabEnd,
         audioDuration: nextAudioDuration,

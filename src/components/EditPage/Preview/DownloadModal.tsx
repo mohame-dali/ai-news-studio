@@ -313,13 +313,13 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       try {
         setExportProgress({
           percent: 96,
-          message: "Transcodage professionnel FFmpeg MP4 (libx264, loudnorm, AAC)...",
+          message: "Muxage serveur FFmpeg (séquence d'images + audio WAV -> MP4 H.264/AAC)...",
         });
 
         const transcodeRes = await fetch("/api/transcode", {
           method: "POST",
           headers: {
-            "Content-Type": result.blob.type || "video/webm",
+            "Content-Type": result.blob.type || "application/x-ainews-frame-sequence",
             "X-Expected-Duration": String(expectedDuration),
           },
           body: result.blob,

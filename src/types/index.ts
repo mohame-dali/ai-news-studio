@@ -336,6 +336,56 @@ export const newsSceneSpecSchema = z.discriminatedUnion("type", [
 
 export type NewsSceneSpec = z.infer<typeof newsSceneSpecSchema>;
 
+export const renderHotspotSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  scale: z.number(),
+});
+
+export type Hotspot = z.infer<typeof renderHotspotSchema>;
+
+export const renderSpecSchema = z.object({
+  startFrom: z.number(),
+  endAt: z.number(),
+  hotspot: renderHotspotSchema,
+  fps: z.number().positive(),
+  width: z.number().positive(),
+  height: z.number().positive(),
+  transitionDuration: z.number().nonnegative(),
+});
+
+export type RenderSpec = z.infer<typeof renderSpecSchema>;
+
+export const audioCueSchema = z.object({
+  tabIndex: z.number().int().nonnegative(),
+  segmentIndex: z.number().int().nonnegative(),
+  segmentId: z.string(),
+  start: z.number().nonnegative(),
+  end: z.number().nonnegative(),
+  duration: z.number().positive(),
+  effectiveDuration: z.number().positive(),
+  audioDuration: z.number().positive().optional(),
+});
+
+export type AudioCue = z.infer<typeof audioCueSchema>;
+
+export const segmentTimelineSchema = z.object({
+  segmentId: z.string(),
+  start: z.number().nonnegative(),
+  end: z.number().nonnegative(),
+  audioDuration: z.number().positive().optional(),
+  effectiveDuration: z.number().positive(),
+});
+
+export type SegmentTimeline = z.infer<typeof segmentTimelineSchema>;
+
+export const timelineSpecSchema = z.object({
+  segments: z.array(segmentTimelineSchema),
+  audioCues: z.array(audioCueSchema),
+});
+
+export type TimelineSpec = z.infer<typeof timelineSpecSchema>;
+
 export const segmentSchema = z.object({
   id: z.union([z.number(), z.string()]),
   mood: moodEnum,
@@ -355,6 +405,7 @@ export const segmentSchema = z.object({
   start: z.number().optional(),
   end: z.number().optional(),
   audioDuration: z.number().positive().optional(),
+  renderSpec: renderSpecSchema.optional(),
   licenseValidated: z.boolean().optional(),
   graphicMode: graphicModeEnum.optional(),
   scene: newsSceneSpecSchema.optional(),

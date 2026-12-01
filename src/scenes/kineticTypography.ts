@@ -865,7 +865,8 @@ function easeOutBack(t: number): number {
 export function computeSegmentTransitionState(
   allSegments: SegmentTransitionInput[],
   segIdx: number,
-  currentTime: number
+  currentTime: number,
+  transitionDurationSeconds: number = motionConfig.transitionDurationSeconds
 ): SegmentTransitionState {
   if (segIdx <= 0 || segIdx >= allSegments.length) {
     return { active: false, progress: 1, kind: "cut" };
@@ -873,10 +874,10 @@ export function computeSegmentTransitionState(
 
   const seg = allSegments[segIdx];
   const prev = allSegments[segIdx - 1];
-  const duration = motionConfig.transitionDurationSeconds;
+  const duration = Math.max(0, transitionDurationSeconds);
   const segTime = currentTime - seg.globalStart;
 
-  if (segTime < 0 || segTime >= duration) {
+  if (duration <= 0 || segTime < 0 || segTime >= duration) {
     return { active: false, progress: 1, kind: "cut" };
   }
 
