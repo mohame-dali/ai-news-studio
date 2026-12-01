@@ -7,8 +7,8 @@ import { recordPlayerVideo, ExportProgress } from "@/services/videoExportRecorde
 import { fetchEdgeTts } from "@/services/ttsService";
 import { parsePronunciationText } from "@/lib/manuscriptProcessor";
 import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from "@/services/ollamaClient";
-import type { MediaAssetType, SegmentType } from "@/types";
 import { evaluateEditionGate, validateExportExecution } from "@/lib/editorialGate";
+import { evaluateEditionMediaRights } from "@/lib/renderedMedia";
 import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
 
 const videoTypes = [
@@ -48,11 +48,6 @@ type FormType = {
   title: string;
 };
 
-function getAllRenderedMedia(segment: SegmentType): MediaAssetType[] {
-  const media = [...(segment.mainMedia ? [segment.mainMedia] : []), ...(segment.images || [])];
-  return media.filter((item, index) => media.indexOf(item) === index);
-}
-
 export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   const { tabs, processedManuscripts, config, edition, generationId, setTabs } = useGlobalState();
   const [downloadForm] = Form.useForm<FormType>();
@@ -65,62 +60,11 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     message: "",
   });
 
-  // Extract unique media attributions across all segments
-  const mediaAttributions = useMemo(() => {
-    const list: { text: string; licenseUrl?: string }[] = [];
-    processedManuscripts.forEach((m) => {
-      (m.segments || []).forEach((s) => {
-        getAllRenderedMedia(s).forEach((media) => {
-          const author = media.author || (media.byline ? media.byline.replace(/^📷\s*/, "") : "");
-          const license = media.license || "";
-          const mediaUrl = "url" in media && typeof media.url === "string" ? media.url : "";
-          const source =
-            media.source ||
-            (mediaUrl.includes("wikimedia") ? "Wikimedia Commons" : mediaUrl.includes("openverse") ? "Openverse" : "");
-
-          let attr = "";
-          if (source === "Openverse" && author && license) {
-            attr = `Photo : ${author} / ${license} / Openverse`;
-          } else if (author && license && source) {
-            attr = `${media.type === "video" ? "Vidéo" : "Photo"} : ${author} · ${license} (${source})`;
-          } else if (author && source) {
-            attr = `${media.type === "video" ? "Vidéo" : "Photo"} : ${author} (${source})`;
-          } else if (media.byline) {
-            attr = media.byline;
-          }
-
-          if (attr && !list.some((item) => item.text === attr)) {
-            list.push({ text: attr, licenseUrl: media.licenseUrl });
-          }
-        });
-      });
-    });
-    return list;
-  }, [processedManuscripts]);
-
-  // Every item selected for rendering must have explicit license certification.
-  const unvalidatedSegments = useMemo(() => {
-    const issues: { segmentIdx: number; title: string; source: string; license?: string }[] = [];
-    let count = 0;
-    processedManuscripts.forEach((m) => {
-      (m.segments || []).forEach((s) => {
-        count++;
-        const uncertifiedMedia = getAllRenderedMedia(s).filter((media) => media.licenseValidated !== true);
-        if (uncertifiedMedia.length > 0) {
-          const segTitle = (s.texts && s.texts[0]?.displayText) || s.text || `Séquence ${count}`;
-          issues.push({
-            segmentIdx: count,
-            title: segTitle.slice(0, 32),
-            source: uncertifiedMedia.map((media) => media.source || "Média externe").join(", "),
-            license: uncertifiedMedia.map((media) => media.license).filter(Boolean).join(", ") || undefined,
-          });
-        }
-      });
-    });
-    return issues;
-  }, [processedManuscripts]);
-
-  const hasUnvalidatedRights = unvalidatedSegments.length > 0;
+  // Single source of truth for rendered media rights & attributions across the edition
+  const mediaRights = useMemo(() => evaluateEditionMediaRights(tabs), [tabs]);
+  const mediaAttributions = mediaRights.attributions;
+  const unvalidatedSegments = mediaRights.blockingIssues;
+  const hasUnvalidatedRights = !mediaRights.canExport;
   const metadataFacts = useMemo<ExtractedFact[]>(() => processedManuscripts.flatMap((manuscript) =>
     (manuscript.segments || [])
       .map((segment) => segment.text || segment.texts?.[0]?.displayText || "")
@@ -206,38 +150,33 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   };
 
   const exportRightsAuditLog = () => {
-    const segmentsAudit: any[] = [];
-    let count = 0;
-
-    processedManuscripts.forEach((m) => {
-      (m.segments || []).forEach((s) => {
-        count++;
-        const media = s.mainMedia;
-        const mediaUrl = media && "url" in media && typeof media.url === "string" ? media.url : "";
-        const author = media?.author || (media?.byline ? media.byline.replace(/^📷\s*/, "") : "Rédaction / Interne");
-        const license = media?.license || (media?.source === "Wikimedia Commons" ? "Creative Commons" : "Droits réservés / Usage autorisé");
-        const licenseUrl = media?.licenseUrl || "";
-        const source = media?.source || (mediaUrl.includes("wikimedia") ? "Wikimedia Commons" : mediaUrl.includes("openverse") ? "Openverse" : "Production interne");
-        const blurCount = (media && "blurRegions" in media && media.blurRegions ? media.blurRegions.length : s.blurRegions?.length || 0);
-
-        segmentsAudit.push({
-          segmentIndex: count,
-          segmentTitle: (s.texts && s.texts[0]?.displayText) || s.text || `Séquence ${count}`,
-          mediaType: media?.type || (s.graphicMode && s.graphicMode !== "none" ? `graphic-${s.graphicMode}` : "editorial-card"),
-          mediaUrl: mediaUrl || "N/A (Carte Graphique)",
-          source,
-          author,
-          license,
-          licenseUrl,
-          licenseValidated: Boolean(s.licenseValidated || media?.licenseValidated || s.graphicMode === "number" || s.graphicMode === "quote" || s.graphicMode === "map"),
-          validationTimestamp: s.licenseValidated ? new Date().toISOString() : null,
-          rgpdProtection: {
-            blurRegionsCount: blurCount,
-            facesOrPlatesProtected: blurCount > 0,
-          },
-        });
-      });
-    });
+    const freshRights = evaluateEditionMediaRights(tabs);
+    const segmentsAudit = freshRights.segments.map((seg) => ({
+      storyId: seg.storyId,
+      storyOrder: seg.storyOrder,
+      storyTitle: seg.storyTitle,
+      segmentIndex: seg.globalSegmentIndex,
+      segmentId: seg.segmentId,
+      segmentTitle: seg.segmentTitle,
+      rightsStatus: seg.status,
+      requiresLicenseCertification: seg.requiresCertification,
+      mediaType: seg.mediaType,
+      assetId: seg.assetId,
+      mediaUrl: seg.mediaUrl || "N/A (Scène / Carte interne)",
+      source: seg.source,
+      author: seg.author || "Rédaction / Interne",
+      license: seg.license || "Licence inconnue",
+      licenseUrl: seg.licenseUrl,
+      licenseValidated: seg.status === "licensed",
+      expectedHash: seg.expectedHash,
+      rightsAudit: seg.audit,
+      validationTimestamp: seg.audit?.validatedAt || null,
+      unusedMedia: seg.unusedMedia,
+      rgpdProtection: {
+        blurRegionsCount: seg.blurRegionsCount,
+        facesOrPlatesProtected: seg.blurRegionsCount > 0,
+      },
+    }));
 
     const auditData = {
       projectTitle:
@@ -247,11 +186,18 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       editorialStatus,
       editorialApproved: isApproved,
       complianceSummary: {
-        totalSegments: count,
-        externalMediaCount: segmentsAudit.filter((s) => s.source !== "Production interne").length,
-        certifiedMediaCount: segmentsAudit.filter((s) => s.licenseValidated).length,
-        allRightsCertified: !hasUnvalidatedRights,
-        rgpdBlurZonesApplied: segmentsAudit.reduce((acc, s) => acc + s.rgpdProtection.blurRegionsCount, 0),
+        totalSegments: freshRights.segments.length,
+        externalMediaCount: freshRights.segments.filter((s) => s.requiresCertification).length,
+        certifiedMediaCount: freshRights.statusCounts.licensed,
+        unusedSegmentsCount: freshRights.statusCounts.unused,
+        unusedLegacyMediaCount: freshRights.unusedLegacyMediaCount,
+        unlicensedCount: freshRights.statusCounts.unlicensed,
+        pendingValidationCount: freshRights.statusCounts.pendingValidation,
+        allRightsCertified: freshRights.canExport,
+        rgpdBlurZonesApplied: freshRights.segments.reduce(
+          (acc, s) => acc + s.blurRegionsCount,
+          0
+        ),
       },
       segments: segmentsAudit,
     };
@@ -303,10 +249,12 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         return;
       }
 
+      const freshMediaRights = evaluateEditionMediaRights(revalidatedTabs);
       const executionCheck = validateExportExecution({
         tabs: revalidatedTabs,
         exportType: values.exportType,
-        hasUnvalidatedRights,
+        hasUnvalidatedRights: !freshMediaRights.canExport,
+        mediaRightsReason: freshMediaRights.blockingReasons[0],
       });
       if (!executionCheck.allowed) {
         message.error(executionCheck.errorMessage || fr.editorial.approvalRequiredForDownload);
@@ -431,8 +379,8 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
               </p>
               <ul className="list-disc list-inside text-xs text-red-900 dark:text-red-200 font-medium">
                 {unvalidatedSegments.map((item, idx) => (
-                  <li key={idx}>
-                    Séquence {item.segmentIdx} ({item.title}) : {item.source} {item.license ? `· ${item.license}` : ""}
+                  <li key={`${item.storyId}-${item.segmentId}-${idx}`}>
+                    {tabs.length > 1 ? `Sujet #${item.storyOrder} · ` : ""}Séquence {item.globalSegmentIndex} ({item.segmentTitle}) : {item.source} · {item.license} — {item.reason}
                   </li>
                 ))}
               </ul>

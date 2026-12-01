@@ -4,6 +4,7 @@ import {
   getTabStoryId,
   isTabApprovalValid,
 } from "./scriptFingerprint";
+import { evaluateEditionMediaRights } from "./renderedMedia";
 
 export interface StoryGateEvaluation {
   storyId: string;
@@ -164,8 +165,9 @@ export function validateExportExecution(params: {
   tabs: Tab[];
   exportType: string;
   hasUnvalidatedRights?: boolean;
+  mediaRightsReason?: string;
 }): ExportExecutionCheck {
-  const { tabs, exportType, hasUnvalidatedRights = false } = params;
+  const { tabs, exportType, hasUnvalidatedRights, mediaRightsReason } = params;
   const gate = evaluateEditionGate(tabs);
 
   if (exportType === "Projet AI News Studio") {
@@ -180,10 +182,18 @@ export function validateExportExecution(params: {
     };
   }
 
-  if (hasUnvalidatedRights) {
+  const evaluatedRights =
+    hasUnvalidatedRights === undefined ? evaluateEditionMediaRights(tabs) : null;
+  const rightsBlocked =
+    hasUnvalidatedRights ?? (evaluatedRights ? !evaluatedRights.canExport : false);
+
+  if (rightsBlocked) {
     return {
       allowed: false,
-      errorMessage: "Export bloqué : certifiez la licence de tous les médias rendus avant l'export.",
+      errorMessage:
+        mediaRightsReason ||
+        evaluatedRights?.blockingReasons[0] ||
+        "Export bloqué : certifiez la licence de tous les médias rendus avant l'export.",
       gate,
     };
   }

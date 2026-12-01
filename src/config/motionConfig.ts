@@ -119,7 +119,7 @@ export const motionConfig = {
       },
     },
     channelBranding: {
-      logoUrl: "/brand-logo.png" as string,
+      logoUrl: "/brand-logo.svg" as string,
       broadcastLabel: "LE JOUR EN CLAIR",
       badgeBg: "rgba(10, 18, 36, 0.88)",
       badgeBorder: "rgba(255, 255, 255, 0.24)",

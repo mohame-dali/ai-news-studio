@@ -25,12 +25,44 @@ export const EditVideo: FC<Props> = ({
       "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
   );
 
+  const [assetMeta, setAssetMeta] = useState<{
+    id?: string;
+    title?: string;
+    author?: string;
+    source?: string;
+    license?: string;
+    licenseUrl?: string;
+    licenseValidated?: boolean;
+    rightsAudit?: VideoType["rightsAudit"];
+    blurRegions?: VideoType["blurRegions"];
+    originalUrl?: string;
+    originalSource?: string;
+    originalLicense?: string;
+  }>(() => ({
+    id: video?.videoAsset?.id,
+    title: video?.videoAsset?.title,
+    author: video?.author,
+    source: video?.source,
+    license: video?.license,
+    licenseUrl: video?.licenseUrl,
+    licenseValidated: video?.licenseValidated,
+    rightsAudit: video?.rightsAudit,
+    blurRegions: video?.blurRegions,
+    originalUrl: video?.url,
+    originalSource: video?.source,
+    originalLicense: video?.license,
+  }));
+
   const initialValues = useMemo(
     () => ({
       url: videoUrl,
       startFrom: video?.startFrom ?? 0,
       endAt: video?.endAt ?? Math.min(10, videoDuration),
       byline: video?.byline || "",
+      author: video?.author || "",
+      source: video?.source || "",
+      license: video?.license || "",
+      licenseUrl: video?.licenseUrl || "",
       description: video?.description || "",
     }),
     [video, videoUrl, videoDuration]
@@ -41,21 +73,46 @@ export const EditVideo: FC<Props> = ({
     startFrom: number;
     endAt: number;
     byline?: string;
+    author?: string;
+    source?: string;
+    license?: string;
+    licenseUrl?: string;
     description?: string;
   }) => {
+    const finalUrl = (values.url || videoUrl).trim();
+    const finalSource = values.source?.trim() || undefined;
+    const finalLicense = values.license?.trim() || undefined;
+    const finalAuthor = values.author?.trim() || undefined;
+    const finalLicenseUrl = values.licenseUrl?.trim() || undefined;
+
+    const identityOrRightsChanged =
+      finalUrl !== (assetMeta.originalUrl || "").trim() ||
+      (finalSource || "") !== (assetMeta.originalSource || "").trim() ||
+      (finalLicense || "") !== (assetMeta.originalLicense || "").trim();
+
     const updatedVideo: VideoType = {
       type: "video",
-      url: values.url || videoUrl,
+      url: finalUrl,
       startFrom: Number(values.startFrom) || 0,
       endAt: Number(values.endAt) || 10,
       byline: values.byline,
+      author: finalAuthor,
+      source: finalSource,
+      license: finalLicense,
+      licenseUrl: finalLicenseUrl,
+      licenseValidated: identityOrRightsChanged ? false : Boolean(assetMeta.licenseValidated),
+      rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
+      blurRegions: assetMeta.blurRegions,
       description: values.description,
       videoAsset: {
-        id: video?.videoAsset?.id || `video-${Date.now()}`,
-        title: values.description || video?.videoAsset?.title || "Extrait Vidéo",
+        id:
+          finalUrl !== (assetMeta.originalUrl || "").trim()
+            ? `video-${Date.now()}`
+            : assetMeta.id || `video-${Date.now()}`,
+        title: values.description || assetMeta.title || "Extrait Vidéo",
         duration: videoDuration,
         streamUrls: {
-          mp4: values.url || videoUrl,
+          mp4: finalUrl,
         },
       },
     };
@@ -117,8 +174,26 @@ export const EditVideo: FC<Props> = ({
           </div>
         </Space>
 
-        <Form.Item name="byline" label={fr.media.byline}>
-          <Input placeholder="Ex : Reuters Vidéo / Archives AFP" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Form.Item name="byline" label={fr.media.byline}>
+            <Input placeholder="Ex : Reuters Vidéo / Archives AFP" />
+          </Form.Item>
+
+          <Form.Item name="author" label="Auteur">
+            <Input placeholder="Ex : Contributeur / Agence" />
+          </Form.Item>
+
+          <Form.Item name="source" label="Source">
+            <Input placeholder="Ex : Wikimedia Commons, Reuters..." />
+          </Form.Item>
+
+          <Form.Item name="license" label="Licence d'exploitation">
+            <Input placeholder="Ex : CC BY-SA 4.0, Droits acquis..." />
+          </Form.Item>
+        </div>
+
+        <Form.Item name="licenseUrl" label="URL de la licence (optionnel)">
+          <Input placeholder="https://creativecommons.org/licenses/by-sa/4.0/" />
         </Form.Item>
 
         <Form.Item name="description" label={fr.media.description}>
@@ -127,13 +202,50 @@ export const EditVideo: FC<Props> = ({
 
         <ReplaceMedia
           alternativeMedia={alternativeMedia}
+          currentMedia={{
+            type: "video",
+            url: videoUrl,
+            byline: form.getFieldValue("byline") ?? video?.byline,
+            author: assetMeta.author,
+            source: assetMeta.source,
+            license: assetMeta.license,
+            licenseUrl: assetMeta.licenseUrl,
+            licenseValidated: assetMeta.licenseValidated,
+            rightsAudit: assetMeta.rightsAudit,
+            videoAsset: {
+              id: assetMeta.id || "video-current",
+              title: assetMeta.title || "Extrait Vidéo",
+              duration: videoDuration,
+              streamUrls: { mp4: videoUrl },
+            },
+          }}
           onSelectMedia={(selected) => {
             if (selected.type === "video") {
+              const dur = selected.videoAsset?.duration || videoDuration;
               setVideoUrl(selected.url);
+              setVideoDuration(dur);
+              setAssetMeta({
+                id: selected.videoAsset?.id || `video-${Date.now()}`,
+                title: selected.videoAsset?.title || selected.description,
+                author: selected.author,
+                source: selected.source,
+                license: selected.license,
+                licenseUrl: selected.licenseUrl,
+                licenseValidated: Boolean(selected.licenseValidated),
+                rightsAudit: selected.rightsAudit,
+                blurRegions: selected.blurRegions,
+                originalUrl: selected.url,
+                originalSource: selected.source,
+                originalLicense: selected.license,
+              });
               form.setFieldsValue({
                 url: selected.url,
-                byline: selected.byline,
-                description: selected.description,
+                byline: selected.byline || "",
+                author: selected.author || "",
+                source: selected.source || "",
+                license: selected.license || "",
+                licenseUrl: selected.licenseUrl || "",
+                description: selected.description || "",
                 startFrom: selected.startFrom ?? 0,
                 endAt: selected.endAt ?? 6,
               });

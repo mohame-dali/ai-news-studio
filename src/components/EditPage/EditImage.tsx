@@ -47,10 +47,40 @@ export const EditImage: React.FC<Props> = ({
       "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?auto=format&fit=crop&w=1200&q=80"
   );
 
+  const [assetMeta, setAssetMeta] = useState<{
+    id?: string;
+    size?: { width: number; height: number };
+    author?: string;
+    source?: string;
+    license?: string;
+    licenseUrl?: string;
+    licenseValidated?: boolean;
+    rightsAudit?: ImageType["rightsAudit"];
+    originalUrl?: string;
+    originalSource?: string;
+    originalLicense?: string;
+  }>(() => ({
+    id: image?.imageAsset?.id,
+    size: image?.imageAsset?.size,
+    author: image?.author,
+    source: image?.source,
+    license: image?.license,
+    licenseUrl: image?.licenseUrl,
+    licenseValidated: image?.licenseValidated,
+    rightsAudit: image?.rightsAudit,
+    originalUrl: image?.url,
+    originalSource: image?.source,
+    originalLicense: image?.license,
+  }));
+
   const initialValues = useMemo(
     () => ({
       url: imageUrl,
       byline: image?.byline || "",
+      author: image?.author || "",
+      source: image?.source || "",
+      license: image?.license || "",
+      licenseUrl: image?.licenseUrl || "",
       description: image?.description || "",
     }),
     [image, imageUrl]
@@ -99,26 +129,49 @@ export const EditImage: React.FC<Props> = ({
     message.info("Toutes les zones de floutage ont été effacées.");
   };
 
-  const handleFinish = (values: { url: string; byline?: string; description?: string }) => {
+  const handleFinish = (values: {
+    url: string;
+    byline?: string;
+    author?: string;
+    source?: string;
+    license?: string;
+    licenseUrl?: string;
+    description?: string;
+  }) => {
     const normX = (crop.x || 0) / 100;
     const normY = (crop.y || 0) / 100;
     const normW = (crop.width || 100) / 100;
     const normH = (crop.height || 100) / 100;
 
+    const finalUrl = (values.url || imageUrl).trim();
+    const finalSource = values.source?.trim() || undefined;
+    const finalLicense = values.license?.trim() || undefined;
+    const finalAuthor = values.author?.trim() || undefined;
+    const finalLicenseUrl = values.licenseUrl?.trim() || undefined;
+
+    const identityOrRightsChanged =
+      finalUrl !== (assetMeta.originalUrl || "").trim() ||
+      (finalSource || "") !== (assetMeta.originalSource || "").trim() ||
+      (finalLicense || "") !== (assetMeta.originalLicense || "").trim();
+
     const updatedImage: ImageType = {
       type: "image",
-      url: values.url || imageUrl,
+      url: finalUrl,
       byline: values.byline,
-      author: image?.author,
+      author: finalAuthor,
       description: values.description,
-      license: image?.license,
-      licenseUrl: image?.licenseUrl,
-      licenseValidated: image?.licenseValidated,
-      source: image?.source,
+      license: finalLicense,
+      licenseUrl: finalLicenseUrl,
+      licenseValidated: identityOrRightsChanged ? false : Boolean(assetMeta.licenseValidated),
+      source: finalSource,
+      rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: blurRegions.length > 0 ? blurRegions : undefined,
       imageAsset: {
-        id: image?.imageAsset?.id || `img-${Date.now()}`,
-        size: image?.imageAsset?.size || { width: 1200, height: 800 },
+        id:
+          finalUrl !== (assetMeta.originalUrl || "").trim()
+            ? `img-${Date.now()}`
+            : assetMeta.id || `img-${Date.now()}`,
+        size: assetMeta.size || { width: 1200, height: 800 },
       },
       hotspot: {
         x: Math.round(normX * 1200),
@@ -141,7 +194,24 @@ export const EditImage: React.FC<Props> = ({
     reader.onload = (e) => {
       const result = e.target?.result as string;
       setImageUrl(result);
-      form.setFieldValue("url", result);
+      setAssetMeta({
+        id: `img-upload-${Date.now()}`,
+        size: { width: 1200, height: 800 },
+        source: "Import local",
+        license: undefined,
+        licenseValidated: false,
+        rightsAudit: undefined,
+        originalUrl: result,
+        originalSource: "Import local",
+        originalLicense: undefined,
+      });
+      form.setFieldsValue({
+        url: result,
+        source: "Import local",
+        license: "",
+        licenseUrl: "",
+        author: "",
+      });
       message.success(`${file.name} chargé`);
     };
     reader.readAsDataURL(file);
@@ -288,8 +358,26 @@ export const EditImage: React.FC<Props> = ({
           <Input onChange={(e) => setImageUrl(e.target.value)} />
         </Form.Item>
 
-        <Form.Item name="byline" label={fr.media.byline}>
-          <Input placeholder="Ex : Agence France-Presse (AFP) / Photo Jean Dupont" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Form.Item name="byline" label={fr.media.byline}>
+            <Input placeholder="Ex : Agence France-Presse (AFP) / Photo Jean Dupont" />
+          </Form.Item>
+
+          <Form.Item name="author" label="Auteur">
+            <Input placeholder="Ex : Jean Dupont" />
+          </Form.Item>
+
+          <Form.Item name="source" label="Source">
+            <Input placeholder="Ex : Wikimedia Commons, Openverse, AFP..." />
+          </Form.Item>
+
+          <Form.Item name="license" label="Licence d'exploitation">
+            <Input placeholder="Ex : CC BY-SA 4.0, CC0, Droits acquis..." />
+          </Form.Item>
+        </div>
+
+        <Form.Item name="licenseUrl" label="URL de la licence (optionnel)">
+          <Input placeholder="https://creativecommons.org/licenses/by-sa/4.0/" />
         </Form.Item>
 
         <Form.Item name="description" label={fr.media.description}>
@@ -298,14 +386,46 @@ export const EditImage: React.FC<Props> = ({
 
         <ReplaceMedia
           alternativeMedia={alternativeMedia}
-          currentMedia={image}
+          currentMedia={{
+            type: "image",
+            url: imageUrl,
+            byline: form.getFieldValue("byline") ?? image?.byline,
+            author: assetMeta.author,
+            source: assetMeta.source,
+            license: assetMeta.license,
+            licenseUrl: assetMeta.licenseUrl,
+            licenseValidated: assetMeta.licenseValidated,
+            rightsAudit: assetMeta.rightsAudit,
+            imageAsset: {
+              id: assetMeta.id || "img-current",
+              size: assetMeta.size || { width: 1200, height: 800 },
+            },
+          }}
           onSelectMedia={(selected) => {
             if (selected.type === "image") {
               setImageUrl(selected.url);
+              setBlurRegions(selected.blurRegions || []);
+              setAssetMeta({
+                id: selected.imageAsset?.id || `img-${Date.now()}`,
+                size: selected.imageAsset?.size || { width: 1200, height: 800 },
+                author: selected.author,
+                source: selected.source,
+                license: selected.license,
+                licenseUrl: selected.licenseUrl,
+                licenseValidated: Boolean(selected.licenseValidated),
+                rightsAudit: selected.rightsAudit,
+                originalUrl: selected.url,
+                originalSource: selected.source,
+                originalLicense: selected.license,
+              });
               form.setFieldsValue({
                 url: selected.url,
-                byline: selected.byline,
-                description: selected.description,
+                byline: selected.byline || "",
+                author: selected.author || "",
+                source: selected.source || "",
+                license: selected.license || "",
+                licenseUrl: selected.licenseUrl || "",
+                description: selected.description || "",
               });
             } else {
               onSave(selected);

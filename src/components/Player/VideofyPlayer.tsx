@@ -11,6 +11,11 @@ import {
 } from "@ant-design/icons";
 import { resolveSceneFromSegment } from "@/scenes/registry";
 import { computeSegmentTransitionState } from "@/scenes/kineticTypography";
+import {
+  formatMediaAttributionText,
+  getRenderedMedia,
+  isVectorOrDataScene,
+} from "@/lib/renderedMedia";
 import SceneCanvasLayer from "./SceneCanvasLayer";
 
 interface Props {
@@ -445,7 +450,10 @@ export const VideofyPlayer: React.FC<Props> = ({
   const progressActiveBg = playerConfig?.colors?.progress?.active?.background || "#2C4FE3";
   const progressInactiveBg = playerConfig?.colors?.progress?.inactive?.background || "rgba(0,0,0,0.5)";
 
-  const activeMedia = currentSegment?.mainMedia;
+  const activeMedia = currentSegment
+    ? getRenderedMedia(currentSegment)[0] ??
+      (!isVectorOrDataScene(currentSegment) ? currentSegment.mainMedia : undefined)
+    : undefined;
   const mediaUrl = getMediaUrl(activeMedia);
   const isVideo =
     activeMedia?.type === "video" ||
@@ -470,6 +478,8 @@ export const VideofyPlayer: React.FC<Props> = ({
   }, [currentSegment, cleanCaption, hasRealExternalMedia]);
 
   const showMediaLayer = !resolvedScene && (isImage || isVideo);
+  const subtitlePlacement = currentSegment?.style || "bottom";
+  const attributionText = showMediaLayer ? formatMediaAttributionText(activeMedia) : "";
 
   // Text placement positioning classes
   const placementClass = useMemo(() => {
@@ -665,36 +675,49 @@ export const VideofyPlayer: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Dynamic Synchronized Captions Overlay */}
+        {/* Dynamic Synchronized Captions Overlay & Bottom-Left Attribution Stack */}
         {currentSegment && renderedSubtitle && (
           <div
-            className={`absolute left-4 right-4 z-20 flex flex-col items-center pointer-events-none ${placementClass}`}
+            className={`absolute inset-x-0 z-20 flex flex-col items-center pointer-events-none ${placementClass}`}
           >
-            <div
-              className="inline-block px-4 py-2.5 rounded-lg text-center text-sm sm:text-base font-bold shadow-lg max-w-[90%] leading-relaxed transition-all duration-200"
-              style={{
-                backgroundColor: textBgColor,
-                color: textColor,
-              }}
-            >
-              {renderedSubtitle}
+            {subtitlePlacement === "bottom" && attributionText && (
+              <div
+                className="self-start mb-2 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/85 backdrop-blur-xs border border-white/15 text-[10px] font-medium tracking-wide text-gray-200 drop-shadow-md truncate"
+                style={{
+                  marginLeft: `${motionConfig.safeZones.leftPercent}%`,
+                  maxWidth: `${Math.round(motionConfig.sourceBadgeMaxWidthSafeAreaRatio * 100)}%`,
+                }}
+              >
+                <span className="truncate">{attributionText}</span>
+              </div>
+            )}
+            <div className="w-full px-4 flex justify-center">
+              <div
+                className="inline-block px-4 py-2.5 rounded-lg text-center text-sm sm:text-base font-bold shadow-lg max-w-[90%] leading-relaxed transition-all duration-200"
+                style={{
+                  backgroundColor: textBgColor,
+                  color: textColor,
+                }}
+              >
+                {renderedSubtitle}
+              </div>
             </div>
           </div>
         )}
 
-        {/* Photo / Footage Legal Attribution Badge (TOP-LEFT safe zone, avoiding TikTok overlay) */}
-        {showMediaLayer &&
-          (activeMedia?.author || activeMedia?.byline || activeMedia?.source) && (
-            <div className="absolute top-7 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/85 backdrop-blur-xs border border-white/15 text-[10px] font-medium tracking-wide text-gray-200 drop-shadow-md pointer-events-none max-w-[55%] truncate">
-              <span>
-                {activeMedia?.type === "video" ? "🎥 Vidéo : " : "📷 Photo : "}
-                {activeMedia?.author ||
-                  (activeMedia?.byline ? activeMedia.byline.replace(/^📷\s*/, "") : "")}
-                {activeMedia?.license ? ` · ${activeMedia.license}` : ""}
-                {activeMedia?.source ? ` · ${activeMedia.source}` : ""}
-              </span>
-            </div>
-          )}
+        {/* Bottom-left Safe-Area Attribution Badge when subtitle is top/middle/absent */}
+        {attributionText && (subtitlePlacement !== "bottom" || !renderedSubtitle) && (
+          <div
+            className="absolute z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/85 backdrop-blur-xs border border-white/15 text-[10px] font-medium tracking-wide text-gray-200 drop-shadow-md pointer-events-none truncate"
+            style={{
+              bottom: `${motionConfig.safeZones.bottomPercent}%`,
+              left: `${motionConfig.safeZones.leftPercent}%`,
+              maxWidth: `${Math.round(motionConfig.sourceBadgeMaxWidthSafeAreaRatio * 100)}%`,
+            }}
+          >
+            <span className="truncate">{attributionText}</span>
+          </div>
+        )}
       </div>
 
       {/* Floating Bottom Control Bar */}

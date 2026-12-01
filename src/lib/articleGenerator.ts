@@ -549,6 +549,7 @@ function buildMainMediaFromOpenverse(
       author: openverseItem.author,
       license: openverseItem.license,
       licenseUrl: openverseItem.licenseUrl,
+      licenseValidated: false,
       source: "Openverse",
       description: openverseItem.description || openverseItem.title || fallbackTitle,
       imageAsset: {

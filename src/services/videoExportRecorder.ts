@@ -17,9 +17,15 @@ import {
   resolveSceneFromSegment,
 } from "@/scenes/registry";
 import {
+  formatMediaAttributionText,
+  getRenderedMedia,
+  isVectorOrDataScene,
+} from "@/lib/renderedMedia";
+import {
   computeSegmentTransitionState,
   drawBroadcastTvChrome,
   drawKineticSubtitles,
+  drawMediaAttributionBadge,
   drawSameStoryCutComposite,
   drawStoryWipeTransition,
 } from "@/scenes/kineticTypography";
@@ -203,7 +209,9 @@ export async function recordPlayerVideo(
   const preloadedVideos = new Map<string, HTMLVideoElement | null>();
 
   for (const seg of allSegments) {
-    const media = seg.mainMedia || (seg.images && seg.images[0]);
+    const media =
+      getRenderedMedia(seg)[0] ??
+      (!isVectorOrDataScene(seg) ? seg.mainMedia : undefined);
     const mediaUrl = getMediaUrl(media);
     const isVideoMedia = media?.type === "video" || (mediaUrl && (mediaUrl.includes(".mp4") || mediaUrl.includes(".webm")));
 
@@ -495,7 +503,9 @@ export async function recordPlayerVideo(
     const [cleanCaption] = parsePronunciationText(rawSegText);
 
     // DRAW MEDIA (Video B-roll, Scraped Image, or Unified Canvas 2D Visual Scene)
-    const media = seg.mainMedia || (seg.images && seg.images[0]);
+    const media =
+      getRenderedMedia(seg)[0] ??
+      (!isVectorOrDataScene(seg) ? seg.mainMedia : undefined);
     const mediaUrl = getMediaUrl(media);
     const isVideoMedia = media?.type === "video" || (mediaUrl && (mediaUrl.includes(".mp4") || mediaUrl.includes(".webm")));
     const isFallbackDataUrl = Boolean(mediaUrl && mediaUrl.startsWith("data:image/svg+xml"));
@@ -724,20 +734,20 @@ export async function recordPlayerVideo(
     ctx.fillRect(0, height * 0.7, width, height * 0.3);
 
     // DRAW CAPTION CARTOUCHE WITH WORD-LEVEL SYNCHRONIZATION (shared safe-zone renderer)
-    if (cleanCaption.trim()) {
-      drawKineticSubtitles(ctx, {
-        text: cleanCaption,
-        words: speech?.words,
-        segmentTime: currentTime - seg.globalStart,
-        segmentDuration: segDuration,
-        canvasWidth: width,
-        canvasHeight: height,
-        placement: seg.style || "bottom",
-        motionPreset: "Actu",
-        backgroundColor: textBgColor,
-        textColor,
-      });
-    }
+    const renderedSubtitleBox = cleanCaption.trim()
+      ? drawKineticSubtitles(ctx, {
+          text: cleanCaption,
+          words: speech?.words,
+          segmentTime: currentTime - seg.globalStart,
+          segmentDuration: segDuration,
+          canvasWidth: width,
+          canvasHeight: height,
+          placement: seg.style || "bottom",
+          motionPreset: "Actu",
+          backgroundColor: textBgColor,
+          textColor,
+        })
+      : null;
 
     // 10-FRAME (0.33s) ANIMATED CUT OR DIRECTIONAL STORY WIPE TRANSITION
     if (transitionState.active) {
@@ -796,61 +806,16 @@ export async function recordPlayerVideo(
       ctx.drawImage(preloadedLogo, logoX, logoY, logoW, logoH);
     }
 
-    // DRAW PHOTO / FOOTAGE LEGAL CREDITS & WATERMARK (High-contrast badge in TOP-LEFT safe zone, safe from TikTok UI)
-    const mediaAuthor = media?.author || (media?.byline ? media.byline.replace(/^📷\s*/, "") : "");
-    const mediaLicense = media?.license || "";
-    const mediaSource = media?.source || (mediaUrl?.includes("openverse") ? "Openverse" : mediaUrl?.includes("wikimedia") ? "Wikimedia Commons" : "");
-
-    let legalBadge = "";
-    if (mediaAuthor && mediaLicense && mediaSource) {
-      legalBadge = `${isVideoMedia ? "Vidéo" : "Photo"} : ${mediaAuthor} · ${mediaLicense} · ${mediaSource}`;
-    } else if (mediaAuthor && mediaSource) {
-      legalBadge = `${isVideoMedia ? "Vidéo" : "Photo"} : ${mediaAuthor} · ${mediaSource}`;
-    } else if (mediaAuthor && mediaLicense) {
-      legalBadge = `${isVideoMedia ? "Vidéo" : "Photo"} : ${mediaAuthor} · ${mediaLicense}`;
-    } else if (media?.byline) {
-      legalBadge = media.byline.replace(/^📷\s*/, "");
-    } else if (mediaSource) {
-      legalBadge = `Source : ${mediaSource}`;
-    }
-
+    // DRAW PHOTO / FOOTAGE LEGAL ATTRIBUTION BADGE (Bottom-left safe area above subtitle box, separated from top channel branding)
+    const legalBadge = formatMediaAttributionText(media);
     if (legalBadge && hasActiveMediaRender) {
-      // Small 14px readable badge (top-left, below progress bar)
-      const badgeFontSize = Math.max(13, Math.round(isVertical ? width * 0.016 : width * 0.012));
-      ctx.font = `600 ${badgeFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-
-      const maxBadgeW = width * 0.55; // Prevent overlap with top-right channel logo
-      const textMetrics = ctx.measureText(legalBadge);
-      const padX = badgeFontSize * 0.8;
-      const padY = badgeFontSize * 0.45;
-      const badgeH = badgeFontSize + padY * 2;
-      const badgeW = Math.min(maxBadgeW, textMetrics.width + padX * 2);
-
-      // Top-left safe zone: x=24 or barMargin, y=50px (below progress indicators)
-      const badgeX = barMargin;
-      const badgeY = barTop + barHeight + Math.round(height * 0.018);
-
-      ctx.save();
-      // Translucent high-contrast pill
-      ctx.fillStyle = "rgba(0, 0, 0, 0.82)";
-      ctx.beginPath();
-      ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 6);
-      ctx.fill();
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
-      ctx.stroke();
-
-      // Clip text to avoid overflow beyond badgeW
-      ctx.beginPath();
-      ctx.rect(badgeX, badgeY, badgeW - padX, badgeH);
-      ctx.clip();
-
-      // Attribution text
-      ctx.fillStyle = "#f3f4f6";
-      ctx.fillText(legalBadge, badgeX + padX, badgeY + badgeH / 2);
-      ctx.restore();
+      drawMediaAttributionBadge(ctx, {
+        canvasWidth: width,
+        canvasHeight: height,
+        text: legalBadge,
+        subtitleBox: renderedSubtitleBox,
+        subtitlePlacement: seg.style || "bottom",
+      });
     }
 
     // Update progress callback every few frames

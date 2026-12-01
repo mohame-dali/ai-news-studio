@@ -3,6 +3,11 @@ import { MediaAssetType } from "@/types";
 import { Alert, Button, Empty, Flex, Input, Spin, Tag, Typography, message } from "antd";
 import { SearchOutlined, CheckCircleOutlined, WarningOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
 import { searchWikimediaMedia, MediaResult } from "@/services/mediaService";
+import {
+  buildMediaRightsAuditEntry,
+  hasKnownVerifiedLicense,
+  isOpenCommonsLicense,
+} from "@/lib/renderedMedia";
 
 interface Props {
   alternativeMedia?: MediaAssetType[];
@@ -41,6 +46,11 @@ export const ReplaceMedia: React.FC<Props> = ({
   };
 
   const handleSelectWikimedia = (item: MediaResult) => {
+    const verifiedOpenLicense =
+      hasKnownVerifiedLicense(item.license) &&
+      isOpenCommonsLicense(item.license) &&
+      Boolean(item.licenseUrl?.trim());
+
     let asset: MediaAssetType;
     if (item.type === "video") {
       asset = {
@@ -49,9 +59,9 @@ export const ReplaceMedia: React.FC<Props> = ({
         byline: item.author,
         author: item.author,
         description: item.title || item.description,
-        license: item.license,
-        licenseUrl: item.licenseUrl,
-        licenseValidated: true, // User intentionally selected validated legal media
+        license: item.license || "",
+        licenseUrl: item.licenseUrl || "",
+        licenseValidated: verifiedOpenLicense,
         source: "Wikimedia Commons",
         videoAsset: {
           id: `vid-wiki-${Date.now()}`,
@@ -67,9 +77,9 @@ export const ReplaceMedia: React.FC<Props> = ({
         byline: item.author,
         author: item.author,
         description: item.title || item.description,
-        license: item.license,
-        licenseUrl: item.licenseUrl,
-        licenseValidated: true, // User intentionally selected validated legal media
+        license: item.license || "",
+        licenseUrl: item.licenseUrl || "",
+        licenseValidated: verifiedOpenLicense,
         source: "Wikimedia Commons",
         imageAsset: {
           id: `img-wiki-${Date.now()}`,
@@ -78,10 +88,26 @@ export const ReplaceMedia: React.FC<Props> = ({
       };
     }
 
+    if (verifiedOpenLicense) {
+      asset = {
+        ...asset,
+        rightsAudit: buildMediaRightsAuditEntry(asset, "Wikimedia Commons (Licence libre vérifiée)"),
+      };
+    }
+
     onSelectMedia(asset);
-    onValidateLicense?.(true);
-    message.success(`Média sélectionné avec licence conforme : ${item.license || "CC"}`);
+    onValidateLicense?.(verifiedOpenLicense);
+    if (verifiedOpenLicense) {
+      message.success(`Média sélectionné avec licence conforme : ${item.license}`);
+    } else {
+      message.warning(
+        "Média sélectionné, mais sa licence est absente ou non vérifiée : validation manuelle bloquée tant que la licence n'est pas confirmée."
+      );
+    }
   };
+
+  const currentLicenseKnown = hasKnownVerifiedLicense(currentMedia?.license);
+  const isCurrentCertified = Boolean(currentMedia?.licenseValidated && currentLicenseKnown);
 
   return (
     <div className="mt-4 pt-4 border-t border-gray-200 dark:border-gray-700">
@@ -102,13 +128,13 @@ export const ReplaceMedia: React.FC<Props> = ({
             <Typography.Text strong className="text-xs uppercase tracking-wider text-blue-900 dark:text-blue-300 flex items-center gap-1">
               <SafetyCertificateOutlined /> Carte de Droits d'Auteur
             </Typography.Text>
-            {currentMedia.licenseValidated ? (
+            {isCurrentCertified ? (
               <Tag color="success" className="text-[11px] font-semibold">
                 <CheckCircleOutlined /> Licence Validée
               </Tag>
             ) : (
-              <Tag color="warning" className="text-[11px] font-semibold">
-                ⚠️ Validation Requise
+              <Tag color={currentLicenseKnown ? "warning" : "error"} className="text-[11px] font-semibold">
+                {currentLicenseKnown ? "⚠️ Validation Requise" : "⛔ Licence Inconnue"}
               </Tag>
             )}
           </Flex>
@@ -121,22 +147,24 @@ export const ReplaceMedia: React.FC<Props> = ({
             <div>
               <span className="text-gray-500 block">Auteur / Crédit :</span>
               <span className="font-semibold truncate block" title={currentMedia.byline}>
-                {currentMedia.byline || "Non spécifié"}
+                {currentMedia.byline || currentMedia.author || "Non spécifié"}
               </span>
             </div>
             <div className="col-span-2">
               <span className="text-gray-500 block">Licence d'exploitation :</span>
-              {currentMedia.licenseUrl ? (
+              {currentLicenseKnown && currentMedia.licenseUrl ? (
                 <a
                   href={currentMedia.licenseUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="text-blue-600 hover:underline font-semibold"
                 >
-                  {currentMedia.license || "Creative Commons (Détails)"}
+                  {currentMedia.license}
                 </a>
               ) : (
-                <span className="font-semibold">{currentMedia.license || "Droit de citation de presse"}</span>
+                <span className={`font-semibold ${currentLicenseKnown ? "" : "text-red-600 dark:text-red-400"}`}>
+                  {currentLicenseKnown ? currentMedia.license : "Licence inconnue / non vérifiée"}
+                </span>
               )}
             </div>
           </div>

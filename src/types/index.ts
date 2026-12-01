@@ -89,6 +89,18 @@ export const blurRegionSchema = z.object({
 
 export type BlurRegion = z.infer<typeof blurRegionSchema>;
 
+export const mediaRightsAuditSchema = z.object({
+  mediaId: z.string(),
+  mediaUrl: z.string().optional(),
+  source: z.string(),
+  license: z.string(),
+  validatedAt: z.string(),
+  validatedBy: z.string(),
+  hash: z.string(),
+});
+
+export type MediaRightsAudit = z.infer<typeof mediaRightsAuditSchema>;
+
 export const imageSchema = z.object({
   type: z.literal("image"),
   byline: z.string().optional(),
@@ -102,6 +114,7 @@ export const imageSchema = z.object({
   licenseValidated: z.boolean().optional(),
   source: z.string().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
+  rightsAudit: mediaRightsAuditSchema.optional(),
 });
 
 export type ImageType = z.infer<typeof imageSchema>;
@@ -121,6 +134,7 @@ export const videoSchema = z.object({
   licenseValidated: z.boolean().optional(),
   source: z.string().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
+  rightsAudit: mediaRightsAuditSchema.optional(),
 });
 
 export type VideoType = z.infer<typeof videoSchema>;
@@ -135,6 +149,7 @@ export const mapSchema = z.object({
   licenseValidated: z.boolean().optional(),
   source: z.string().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
+  rightsAudit: mediaRightsAuditSchema.optional(),
 });
 
 export type MapType = z.infer<typeof mapSchema>;
@@ -354,6 +369,8 @@ export const segmentSchema = z.object({
   slotType: segmentSlotTypeEnum.optional(),
   slotLabel: z.string().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
+  rightsAudit: mediaRightsAuditSchema.optional(),
+  rightsAuditHistory: z.array(mediaRightsAuditSchema).optional(),
 });
 
 export type SegmentType = z.infer<typeof segmentSchema>;

@@ -1,4 +1,4 @@
-import { Tab, normalizeNewsCategory } from "@/types";
+import { MediaAssetType, Tab, normalizeNewsCategory } from "@/types";
 
 export interface TabApprovalValidationResult {
   valid: boolean;
@@ -212,3 +212,59 @@ export function isScriptUnchanged(tabs: Tab[], approvedSnapshot: string[]): bool
   }
   return currentTexts.every((text, idx) => text === approvedSnapshot[idx]);
 }
+
+/**
+ * Synchronous deterministic 64-bit FNV-1a dual-lane hash encoded as 16-char hex.
+ * Used in synchronous UI handlers and rights-audit validation without async WebCrypto or Node crypto.
+ */
+export function computeDeterministicHash(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (c + i) & 0xff;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const part1 = (h1 >>> 0).toString(16).padStart(8, "0");
+  const part2 = (h2 >>> 0).toString(16).padStart(8, "0");
+  return `${part1}${part2}`;
+}
+
+/**
+ * Resolve a stable per-asset identifier for binding media rights certification.
+ */
+export function getMediaAssetId(media: MediaAssetType | undefined | null): string {
+  if (!media) return "";
+  if (media.type === "image") {
+    return media.imageAsset?.id || media.url || "";
+  }
+  if (media.type === "video") {
+    return media.videoAsset?.id || media.url || "";
+  }
+  if (media.type === "map") {
+    return `map:${media.location.lat.toFixed(4)},${media.location.lon.toFixed(4)}`;
+  }
+  return "";
+}
+
+/**
+ * Compute a deterministic synchronous audit hash strictly bound to the active media asset's identity and license fields.
+ */
+export function computeMediaRightsHash(media: MediaAssetType | undefined | null): string {
+  if (!media) return "";
+  const url = "url" in media && typeof media.url === "string" ? media.url.trim() : "";
+  const payload = JSON.stringify({
+    id: getMediaAssetId(media),
+    type: media.type,
+    url,
+    source: (media.source || "").trim(),
+    license: (media.license || "").trim(),
+    licenseUrl: (media.licenseUrl || "").trim(),
+    author: (media.author || "").trim(),
+    byline: (media.byline || "").trim(),
+  });
+  return computeDeterministicHash(payload);
+}
+

@@ -1,4 +1,5 @@
 import {
+  getSafeZoneRect,
   motionConfig,
   type MotionPreset,
   type SafeZoneRect,
@@ -7,6 +8,7 @@ import {
   fitTextBoxToSafeArea,
   getWordHighlightState,
   getWordTimings,
+  type SafeTextBox,
   type TimedWord,
 } from "@/lib/wordHighlight";
 import type { SceneProvenance } from "@/types";
@@ -65,7 +67,7 @@ export function wrapCanvasLines(
 export function drawKineticSubtitles(
   ctx: CanvasRenderingContext2D,
   options: SubtitleRenderOptions
-): void {
+): SafeTextBox | null {
   const {
     text,
     words,
@@ -81,7 +83,7 @@ export function drawKineticSubtitles(
   } = options;
 
   const trimmed = text.trim();
-  if (!trimmed) return;
+  if (!trimmed) return null;
 
   const isVertical = canvasHeight >= canvasWidth;
   const fontSize = Math.round(
@@ -226,6 +228,125 @@ export function drawKineticSubtitles(
   });
 
   ctx.restore();
+  return safeBox;
+}
+
+export interface MediaAttributionLayout {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontSize: number;
+  padX: number;
+  padY: number;
+}
+
+export function computeMediaAttributionLayout(params: {
+  canvasWidth: number;
+  canvasHeight: number;
+  textWidth: number;
+  subtitleBox?: SafeTextBox | null;
+  subtitlePlacement?: "top" | "middle" | "bottom";
+  topChromeBottomY?: number;
+}): MediaAttributionLayout {
+  const {
+    canvasWidth,
+    canvasHeight,
+    textWidth,
+    subtitleBox,
+    subtitlePlacement = "bottom",
+    topChromeBottomY,
+  } = params;
+
+  const safeZone = getSafeZoneRect(canvasWidth, canvasHeight);
+  const isVertical = canvasHeight >= canvasWidth;
+  const fontSize = Math.max(
+    13,
+    Math.round(isVertical ? canvasWidth * 0.017 : canvasWidth * 0.0125)
+  );
+  const padX = Math.round(fontSize * 0.8);
+  const padY = Math.round(fontSize * 0.45);
+  const height = fontSize + padY * 2;
+  const maxBadgeW = Math.min(
+    safeZone.width * 0.82,
+    canvasWidth * motionConfig.sourceBadgeMaxWidthSafeAreaRatio
+  );
+  const width = Math.min(maxBadgeW, Math.max(fontSize * 4, Math.ceil(textWidth) + padX * 2));
+  const x = safeZone.left;
+
+  const gap = Math.round(canvasHeight * 0.012);
+  const minY = Math.max(safeZone.top, topChromeBottomY ?? safeZone.top);
+
+  let y: number;
+  if (subtitleBox && subtitlePlacement === "bottom") {
+    y = Math.max(minY, subtitleBox.y - gap - height);
+  } else {
+    y = Math.max(minY, safeZone.bottom - height);
+  }
+
+  return {
+    x,
+    y,
+    width,
+    height,
+    fontSize,
+    padX,
+    padY,
+  };
+}
+
+export function drawMediaAttributionBadge(
+  ctx: CanvasRenderingContext2D,
+  options: {
+    canvasWidth: number;
+    canvasHeight: number;
+    text: string;
+    subtitleBox?: SafeTextBox | null;
+    subtitlePlacement?: "top" | "middle" | "bottom";
+    topChromeBottomY?: number;
+  }
+): MediaAttributionLayout | null {
+  const cleanText = options.text.trim();
+  if (!cleanText) return null;
+
+  const isVertical = options.canvasHeight >= options.canvasWidth;
+  const fontSize = Math.max(
+    13,
+    Math.round(isVertical ? options.canvasWidth * 0.017 : options.canvasWidth * 0.0125)
+  );
+
+  ctx.save();
+  ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+
+  const measuredWidth = ctx.measureText(cleanText).width;
+  const layout = computeMediaAttributionLayout({
+    canvasWidth: options.canvasWidth,
+    canvasHeight: options.canvasHeight,
+    textWidth: measuredWidth,
+    subtitleBox: options.subtitleBox,
+    subtitlePlacement: options.subtitlePlacement,
+    topChromeBottomY: options.topChromeBottomY,
+  });
+
+  ctx.fillStyle = "rgba(0, 0, 0, 0.82)";
+  ctx.beginPath();
+  ctx.roundRect(layout.x, layout.y, layout.width, layout.height, 6);
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.rect(layout.x, layout.y, layout.width - layout.padX * 0.5, layout.height);
+  ctx.clip();
+
+  ctx.fillStyle = "#f3f4f6";
+  ctx.fillText(cleanText, layout.x + layout.padX, layout.y + layout.height / 2);
+  ctx.restore();
+
+  return layout;
 }
 
 export function formatBroadcastCategoryLabel(

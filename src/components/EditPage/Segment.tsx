@@ -12,6 +12,7 @@ import {
   Switch,
   Tag,
   Tooltip,
+  message,
 } from "antd";
 import {
   CopyOutlined,
@@ -26,6 +27,13 @@ import MediaAsset from "./MediaAsset";
 import SceneConfigPanel from "./SceneConfigPanel";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
 import { fr } from "@/lib/i18n";
+import { SegmentType, Tab } from "@/types";
+import { useGlobalState } from "@/state/globalState";
+import {
+  applySegmentLicenseCertification,
+  evaluateSegmentMediaRights,
+  replaceSegmentMainMedia,
+} from "@/lib/renderedMedia";
 
 interface SegmentProps {
   id: string | number;
@@ -60,26 +68,77 @@ export const Segment: FC<SegmentProps> = ({
     width: "100%",
   };
 
+  const { setTabs } = useGlobalState();
   const form = Form.useFormInstance();
-  const allMedia = form?.getFieldValue([
-    "tabs",
-    manuscriptIndex,
-    "manuscript",
-    "media",
-  ]) || [];
+  const allMedia =
+    form?.getFieldValue(["tabs", manuscriptIndex, "manuscript", "media"]) || [];
 
-  const watchedText = Form.useWatch(
-    ["tabs", manuscriptIndex, "manuscript", "segments", position, "text"],
+  const watchedSegment = Form.useWatch(
+    ["tabs", manuscriptIndex, "manuscript", "segments", position],
     form
-  );
-  const watchedGraphicMode = Form.useWatch(
-    ["tabs", manuscriptIndex, "manuscript", "segments", position, "graphicMode"],
-    form
-  );
-  const watchedScene = Form.useWatch(
-    ["tabs", manuscriptIndex, "manuscript", "segments", position, "scene"],
-    form
-  );
+  ) as SegmentType | undefined;
+
+  const watchedText = watchedSegment?.text;
+  const watchedGraphicMode = watchedSegment?.graphicMode;
+  const watchedScene = watchedSegment?.scene;
+
+  const syncSegmentUpdate = (nextSegment: SegmentType) => {
+    form.setFieldValue(
+      ["tabs", manuscriptIndex, "manuscript", "segments", position],
+      nextSegment
+    );
+    const latestTabs = form.getFieldValue("tabs") as Tab[] | undefined;
+    if (Array.isArray(latestTabs)) {
+      setTabs([...latestTabs]);
+    }
+  };
+
+  const rightsEvaluation = watchedSegment
+    ? evaluateSegmentMediaRights(watchedSegment, {
+        tabIndex: manuscriptIndex,
+        segmentIndex: position,
+      })
+    : null;
+
+  const statusTag = (() => {
+    switch (rightsEvaluation?.status) {
+      case "licensed":
+        return { color: "success" as const, label: "Licence certifiée" };
+      case "pendingValidation":
+        return { color: "warning" as const, label: "Validation requise" };
+      case "unlicensed":
+        return { color: "error" as const, label: "Licence inconnue" };
+      case "unused":
+      default:
+        return { color: "default" as const, label: "Non requis (Scène / Interne)" };
+    }
+  })();
+
+  const handleToggleLicense = (checked: boolean) => {
+    const baseSegment =
+      (form.getFieldValue([
+        "tabs",
+        manuscriptIndex,
+        "manuscript",
+        "segments",
+        position,
+      ]) as SegmentType | undefined) || watchedSegment;
+    if (!baseSegment) return;
+
+    const result = applySegmentLicenseCertification(baseSegment, checked);
+    if (!result.ok) {
+      message.error(result.error || "Impossible de certifier ce média.");
+      syncSegmentUpdate(result.segment);
+      return;
+    }
+
+    syncSegmentUpdate(result.segment);
+    if (checked) {
+      message.success("Licence du média actif certifiée et horodatée.");
+    } else {
+      message.info("Certification du média actif retirée.");
+    }
+  };
 
   return (
     <div ref={setNodeRef} style={style}>
@@ -100,12 +159,33 @@ export const Segment: FC<SegmentProps> = ({
 
           {/* Media Thumbnail & Picker */}
           <div className="w-[140px] sm:w-[170px] shrink-0">
-            <Form.Item
-              name={[position, "mainMedia"]}
-              className="mb-0"
-            >
-              <MediaAsset allMedia={allMedia} />
+            <Form.Item name={[position, "mainMedia"]} hidden>
+              <Input />
             </Form.Item>
+            <Form.Item
+              name={[position, "licenseValidated"]}
+              valuePropName="checked"
+              hidden
+            >
+              <Switch />
+            </Form.Item>
+            <MediaAsset
+              value={watchedSegment?.mainMedia}
+              allMedia={allMedia}
+              onChange={(nextMedia) => {
+                const baseSegment =
+                  (form.getFieldValue([
+                    "tabs",
+                    manuscriptIndex,
+                    "manuscript",
+                    "segments",
+                    position,
+                  ]) as SegmentType | undefined) || watchedSegment;
+                if (!baseSegment) return;
+                const nextSegment = replaceSegmentMainMedia(baseSegment, nextMedia);
+                syncSegmentUpdate(nextSegment);
+              }}
+            />
           </div>
 
           {/* Content & Settings */}
@@ -125,7 +205,11 @@ export const Segment: FC<SegmentProps> = ({
 
             <Row gutter={[12, 12]}>
               <Col xs={24} sm={8} key="mood">
-                <Form.Item label={fr.editor.moodLabel} name={[position, "mood"]} className="mb-2">
+                <Form.Item
+                  label={fr.editor.moodLabel}
+                  name={[position, "mood"]}
+                  className="mb-2"
+                >
                   <Select
                     options={moods.map((m) => ({
                       value: m.id,
@@ -136,7 +220,11 @@ export const Segment: FC<SegmentProps> = ({
               </Col>
 
               <Col xs={24} sm={8} key="style">
-                <Form.Item label={fr.editor.placementLabel} name={[position, "style"]} className="mb-2">
+                <Form.Item
+                  label={fr.editor.placementLabel}
+                  name={[position, "style"]}
+                  className="mb-2"
+                >
                   <Select
                     options={textPlacements.map((t) => ({
                       value: t.id,
@@ -191,26 +279,32 @@ export const Segment: FC<SegmentProps> = ({
 
               <Col xs={24} sm={12} key="licenseValidation">
                 <div className="p-2 bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-md">
-                  <div className="flex items-center justify-between mb-1">
+                  <div className="flex items-center justify-between mb-1 gap-1">
                     <span className="text-[11px] font-semibold text-blue-900 dark:text-blue-200 flex items-center gap-1">
                       <SafetyCertificateOutlined /> Carte de Droits
                     </span>
-                    <Tag color="blue" className="text-[10px] m-0">
-                      Conformité Légale
+                    <Tag color={statusTag.color} className="text-[10px] m-0">
+                      {statusTag.label}
                     </Tag>
                   </div>
-                  <Form.Item
-                    name={[position, "licenseValidated"]}
-                    valuePropName="checked"
-                    className="mb-0"
-                    initialValue={true}
-                  >
-                    <Switch
-                      checkedChildren="Licence certifiée"
-                      unCheckedChildren="Licence non certifiée"
-                      className="w-full text-xs"
-                    />
-                  </Form.Item>
+                  <Switch
+                    checked={rightsEvaluation?.status === "licensed"}
+                    disabled={!rightsEvaluation?.requiresCertification}
+                    onChange={handleToggleLicense}
+                    checkedChildren="Licence certifiée"
+                    unCheckedChildren={
+                      rightsEvaluation?.requiresCertification
+                        ? "Licence non certifiée"
+                        : "Aucun média externe actif"
+                    }
+                    className="w-full text-xs"
+                  />
+                  {rightsEvaluation?.requiresCertification && (
+                    <div className="mt-1 text-[10px] text-gray-600 dark:text-gray-300 truncate">
+                      {rightsEvaluation.source} ·{" "}
+                      {rightsEvaluation.license || "Licence inconnue / à renseigner"}
+                    </div>
+                  )}
                 </div>
               </Col>
             </Row>
@@ -222,7 +316,11 @@ export const Segment: FC<SegmentProps> = ({
               />
             </Form.Item>
 
-            <Flex justify="space-between" align="center" className="mt-2 pt-2 border-t border-gray-100 dark:border-gray-800">
+            <Flex
+              justify="space-between"
+              align="center"
+              className="mt-2 pt-2 border-t border-gray-100 dark:border-gray-800"
+            >
               <Form.Item name={[position, "customAudio"]} className="mb-0">
                 <AudioRecorder />
               </Form.Item>
