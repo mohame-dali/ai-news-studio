@@ -162,6 +162,15 @@ export const Segment: FC<SegmentProps> = ({
             <Form.Item name={[position, "mainMedia"]} hidden>
               <Input />
             </Form.Item>
+            <Form.Item name={[position, "audioDuration"]} hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name={[position, "start"]} hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name={[position, "end"]} hidden>
+              <Input />
+            </Form.Item>
             <Form.Item
               name={[position, "licenseValidated"]}
               valuePropName="checked"
@@ -196,6 +205,19 @@ export const Segment: FC<SegmentProps> = ({
                   rows={3}
                   placeholder={fr.editor.textPlaceholder}
                   className="font-medium"
+                  onChange={() => {
+                    form.setFieldValue(
+                      [
+                        "tabs",
+                        manuscriptIndex,
+                        "manuscript",
+                        "segments",
+                        position,
+                        "audioDuration",
+                      ],
+                      undefined
+                    );
+                  }}
                 />
               </Form.Item>
               <div className="mt-1 text-[11px] text-gray-500">

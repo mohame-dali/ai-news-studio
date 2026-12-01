@@ -175,6 +175,42 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     updateGenerationData(generationId, revalidatedTabs);
   }, [tabs, generationId, setTabs, form]);
 
+  // Keep AntD Form timing fields in sync when PreviewOutput / DownloadModal persist audioDuration
+  useEffect(() => {
+    if (!tabs || tabs.length === 0) return;
+    tabs.forEach((tabItem, tIdx) => {
+      const segs = tabItem?.manuscript?.segments || [];
+      segs.forEach((seg, sIdx) => {
+        const formSeg = form.getFieldValue([
+          "tabs",
+          tIdx,
+          "manuscript",
+          "segments",
+          sIdx,
+        ]);
+        if (!formSeg) return;
+        if (formSeg.audioDuration !== seg.audioDuration) {
+          form.setFieldValue(
+            ["tabs", tIdx, "manuscript", "segments", sIdx, "audioDuration"],
+            seg.audioDuration
+          );
+        }
+        if (formSeg.start !== seg.start) {
+          form.setFieldValue(
+            ["tabs", tIdx, "manuscript", "segments", sIdx, "start"],
+            seg.start
+          );
+        }
+        if (formSeg.end !== seg.end) {
+          form.setFieldValue(
+            ["tabs", tIdx, "manuscript", "segments", sIdx, "end"],
+            seg.end
+          );
+        }
+      });
+    });
+  }, [tabs, form]);
+
   const getLatestTabsSnapshot = (): Tab[] => {
     const formTabs = form.getFieldValue("tabs") as Tab[] | undefined;
     const sourceTabs = Array.isArray(formTabs) && formTabs.length > 0 ? formTabs : tabs;
@@ -339,9 +375,49 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       initialValues={{ tabs, config: config.config }}
       layout="vertical"
       form={form}
-      onValuesChange={(_changed, allValues) => {
-        if (allValues.tabs) {
-          setTabs(allValues.tabs);
+      onValuesChange={(changedValues, allValues) => {
+        const fullTabs = (form.getFieldsValue(true)?.tabs || allValues.tabs) as
+          | Tab[]
+          | undefined;
+        if (fullTabs) {
+          let nextTabs = fullTabs;
+          if (Array.isArray(changedValues?.tabs)) {
+            let cleared = false;
+            nextTabs = fullTabs.map((tabItem, tIdx) => {
+              const changedSegs = changedValues.tabs?.[tIdx]?.manuscript?.segments;
+              if (!Array.isArray(changedSegs) || !tabItem?.manuscript?.segments) {
+                return tabItem;
+              }
+              let tabCleared = false;
+              const nextSegs = tabItem.manuscript.segments.map((seg, sIdx) => {
+                const ch = changedSegs[sIdx];
+                if (
+                  ch &&
+                  (ch.text !== undefined || ch.texts !== undefined) &&
+                  seg.audioDuration !== undefined
+                ) {
+                  cleared = true;
+                  tabCleared = true;
+                  form.setFieldValue(
+                    ["tabs", tIdx, "manuscript", "segments", sIdx, "audioDuration"],
+                    undefined
+                  );
+                  return { ...seg, audioDuration: undefined };
+                }
+                return seg;
+              });
+              return tabCleared
+                ? {
+                    ...tabItem,
+                    manuscript: { ...tabItem.manuscript, segments: nextSegs },
+                  }
+                : tabItem;
+            });
+            if (!cleared) {
+              nextTabs = fullTabs;
+            }
+          }
+          setTabs(nextTabs);
         }
       }}
     >

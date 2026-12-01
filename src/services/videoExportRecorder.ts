@@ -6,8 +6,21 @@
  */
 
 import { BlurRegion, MediaAssetType, PlayerConfig, ProcessedManuscript, SegmentType } from "@/types";
-import { parsePronunciationText } from "@/lib/manuscriptProcessor";
-import { fetchEdgeTts, decodeAudioBase64, TtsWord } from "@/services/ttsService";
+import {
+  type AudioBufferLike,
+  type AudioBufferLookup,
+  type EditionAudioCue,
+  type ManuscriptAudioTimelineResult,
+  parsePronunciationText,
+  syncManuscriptAudioTimeline,
+} from "@/lib/manuscriptProcessor";
+import {
+  cleanSpokenText,
+  decodeAudioBase64,
+  fetchEdgeTts,
+  setCachedTtsAudioBuffer,
+  TtsWord,
+} from "@/services/ttsService";
 import { motionConfig } from "@/config/motionConfig";
 import {
   buildSceneRenderContext,
@@ -155,6 +168,61 @@ function wrapCanvasText(
   return lines;
 }
 
+export interface ScheduledExportCue {
+  cue: EditionAudioCue;
+  tabIndex: number;
+  segmentIndex: number;
+  segmentId: string;
+  globalStart: number;
+  globalEnd: number;
+  duration: number;
+  audioOffsetSec: number;
+  audioBuffer: AudioBufferLike | null;
+}
+
+export interface ExportAudioSchedule {
+  timeline: ManuscriptAudioTimelineResult;
+  cues: EditionAudioCue[];
+  scheduledCues: ScheduledExportCue[];
+  totalMixedDuration: number;
+}
+
+/**
+ * Pure deterministic scheduler used by both export recording and unit tests
+ * to guarantee 1:1 parity between AudioBufferSourceNode start offsets,
+ * visual segment boundaries, and the expected duration sent to /api/transcode.
+ */
+export function prepareExportAudioSchedule(
+  manuscripts: ProcessedManuscript[],
+  audioBuffersBySegmentId: AudioBufferLookup,
+  audioContextStartTime = 0
+): ExportAudioSchedule {
+  const timeline = syncManuscriptAudioTimeline(manuscripts, audioBuffersBySegmentId);
+  const scheduledCues: ScheduledExportCue[] = timeline.cues.map((cue) => ({
+    cue,
+    tabIndex: cue.tabIndex,
+    segmentIndex: cue.segmentIndex,
+    segmentId: cue.segmentId,
+    globalStart: cue.start,
+    globalEnd: cue.end,
+    duration: cue.duration,
+    audioOffsetSec: Number((audioContextStartTime + cue.start).toFixed(6)),
+    audioBuffer: cue.audioBuffer,
+  }));
+
+  const totalMixedDuration =
+    scheduledCues.length > 0
+      ? scheduledCues[scheduledCues.length - 1].globalEnd
+      : 10;
+
+  return {
+    timeline,
+    cues: timeline.cues,
+    scheduledCues,
+    totalMixedDuration,
+  };
+}
+
 /**
  * Executes a full client-side recording of the news video with real Edge-TTS audio.
  */
@@ -163,39 +231,15 @@ export async function recordPlayerVideo(
   playerConfig: PlayerConfig | undefined,
   options: ExportOptions,
   onProgress?: (progress: ExportProgress) => void
-): Promise<{ blob: Blob; url: string; filename: string }> {
-  // 1. Flatten segments
-  let offset = 0;
+): Promise<{
+  blob: Blob;
+  url: string;
+  filename: string;
+  totalMixedDuration: number;
+  syncedManuscripts: ProcessedManuscript[];
+  cues: EditionAudioCue[];
+}> {
   const isMultiStory = manuscripts.length > 1;
-  const allSegments: (SegmentType & {
-    globalStart: number;
-    globalEnd: number;
-    manuscriptIndex: number;
-  })[] = [];
-
-  manuscripts.forEach((m, mIdx) => {
-    const storySourceDate =
-      m.meta?.pubdate && !Number.isNaN(Date.parse(m.meta.pubdate))
-        ? new Date(m.meta.pubdate).toLocaleDateString("fr-FR")
-        : undefined;
-    (m.segments || []).forEach((s) => {
-      const segDuration = Math.max(2, (s.end ?? 4) - (s.start ?? 0));
-      const globalStart = offset;
-      const globalEnd = offset + segDuration;
-      offset = globalEnd;
-
-      allSegments.push({
-        ...s,
-        storyNumber: s.storyNumber ?? (isMultiStory ? mIdx + 1 : undefined),
-        sourceDate: s.sourceDate ?? storySourceDate,
-        globalStart,
-        globalEnd,
-        manuscriptIndex: mIdx,
-      });
-    });
-  });
-
-  const totalDuration = allSegments.length > 0 ? allSegments[allSegments.length - 1].globalEnd : 10;
   const isVertical = options.exportType === "Vertical";
 
   // Canvas dimensions (HD quality)
@@ -204,24 +248,28 @@ export async function recordPlayerVideo(
 
   onProgress?.({ percent: 5, message: "Préparation des visuels et médias..." });
 
-  // 2. Preload images and video B-roll assets
+  // 1. Preload images and video B-roll assets across manuscripts
   const preloadedImages = new Map<string, HTMLImageElement | null>();
   const preloadedVideos = new Map<string, HTMLVideoElement | null>();
 
-  for (const seg of allSegments) {
-    const media =
-      getRenderedMedia(seg)[0] ??
-      (!isVectorOrDataScene(seg) ? seg.mainMedia : undefined);
-    const mediaUrl = getMediaUrl(media);
-    const isVideoMedia = media?.type === "video" || (mediaUrl && (mediaUrl.includes(".mp4") || mediaUrl.includes(".webm")));
+  for (const m of manuscripts) {
+    for (const seg of m.segments || []) {
+      const media =
+        getRenderedMedia(seg)[0] ??
+        (!isVectorOrDataScene(seg) ? seg.mainMedia : undefined);
+      const mediaUrl = getMediaUrl(media);
+      const isVideoMedia =
+        media?.type === "video" ||
+        (mediaUrl && (mediaUrl.includes(".mp4") || mediaUrl.includes(".webm")));
 
-    if (mediaUrl) {
-      if (isVideoMedia && !preloadedVideos.has(mediaUrl)) {
-        const loadedVideo = await preloadVideo(mediaUrl);
-        preloadedVideos.set(mediaUrl, loadedVideo);
-      } else if (!isVideoMedia && !preloadedImages.has(mediaUrl)) {
-        const loaded = await preloadImage(mediaUrl);
-        preloadedImages.set(mediaUrl, loaded);
+      if (mediaUrl) {
+        if (isVideoMedia && !preloadedVideos.has(mediaUrl)) {
+          const loadedVideo = await preloadVideo(mediaUrl);
+          preloadedVideos.set(mediaUrl, loadedVideo);
+        } else if (!isVideoMedia && !preloadedImages.has(mediaUrl)) {
+          const loaded = await preloadImage(mediaUrl);
+          preloadedImages.set(mediaUrl, loaded);
+        }
       }
     }
   }
@@ -237,7 +285,7 @@ export async function recordPlayerVideo(
   const preloadedChannelLogo =
     options.logo && channelLogoUrl ? await preloadImage(channelLogoUrl) : null;
 
-  // 3. Setup AudioContext and Destination
+  // 2. Setup AudioContext and Destination
   const AudioContextClass =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -257,47 +305,84 @@ export async function recordPlayerVideo(
       audioDest = null;
     }
   }
-  let audioStartTime = 0;
 
-  // 4. Generate & Decode Edge-TTS audio for each segment
-  const segmentSpeechMap = new Map<
-    number,
-    { buffer: AudioBuffer | null; words: TtsWord[]; durationSec: number }
-  >();
+  // 3. Synthesize / reuse cached Edge-TTS audio & decode AudioBuffers BEFORE scheduling timeline
+  const audioBuffersBySegmentId: Record<string, AudioBuffer> = {};
+  const ttsWordsMap = new Map<string, TtsWord[]>();
 
   if (options.audio && options.voice && audioCtx && audioDest) {
     onProgress?.({ percent: 12, message: "Génération de la voix off neurale (Edge-TTS)..." });
 
-    for (let i = 0; i < allSegments.length; i++) {
-      const seg = allSegments[i];
-      const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
-      const [, spokenText] = parsePronunciationText(rawText);
+    for (let mIdx = 0; mIdx < manuscripts.length; mIdx++) {
+      const m = manuscripts[mIdx];
+      const segs = m?.segments || [];
+      for (let sIdx = 0; sIdx < segs.length; sIdx++) {
+        const seg = segs[sIdx];
+        const segId = String(seg?.id ?? `tab-${mIdx}-seg-${sIdx}`);
+        const scopedKey = `${mIdx}:${segId}`;
+        const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
+        const [, spokenText] = parsePronunciationText(rawText);
+        const clean = cleanSpokenText(spokenText);
 
-      if (spokenText.trim()) {
-        try {
-          const ttsData = await fetchEdgeTts(spokenText, "fr-FR-DeniseNeural");
-          let audioBuffer: AudioBuffer | null = null;
-          if (ttsData.audioBase64) {
-            audioBuffer = await decodeAudioBase64(audioCtx, ttsData.audioBase64);
+        if (clean) {
+          try {
+            const ttsData = await fetchEdgeTts(clean, "fr-FR-DeniseNeural");
+            let audioBuffer: AudioBuffer | null = null;
+            if (ttsData.audioBase64) {
+              audioBuffer = await decodeAudioBase64(audioCtx, ttsData.audioBase64);
+            }
+            if (!audioBuffer) throw new Error("La réponse TTS ne contient pas d'audio décodable.");
+            setCachedTtsAudioBuffer(clean, "fr-FR-DeniseNeural", audioBuffer);
+            audioBuffersBySegmentId[scopedKey] = audioBuffer;
+            if (!(segId in audioBuffersBySegmentId)) {
+              audioBuffersBySegmentId[segId] = audioBuffer;
+            }
+            ttsWordsMap.set(scopedKey, ttsData.words || []);
+          } catch (ttsErr) {
+            await audioCtx.close().catch(() => {});
+            throw ttsErr instanceof Error ? ttsErr : new Error("Échec de la génération audio (TTS)");
           }
-          if (!audioBuffer) throw new Error("La réponse TTS ne contient pas d'audio décodable.");
-          segmentSpeechMap.set(i, {
-            buffer: audioBuffer,
-            words: ttsData.words || [],
-            durationSec: ttsData.durationSec || 0,
-          });
-        } catch (ttsErr) {
-          await audioCtx.close().catch(() => {});
-          throw ttsErr instanceof Error ? ttsErr : new Error("Échec de la génération audio (TTS)");
         }
       }
     }
   }
 
-  audioStartTime = audioCtx ? audioCtx.currentTime + 0.1 : 0;
+  // 4. Build unified gapless audio + visual schedule from measured AudioBuffer durations
+  const audioStartTime = audioCtx ? audioCtx.currentTime + 0.04 : 0;
+  const audioSchedule = prepareExportAudioSchedule(
+    manuscripts,
+    audioBuffersBySegmentId,
+    audioStartTime
+  );
+  const totalDuration = audioSchedule.totalMixedDuration;
+
+  const allSegments: (SegmentType & {
+    globalStart: number;
+    globalEnd: number;
+    manuscriptIndex: number;
+    scopedKey: string;
+  })[] = audioSchedule.scheduledCues.map((item) => {
+    const m = manuscripts[item.tabIndex];
+    const storySourceDate =
+      m?.meta?.pubdate && !Number.isNaN(Date.parse(m.meta.pubdate))
+        ? new Date(m.meta.pubdate).toLocaleDateString("fr-FR")
+        : undefined;
+    const s = item.cue.segment;
+    return {
+      ...s,
+      id: item.segmentId,
+      storyNumber: s.storyNumber ?? (isMultiStory ? item.tabIndex + 1 : undefined),
+      sourceDate: s.sourceDate ?? storySourceDate,
+      globalStart: item.globalStart,
+      globalEnd: item.globalEnd,
+      manuscriptIndex: item.tabIndex,
+      scopedKey: `${item.tabIndex}:${item.segmentId}`,
+    };
+  });
+
   onProgress?.({ percent: 20, message: "Mixage des pistes audio et synchronisation..." });
 
-  // 5. Pipe Audio Tracks to Destination
+  // 5. Pipe Audio Tracks to Destination in exact cue order
   if (options.audio && audioCtx && audioDest) {
     // A) Background Music
     if (options.music && playerConfig?.backgroundMusic) {
@@ -316,17 +401,17 @@ export async function recordPlayerVideo(
         bgAudio.play().catch(() => {});
 
         if (options.voice) {
-          const intervals = allSegments.flatMap((segment, idx) => {
-            const speech = segmentSpeechMap.get(idx);
-            if (!speech?.buffer) return [];
-            const words = speech.words.length
-              ? speech.words
-              : [{ text: "", offsetSec: 0, durationSec: speech.buffer.duration }];
+          const intervals = audioSchedule.scheduledCues.flatMap((item) => {
+            if (!item.audioBuffer) return [];
+            const segWords = ttsWordsMap.get(`${item.tabIndex}:${item.segmentId}`) || [];
+            const words = segWords.length
+              ? segWords
+              : [{ text: "", offsetSec: 0, durationSec: item.audioBuffer.duration }];
             return words
               .filter((word) => word.durationSec > 0)
               .map((word) => ({
-                start: audioStartTime + segment.globalStart + word.offsetSec,
-                end: audioStartTime + segment.globalStart + word.offsetSec + word.durationSec,
+                start: item.audioOffsetSec + word.offsetSec,
+                end: item.audioOffsetSec + word.offsetSec + word.durationSec,
               }));
           }).sort((a, b) => a.start - b.start);
           const mergedIntervals: typeof intervals = [];
@@ -356,19 +441,17 @@ export async function recordPlayerVideo(
       }
     }
 
-    // B) Voice Narration AudioBuffers scheduled at segment globalStart
+    // B) Voice Narration AudioBuffers scheduled in exact synchronized cue order
     if (options.voice) {
-      allSegments.forEach((seg, idx) => {
-        const speech = segmentSpeechMap.get(idx);
-        if (speech && speech.buffer && audioCtx && audioDest) {
+      audioSchedule.scheduledCues.forEach((item) => {
+        if (item.audioBuffer && audioCtx && audioDest) {
           const source = audioCtx.createBufferSource();
-          source.buffer = speech.buffer;
+          source.buffer = item.audioBuffer as AudioBuffer;
           const voiceGain = audioCtx.createGain();
           voiceGain.gain.value = 1.0;
           source.connect(voiceGain);
           voiceGain.connect(audioDest);
-          // Precise start time aligned with segment
-          source.start(audioStartTime + seg.globalStart);
+          source.start(item.audioOffsetSec);
         }
       });
     }
@@ -520,7 +603,7 @@ export async function recordPlayerVideo(
       cleanCaption,
       hasRealExternalMedia,
     });
-    const speech = segmentSpeechMap.get(segIdx);
+    const segWords = ttsWordsMap.get(seg.scopedKey);
     const sceneContext = buildSceneRenderContext({
       segmentId: String(seg.id ?? `seg-${segIdx}`),
       segment: seg,
@@ -530,7 +613,7 @@ export async function recordPlayerVideo(
       segmentStart: seg.globalStart,
       segmentEnd: seg.globalEnd,
       cleanCaption,
-      words: speech?.words,
+      words: segWords,
       cache: sceneCache,
       playerConfig,
       showChannelLogo: options.logo,
@@ -737,7 +820,7 @@ export async function recordPlayerVideo(
     const renderedSubtitleBox = cleanCaption.trim()
       ? drawKineticSubtitles(ctx, {
           text: cleanCaption,
-          words: speech?.words,
+          words: segWords,
           segmentTime: currentTime - seg.globalStart,
           segmentDuration: segDuration,
           canvasWidth: width,
@@ -839,7 +922,14 @@ export async function recordPlayerVideo(
         const url = URL.createObjectURL(blob);
         const filename = `${options.title || "video-actualite"}-${options.exportType.toLowerCase()}.${fileExtension}`;
         onProgress?.({ percent: 100, message: "Rendu vidéo & audio terminé avec succès !" });
-        resolve({ blob, url, filename });
+        resolve({
+          blob,
+          url,
+          filename,
+          totalMixedDuration: totalDuration,
+          syncedManuscripts: audioSchedule.timeline.manuscripts,
+          cues: audioSchedule.cues,
+        });
       } catch (err) {
         reject(err);
       } finally {

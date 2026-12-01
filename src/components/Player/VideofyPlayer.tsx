@@ -1,7 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { BlurRegion, MediaAssetType, PlayerConfig, ProcessedManuscript, SegmentType } from "@/types";
 import { parsePronunciationText } from "@/lib/manuscriptProcessor";
-import { fetchEdgeTts, TtsSpeechData } from "@/services/ttsService";
+import {
+  type AudioBufferLike,
+  cleanSpokenText,
+  decodeAndCacheTtsAudioBuffer,
+  fetchEdgeTts,
+  syncManuscriptAudioTimeline,
+  TtsSpeechData,
+} from "@/services/ttsService";
 import { motionConfig } from "@/config/motionConfig";
 import {
   CaretRightOutlined,
@@ -27,6 +34,7 @@ interface Props {
   voice?: boolean;
   backgroundMusic?: boolean;
   disabledLogo?: boolean;
+  onAudioBuffersMeasured?: (buffersBySegmentId: Record<string, AudioBufferLike>) => void;
 }
 
 function getMediaUrl(media?: MediaAssetType): string | undefined {
@@ -46,13 +54,15 @@ export const VideofyPlayer: React.FC<Props> = ({
   voice = true,
   backgroundMusic = true,
   disabledLogo = false,
+  onAudioBuffersMeasured,
 }) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
 
-  // Segment-level TTS cache: segmentId -> TtsSpeechData
+  // Segment-level TTS & decoded AudioBuffer caches: scopedKey -> data / AudioBuffer
   const [ttsMap, setTtsMap] = useState<Record<string, TtsSpeechData>>({});
+  const [audioBufferMap, setAudioBufferMap] = useState<Record<string, AudioBufferLike>>({});
   const [currentSpeech, setCurrentSpeech] = useState<TtsSpeechData | null>(null);
 
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
@@ -65,53 +75,53 @@ export const VideofyPlayer: React.FC<Props> = ({
   const currentSegmentIdRef = useRef<string | number | null>(null);
   const [isVoiceSpeaking, setIsVoiceSpeaking] = useState(false);
 
-  // Flatten all segments across manuscripts
-  const allSegments = useMemo(() => {
-    let offset = 0;
-    const isMultiStory = (manuscripts || []).length > 1;
-    const segments: (SegmentType & {
-      globalStart: number;
-      globalEnd: number;
-      manuscriptIndex: number;
-      uniqueId?: string;
-      uniquId?: string;
-    })[] = [];
+  // Build continuous, gapless edition timeline using the unified cue synchronizer
+  const synchronizedTimeline = useMemo(
+    () => syncManuscriptAudioTimeline(manuscripts || [], audioBufferMap),
+    [manuscripts, audioBufferMap]
+  );
 
-    (manuscripts || []).forEach((m, mIdx) => {
-      if (!m) return;
+  const allSegments = useMemo(() => {
+    const safeManuscripts = manuscripts || [];
+    const isMultiStory = safeManuscripts.length > 1;
+    return synchronizedTimeline.cues.map((cue) => {
+      const m = safeManuscripts[cue.tabIndex];
       const storySourceDate =
-        m.meta?.pubdate && !Number.isNaN(Date.parse(m.meta.pubdate))
+        m?.meta?.pubdate && !Number.isNaN(Date.parse(m.meta.pubdate))
           ? new Date(m.meta.pubdate).toLocaleDateString("fr-FR")
           : undefined;
-      (m.segments || []).forEach((s, sIdx) => {
-        if (!s) return;
-        const segDuration = Math.max(2, (s.end ?? 4) - (s.start ?? 0));
-        const globalStart = offset;
-        const globalEnd = offset + segDuration;
-        offset = globalEnd;
-        const segId = s.id ?? (s as any).uniqueId ?? (s as any).uniquId ?? `seg-${mIdx}-${sIdx}`;
-
-        segments.push({
-          ...s,
-          id: segId,
-          uniqueId: String(segId),
-          uniquId: String(segId),
-          storyNumber: s.storyNumber ?? (isMultiStory ? mIdx + 1 : undefined),
-          sourceDate: s.sourceDate ?? storySourceDate,
-          globalStart,
-          globalEnd,
-          manuscriptIndex: mIdx,
-        });
-      });
+      const seg = cue.segment;
+      return {
+        ...seg,
+        id: cue.segmentId,
+        uniqueId: cue.segmentId,
+        uniquId: cue.segmentId,
+        storyNumber: seg.storyNumber ?? (isMultiStory ? cue.tabIndex + 1 : undefined),
+        sourceDate: seg.sourceDate ?? storySourceDate,
+        globalStart: cue.start,
+        globalEnd: cue.end,
+        manuscriptIndex: cue.tabIndex,
+      };
     });
+  }, [manuscripts, synchronizedTimeline]);
 
-    return segments;
+  const totalDuration = synchronizedTimeline.totalDuration;
+
+  // Stable signature of spoken narration texts so persisting audioDuration does not re-trigger TTS preload
+  const spokenSegmentsSignature = useMemo(() => {
+    return (manuscripts || [])
+      .map((m, mIdx) =>
+        (m?.segments || [])
+          .map((s, sIdx) => {
+            const segId = String(s?.id ?? (s as any)?.uniqueId ?? (s as any)?.uniquId ?? `tab-${mIdx}-seg-${sIdx}`);
+            const rawText = s?.text || (s?.texts && s.texts[0]?.displayText) || "";
+            const [, spokenText] = parsePronunciationText(rawText);
+            return `${mIdx}:${segId}:${cleanSpokenText(spokenText)}`;
+          })
+          .join("|")
+      )
+      .join("||");
   }, [manuscripts]);
-
-  const totalDuration = useMemo(() => {
-    if (allSegments.length === 0) return 0;
-    return allSegments[allSegments.length - 1].globalEnd;
-  }, [allSegments]);
 
   // Current segment & transition state
   const currentSegmentIndex = useMemo(() => {
@@ -129,28 +139,58 @@ export const VideofyPlayer: React.FC<Props> = ({
     [allSegments, currentSegmentIndex, currentTime]
   );
 
-  // Preload Edge-TTS speech and word timestamps for all segments
+  // Preload Edge-TTS speech, decode AudioBuffer durations, and propagate to unified timeline
   useEffect(() => {
     let isCancelled = false;
 
     const preloadAllTts = async () => {
-      for (const seg of allSegments) {
-        const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
-        const [, spokenText] = parsePronunciationText(rawText);
-        if (spokenText.trim()) {
-          const segKey = String(seg?.id ?? (seg as any)?.uniqueId ?? (seg as any)?.uniquId ?? "seg-0");
+      const measuredBuffers: Record<string, AudioBufferLike> = {};
+      const nextTtsBatch: Record<string, TtsSpeechData> = {};
+      const safeManuscripts = manuscripts || [];
+
+      for (let mIdx = 0; mIdx < safeManuscripts.length; mIdx++) {
+        const m = safeManuscripts[mIdx];
+        if (!m) continue;
+        for (let sIdx = 0; sIdx < (m.segments || []).length; sIdx++) {
+          const seg = m.segments[sIdx];
+          if (!seg) continue;
+          const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
+          const [, spokenText] = parsePronunciationText(rawText);
+          const clean = cleanSpokenText(spokenText);
+          if (!clean) continue;
+
+          const segId = String(seg.id ?? (seg as any)?.uniqueId ?? (seg as any)?.uniquId ?? `tab-${mIdx}-seg-${sIdx}`);
+          const scopedKey = `${mIdx}:${segId}`;
           try {
-            const data = await fetchEdgeTts(spokenText, "fr-FR-DeniseNeural");
-            if (!isCancelled && data.audioBase64) {
-              setTtsMap((prev) => ({
-                ...prev,
-                [segKey]: data,
-              }));
+            const data = await fetchEdgeTts(clean, "fr-FR-DeniseNeural");
+            if (isCancelled) return;
+            if (data.audioBase64) {
+              nextTtsBatch[scopedKey] = data;
+              if (!(segId in nextTtsBatch)) {
+                nextTtsBatch[segId] = data;
+              }
+              const buffer = await decodeAndCacheTtsAudioBuffer(clean, data);
+              if (isCancelled) return;
+              if (buffer && buffer.duration > 0) {
+                measuredBuffers[scopedKey] = buffer;
+                if (!(segId in measuredBuffers)) {
+                  measuredBuffers[segId] = buffer;
+                }
+              }
             }
           } catch (err) {
-            console.warn(`[VideofyPlayer] Preload TTS failed for segment ${segKey}:`, err);
+            console.warn(`[VideofyPlayer] Preload TTS failed for segment ${scopedKey}:`, err);
           }
         }
+      }
+
+      if (isCancelled) return;
+      if (Object.keys(nextTtsBatch).length > 0) {
+        setTtsMap((prev) => ({ ...prev, ...nextTtsBatch }));
+      }
+      if (Object.keys(measuredBuffers).length > 0) {
+        setAudioBufferMap((prev) => ({ ...prev, ...measuredBuffers }));
+        onAudioBuffersMeasured?.(measuredBuffers);
       }
     };
 
@@ -158,7 +198,8 @@ export const VideofyPlayer: React.FC<Props> = ({
     return () => {
       isCancelled = true;
     };
-  }, [allSegments]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [spokenSegmentsSignature]);
 
   // The narration element is the preview clock while speech is playing.
   useEffect(() => {
@@ -202,10 +243,11 @@ export const VideofyPlayer: React.FC<Props> = ({
 
     if (!currentSegment) return;
 
-    const segKey = String(currentSegment.id ?? (currentSegment as any).uniqueId ?? (currentSegment as any).uniquId ?? "seg-0");
-    const speechData = ttsMap[segKey];
+    const segId = String(currentSegment.id ?? (currentSegment as any).uniqueId ?? (currentSegment as any).uniquId ?? "seg-0");
+    const scopedSegKey = `${currentSegment.manuscriptIndex}:${segId}`;
+    const speechData = ttsMap[scopedSegKey] || ttsMap[segId];
 
-    const currentSegId = currentSegment.id ?? (currentSegment as any).uniqueId ?? (currentSegment as any).uniquId ?? "seg-0";
+    const currentSegId = scopedSegKey;
     if (currentSegmentIdRef.current !== currentSegId) {
       currentSegmentIdRef.current = currentSegId;
 
@@ -219,20 +261,27 @@ export const VideofyPlayer: React.FC<Props> = ({
         // Fetch on the fly if not preloaded yet
         const rawText = currentSegment.text || (currentSegment.texts && currentSegment.texts[0]?.displayText) || "";
         const [, spokenText] = parsePronunciationText(rawText);
-        if (spokenText.trim()) {
-          fetchEdgeTts(spokenText, "fr-FR-DeniseNeural")
-            .then((data) => {
+        const clean = cleanSpokenText(spokenText);
+        if (clean) {
+          fetchEdgeTts(clean, "fr-FR-DeniseNeural")
+            .then(async (data) => {
               if (data.audioBase64 && ttsAudioRef.current) {
-                setTtsMap((prev) => ({ ...prev, [segKey]: data }));
+                setTtsMap((prev) => ({ ...prev, [scopedSegKey]: data, [segId]: data }));
                 setCurrentSpeech(data);
                 ttsAudioRef.current.src = data.audioBase64;
                 const relTime = Math.max(0, currentTime - currentSegment.globalStart);
                 ttsAudioRef.current.currentTime = relTime;
                 ttsAudioRef.current.play().catch(() => {});
+                const buffer = await decodeAndCacheTtsAudioBuffer(clean, data);
+                if (buffer && buffer.duration > 0) {
+                  const update = { [scopedSegKey]: buffer, [segId]: buffer };
+                  setAudioBufferMap((prev) => ({ ...prev, ...update }));
+                  onAudioBuffersMeasured?.(update);
+                }
               }
             })
             .catch((err) => {
-              console.warn(`[VideofyPlayer] On-demand TTS failed for segment ${segKey}:`, err);
+              console.warn(`[VideofyPlayer] On-demand TTS failed for segment ${scopedSegKey}:`, err);
             });
         }
       }
@@ -242,7 +291,7 @@ export const VideofyPlayer: React.FC<Props> = ({
         ttsAudioRef.current.play().catch(() => {});
       }
     }
-  }, [isPlaying, isMuted, voice, currentSegment, ttsMap]);
+  }, [isPlaying, isMuted, voice, currentSegment, ttsMap, onAudioBuffersMeasured]);
 
   useEffect(() => {
     const musicElement = bgMusicRef.current;
@@ -406,8 +455,9 @@ export const VideofyPlayer: React.FC<Props> = ({
     const [displayText] = parsePronunciationText(rawText);
     if (!displayText.trim()) return null;
 
-    const segKey = String(currentSegment.id ?? (currentSegment as any).uniqueId ?? (currentSegment as any).uniquId ?? "seg-0");
-    const speechData = ttsMap[segKey] || currentSpeech;
+    const segId = String(currentSegment.id ?? (currentSegment as any).uniqueId ?? (currentSegment as any).uniquId ?? "seg-0");
+    const scopedKey = `${currentSegment.manuscriptIndex}:${segId}`;
+    const speechData = ttsMap[scopedKey] || ttsMap[segId] || currentSpeech;
     const relTime = currentTime - currentSegment.globalStart;
 
     // If we have precise word boundaries from Edge-TTS
@@ -464,10 +514,13 @@ export const VideofyPlayer: React.FC<Props> = ({
   const isImage = !isVideo && !isMap && Boolean(mediaUrl) && !isFallbackDataUrl;
   const hasRealExternalMedia = (isVideo || isImage) && !isFallbackDataUrl;
 
-  const currentSegKey = currentSegment
+  const currentSegId = currentSegment
     ? String(currentSegment.id ?? currentSegment.uniqueId ?? currentSegment.uniquId ?? "seg-0")
     : "seg-0";
-  const currentSegSpeech = ttsMap[currentSegKey] || currentSpeech;
+  const currentSegKey = currentSegment
+    ? `${currentSegment.manuscriptIndex}:${currentSegId}`
+    : "seg-0";
+  const currentSegSpeech = ttsMap[currentSegKey] || ttsMap[currentSegId] || currentSpeech;
 
   const resolvedScene = useMemo(() => {
     if (!currentSegment) return null;

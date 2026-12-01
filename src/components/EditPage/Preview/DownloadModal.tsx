@@ -4,8 +4,10 @@ import { DownloadOutlined, FileProtectOutlined, LoadingOutlined, LockOutlined } 
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
 import { recordPlayerVideo, ExportProgress } from "@/services/videoExportRecorder";
-import { fetchEdgeTts } from "@/services/ttsService";
-import { parsePronunciationText } from "@/lib/manuscriptProcessor";
+import {
+  buildSynchronizedAudioOnlyExport,
+  syncEditionAudioTimeline,
+} from "@/services/ttsService";
 import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from "@/services/ollamaClient";
 import { evaluateEditionGate, validateExportExecution } from "@/lib/editorialGate";
 import { evaluateEditionMediaRights } from "@/lib/renderedMedia";
@@ -104,27 +106,24 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   };
 
   const downloadAudio = async (title: string) => {
-    const allTexts: string[] = [];
-    processedManuscripts.forEach((m) => {
-      (m.segments || []).forEach((s) => {
-        const raw = s.text || (s.texts && s.texts[0]?.displayText) || "";
-        const [, spoken] = parsePronunciationText(raw);
-        if (spoken.trim()) allTexts.push(spoken.trim());
-      });
+    const { synced, wav } = await buildSynchronizedAudioOnlyExport(tabs, {
+      voice: "fr-FR-DeniseNeural",
     });
 
-    const fullScript = allTexts.join(". ");
-    if (!fullScript) {
-      throw new Error("Aucun texte disponible pour générer la piste audio.");
+    if (synced.changed) {
+      setTabs(synced.tabs);
+      if (generationId) {
+        updateGenerationData(generationId, synced.tabs);
+      }
     }
 
-    const data = await fetchEdgeTts(fullScript, "fr-FR-DeniseNeural");
-    if (!data.audioBase64) throw new Error("Échec de la génération audio (TTS)");
+    const url = URL.createObjectURL(wav.blob);
     const a = document.createElement("a");
-    a.href = data.audioBase64;
-    a.download = `${title || "narration-voix"}.mp3`;
+    a.href = url;
+    a.download = `${title || "narration-voix"}.wav`;
     a.click();
-    message.success("Piste audio Edge-TTS téléchargée avec succès (.mp3)");
+    URL.revokeObjectURL(url);
+    message.success("Piste audio synchronisée téléchargée avec succès (.wav)");
     setOpen(false);
   };
 
@@ -268,16 +267,6 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         return;
       }
 
-      if (values.audio && values.voice && values.exportType !== "Piste audio seule") {
-        for (const manuscript of processedManuscripts) {
-          for (const segment of manuscript.segments || []) {
-            const raw = segment.text || segment.texts?.[0]?.displayText || "";
-            const [, spoken] = parsePronunciationText(raw);
-            if (spoken.trim()) await fetchEdgeTts(spoken, "fr-FR-DeniseNeural");
-          }
-        }
-      }
-
       if (values.exportType === "Piste audio seule") {
         await downloadAudio(values.title);
         return;
@@ -300,15 +289,26 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         }
       );
 
+      // Persist any measured AudioBuffer durations & recalculated start/end back onto edition tabs
+      const measuredBuffers: Record<string, { duration: number }> = {};
+      result.cues.forEach((cue) => {
+        if (cue.audioBuffer && cue.audioBuffer.duration > 0) {
+          measuredBuffers[`${cue.tabIndex}:${cue.segmentId}`] = cue.audioBuffer;
+        }
+      });
+      if (Object.keys(measuredBuffers).length > 0) {
+        const syncedTabsResult = syncEditionAudioTimeline(revalidatedTabs, measuredBuffers);
+        if (syncedTabsResult.changed) {
+          setTabs(syncedTabsResult.tabs);
+          if (generationId) {
+            updateGenerationData(generationId, syncedTabsResult.tabs);
+          }
+        }
+      }
+
       let finalBlob = result.blob;
       const finalFilename = `${values.title || "video-actualite"}-${values.exportType.toLowerCase()}.mp4`;
-      let expectedDuration = 0;
-      processedManuscripts.forEach((manuscript) => {
-        (manuscript.segments || []).forEach((segment) => {
-          expectedDuration += Math.max(2, (segment.end ?? 4) - (segment.start ?? 0));
-        });
-      });
-      if (expectedDuration === 0) expectedDuration = 10;
+      const expectedDuration = result.totalMixedDuration > 0 ? result.totalMixedDuration : 10;
 
       try {
         setExportProgress({

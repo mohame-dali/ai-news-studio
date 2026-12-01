@@ -1,8 +1,32 @@
 /**
  * AI News Studio — Pro TTS Service (Edge-TTS Microsoft Neural Voices)
- * Interacts with the Vite server proxy (/api/tts) to provide neural audio
- * and word-level timestamps for synchronized animated captions.
+ * Interacts with the Vite server proxy (/api/tts) to provide neural audio,
+ * word-level timestamps, decoded AudioBuffer caching, and unified WAV concatenation.
  */
+
+import type { Tab } from "@/types";
+import {
+  type AudioBufferLike,
+  type AudioBufferLookup,
+  type EditionAudioCue,
+  type EditionAudioTimelineResult,
+  invalidateSegmentAudioDuration,
+  parsePronunciationText,
+  syncEditionAudioTimeline,
+  syncManuscriptAudioTimeline,
+  updateSegmentNarrationText,
+} from "@/lib/manuscriptProcessor";
+
+export {
+  invalidateSegmentAudioDuration,
+  syncEditionAudioTimeline,
+  syncManuscriptAudioTimeline,
+  updateSegmentNarrationText,
+  type AudioBufferLike,
+  type AudioBufferLookup,
+  type EditionAudioCue,
+  type EditionAudioTimelineResult,
+};
 
 export interface TtsWord {
   text: string;
@@ -18,9 +42,67 @@ export interface TtsSpeechData {
   voice: string;
 }
 
-// Client-side cache: textKey -> TtsSpeechData
+// Client-side caches: textKey -> TtsSpeechData / decoded AudioBuffer
 const clientTtsCache = new Map<string, TtsSpeechData>();
 const pendingRequests = new Map<string, Promise<TtsSpeechData>>();
+const clientAudioBufferCache = new Map<string, AudioBuffer>();
+let sharedDecodeAudioCtx: AudioContext | null = null;
+
+function getSharedDecodeAudioContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  if (sharedDecodeAudioCtx && sharedDecodeAudioCtx.state !== "closed") {
+    return sharedDecodeAudioCtx;
+  }
+  const AudioContextClass =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioContextClass) return null;
+  try {
+    sharedDecodeAudioCtx = new AudioContextClass();
+    return sharedDecodeAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+export function clearClientTtsCaches(): void {
+  clientTtsCache.clear();
+  pendingRequests.clear();
+  clientAudioBufferCache.clear();
+}
+
+export function getTtsCacheKey(text: string, voice = "fr-FR-DeniseNeural"): string {
+  return `${voice}:::${cleanSpokenText(text)}`;
+}
+
+export function getCachedTtsSpeech(
+  text: string,
+  voice = "fr-FR-DeniseNeural"
+): TtsSpeechData | null {
+  const clean = cleanSpokenText(text);
+  if (!clean) return null;
+  return clientTtsCache.get(`${voice}:::${clean}`) ?? null;
+}
+
+export function getCachedTtsAudioBuffer(
+  text: string,
+  voice = "fr-FR-DeniseNeural"
+): AudioBuffer | null {
+  const clean = cleanSpokenText(text);
+  if (!clean) return null;
+  return clientAudioBufferCache.get(`${voice}:::${clean}`) ?? null;
+}
+
+export function setCachedTtsAudioBuffer(
+  text: string,
+  voice: string,
+  buffer: AudioBuffer
+): void {
+  const clean = cleanSpokenText(text);
+  if (!clean) return;
+  clientAudioBufferCache.set(`${voice}:::${clean}`, buffer);
+}
 
 /**
  * Extracts and sanitizes clean speech text.
@@ -140,4 +222,256 @@ export async function decodeAudioBase64(
     console.warn("[TTS Service] AudioBuffer decode error:", err);
     return null;
   }
+}
+
+/**
+ * Decodes a TtsSpeechData clip into an AudioBuffer and caches it by spoken text + voice.
+ */
+export async function decodeAndCacheTtsAudioBuffer(
+  spokenText: string,
+  speechData: TtsSpeechData,
+  audioCtx?: AudioContext | null
+): Promise<AudioBuffer | null> {
+  const voice = speechData.voice || "fr-FR-DeniseNeural";
+  const cached = getCachedTtsAudioBuffer(spokenText, voice);
+  if (cached) {
+    return cached;
+  }
+  if (!speechData.audioBase64) {
+    return null;
+  }
+  const ctx = audioCtx || getSharedDecodeAudioContext();
+  if (!ctx) {
+    return null;
+  }
+  const buffer = await decodeAudioBase64(ctx, speechData.audioBase64);
+  if (buffer) {
+    setCachedTtsAudioBuffer(spokenText, voice, buffer);
+  }
+  return buffer;
+}
+
+/**
+ * Resolves per-segment AudioBuffers across all edition tabs, reusing cached buffers
+ * and fetching only segments that have not yet been synthesized.
+ */
+export async function resolveEditionTtsAudioBuffers(
+  tabs: Tab[],
+  options: {
+    voice?: string;
+    audioCtx?: AudioContext | null;
+    fetcher?: (text: string, voice: string) => Promise<TtsSpeechData>;
+    decoder?: (audioCtx: AudioContext, dataUri: string) => Promise<AudioBuffer | null>;
+  } = {}
+): Promise<{
+  audioBuffersBySegmentId: Record<string, AudioBuffer>;
+  wordsBySegmentId: Record<string, TtsWord[]>;
+}> {
+  const voice = options.voice || "fr-FR-DeniseNeural";
+  const fetcher = options.fetcher || fetchEdgeTts;
+  const audioBuffersBySegmentId: Record<string, AudioBuffer> = {};
+  const wordsBySegmentId: Record<string, TtsWord[]> = {};
+
+  for (let tabIndex = 0; tabIndex < tabs.length; tabIndex++) {
+    const segments = tabs[tabIndex]?.manuscript?.segments || [];
+    for (let segIndex = 0; segIndex < segments.length; segIndex++) {
+      const seg = segments[segIndex];
+      const segId = String(seg?.id ?? `tab-${tabIndex}-seg-${segIndex}`);
+      const scopedKey = `${tabIndex}:${segId}`;
+      const rawText = seg?.text || seg?.texts?.[0]?.displayText || "";
+      const [, spokenText] = parsePronunciationText(rawText);
+      const clean = cleanSpokenText(spokenText);
+      if (!clean) continue;
+
+      const speechData = await fetcher(clean, voice);
+      wordsBySegmentId[scopedKey] = speechData.words || [];
+      wordsBySegmentId[segId] = speechData.words || [];
+
+      let buffer = getCachedTtsAudioBuffer(clean, voice);
+      if (!buffer && speechData.audioBase64) {
+        if (options.decoder && options.audioCtx) {
+          buffer = await options.decoder(options.audioCtx, speechData.audioBase64);
+          if (buffer) setCachedTtsAudioBuffer(clean, voice, buffer);
+        } else {
+          buffer = await decodeAndCacheTtsAudioBuffer(
+            clean,
+            speechData,
+            options.audioCtx
+          );
+        }
+      }
+
+      if (buffer) {
+        audioBuffersBySegmentId[scopedKey] = buffer;
+        audioBuffersBySegmentId[segId] = buffer;
+      }
+    }
+  }
+
+  return { audioBuffersBySegmentId, wordsBySegmentId };
+}
+
+function resampleChannel(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number,
+  targetLength: number
+): Float32Array {
+  if (fromRate === toRate && input.length === targetLength) {
+    return input;
+  }
+  const output = new Float32Array(targetLength);
+  if (input.length === 0 || targetLength === 0) return output;
+  const ratio = (input.length - 1) / Math.max(1, targetLength - 1);
+  for (let i = 0; i < targetLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = input[idx] ?? 0;
+    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
+    output[i] = s0 + (s1 - s0) * frac;
+  }
+  return output;
+}
+
+/**
+ * Concatenates synchronized cue AudioBuffers in exact cue order into a single
+ * 16-bit PCM WAV Blob without triggering any duplicate TTS synthesis.
+ */
+export function concatenateCueAudioBuffersToWavBlob(
+  cues: EditionAudioCue[]
+): {
+  blob: Blob;
+  totalDuration: number;
+  sampleRate: number;
+  numberOfChannels: number;
+  totalSamples: number;
+} {
+  const bufferedCues = cues.filter((c) => c.audioBuffer && typeof c.audioBuffer.getChannelData === "function");
+  const sampleRate = bufferedCues[0]?.audioBuffer?.sampleRate || 24000;
+  const numberOfChannels = Math.max(
+    1,
+    ...bufferedCues.map((c) => c.audioBuffer?.numberOfChannels || 1)
+  );
+
+  const segmentsPcm: Float32Array[][] = [];
+  let totalSamples = 0;
+
+  for (const cue of cues) {
+    const buf = cue.audioBuffer;
+    if (buf && typeof buf.getChannelData === "function") {
+      const srcRate = buf.sampleRate || sampleRate;
+      const srcChannels = Math.max(1, buf.numberOfChannels || 1);
+      const srcLength = buf.length ?? Math.round(buf.duration * srcRate);
+      const targetLen =
+        srcRate === sampleRate
+          ? srcLength
+          : Math.max(1, Math.round((srcLength / srcRate) * sampleRate));
+
+      const chArrays: Float32Array[] = [];
+      for (let ch = 0; ch < numberOfChannels; ch++) {
+        const srcCh = Math.min(ch, srcChannels - 1);
+        const raw = buf.getChannelData(srcCh);
+        chArrays.push(
+          srcRate === sampleRate && raw.length === targetLen
+            ? raw
+            : resampleChannel(raw, srcRate, sampleRate, targetLen)
+        );
+      }
+      segmentsPcm.push(chArrays);
+      totalSamples += targetLen;
+    } else if (cue.duration > 0) {
+      const silentLen = Math.max(1, Math.round(cue.duration * sampleRate));
+      const chArrays = Array.from(
+        { length: numberOfChannels },
+        () => new Float32Array(silentLen)
+      );
+      segmentsPcm.push(chArrays);
+      totalSamples += silentLen;
+    }
+  }
+
+  const dataByteLength = totalSamples * numberOfChannels * 2;
+  const wavBuffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(wavBuffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numberOfChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * numberOfChannels * 2, true);
+  view.setUint16(32, numberOfChannels * 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataByteLength, true);
+
+  let byteOffset = 44;
+  for (const chArrays of segmentsPcm) {
+    const segLen = chArrays[0]?.length || 0;
+    for (let i = 0; i < segLen; i++) {
+      for (let ch = 0; ch < numberOfChannels; ch++) {
+        const sample = Math.max(-1, Math.min(1, chArrays[ch][i] || 0));
+        const int16 = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+        view.setInt16(byteOffset, Math.round(int16), true);
+        byteOffset += 2;
+      }
+    }
+  }
+
+  return {
+    blob: new Blob([wavBuffer], { type: "audio/wav" }),
+    totalDuration: totalSamples / sampleRate,
+    sampleRate,
+    numberOfChannels,
+    totalSamples,
+  };
+}
+
+/**
+ * Builds an audio-only track by resolving per-segment AudioBuffers (cache-first,
+ * zero full-script synthesis), synchronizing the edition timeline, and
+ * concatenating the AudioBuffers in exact cue order.
+ */
+export async function buildSynchronizedAudioOnlyExport(
+  tabs: Tab[],
+  options: {
+    voice?: string;
+    audioBuffersBySegmentId?: AudioBufferLookup;
+    audioCtx?: AudioContext | null;
+    fetcher?: (text: string, voice: string) => Promise<TtsSpeechData>;
+    decoder?: (audioCtx: AudioContext, dataUri: string) => Promise<AudioBuffer | null>;
+  } = {}
+): Promise<{
+  synced: EditionAudioTimelineResult;
+  wav: ReturnType<typeof concatenateCueAudioBuffersToWavBlob>;
+}> {
+  let buffers = options.audioBuffersBySegmentId;
+  if (!buffers) {
+    const resolved = await resolveEditionTtsAudioBuffers(tabs, {
+      voice: options.voice,
+      audioCtx: options.audioCtx,
+      fetcher: options.fetcher,
+      decoder: options.decoder,
+    });
+    buffers = resolved.audioBuffersBySegmentId;
+  }
+
+  const synced = syncEditionAudioTimeline(tabs, buffers);
+  const hasAnyAudio = synced.cues.some((cue) => cue.audioBuffer !== null);
+  if (!hasAnyAudio) {
+    throw new Error("Aucun texte disponible pour générer la piste audio.");
+  }
+
+  const wav = concatenateCueAudioBuffersToWavBlob(synced.cues);
+  return { synced, wav };
 }

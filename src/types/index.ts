@@ -354,6 +354,7 @@ export const segmentSchema = z.object({
     .optional(),
   start: z.number().optional(),
   end: z.number().optional(),
+  audioDuration: z.number().positive().optional(),
   licenseValidated: z.boolean().optional(),
   graphicMode: graphicModeEnum.optional(),
   scene: newsSceneSpecSchema.optional(),

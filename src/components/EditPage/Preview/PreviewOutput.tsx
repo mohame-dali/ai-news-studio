@@ -1,6 +1,10 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProcessedManuscript, Tab } from "@/types";
-import { processManuscriptLocally } from "@/lib/manuscriptProcessor";
+import {
+  type AudioBufferLike,
+  processManuscriptLocally,
+  syncEditionAudioTimeline,
+} from "@/lib/manuscriptProcessor";
 import VideofyPlayer from "../../Player/VideofyPlayer";
 import ErrorCard from "./ErrorCard";
 import LoadingCard from "./LoadingCard";
@@ -31,6 +35,11 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
     generationId,
   } = useGlobalState();
 
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const hasManuscriptsRef = useRef(false);
+  hasManuscriptsRef.current = processedManuscripts.length > 0;
+
   const gate = useMemo(() => evaluateEditionGate(tabs), [tabs]);
   const isApproved = gate.canExport;
 
@@ -40,7 +49,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
 
       try {
         if (isUpdate) setUpdating(true);
-        else setLoading(true);
+        else if (!hasManuscriptsRef.current) setLoading(true);
 
         const validTabs = (tabs || []).filter((tab) => Boolean(tab && tab.manuscript));
         const results: ProcessedManuscript[] = await Promise.all(
@@ -58,6 +67,23 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
       }
     },
     [tabs, config, setProcessedManuscripts]
+  );
+
+  const handleAudioBuffersMeasured = useCallback(
+    (buffersBySegmentId: Record<string, AudioBufferLike>) => {
+      const storeTabs = useGlobalState.getState().tabs;
+      const baseTabs = storeTabs && storeTabs.length > 0 ? storeTabs : tabsRef.current;
+      if (!baseTabs || baseTabs.length === 0) return;
+
+      const synced = syncEditionAudioTimeline(baseTabs, buffersBySegmentId);
+      if (synced.changed) {
+        setTabs(synced.tabs);
+        if (generationId) {
+          updateGenerationData(generationId, synced.tabs);
+        }
+      }
+    },
+    [generationId, setTabs]
   );
 
   const updatePreview = async () => {
@@ -120,6 +146,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
             width={previewType === "Vertical" ? 1080 : 1920}
             manuscripts={processedManuscripts || []}
             playerConfig={playerConfig}
+            onAudioBuffersMeasured={handleAudioBuffersMeasured}
             style={{
               maxHeight: previewType === "Vertical" ? "75vh" : "50vh",
               width: "100%",
