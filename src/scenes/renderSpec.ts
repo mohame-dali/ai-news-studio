@@ -167,6 +167,8 @@ export function buildTimelineSpecFromCues(cues: EditionAudioCue[]): TimelineSpec
     ...(typeof cue.audioDuration === "number"
       ? { audioDuration: cue.audioDuration }
       : {}),
+    ...(cue.customAudioSource ? { customAudioSource: cue.customAudioSource } : {}),
+    ...(cue.tabCustomAudioId ? { tabCustomAudioId: cue.tabCustomAudioId } : {}),
   }));
 
   return {

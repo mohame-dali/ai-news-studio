@@ -1,0 +1,231 @@
+import http from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { URL, pathToFileURL } from 'node:url';
+import { loadEnvFiles } from './server/env.ts';
+import { handleApiRequest } from './server/apiRouter.ts';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+export interface AppServerOptions {
+  distDir?: string;
+  cwd?: string;
+}
+
+function sendFileResponse(
+  res: ServerResponse,
+  filePath: string,
+  mimeType: string,
+  method: string,
+  cacheControl: string
+): void {
+  const stat = fs.statSync(filePath);
+  res.statusCode = 200;
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('Content-Length', stat.size);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', cacheControl);
+
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: false, error: 'Erreur de lecture du fichier statique.' }));
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+/**
+ * Creates the standalone Node HTTP server mounting all `/api/*` handlers
+ * plus static asset serving & SPA fallback from `dist/`.
+ */
+export function createAppServer(options: AppServerOptions = {}): http.Server {
+  const cwd = options.cwd || process.cwd();
+  loadEnvFiles(cwd);
+
+  const resolvedDistDir = path.resolve(options.distDir || path.resolve(cwd, 'dist'));
+
+  return http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      const handledApi = await handleApiRequest(req, res);
+      if (handledApi) return;
+
+      const method = req.method || 'GET';
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.statusCode = 405;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée.' }));
+        return;
+      }
+
+      const rawUrl = req.url || '/';
+      const rawPathOnly = rawUrl.split('?')[0].split('#')[0];
+
+      let rawDecodedPath = '/';
+      try {
+        rawDecodedPath = decodeURIComponent(rawPathOnly);
+      } catch {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Chemin URL invalide.' }));
+        return;
+      }
+
+      if (rawDecodedPath.includes('\0') || rawDecodedPath.includes('\\')) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Chemin non autorisé.' }));
+        return;
+      }
+
+      if (rawDecodedPath.split('/').some((segment) => segment === '..')) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Accès interdit hors du dossier public.' }));
+        return;
+      }
+
+      const parsedUrl = new URL(rawUrl, 'http://127.0.0.1:3000');
+
+      let decodedPathname = '/';
+      try {
+        decodedPathname = decodeURIComponent(parsedUrl.pathname);
+      } catch {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Chemin URL invalide.' }));
+        return;
+      }
+
+      if (decodedPathname.includes('\0') || decodedPathname.includes('\\')) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Chemin non autorisé.' }));
+        return;
+      }
+
+      const safeRelativePath = decodedPathname.replace(/^\/+/, '');
+      const candidatePath = path.resolve(resolvedDistDir, safeRelativePath);
+      const isInsideDist =
+        candidatePath === resolvedDistDir ||
+        candidatePath.startsWith(resolvedDistDir + path.sep);
+
+      if (!isInsideDist) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Accès interdit hors du dossier public.' }));
+        return;
+      }
+
+      let targetFile = candidatePath;
+      if (fs.existsSync(targetFile) && fs.statSync(targetFile).isDirectory()) {
+        targetFile = path.resolve(targetFile, 'index.html');
+      }
+
+      if (fs.existsSync(targetFile) && fs.statSync(targetFile).isFile()) {
+        const realDist = fs.realpathSync(resolvedDistDir);
+        const realTarget = fs.realpathSync(targetFile);
+        if (realTarget !== realDist && !realTarget.startsWith(realDist + path.sep)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ success: false, error: 'Accès interdit hors du dossier public.' }));
+          return;
+        }
+        const ext = path.extname(targetFile).toLowerCase();
+        const mimeType = MIME_TYPES[ext] || 'application/octet-stream';
+        const isHtml = ext === '.html';
+        const cacheControl = isHtml
+          ? 'no-cache'
+          : targetFile.includes(`${path.sep}assets${path.sep}`)
+            ? 'public, max-age=31536000, immutable'
+            : 'public, max-age=3600';
+        sendFileResponse(res, targetFile, mimeType, method, cacheControl);
+        return;
+      }
+
+      // If the requested path looks like a concrete static asset with an extension, return 404
+      if (path.extname(decodedPathname)) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ success: false, error: 'Ressource introuvable.' }));
+        return;
+      }
+
+      // SPA fallback to dist/index.html
+      const indexHtmlPath = path.resolve(resolvedDistDir, 'index.html');
+      if (fs.existsSync(indexHtmlPath) && fs.statSync(indexHtmlPath).isFile()) {
+        sendFileResponse(res, indexHtmlPath, 'text/html; charset=utf-8', method, 'no-cache');
+        return;
+      }
+
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: false,
+          error: 'Build frontend absent (`dist/index.html`). Exécutez `npm run build`.',
+        })
+      );
+    } catch (err) {
+      console.error('[Production Server] Error:', err);
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: err instanceof Error ? err.message : 'Erreur serveur interne.',
+          })
+        );
+      }
+    }
+  });
+}
+
+const isEntrypoint =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  loadEnvFiles();
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.HOST || '0.0.0.0';
+  const server = createAppServer();
+  server.listen(port, host, () => {
+    console.log(`[AI News Studio] Standalone server listening on http://${host}:${port}`);
+  });
+}

@@ -144,6 +144,17 @@ export function buildStoryTabFromResult(
 
   const extractionWarning = result.sourceArticle?.extractionWarning;
 
+  const sourceMetadata =
+    result.sourceMetadata ??
+    (Array.isArray((result as { facts?: unknown[] }).facts)
+      ? {
+          facts: (result as { facts?: any[] }).facts,
+          extractedAt: new Date().toISOString(),
+          sourceTitle: cleanedManuscript.meta.title,
+          ...(story.link ? { sourceUrl: story.link } : {}),
+        }
+      : undefined);
+
   return {
     storyId: uniqueId,
     articleUrl: result.projectId,
@@ -151,6 +162,7 @@ export function buildStoryTabFromResult(
     manuscript: cleanedManuscript,
     editorialStatus: "script_generated",
     originalArticle: enrichedSource,
+    ...(sourceMetadata ? { sourceMetadata } : {}),
     durationOption,
     isSensitive: cleanedManuscript.meta.isSensitive,
     sources: cleanedManuscript.meta.sources,

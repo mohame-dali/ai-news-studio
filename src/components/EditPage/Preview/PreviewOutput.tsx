@@ -53,7 +53,18 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
 
         const validTabs = (tabs || []).filter((tab) => Boolean(tab && tab.manuscript));
         const results: ProcessedManuscript[] = await Promise.all(
-          validTabs.map((tab) => processManuscriptLocally(tab.manuscript, config))
+          validTabs.map((tab) =>
+            processManuscriptLocally(
+              {
+                ...tab.manuscript,
+                meta: {
+                  ...tab.manuscript.meta,
+                  customAudio: tab.customAudio ?? tab.manuscript.meta.customAudio,
+                },
+              },
+              config
+            )
+          )
         );
 
         setError(null);

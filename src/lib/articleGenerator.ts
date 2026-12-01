@@ -11,6 +11,7 @@ import {
   NewsSceneSpec,
   SegmentSlotType,
   SegmentType,
+  TabSourceMetadata,
   TextPlacement,
 } from "@/types";
 import {
@@ -590,6 +591,8 @@ export async function generateManuscriptFromInput(
   projectId: string;
   manuscript: ManuscriptType;
   sourceArticle?: ArticleSourceData;
+  facts?: ExtractedFact[];
+  sourceMetadata?: TabSourceMetadata;
   editorialBeats?: EditorialBeats;
   broadcastCategory?: BroadcastNewsCategory;
 }> {
@@ -1187,10 +1190,19 @@ export async function generateManuscriptFromInput(
       media: segments.map((s) => s.mainMedia!).filter(Boolean),
     };
 
+    const sourceMetadata: TabSourceMetadata = {
+      facts,
+      extractedAt: new Date().toISOString(),
+      sourceTitle: title,
+      ...(sourceUrl ? { sourceUrl } : {}),
+    };
+
     return {
       projectId,
       manuscript,
       sourceArticle,
+      facts,
+      sourceMetadata,
       editorialBeats: synthesized.beats,
       broadcastCategory,
     };
@@ -1334,10 +1346,19 @@ export async function generateManuscriptFromInput(
     media: segments.map((s) => s.mainMedia!).filter(Boolean),
   };
 
+  const sourceMetadata: TabSourceMetadata = {
+    facts,
+    extractedAt: new Date().toISOString(),
+    sourceTitle: title,
+    ...(sourceUrl ? { sourceUrl } : {}),
+  };
+
   return {
     projectId,
     manuscript,
     sourceArticle,
+    facts,
+    sourceMetadata,
     editorialBeats: derivedBeats,
     broadcastCategory,
   };

@@ -30,12 +30,20 @@ import {
   SafetyCertificateOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { ArticleSourceData, EditorialBeats, EditorialStatus, SegmentType, Tab } from "@/types";
+import {
+  ArticleSourceData,
+  CustomAudioType,
+  EditorialBeats,
+  EditorialStatus,
+  SegmentType,
+  Tab,
+} from "@/types";
 import { fr } from "@/lib/i18n";
 import { verifyScriptAgainstSource } from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import { hasValidStoryScript } from "@/lib/editorialGate";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
+import AudioRecorder from "../AudioRecorder/AudioRecorder";
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -45,6 +53,7 @@ interface Props {
   totalStories?: number;
   onUpdateStatus: (newStatus: EditorialStatus, note?: string, scriptSnapshot?: string[]) => void;
   onUpdateEditorialBeats?: (beats: EditorialBeats) => void;
+  onUpdateTabCustomAudio?: (customAudio: CustomAudioType | undefined) => void;
   isSplitView: boolean;
   onToggleSplitView: () => void;
 }
@@ -66,6 +75,7 @@ export const EditorialWorkspace: FC<Props> = ({
   totalStories,
   onUpdateStatus,
   onUpdateEditorialBeats,
+  onUpdateTabCustomAudio,
   isSplitView,
   onToggleSplitView,
 }) => {
@@ -92,8 +102,8 @@ export const EditorialWorkspace: FC<Props> = ({
   }, [tab.editorialBeats, segments]);
 
   const verificationReport = useMemo(() => {
-    return verifyScriptAgainstSource(segments, source);
-  }, [segments, source]);
+    return verifyScriptAgainstSource(segments, source, tab.sourceMetadata?.facts);
+  }, [segments, source, tab.sourceMetadata?.facts]);
 
   const statusMenuItems: MenuProps["items"] = [
     {
@@ -394,6 +404,33 @@ export const EditorialWorkspace: FC<Props> = ({
             />
           </Col>
         </Row>
+
+        <Flex
+          justify="space-between"
+          align="center"
+          wrap="wrap"
+          gap="small"
+          className="pt-2 border-t border-gray-100 dark:border-gray-800"
+        >
+          <Space size="small">
+            <Text strong className="text-[11px] uppercase tracking-wider text-gray-500">
+              Voix off du sujet :
+            </Text>
+            {tab.customAudio?.id || tab.customAudio?.src ? (
+              <Tag color="green" className="!mr-0 text-[10px]">
+                Narration enregistrée active (prioritaire sur Edge-TTS)
+              </Tag>
+            ) : (
+              <Text type="secondary" className="text-[11px]">
+                Optionnel — remplace la synthèse vocale Edge-TTS de l&apos;onglet
+              </Text>
+            )}
+          </Space>
+          <AudioRecorder
+            value={tab.customAudio}
+            onChange={(nextCustomAudio) => onUpdateTabCustomAudio?.(nextCustomAudio)}
+          />
+        </Flex>
       </div>
 
       {/* Side-by-Side Source View Pane (Expanded on Demand) */}

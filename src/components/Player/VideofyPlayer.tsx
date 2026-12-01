@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { motionConfig } from "@/config/motionConfig";
-import { parsePronunciationText } from "@/lib/manuscriptProcessor";
+import {
+  getTabCustomAudioLookupKey,
+  parsePronunciationText,
+} from "@/lib/manuscriptProcessor";
 import { getRenderedMedia, isVectorOrDataScene } from "@/lib/renderedMedia";
 import { createSceneGeometryCache } from "@/scenes/registry";
 import {
@@ -17,6 +20,8 @@ import {
   cleanSpokenText,
   decodeAndCacheTtsAudioBuffer,
   fetchEdgeTts,
+  hasCustomAudioOverride,
+  resolveCustomAudioToBlobAndBuffer,
   TtsSpeechData,
   type TtsWord,
 } from "@/services/ttsService";
@@ -56,10 +61,15 @@ export const VideofyPlayer: React.FC<Props> = ({
   const [isMuted, setIsMuted] = useState(false);
   const [assetRevision, setAssetRevision] = useState(0);
 
-  // Segment-level TTS & decoded AudioBuffer caches: scopedKey -> data / AudioBuffer
+  // Segment-level TTS & custom voiceover caches
   const [ttsMap, setTtsMap] = useState<Record<string, TtsSpeechData>>({});
   const [audioBufferMap, setAudioBufferMap] = useState<Record<string, AudioBufferLike>>({});
+  const [tabCustomSrcMap, setTabCustomSrcMap] = useState<
+    Record<number, { trackKey: string; src: string }>
+  >({});
+  const [segCustomSrcMap, setSegCustomSrcMap] = useState<Record<string, string>>({});
   const [currentSpeech, setCurrentSpeech] = useState<TtsSpeechData | null>(null);
+  const ownedCustomAudioUrlsRef = useRef<string[]>([]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const outgoingCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -79,6 +89,7 @@ export const VideofyPlayer: React.FC<Props> = ({
   const musicSourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const lastTimestampRef = useRef<number | null>(null);
   const currentSegmentIdRef = useRef<string | number | null>(null);
+  const activeTrackStartRef = useRef<number>(0);
   const [isVoiceSpeaking, setIsVoiceSpeaking] = useState(false);
 
   if (!sceneCacheRef.current) {
@@ -115,13 +126,25 @@ export const VideofyPlayer: React.FC<Props> = ({
     });
   }, [manuscripts, rawTimeline]);
 
+  const tabStartMap = useMemo(() => {
+    const map: Record<number, number> = {};
+    for (const cue of rawTimeline.cues) {
+      if (map[cue.tabIndex] === undefined) {
+        map[cue.tabIndex] = cue.start;
+      }
+    }
+    return map;
+  }, [rawTimeline.cues]);
+
   const totalDuration = rawTimeline.totalDuration;
 
-  // Stable signature of spoken narration texts so persisting audioDuration does not re-trigger TTS preload
+  // Stable signature of spoken narration texts + custom audio overrides
   const spokenSegmentsSignature = useMemo(() => {
     return (manuscripts || [])
-      .map((m, mIdx) =>
-        (m?.segments || [])
+      .map((m, mIdx) => {
+        const tabCa = m?.meta?.customAudio;
+        const tabCaSig = `${tabCa?.id || ""}:${tabCa?.src || ""}:${tabCa?.duration || ""}`;
+        const segSigs = (m?.segments || [])
           .map((s, sIdx) => {
             const segId = String(
               s?.id ??
@@ -131,10 +154,13 @@ export const VideofyPlayer: React.FC<Props> = ({
             );
             const rawText = s?.text || (s?.texts && s.texts[0]?.displayText) || "";
             const [, spokenText] = parsePronunciationText(rawText);
-            return `${mIdx}:${segId}:${cleanSpokenText(spokenText)}`;
+            const segCa = s?.customAudio;
+            const segCaSig = `${segCa?.id || ""}:${segCa?.src || ""}:${segCa?.duration || ""}`;
+            return `${mIdx}:${segId}:${cleanSpokenText(spokenText)}:${segCaSig}`;
           })
-          .join("|")
-      )
+          .join("|");
+        return `${tabCaSig}#${segSigs}`;
+      })
       .join("||");
   }, [manuscripts]);
 
@@ -285,25 +311,70 @@ export const VideofyPlayer: React.FC<Props> = ({
     });
   }, [isPlaying, currentSegment, assetRevision]);
 
-  // Preload Edge-TTS speech, decode AudioBuffer durations, and propagate to unified timeline
+  // Cleanup owned custom-audio object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const url of ownedCustomAudioUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+      ownedCustomAudioUrlsRef.current = [];
+    };
+  }, []);
+
+  // Preload custom voiceovers + Edge-TTS speech, decode AudioBuffer durations, and propagate to unified timeline
   useEffect(() => {
     let isCancelled = false;
+    const createdUrls: string[] = [];
+
+    const revokeCreatedUrls = (urls: string[]) => {
+      for (const url of urls) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+    };
 
     const preloadAllTts = async () => {
       const measuredBuffers: Record<string, AudioBufferLike> = {};
       const nextTtsBatch: Record<string, TtsSpeechData> = {};
+      const nextTabCustomSrcMap: Record<number, { trackKey: string; src: string }> = {};
+      const nextSegCustomSrcMap: Record<string, string> = {};
       const safeManuscripts = manuscripts || [];
 
       for (let mIdx = 0; mIdx < safeManuscripts.length; mIdx++) {
         const m = safeManuscripts[mIdx];
         if (!m) continue;
+
+        const tabCustom = m.meta?.customAudio;
+        const hasTabOverride = hasCustomAudioOverride(tabCustom);
+        if (hasTabOverride && tabCustom) {
+          const resolvedTab = await resolveCustomAudioToBlobAndBuffer(tabCustom);
+          if (isCancelled) {
+            revokeCreatedUrls(createdUrls);
+            return;
+          }
+          const trackKey = `tab:${mIdx}:${tabCustom.id || tabCustom.src || "custom"}`;
+          if (resolvedTab?.blob) {
+            const url = URL.createObjectURL(resolvedTab.blob);
+            createdUrls.push(url);
+            nextTabCustomSrcMap[mIdx] = { trackKey, src: url };
+          } else if (tabCustom.src) {
+            nextTabCustomSrcMap[mIdx] = { trackKey, src: tabCustom.src };
+          }
+          if (resolvedTab?.buffer && resolvedTab.buffer.duration > 0) {
+            measuredBuffers[getTabCustomAudioLookupKey(mIdx)] = resolvedTab.buffer;
+          }
+        }
+
         for (let sIdx = 0; sIdx < (m.segments || []).length; sIdx++) {
           const seg = m.segments[sIdx];
           if (!seg) continue;
-          const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
-          const [, spokenText] = parsePronunciationText(rawText);
-          const clean = cleanSpokenText(spokenText);
-          if (!clean) continue;
 
           const segId = String(
             seg.id ??
@@ -312,16 +383,55 @@ export const VideofyPlayer: React.FC<Props> = ({
               `tab-${mIdx}-seg-${sIdx}`
           );
           const scopedKey = `${mIdx}:${segId}`;
+
+          if (hasCustomAudioOverride(seg.customAudio)) {
+            const resolvedSeg = await resolveCustomAudioToBlobAndBuffer(seg.customAudio);
+            if (isCancelled) {
+              revokeCreatedUrls(createdUrls);
+              return;
+            }
+            if (resolvedSeg?.blob) {
+              const url = URL.createObjectURL(resolvedSeg.blob);
+              createdUrls.push(url);
+              nextSegCustomSrcMap[scopedKey] = url;
+            } else if (seg.customAudio?.src) {
+              nextSegCustomSrcMap[scopedKey] = seg.customAudio.src;
+            }
+            if (resolvedSeg?.buffer && resolvedSeg.buffer.duration > 0) {
+              measuredBuffers[scopedKey] = resolvedSeg.buffer;
+              if (!(segId in measuredBuffers)) {
+                measuredBuffers[segId] = resolvedSeg.buffer;
+              }
+            }
+            continue;
+          }
+
+          // Tab-level recorded voiceover overrides Edge-TTS for uncovered segments
+          if (hasTabOverride) {
+            continue;
+          }
+
+          const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
+          const [, spokenText] = parsePronunciationText(rawText);
+          const clean = cleanSpokenText(spokenText);
+          if (!clean) continue;
+
           try {
             const data = await fetchEdgeTts(clean, "fr-FR-DeniseNeural");
-            if (isCancelled) return;
+            if (isCancelled) {
+              revokeCreatedUrls(createdUrls);
+              return;
+            }
             if (data.audioBase64) {
               nextTtsBatch[scopedKey] = data;
               if (!(segId in nextTtsBatch)) {
                 nextTtsBatch[segId] = data;
               }
               const buffer = await decodeAndCacheTtsAudioBuffer(clean, data);
-              if (isCancelled) return;
+              if (isCancelled) {
+                revokeCreatedUrls(createdUrls);
+                return;
+              }
               if (buffer && buffer.duration > 0) {
                 measuredBuffers[scopedKey] = buffer;
                 if (!(segId in measuredBuffers)) {
@@ -338,7 +448,16 @@ export const VideofyPlayer: React.FC<Props> = ({
         }
       }
 
-      if (isCancelled) return;
+      if (isCancelled) {
+        revokeCreatedUrls(createdUrls);
+        return;
+      }
+
+      revokeCreatedUrls(ownedCustomAudioUrlsRef.current);
+      ownedCustomAudioUrlsRef.current = createdUrls;
+      setTabCustomSrcMap(nextTabCustomSrcMap);
+      setSegCustomSrcMap(nextSegCustomSrcMap);
+
       if (Object.keys(nextTtsBatch).length > 0) {
         setTtsMap((prev) => ({ ...prev, ...nextTtsBatch }));
       }
@@ -468,7 +587,7 @@ export const VideofyPlayer: React.FC<Props> = ({
           narration &&
           !narration.paused &&
           narration.readyState >= 2
-            ? segment.globalStart + narration.currentTime
+            ? activeTrackStartRef.current + narration.currentTime
             : previousTime + delta;
         if (audioClockTime >= totalDuration) {
           setIsPlaying(false);
@@ -481,7 +600,7 @@ export const VideofyPlayer: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, [allSegments, isMuted, isPlaying, totalDuration, voice]);
 
-  // Edge-TTS audio playback & synchronization
+  // Custom voiceover + Edge-TTS audio playback & synchronization
   useEffect(() => {
     if (!ttsAudioRef.current) return;
 
@@ -499,7 +618,63 @@ export const VideofyPlayer: React.FC<Props> = ({
         "seg-0"
     );
     const scopedSegKey = `${currentSegment.manuscriptIndex}:${segId}`;
+    const segCustomSrc =
+      segCustomSrcMap[scopedSegKey] ||
+      (hasCustomAudioOverride(currentSegment.customAudio)
+        ? currentSegment.customAudio?.src
+        : undefined);
+    const tabCustomEntry = tabCustomSrcMap[currentSegment.manuscriptIndex];
+    const hasTabOverride = Boolean(
+      !segCustomSrc &&
+        (tabCustomEntry?.src ||
+          hasCustomAudioOverride(
+            manuscripts?.[currentSegment.manuscriptIndex]?.meta?.customAudio
+          ))
+    );
+
+    if (segCustomSrc) {
+      const trackKey = `seg:${scopedSegKey}:${segCustomSrc}`;
+      activeTrackStartRef.current = currentSegment.globalStart;
+      if (currentSegmentIdRef.current !== trackKey) {
+        currentSegmentIdRef.current = trackKey;
+        setCurrentSpeech(null);
+        ttsAudioRef.current.src = segCustomSrc;
+        ttsAudioRef.current.currentTime = Math.max(
+          0,
+          currentTime - currentSegment.globalStart
+        );
+        ttsAudioRef.current.play().catch(() => {});
+      } else if (ttsAudioRef.current.paused) {
+        ttsAudioRef.current.play().catch(() => {});
+      }
+      return;
+    }
+
+    if (hasTabOverride) {
+      const tabStart =
+        tabStartMap[currentSegment.manuscriptIndex] ?? currentSegment.globalStart;
+      const trackSrc =
+        tabCustomEntry?.src ||
+        manuscripts?.[currentSegment.manuscriptIndex]?.meta?.customAudio?.src;
+      const trackKey =
+        tabCustomEntry?.trackKey ||
+        `tab:${currentSegment.manuscriptIndex}:${trackSrc || "custom"}`;
+      activeTrackStartRef.current = tabStart;
+
+      if (trackSrc && currentSegmentIdRef.current !== trackKey) {
+        currentSegmentIdRef.current = trackKey;
+        setCurrentSpeech(null);
+        ttsAudioRef.current.src = trackSrc;
+        ttsAudioRef.current.currentTime = Math.max(0, currentTime - tabStart);
+        ttsAudioRef.current.play().catch(() => {});
+      } else if (trackSrc && ttsAudioRef.current.paused) {
+        ttsAudioRef.current.play().catch(() => {});
+      }
+      return;
+    }
+
     const speechData = ttsMap[scopedSegKey] || ttsMap[segId];
+    activeTrackStartRef.current = currentSegment.globalStart;
 
     const currentSegId = scopedSegKey;
     if (currentSegmentIdRef.current !== currentSegId) {
@@ -555,7 +730,18 @@ export const VideofyPlayer: React.FC<Props> = ({
     ) {
       ttsAudioRef.current.play().catch(() => {});
     }
-  }, [isPlaying, isMuted, voice, currentSegment, ttsMap, onAudioBuffersMeasured]);
+  }, [
+    isPlaying,
+    isMuted,
+    voice,
+    currentSegment,
+    ttsMap,
+    segCustomSrcMap,
+    tabCustomSrcMap,
+    tabStartMap,
+    manuscripts,
+    onAudioBuffersMeasured,
+  ]);
 
   useEffect(() => {
     const musicElement = bgMusicRef.current;
@@ -652,7 +838,28 @@ export const VideofyPlayer: React.FC<Props> = ({
       (item) => clamped >= item.globalStart && clamped < item.globalEnd
     );
     if (targetSeg && ttsAudioRef.current) {
-      const relTime = Math.max(0, clamped - targetSeg.globalStart);
+      const segId = String(
+        targetSeg.id ??
+          (targetSeg as any).uniqueId ??
+          (targetSeg as any).uniquId ??
+          "seg-0"
+      );
+      const scopedSegKey = `${targetSeg.manuscriptIndex}:${segId}`;
+      const isSegCustom = Boolean(
+        segCustomSrcMap[scopedSegKey] || hasCustomAudioOverride(targetSeg.customAudio)
+      );
+      const isTabCustom = Boolean(
+        !isSegCustom &&
+          (tabCustomSrcMap[targetSeg.manuscriptIndex]?.src ||
+            hasCustomAudioOverride(
+              manuscripts?.[targetSeg.manuscriptIndex]?.meta?.customAudio
+            ))
+      );
+      const trackStart = isTabCustom
+        ? tabStartMap[targetSeg.manuscriptIndex] ?? targetSeg.globalStart
+        : targetSeg.globalStart;
+      activeTrackStartRef.current = trackStart;
+      const relTime = Math.max(0, clamped - trackStart);
       try {
         ttsAudioRef.current.currentTime = relTime;
       } catch {
@@ -697,10 +904,7 @@ export const VideofyPlayer: React.FC<Props> = ({
         onTimeUpdate={() => {
           const audio = ttsAudioRef.current;
           if (!audio || !voice || isMuted || audio.paused) return;
-          const segment = allSegments.find(
-            (item) => currentTime >= item.globalStart && currentTime < item.globalEnd
-          );
-          if (segment) setCurrentTime(segment.globalStart + audio.currentTime);
+          setCurrentTime(activeTrackStartRef.current + audio.currentTime);
         }}
       />
 

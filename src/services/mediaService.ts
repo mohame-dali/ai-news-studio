@@ -1,6 +1,11 @@
 /**
- * AI News Studio — Openverse openly licensed image acquisition service.
+ * AI News Studio — Openverse & Wikimedia openly licensed image acquisition service.
  */
+
+import {
+  getCachedMediaSearch,
+  setCachedMediaSearch,
+} from "@/lib/indexedDbStorage";
 
 export interface MediaResult {
   id?: string | number;
@@ -24,9 +29,16 @@ export interface MediaResult {
  */
 export async function searchWikimediaMedia(query: string, limit = 10): Promise<MediaResult[]> {
   if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
+  const cacheKeyQuery = `${cleanQuery}::${limit}`;
 
   try {
-    const endpoint = `/api/media/wikimedia?query=${encodeURIComponent(query.trim())}&limit=${limit}`;
+    const cached = await getCachedMediaSearch<MediaResult>("wikimedia", cacheKeyQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/wikimedia?query=${encodeURIComponent(cleanQuery)}&limit=${limit}`;
     const res = await fetch(endpoint);
 
     if (!res.ok) {
@@ -39,7 +51,7 @@ export async function searchWikimediaMedia(query: string, limit = 10): Promise<M
       return [];
     }
 
-    return (data.items as any[]).map((item) => ({
+    const mapped = (data.items as any[]).map((item): MediaResult => ({
       id: item.id,
       url: item.url,
       type: item.type === "video" ? "video" : "image",
@@ -57,6 +69,11 @@ export async function searchWikimediaMedia(query: string, limit = 10): Promise<M
       title: item.title,
       description: item.description,
     }));
+
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("wikimedia", cacheKeyQuery, mapped);
+    }
+    return mapped;
   } catch (err) {
     console.warn("[MediaService] Failed to fetch media from Wikimedia API:", err);
     return [];
@@ -132,9 +149,15 @@ export function extractKeywords(title: string, text: string = ""): string[] {
  */
 export async function fetchMediaFromOpenverse(query: string): Promise<MediaResult[]> {
   if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
 
   try {
-    const endpoint = `/api/media/openverse?query=${encodeURIComponent(query.trim())}`;
+    const cached = await getCachedMediaSearch<MediaResult>("openverse", cleanQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/openverse?query=${encodeURIComponent(cleanQuery)}`;
     const res = await fetch(endpoint);
 
     if (!res.ok) {
@@ -147,7 +170,7 @@ export async function fetchMediaFromOpenverse(query: string): Promise<MediaResul
       return [];
     }
 
-    return data.items.map((item: any): MediaResult => ({
+    const mapped = data.items.map((item: any): MediaResult => ({
       id: item.id,
       url: item.url,
       type: "image",
@@ -161,6 +184,11 @@ export async function fetchMediaFromOpenverse(query: string): Promise<MediaResul
       source: "Openverse",
       title: item.title,
     }));
+
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("openverse", cleanQuery, mapped);
+    }
+    return mapped;
   } catch (err) {
     console.warn("[MediaService] Échec de la recherche Openverse :", err);
     return [];

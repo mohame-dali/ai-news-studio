@@ -12,6 +12,10 @@ import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from 
 import { evaluateEditionGate, validateExportExecution } from "@/lib/editorialGate";
 import { evaluateEditionMediaRights } from "@/lib/renderedMedia";
 import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
+import { resolveTikTokMetadataFacts } from "@/lib/tiktokMetadata";
+import type { ProcessedManuscript, Tab } from "@/types";
+
+export { resolveTikTokMetadataFacts };
 
 const videoTypes = [
   {
@@ -67,13 +71,21 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   const mediaAttributions = mediaRights.attributions;
   const unvalidatedSegments = mediaRights.blockingIssues;
   const hasUnvalidatedRights = !mediaRights.canExport;
-  const metadataFacts = useMemo<ExtractedFact[]>(() => processedManuscripts.flatMap((manuscript) =>
-    (manuscript.segments || [])
-      .map((segment) => segment.text || segment.texts?.[0]?.displayText || "")
-      .filter((fact) => fact.trim().length >= 5)
-      .map((fact) => ({ fact: fact.trim() }))
-  ), [processedManuscripts]);
-  const metadataScript = metadataFacts.map(({ fact }) => fact).join(" ");
+  const metadataFacts = useMemo<ExtractedFact[]>(
+    () => resolveTikTokMetadataFacts(tabs, processedManuscripts),
+    [tabs, processedManuscripts]
+  );
+  const metadataScript = useMemo(() => {
+    const scriptText = processedManuscripts
+      .flatMap((manuscript) =>
+        (manuscript.segments || []).map(
+          (segment) => segment.text || segment.texts?.[0]?.displayText || ""
+        )
+      )
+      .filter((txt) => txt.trim().length > 0)
+      .join(" ");
+    return scriptText || metadataFacts.map(({ fact }) => fact).join(" ");
+  }, [processedManuscripts, metadataFacts]);
   const metadataSources = [...new Set(processedManuscripts.flatMap((manuscript) =>
     manuscript.meta.sources?.map((source) => source.name) || []
   ))];

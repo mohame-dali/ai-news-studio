@@ -30,7 +30,12 @@ import {
   normalizeNewsCategory,
 } from "@/types";
 import { useGlobalState } from "@/state/globalState";
-import { getProjectList, saveGeneration, GenerationRecord } from "@/lib/storage";
+import {
+  getProjectList,
+  hydrateStorageFromIndexedDb,
+  saveGeneration,
+  GenerationRecord,
+} from "@/lib/storage";
 import { fr } from "@/lib/i18n";
 import NewsroomQueue, { SourceStatus } from "./NewsroomQueue";
 import EditionTray from "./EditionTray";
@@ -110,6 +115,9 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
 
   useEffect(() => {
     setRecentProjects(getProjectList());
+    void hydrateStorageFromIndexedDb().then(() => {
+      setRecentProjects(getProjectList());
+    });
   }, []);
 
   useEffect(() => {
@@ -419,6 +427,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           manuscript: cleanedManuscript,
           editorialStatus: "script_generated" as const,
           originalArticle: enrichedSource,
+          ...(result.sourceMetadata ? { sourceMetadata: result.sourceMetadata } : {}),
           durationOption: values.durationOption || "standard",
           isSensitive: cleanedManuscript.meta.isSensitive,
           sources: cleanedManuscript.meta.sources,

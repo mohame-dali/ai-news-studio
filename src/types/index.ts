@@ -101,6 +101,38 @@ export const mediaRightsAuditSchema = z.object({
 
 export type MediaRightsAudit = z.infer<typeof mediaRightsAuditSchema>;
 
+export const customAudioSchema = z.object({
+  id: z.string().optional(),
+  src: z.string().optional(),
+  duration: z.number().positive().optional(),
+  length: z.number().optional(),
+  mimeType: z.string().optional(),
+});
+
+export type CustomAudioType = z.infer<typeof customAudioSchema>;
+
+export const extractedFactSchema = z.object({
+  fact: z.string(),
+  who: z.string().optional(),
+  where: z.string().optional(),
+  when: z.string().optional(),
+  number: z.string().optional(),
+  date: z.string().optional(),
+  numbers: z.array(z.string()).optional(),
+  quote: z.string().optional(),
+});
+
+export type PersistedExtractedFact = z.infer<typeof extractedFactSchema>;
+
+export const tabSourceMetadataSchema = z.object({
+  facts: z.array(extractedFactSchema).optional(),
+  extractedAt: z.string().optional(),
+  sourceTitle: z.string().optional(),
+  sourceUrl: z.string().optional(),
+});
+
+export type TabSourceMetadata = z.infer<typeof tabSourceMetadataSchema>;
+
 export const imageSchema = z.object({
   type: z.literal("image"),
   byline: z.string().optional(),
@@ -365,6 +397,8 @@ export const audioCueSchema = z.object({
   duration: z.number().positive(),
   effectiveDuration: z.number().positive(),
   audioDuration: z.number().positive().optional(),
+  customAudioSource: z.enum(["tab", "segment"]).optional(),
+  tabCustomAudioId: z.string().optional(),
 });
 
 export type AudioCue = z.infer<typeof audioCueSchema>;
@@ -396,12 +430,7 @@ export const segmentSchema = z.object({
   cameraMovement: cameraMovementsEnum,
   images: z.array(mediaAssetSchema).optional(),
   mainMedia: mediaAssetSchema.optional(),
-  customAudio: z
-    .object({
-      src: z.string().optional(),
-      length: z.number().optional(),
-    })
-    .optional(),
+  customAudio: customAudioSchema.optional(),
   start: z.number().optional(),
   end: z.number().optional(),
   audioDuration: z.number().positive().optional(),
@@ -442,6 +471,7 @@ export const manuscriptSchema = z.object({
     prompt: z.array(z.any()).optional(),
     generatedSegments: z.array(segmentSchema).optional(),
     description: z.string().optional(),
+    customAudio: customAudioSchema.optional(),
     audio: z
       .object({
         src: z.string().optional(),
@@ -733,11 +763,13 @@ export type Tab = {
   projectId?: string;
   backendGenerationId?: string;
   originalArticle?: ArticleSourceData;
+  sourceMetadata?: TabSourceMetadata;
+  customAudio?: CustomAudioType;
   editorialStatus?: EditorialStatus;
   revisions?: EditorialRevision[];
   originalScriptSnapshot?: string[];
-  approvedScriptSnapshot?: string[]; // Snapshot of script when approved, for comparison
-  approvedFingerprint?: string; // Canonical script + source metadata fingerprint at approval
+  approvedScriptSnapshot?: string[];
+  approvedFingerprint?: string;
   approvedAt?: string;
   durationOption?: DurationOption;
   isSensitive?: boolean;
@@ -758,4 +790,3 @@ export type ProjectOption = {
   storyCount?: number;
   editionDate?: string;
 };
-

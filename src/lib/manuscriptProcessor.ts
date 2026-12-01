@@ -31,6 +31,51 @@ export interface EditionAudioCue {
   audioDuration?: number;
   audioBuffer: AudioBufferLike | null;
   segment: SegmentType;
+  customAudioSource?: "tab" | "segment";
+  tabCustomAudioId?: string;
+}
+
+export function getTabCustomAudioLookupKey(tabIndex: number): string {
+  return `__tab__:${tabIndex}`;
+}
+
+export function sliceAudioBufferLike(
+  buffer: AudioBufferLike,
+  offsetSec: number,
+  durationSec: number
+): AudioBufferLike {
+  const sampleRate = buffer.sampleRate || 24000;
+  const totalSamples = buffer.length ?? Math.max(0, Math.round(buffer.duration * sampleRate));
+  const numberOfChannels = Math.max(1, buffer.numberOfChannels || 1);
+  const startSample = Math.max(0, Math.min(totalSamples, Math.round(offsetSec * sampleRate)));
+  const requestedLen = Math.max(1, Math.round(durationSec * sampleRate));
+  const endSample = Math.min(totalSamples, startSample + requestedLen);
+  const sliceLen = Math.max(1, endSample - startSample);
+
+  const channels: Float32Array[] = [];
+  if (typeof buffer.getChannelData === "function") {
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      const full = buffer.getChannelData(ch);
+      const sliced = new Float32Array(sliceLen);
+      const copyCount = Math.max(0, Math.min(sliceLen, full.length - startSample));
+      if (copyCount > 0) {
+        sliced.set(full.subarray(startSample, startSample + copyCount), 0);
+      }
+      channels.push(sliced);
+    }
+  } else {
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      channels.push(new Float32Array(sliceLen));
+    }
+  }
+
+  return {
+    duration: sliceLen / sampleRate,
+    sampleRate,
+    numberOfChannels,
+    length: sliceLen,
+    getChannelData: (ch: number) => channels[Math.min(ch, channels.length - 1)],
+  };
 }
 
 export interface EditionAudioTimelineResult {
@@ -160,21 +205,126 @@ function syncManuscriptListCore(
     let tabCursor = 0;
     let manuscriptChanged = false;
 
+    const tabCustomAudio = manuscript?.meta?.customAudio;
+    const hasTabCustomAudio = Boolean(
+      tabCustomAudio &&
+        (tabCustomAudio.id ||
+          tabCustomAudio.src ||
+          (typeof tabCustomAudio.duration === "number" && tabCustomAudio.duration > 0))
+    );
+    const tabCustomAudioId =
+      tabCustomAudio?.id || tabCustomAudio?.src || (hasTabCustomAudio ? `tab-audio-${tabIndex}` : undefined);
+
+    let tabCustomBuffer: AudioBufferLike | null = null;
+    if (hasTabCustomAudio && audioBuffersBySegmentId) {
+      const tabKey = getTabCustomAudioLookupKey(tabIndex);
+      if (audioBuffersBySegmentId instanceof Map) {
+        tabCustomBuffer = audioBuffersBySegmentId.get(tabKey) ?? null;
+      } else {
+        tabCustomBuffer = audioBuffersBySegmentId[tabKey] ?? null;
+      }
+    }
+
+    const segmentHasOwnCustomAudio = segments.map((seg) =>
+      Boolean(
+        seg?.customAudio &&
+          (seg.customAudio.id ||
+            seg.customAudio.src ||
+            (typeof seg.customAudio.duration === "number" && seg.customAudio.duration > 0))
+      )
+    );
+
+    // Precompute proportional durations for segments covered by tab.customAudio
+    const tabCoveredDurations = new Map<number, number>();
+    const tabCoveredOffsets = new Map<number, number>();
+    if (hasTabCustomAudio) {
+      const coveredIndices = segments
+        .map((_, idx) => idx)
+        .filter((idx) => !segmentHasOwnCustomAudio[idx]);
+
+      const tabTotalDurationRaw =
+        tabCustomBuffer &&
+        typeof tabCustomBuffer.duration === "number" &&
+        Number.isFinite(tabCustomBuffer.duration) &&
+        tabCustomBuffer.duration > 0
+          ? tabCustomBuffer.duration
+          : typeof tabCustomAudio?.duration === "number" &&
+            Number.isFinite(tabCustomAudio.duration) &&
+            tabCustomAudio.duration > 0
+          ? tabCustomAudio.duration
+          : undefined;
+
+      if (coveredIndices.length > 0 && tabTotalDurationRaw !== undefined) {
+        const totalTarget = Math.max(0.1 * coveredIndices.length, roundDuration(tabTotalDurationRaw));
+        const weights = coveredIndices.map((idx) =>
+          Math.max(0.5, estimateSegmentDurationFromText(segments[idx]))
+        );
+        const totalWeight = weights.reduce((acc, w) => acc + w, 0) || coveredIndices.length;
+
+        let allocated = 0;
+        let tabAudioOffset = 0;
+        coveredIndices.forEach((segIdx, pos) => {
+          let segDur: number;
+          if (pos === coveredIndices.length - 1) {
+            segDur = Math.max(0.1, roundDuration(totalTarget - allocated));
+          } else {
+            segDur = Math.max(0.1, roundDuration((totalTarget * weights[pos]) / totalWeight));
+            allocated += segDur;
+          }
+          tabCoveredDurations.set(segIdx, segDur);
+          tabCoveredOffsets.set(segIdx, tabAudioOffset);
+          tabAudioOffset += segDur;
+        });
+      }
+    }
+
     const nextSegments: SegmentType[] = segments.map((seg, segmentIndex) => {
       const segmentId = String(seg?.id ?? `tab-${tabIndex}-seg-${segmentIndex}`);
-      const audioBuffer = lookupAudioBuffer(
+      const hasOwnCustom = segmentHasOwnCustomAudio[segmentIndex];
+      const coveredByTabCustom = hasTabCustomAudio && !hasOwnCustom;
+
+      let audioBuffer = lookupAudioBuffer(
         audioBuffersBySegmentId,
         tabIndex,
         segmentId
       );
 
-      const measuredDuration =
+      let customAudioSource: "tab" | "segment" | undefined = hasOwnCustom
+        ? "segment"
+        : coveredByTabCustom
+        ? "tab"
+        : undefined;
+
+      if (coveredByTabCustom && tabCustomBuffer && tabCoveredDurations.has(segmentIndex)) {
+        const offset = tabCoveredOffsets.get(segmentIndex) ?? 0;
+        const dur = tabCoveredDurations.get(segmentIndex) ?? estimateSegmentDurationFromText(seg);
+        audioBuffer = sliceAudioBufferLike(tabCustomBuffer, offset, dur);
+      }
+
+      const measuredBufferDuration =
         audioBuffer &&
         typeof audioBuffer.duration === "number" &&
         Number.isFinite(audioBuffer.duration) &&
         audioBuffer.duration > 0
           ? audioBuffer.duration
           : undefined;
+
+      const segmentCustomDeclaredDuration =
+        hasOwnCustom &&
+        typeof seg?.customAudio?.duration === "number" &&
+        Number.isFinite(seg.customAudio.duration) &&
+        seg.customAudio.duration > 0
+          ? roundDuration(seg.customAudio.duration)
+          : undefined;
+
+      const tabCoveredAllocatedDuration = coveredByTabCustom
+        ? tabCoveredDurations.get(segmentIndex)
+        : undefined;
+
+      const measuredDuration =
+        tabCoveredAllocatedDuration ??
+        measuredBufferDuration ??
+        segmentCustomDeclaredDuration;
 
       const existingAudioDuration =
         typeof seg?.audioDuration === "number" &&
@@ -198,6 +348,7 @@ function syncManuscriptListCore(
       let nextAudioDuration = existingAudioDuration;
       if (measuredDuration !== undefined) {
         if (
+          customAudioSource !== undefined ||
           existingAudioDuration === undefined ||
           Math.abs(declaredDuration - measuredDuration) > 0.5
         ) {
@@ -275,6 +426,8 @@ function syncManuscriptListCore(
         audioDuration: nextAudioDuration,
         audioBuffer,
         segment: updatedSegment,
+        ...(customAudioSource ? { customAudioSource } : {}),
+        ...(customAudioSource === "tab" && tabCustomAudioId ? { tabCustomAudioId } : {}),
       });
 
       return updatedSegment;
@@ -309,8 +462,20 @@ export function syncEditionAudioTimeline(
   audioBuffersBySegmentId?: AudioBufferLookup
 ): EditionAudioTimelineResult {
   const safeTabs = Array.isArray(tabs) ? tabs : [];
+  // Ensure tab-level customAudio propagates onto manuscript.meta.customAudio during sync
+  const manuscriptsWithTabAudio = safeTabs.map((t) =>
+    t.customAudio
+      ? {
+          ...t.manuscript,
+          meta: {
+            ...t.manuscript.meta,
+            customAudio: t.customAudio,
+          },
+        }
+      : t.manuscript
+  );
   const core = syncManuscriptListCore(
-    safeTabs.map((t) => t.manuscript),
+    manuscriptsWithTabAudio,
     audioBuffersBySegmentId
   );
 

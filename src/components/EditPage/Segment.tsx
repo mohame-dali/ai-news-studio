@@ -34,6 +34,7 @@ import {
   evaluateSegmentMediaRights,
   replaceSegmentMainMedia,
 } from "@/lib/renderedMedia";
+import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
 
 interface SegmentProps {
   id: string | number;
@@ -134,6 +135,13 @@ export const Segment: FC<SegmentProps> = ({
 
     syncSegmentUpdate(result.segment);
     if (checked) {
+      if (result.segment.rightsAudit) {
+        const currentTab = form.getFieldValue(["tabs", manuscriptIndex]) as Tab | undefined;
+        void saveRightsAuditRecord(result.segment.rightsAudit, {
+          storyId: currentTab?.storyId || currentTab?.projectId,
+          segmentId: String(baseSegment.id),
+        });
+      }
       message.success("Licence du média actif certifiée et horodatée.");
     } else {
       message.info("Certification du média actif retirée.");
@@ -169,6 +177,9 @@ export const Segment: FC<SegmentProps> = ({
               <Input />
             </Form.Item>
             <Form.Item name={[position, "end"]} hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name={[position, "customAudio"]} hidden>
               <Input />
             </Form.Item>
             <Form.Item
@@ -343,9 +354,34 @@ export const Segment: FC<SegmentProps> = ({
               align="center"
               className="mt-2 pt-2 border-t border-gray-100 dark:border-gray-800"
             >
-              <Form.Item name={[position, "customAudio"]} className="mb-0">
-                <AudioRecorder />
-              </Form.Item>
+              <AudioRecorder
+                value={watchedSegment?.customAudio}
+                onChange={(nextCustomAudio) => {
+                  const baseSegment =
+                    (form.getFieldValue([
+                      "tabs",
+                      manuscriptIndex,
+                      "manuscript",
+                      "segments",
+                      position,
+                    ]) as SegmentType | undefined) || watchedSegment;
+                  if (!baseSegment) return;
+                  const hasCustom = Boolean(
+                    nextCustomAudio && (nextCustomAudio.id || nextCustomAudio.src)
+                  );
+                  const nextDuration =
+                    hasCustom &&
+                    typeof nextCustomAudio?.duration === "number" &&
+                    nextCustomAudio.duration > 0
+                      ? Number(nextCustomAudio.duration.toFixed(3))
+                      : undefined;
+                  syncSegmentUpdate({
+                    ...baseSegment,
+                    customAudio: hasCustom ? nextCustomAudio : undefined,
+                    audioDuration: nextDuration,
+                  });
+                }}
+              />
 
               <Flex gap="small">
                 <Tooltip title={fr.editor.addBelowTooltip}>

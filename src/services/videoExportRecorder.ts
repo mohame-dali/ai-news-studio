@@ -11,6 +11,7 @@ import {
   type AudioBufferLookup,
   type EditionAudioCue,
   type ManuscriptAudioTimelineResult,
+  getTabCustomAudioLookupKey,
   parsePronunciationText,
   syncManuscriptAudioTimeline,
 } from "@/lib/manuscriptProcessor";
@@ -31,6 +32,8 @@ import {
   concatenateCueAudioBuffersToWavBlob,
   decodeAudioBase64,
   fetchEdgeTts,
+  hasCustomAudioOverride,
+  resolveCustomAudioToBlobAndBuffer,
   setCachedTtsAudioBuffer,
   TtsWord,
 } from "@/services/ttsService";
@@ -535,14 +538,14 @@ export async function recordPlayerVideo(
   const preloadedChannelLogo =
     options.logo && channelLogoUrl ? await preloadImage(channelLogoUrl) : null;
 
-  // 2. Decode per-segment Edge-TTS AudioBuffers BEFORE scheduling timeline
-  const audioBuffersBySegmentId: Record<string, AudioBuffer> = {};
+  // 2. Decode custom voiceovers and per-segment Edge-TTS AudioBuffers BEFORE scheduling timeline
+  const audioBuffersBySegmentId: Record<string, AudioBufferLike> = {};
   const ttsWordsMap = new Map<string, TtsWord[]>();
 
   if (options.audio && options.voice) {
     onProgress?.({
       percent: 12,
-      message: "Génération et mesure de la voix off (Edge-TTS)...",
+      message: "Préparation et mesure des voix off (Enregistrement / Edge-TTS)...",
     });
 
     const AudioContextClass =
@@ -557,11 +560,46 @@ export async function recordPlayerVideo(
     try {
       for (let mIdx = 0; mIdx < manuscripts.length; mIdx++) {
         const m = manuscripts[mIdx];
+        const tabCustom = m?.meta?.customAudio;
+        const hasTabOverride = hasCustomAudioOverride(tabCustom);
+
+        if (hasTabOverride && tabCustom) {
+          const resolvedTab = await resolveCustomAudioToBlobAndBuffer(tabCustom, decodeCtx);
+          if (!resolvedTab?.buffer) {
+            throw new Error(
+              `Impossible de décoder la voix off enregistrée pour l'onglet #${mIdx + 1}.`
+            );
+          }
+          audioBuffersBySegmentId[getTabCustomAudioLookupKey(mIdx)] = resolvedTab.buffer;
+        }
+
         const segs = m?.segments || [];
         for (let sIdx = 0; sIdx < segs.length; sIdx++) {
           const seg = segs[sIdx];
           const segId = String(seg?.id ?? `tab-${mIdx}-seg-${sIdx}`);
           const scopedKey = `${mIdx}:${segId}`;
+
+          if (hasCustomAudioOverride(seg?.customAudio)) {
+            const resolvedSeg = await resolveCustomAudioToBlobAndBuffer(
+              seg.customAudio,
+              decodeCtx
+            );
+            if (!resolvedSeg?.buffer) {
+              throw new Error(
+                `Impossible de décoder l'enregistrement vocal de la séquence #${sIdx + 1}.`
+              );
+            }
+            audioBuffersBySegmentId[scopedKey] = resolvedSeg.buffer;
+            if (!(segId in audioBuffersBySegmentId)) {
+              audioBuffersBySegmentId[segId] = resolvedSeg.buffer;
+            }
+            continue;
+          }
+
+          if (hasTabOverride) {
+            continue;
+          }
+
           const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
           const [, spokenText] = parsePronunciationText(rawText);
           const clean = cleanSpokenText(spokenText);

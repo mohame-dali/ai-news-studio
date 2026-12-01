@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { App as AntdApp, ConfigProvider, theme } from "antd";
 import StartPage from "./components/StartPage/StartPage";
 import EditPage from "./components/EditPage/EditPage";
-import { initializeStorage } from "./lib/storage";
+import { hydrateStorageFromIndexedDb, initializeStorage } from "./lib/storage";
 
 export function App() {
   const [currentPage, setCurrentPage] = useState<"start" | "edit">("start");
@@ -10,6 +10,7 @@ export function App() {
 
   useEffect(() => {
     initializeStorage();
+    void hydrateStorageFromIndexedDb();
 
     // Check initial path or query
     const path = window.location.pathname.replace(/^\//, "");

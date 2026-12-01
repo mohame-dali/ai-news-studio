@@ -1,4 +1,4 @@
-import { ArticleSourceData, SegmentType } from "@/types";
+import { ArticleSourceData, PersistedExtractedFact, SegmentType } from "@/types";
 import { fr } from "./i18n";
 
 export interface VerificationAlert {
@@ -78,14 +78,24 @@ function cleanText(text: string): string {
 
 export function verifyScriptAgainstSource(
   segments: SegmentType[],
-  sourceArticle?: ArticleSourceData
+  sourceArticle?: ArticleSourceData,
+  sourceFacts?: PersistedExtractedFact[]
 ): VerificationReport {
   const alerts: VerificationAlert[] = [];
   const sourceContent = sourceArticle?.content || "";
   const sourceTitle = sourceArticle?.title || "";
-  const sourceFullClean = cleanText(`${sourceTitle} ${sourceContent} ${sourceArticle?.pubdate || ""}`);
+  const factsText = (sourceFacts || [])
+    .map((f) =>
+      [f.fact, f.when, f.date, f.who, f.where, f.number, ...(f.numbers || []), f.quote]
+        .filter(Boolean)
+        .join(" ")
+    )
+    .join(" ");
+  const sourceFullClean = cleanText(
+    `${sourceTitle} ${sourceContent} ${sourceArticle?.pubdate || ""} ${factsText}`
+  );
 
-  if (!sourceContent.trim()) {
+  if (!sourceContent.trim() && !factsText.trim()) {
     return {
       alerts: [
         {

@@ -4,12 +4,14 @@
  * word-level timestamps, decoded AudioBuffer caching, and unified WAV concatenation.
  */
 
-import type { Tab } from "@/types";
+import type { CustomAudioType, Tab } from "@/types";
+import { getAudioBlobRecord } from "@/lib/indexedDbStorage";
 import {
   type AudioBufferLike,
   type AudioBufferLookup,
   type EditionAudioCue,
   type EditionAudioTimelineResult,
+  getTabCustomAudioLookupKey,
   invalidateSegmentAudioDuration,
   parsePronunciationText,
   syncEditionAudioTimeline,
@@ -251,9 +253,74 @@ export async function decodeAndCacheTtsAudioBuffer(
   return buffer;
 }
 
+export function hasCustomAudioOverride(customAudio?: CustomAudioType | null): boolean {
+  return Boolean(customAudio && (customAudio.id || customAudio.src));
+}
+
+export async function resolveCustomAudioBlob(
+  customAudio?: CustomAudioType | null
+): Promise<{ blob: Blob; durationSec?: number } | null> {
+  if (!customAudio) return null;
+  if (customAudio.id) {
+    const idbRecord = await getAudioBlobRecord(customAudio.id);
+    if (idbRecord?.blob) {
+      return {
+        blob: idbRecord.blob,
+        durationSec: idbRecord.durationSec || customAudio.duration,
+      };
+    }
+  }
+  if (customAudio.src && typeof fetch === "function") {
+    try {
+      const response = await fetch(customAudio.src);
+      if (response.ok) {
+        const blob = await response.blob();
+        return {
+          blob,
+          durationSec: customAudio.duration,
+        };
+      }
+    } catch {
+      // Ignore unreachable stale object URL when IndexedDB fallback wasn't found
+    }
+  }
+  return null;
+}
+
+export async function resolveCustomAudioToBlobAndBuffer(
+  customAudio?: CustomAudioType | null,
+  audioCtx?: AudioContext | null,
+  customDecoder?: (arrayBuffer: ArrayBuffer, audioCtx?: AudioContext | null) => Promise<AudioBufferLike | null>
+): Promise<{ blob: Blob; buffer: AudioBufferLike | null; durationSec?: number } | null> {
+  const resolved = await resolveCustomAudioBlob(customAudio);
+  if (!resolved) return null;
+
+  const ctx = audioCtx || getSharedDecodeAudioContext();
+  let buffer: AudioBufferLike | null = null;
+  try {
+    const arrayBuffer = await resolved.blob.arrayBuffer();
+    if (customDecoder) {
+      buffer = await customDecoder(arrayBuffer, ctx);
+    } else if (ctx) {
+      buffer = await ctx.decodeAudioData(arrayBuffer);
+    }
+  } catch (err) {
+    console.warn("[TTS Service] Custom audio decode failed:", err);
+  }
+
+  return {
+    blob: resolved.blob,
+    buffer,
+    durationSec:
+      buffer && typeof buffer.duration === "number" && buffer.duration > 0
+        ? buffer.duration
+        : resolved.durationSec,
+  };
+}
+
 /**
- * Resolves per-segment AudioBuffers across all edition tabs, reusing cached buffers
- * and fetching only segments that have not yet been synthesized.
+ * Resolves per-segment and per-tab AudioBuffers across all edition tabs, prioritizing
+ * user-recorded custom voiceovers (`tab.customAudio` / `segment.customAudio`) over Edge-TTS.
  */
 export async function resolveEditionTtsAudioBuffers(
   tabs: Tab[],
@@ -262,22 +329,71 @@ export async function resolveEditionTtsAudioBuffers(
     audioCtx?: AudioContext | null;
     fetcher?: (text: string, voice: string) => Promise<TtsSpeechData>;
     decoder?: (audioCtx: AudioContext, dataUri: string) => Promise<AudioBuffer | null>;
+    customAudioBufferResolver?: (
+      customAudio: CustomAudioType,
+      audioCtx?: AudioContext | null
+    ) => Promise<AudioBufferLike | null>;
   } = {}
 ): Promise<{
-  audioBuffersBySegmentId: Record<string, AudioBuffer>;
+  audioBuffersBySegmentId: Record<string, AudioBufferLike>;
   wordsBySegmentId: Record<string, TtsWord[]>;
 }> {
   const voice = options.voice || "fr-FR-DeniseNeural";
   const fetcher = options.fetcher || fetchEdgeTts;
-  const audioBuffersBySegmentId: Record<string, AudioBuffer> = {};
+  const audioBuffersBySegmentId: Record<string, AudioBufferLike> = {};
   const wordsBySegmentId: Record<string, TtsWord[]> = {};
 
   for (let tabIndex = 0; tabIndex < tabs.length; tabIndex++) {
-    const segments = tabs[tabIndex]?.manuscript?.segments || [];
+    const tab = tabs[tabIndex];
+    const tabCustomAudio = tab?.customAudio || tab?.manuscript?.meta?.customAudio;
+    const hasTabOverride = hasCustomAudioOverride(tabCustomAudio);
+
+    if (hasTabOverride && tabCustomAudio) {
+      let tabBuf: AudioBufferLike | null = null;
+      if (options.customAudioBufferResolver) {
+        tabBuf = await options.customAudioBufferResolver(tabCustomAudio, options.audioCtx);
+      } else {
+        const resolvedCustom = await resolveCustomAudioToBlobAndBuffer(
+          tabCustomAudio,
+          options.audioCtx
+        );
+        tabBuf = resolvedCustom?.buffer ?? null;
+      }
+      if (tabBuf) {
+        audioBuffersBySegmentId[getTabCustomAudioLookupKey(tabIndex)] = tabBuf;
+      }
+    }
+
+    const segments = tab?.manuscript?.segments || [];
     for (let segIndex = 0; segIndex < segments.length; segIndex++) {
       const seg = segments[segIndex];
       const segId = String(seg?.id ?? `tab-${tabIndex}-seg-${segIndex}`);
       const scopedKey = `${tabIndex}:${segId}`;
+
+      if (hasCustomAudioOverride(seg?.customAudio)) {
+        const segCustom = seg.customAudio!;
+        let segBuf: AudioBufferLike | null = null;
+        if (options.customAudioBufferResolver) {
+          segBuf = await options.customAudioBufferResolver(segCustom, options.audioCtx);
+        } else {
+          const resolvedSeg = await resolveCustomAudioToBlobAndBuffer(
+            segCustom,
+            options.audioCtx
+          );
+          segBuf = resolvedSeg?.buffer ?? null;
+        }
+        if (segBuf) {
+          audioBuffersBySegmentId[scopedKey] = segBuf;
+          audioBuffersBySegmentId[segId] = segBuf;
+        }
+        continue;
+      }
+
+      // Skip Edge-TTS synthesis when the parent tab has an active custom voiceover recording
+      if (hasTabOverride) {
+        continue;
+      }
+
       const rawText = seg?.text || seg?.texts?.[0]?.displayText || "";
       const [, spokenText] = parsePronunciationText(rawText);
       const clean = cleanSpokenText(spokenText);
@@ -450,6 +566,10 @@ export async function buildSynchronizedAudioOnlyExport(
     audioCtx?: AudioContext | null;
     fetcher?: (text: string, voice: string) => Promise<TtsSpeechData>;
     decoder?: (audioCtx: AudioContext, dataUri: string) => Promise<AudioBuffer | null>;
+    customAudioBufferResolver?: (
+      customAudio: CustomAudioType,
+      audioCtx?: AudioContext | null
+    ) => Promise<AudioBufferLike | null>;
   } = {}
 ): Promise<{
   synced: EditionAudioTimelineResult;
@@ -462,6 +582,7 @@ export async function buildSynchronizedAudioOnlyExport(
       audioCtx: options.audioCtx,
       fetcher: options.fetcher,
       decoder: options.decoder,
+      customAudioBufferResolver: options.customAudioBufferResolver,
     });
     buffers = resolved.audioBuffersBySegmentId;
   }
@@ -469,7 +590,7 @@ export async function buildSynchronizedAudioOnlyExport(
   const synced = syncEditionAudioTimeline(tabs, buffers);
   const hasAnyAudio = synced.cues.some((cue) => cue.audioBuffer !== null);
   if (!hasAnyAudio) {
-    throw new Error("Aucun texte disponible pour générer la piste audio.");
+    throw new Error("Aucun texte ou enregistrement vocal disponible pour générer la piste audio.");
   }
 
   const wav = concatenateCueAudioBuffersToWavBlob(synced.cues);

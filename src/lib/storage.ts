@@ -18,6 +18,15 @@ import {
   getTabStoryId,
   isTabApprovalValid,
 } from "./scriptFingerprint";
+import {
+  idbGetAllGenerations,
+  idbGetAllProjects,
+  idbGetGeneration,
+  idbSaveGeneration,
+  idbSaveProject,
+  parseGenerationBackupJson,
+  serializeGenerationBackup,
+} from "./indexedDbStorage";
 
 export type GenerationRecord = {
   id: string;
@@ -42,6 +51,39 @@ export interface InvalidatedStoryInfo {
 
 const STORAGE_KEY_GENERATIONS = "videofy_generations";
 const STORAGE_KEY_PROJECTS = "videofy_projects";
+
+// Authoritative in-memory mirror keeps synchronous APIs fast and resilient even when
+// localStorage hits browser quota limits on large multi-story projects.
+let memoryGenerationsCache: Record<string, GenerationRecord> = {};
+let memoryProjectsCache: ProjectOption[] | null = null;
+let hydrationPromise: Promise<{ migratedCount: number; totalCount: number }> | null = null;
+
+function readLocalStorageJson<T>(key: string): T | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalStorageSafe(key: string, value: unknown): boolean {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch (err) {
+    console.warn(`LocalStorage write skipped for "${key}" (IndexedDB primary):`, err);
+    return false;
+  }
+}
+
+export function resetInMemoryStorageCachesForTesting(): void {
+  memoryGenerationsCache = {};
+  memoryProjectsCache = null;
+  hydrationPromise = null;
+}
 
 export function findTabIndexByTarget(tabs: Tab[], target: string | number = 0): number {
   if (!tabs || tabs.length === 0) return -1;
@@ -163,8 +205,10 @@ export function revalidateApprovedTabs(tabs: Tab[]): {
 
 export function initializeStorage(): void {
   try {
-    const existingGenerations = localStorage.getItem(STORAGE_KEY_GENERATIONS);
-    if (!existingGenerations) {
+    const existingGenerations = readLocalStorageJson<Record<string, GenerationRecord>>(
+      STORAGE_KEY_GENERATIONS
+    );
+    if (!existingGenerations && Object.keys(memoryGenerationsCache).length === 0) {
       const defaultStory = sampleNewsStories["arctic-climate-summit"];
       const defaultSource = sampleSourceArticles["arctic-climate-summit"];
       const defaultBrand = defaultBrands[0];
@@ -202,31 +246,105 @@ export function initializeStorage(): void {
         updatedAt: new Date().toISOString(),
       };
 
-      localStorage.setItem(
-        STORAGE_KEY_GENERATIONS,
-        JSON.stringify({ "arctic-climate-summit": initialRecord })
-      );
+      const defaultProjects: ProjectOption[] = [
+        { id: "arctic-climate-summit", name: "Station Arctique du Spitzberg (Climat)" },
+        { id: "mars-water-discovery", name: "Mission Martienne — Eau Liquide" },
+      ];
 
-      localStorage.setItem(
-        STORAGE_KEY_PROJECTS,
-        JSON.stringify([
-          { id: "arctic-climate-summit", name: "Station Arctique du Spitzberg (Climat)" },
-          { id: "mars-water-discovery", name: "Mission Martienne — Eau Liquide" },
-        ])
-      );
+      memoryGenerationsCache = { "arctic-climate-summit": initialRecord };
+      memoryProjectsCache = defaultProjects;
+
+      writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, memoryGenerationsCache);
+      writeLocalStorageSafe(STORAGE_KEY_PROJECTS, defaultProjects);
+      void idbSaveGeneration(initialRecord);
+      defaultProjects.forEach((p) => void idbSaveProject(p));
     }
   } catch (err) {
-    console.warn("LocalStorage access error:", err);
+    console.warn("Storage initialization error:", err);
   }
 }
 
-export function getAllGenerations(): Record<string, GenerationRecord> {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_GENERATIONS);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
+/**
+ * Hydrates in-memory & localStorage caches from IndexedDB and transparently
+ * migrates any legacy `localStorage` records missing in IndexedDB.
+ */
+export async function hydrateStorageFromIndexedDb(
+  force = false
+): Promise<{ migratedCount: number; totalCount: number }> {
+  if (hydrationPromise && !force) {
+    return hydrationPromise;
   }
+
+  hydrationPromise = (async () => {
+    const legacyGenerations =
+      readLocalStorageJson<Record<string, GenerationRecord>>(STORAGE_KEY_GENERATIONS) || {};
+    const legacyProjects = readLocalStorageJson<ProjectOption[]>(STORAGE_KEY_PROJECTS) || [];
+
+    const dbGenerations = await idbGetAllGenerations();
+    const dbProjects = await idbGetAllProjects();
+
+    let migratedCount = 0;
+
+    const mergedGenerations: Record<string, GenerationRecord> = {
+      ...legacyGenerations,
+      ...memoryGenerationsCache,
+      ...dbGenerations,
+    };
+
+    for (const [id, legacyRec] of Object.entries(legacyGenerations)) {
+      if (!dbGenerations[id] && legacyRec && legacyRec.id) {
+        const normalized: GenerationRecord = {
+          ...legacyRec,
+          data: ensureUniqueTabStoryIds(legacyRec.data || []),
+        };
+        mergedGenerations[id] = normalized;
+        await idbSaveGeneration(normalized);
+        migratedCount += 1;
+      }
+    }
+
+    const projectMap = new Map<string, ProjectOption>();
+    for (const p of legacyProjects) {
+      if (p?.id) projectMap.set(p.id, p);
+    }
+    for (const p of memoryProjectsCache || []) {
+      if (p?.id) projectMap.set(p.id, p);
+    }
+    for (const p of dbProjects) {
+      if (p?.id) projectMap.set(p.id, p);
+    }
+    for (const p of legacyProjects) {
+      if (p?.id && !dbProjects.some((dp) => dp.id === p.id)) {
+        await idbSaveProject(p);
+      }
+    }
+
+    const mergedProjects = Array.from(projectMap.values());
+    memoryGenerationsCache = mergedGenerations;
+    if (mergedProjects.length > 0) {
+      memoryProjectsCache = mergedProjects;
+      writeLocalStorageSafe(STORAGE_KEY_PROJECTS, mergedProjects);
+    }
+    if (Object.keys(mergedGenerations).length > 0) {
+      writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, mergedGenerations);
+    }
+
+    return {
+      migratedCount,
+      totalCount: Object.keys(mergedGenerations).length,
+    };
+  })();
+
+  return hydrationPromise;
+}
+
+export function getAllGenerations(): Record<string, GenerationRecord> {
+  const fromLs =
+    readLocalStorageJson<Record<string, GenerationRecord>>(STORAGE_KEY_GENERATIONS) || {};
+  return {
+    ...fromLs,
+    ...memoryGenerationsCache,
+  };
 }
 
 export function getGeneration(id: string): GenerationRecord | null {
@@ -239,7 +357,6 @@ export function getGeneration(id: string): GenerationRecord | null {
     return record;
   }
 
-  // If id is in sample stories, construct it on the fly
   if (sampleNewsStories[id]) {
     const defaultStory = sampleNewsStories[id];
     const defaultSource = sampleSourceArticles[id];
@@ -273,6 +390,20 @@ export function getGeneration(id: string): GenerationRecord | null {
   return null;
 }
 
+export async function loadGenerationAsync(id: string): Promise<GenerationRecord | null> {
+  await hydrateStorageFromIndexedDb();
+  const dbRecord = await idbGetGeneration(id);
+  if (dbRecord) {
+    if (Array.isArray(dbRecord.data)) {
+      dbRecord.data = ensureUniqueTabStoryIds(dbRecord.data);
+    }
+    memoryGenerationsCache[id] = dbRecord;
+    writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, getAllGenerations());
+    return dbRecord;
+  }
+  return getGeneration(id);
+}
+
 export function saveGeneration(record: GenerationRecord): void {
   try {
     const normalizedData = ensureUniqueTabStoryIds(record.data || []);
@@ -299,17 +430,20 @@ export function saveGeneration(record: GenerationRecord): void {
         }
       : undefined;
 
-    const all = getAllGenerations();
-    all[record.id] = {
+    const normalizedRecord: GenerationRecord = {
       ...record,
       data: normalizedData,
       edition: updatedEdition,
       editorialStatus: gate.derivedEditorialStatus,
       updatedAt: new Date().toISOString(),
     };
-    localStorage.setItem(STORAGE_KEY_GENERATIONS, JSON.stringify(all));
 
-    // Also register or update metadata in projects list
+    const all = getAllGenerations();
+    all[record.id] = normalizedRecord;
+    memoryGenerationsCache = all;
+    writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, all);
+    void idbSaveGeneration(normalizedRecord);
+
     const projects = getProjectList();
     const projectEntry: ProjectOption = {
       ...record.project,
@@ -325,9 +459,11 @@ export function saveGeneration(record: GenerationRecord): void {
     } else {
       projects.unshift(projectEntry);
     }
-    localStorage.setItem(STORAGE_KEY_PROJECTS, JSON.stringify(projects));
+    memoryProjectsCache = projects;
+    writeLocalStorageSafe(STORAGE_KEY_PROJECTS, projects);
+    void idbSaveProject(projectEntry);
   } catch (err) {
-    console.error("Failed to save generation to localStorage:", err);
+    console.error("Failed to save generation:", err);
   }
 }
 
@@ -372,14 +508,34 @@ export function updateEditorialStatus(
 }
 
 export function getProjectList(): ProjectOption[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_PROJECTS);
-    if (raw) return JSON.parse(raw);
-  } catch {
-    // fallback
+  const fromLs = readLocalStorageJson<ProjectOption[]>(STORAGE_KEY_PROJECTS);
+  if (memoryProjectsCache && memoryProjectsCache.length > 0) {
+    return memoryProjectsCache;
+  }
+  if (Array.isArray(fromLs) && fromLs.length > 0) {
+    return fromLs;
   }
   return [
     { id: "arctic-climate-summit", name: "Station Arctique du Spitzberg (Climat)" },
     { id: "mars-water-discovery", name: "Mission Martienne — Eau Liquide" },
   ];
+}
+
+export function exportGenerationBackup(id: string): string {
+  const record = getGeneration(id);
+  if (!record) {
+    throw new Error("Projet introuvable pour l'export JSON.");
+  }
+  return serializeGenerationBackup(record);
+}
+
+export function importGenerationBackupJson(rawJson: string): GenerationRecord {
+  const parsed = parseGenerationBackupJson(rawJson);
+  const imported: GenerationRecord = {
+    ...parsed,
+    data: ensureUniqueTabStoryIds(parsed.data || []),
+    updatedAt: new Date().toISOString(),
+  };
+  saveGeneration(imported);
+  return getGeneration(imported.id) || imported;
 }

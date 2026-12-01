@@ -4,12 +4,14 @@ import {
   ArrowLeftOutlined,
   CheckCircleFilled,
   ClockCircleOutlined,
+  DownloadOutlined,
   ExclamationCircleOutlined,
   SettingOutlined,
   ShareAltOutlined,
+  UploadOutlined,
 } from "@ant-design/icons";
 import { Tab, useGlobalState } from "@/state/globalState";
-import { EditorialBeats, EditorialStatus } from "@/types";
+import { CustomAudioType, EditorialBeats, EditorialStatus } from "@/types";
 import PreviewOutput from "./Preview/PreviewOutput";
 import SortableTabs from "../SortableTabs";
 import SegmentList from "./SegmentList";
@@ -19,8 +21,11 @@ import EditorialWorkspace from "./EditorialWorkspace";
 import EditionStoryNav from "./EditionStoryNav";
 import {
   applyTabEditorialStatus,
+  exportGenerationBackup,
   findTabIndexByTarget,
   getGeneration,
+  importGenerationBackupJson,
+  loadGenerationAsync,
   revalidateApprovedTabs,
   saveGeneration,
   updateGenerationData,
@@ -58,7 +63,33 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const [isSplitView, setIsSplitView] = useState(false);
 
   const loadedTargetIdRef = useRef<string | null>(null);
+  const saveDebounceTimerRef = useRef<number | null>(null);
+  const pendingSaveRef = useRef<{ id: string; tabs: Tab[] } | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const [form] = Form.useForm();
+
+  const flushPendingSave = () => {
+    if (saveDebounceTimerRef.current !== null) {
+      window.clearTimeout(saveDebounceTimerRef.current);
+      saveDebounceTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (pending) {
+      pendingSaveRef.current = null;
+      updateGenerationData(pending.id, pending.tabs);
+    }
+  };
+
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      flushPendingSave();
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      flushPendingSave();
+    };
+  }, []);
 
   useEffect(() => {
     const targetId = generationParamId || generationId || "arctic-climate-summit";
@@ -67,49 +98,67 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       return;
     }
 
+    let cancelled = false;
     setLoadingGeneration(true);
     setLoadError(null);
 
-    try {
-      const record = getGeneration(targetId);
-      if (!record) {
-        loadedTargetIdRef.current = null;
-        setLoadError("Projet ou sujet vidéo introuvable.");
-        setLoadingGeneration(false);
-        return;
+    const loadTarget = async () => {
+      try {
+        let record = getGeneration(targetId);
+        if (!record) {
+          record = await loadGenerationAsync(targetId);
+        }
+        if (cancelled) return;
+
+        if (!record) {
+          loadedTargetIdRef.current = null;
+          setLoadError("Projet ou sujet vidéo introuvable.");
+          setLoadingGeneration(false);
+          return;
+        }
+
+        const normalizedTabs = ensureUniqueTabStoryIds(record.data || []);
+        const { tabs: validatedTabs, invalidatedStories } = revalidateApprovedTabs(normalizedTabs);
+
+        if (invalidatedStories.length > 0) {
+          record.data = validatedTabs;
+          record.editorialStatus = evaluateEditionGate(validatedTabs).derivedEditorialStatus;
+          saveGeneration(record);
+        }
+
+        loadedTargetIdRef.current = record.id;
+
+        setConfig({
+          projectId: record.projectId,
+          config: record.config,
+        });
+        setTabs(validatedTabs);
+        setCurrentTabIndex(0);
+        setSelectedProject(record.project);
+        setEdition(record.edition);
+        setGenerationId(record.id);
+        setSelectedTabKey(validatedTabs[0] ? getTabStoryId(validatedTabs[0], 0) : undefined);
+
+        form.setFieldsValue({
+          tabs: validatedTabs,
+          config: record.config,
+        });
+      } catch (err) {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : "Erreur de chargement du sujet vidéo");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingGeneration(false);
+        }
       }
+    };
 
-      const normalizedTabs = ensureUniqueTabStoryIds(record.data || []);
-      const { tabs: validatedTabs, invalidatedStories } = revalidateApprovedTabs(normalizedTabs);
+    void loadTarget();
 
-      if (invalidatedStories.length > 0) {
-        record.data = validatedTabs;
-        record.editorialStatus = evaluateEditionGate(validatedTabs).derivedEditorialStatus;
-        saveGeneration(record);
-      }
-
-      loadedTargetIdRef.current = record.id;
-
-      setConfig({
-        projectId: record.projectId,
-        config: record.config,
-      });
-      setTabs(validatedTabs);
-      setCurrentTabIndex(0);
-      setSelectedProject(record.project);
-      setEdition(record.edition);
-      setGenerationId(record.id);
-      setSelectedTabKey(validatedTabs[0] ? getTabStoryId(validatedTabs[0], 0) : undefined);
-
-      form.setFieldsValue({
-        tabs: validatedTabs,
-        config: record.config,
-      });
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "Erreur de chargement du sujet vidéo");
-    } finally {
-      setLoadingGeneration(false);
-    }
+    return () => {
+      cancelled = true;
+    };
   }, [
     generationParamId,
     generationId,
@@ -140,7 +189,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     }
   }, [tabs, selectedTabKey, setCurrentTabIndex]);
 
-  // Auto-save & per-tab approval invalidation whenever tabs change
+  // 500ms debounced auto-save & immediate per-tab approval invalidation whenever tabs change
   useEffect(() => {
     if (!generationId || loadedTargetIdRef.current !== generationId || tabs.length === 0) {
       return;
@@ -167,12 +216,19 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         }
       });
 
+      pendingSaveRef.current = { id: generationId, tabs: revalidatedTabs };
+      flushPendingSave();
       setTabs(revalidatedTabs);
-      updateGenerationData(generationId, revalidatedTabs);
       return;
     }
 
-    updateGenerationData(generationId, revalidatedTabs);
+    pendingSaveRef.current = { id: generationId, tabs: revalidatedTabs };
+    if (saveDebounceTimerRef.current !== null) {
+      window.clearTimeout(saveDebounceTimerRef.current);
+    }
+    saveDebounceTimerRef.current = window.setTimeout(() => {
+      flushPendingSave();
+    }, 500);
   }, [tabs, generationId, setTabs, form]);
 
   // Keep AntD Form timing fields in sync when PreviewOutput / DownloadModal persist audioDuration
@@ -329,11 +385,106 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     });
 
     if (generationId) {
-      updateGenerationData(generationId, nextTabs);
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
     }
 
     form.setFieldValue("tabs", nextTabs);
     setTabs(nextTabs);
+  };
+
+  const handleUpdateTabCustomAudio = (
+    targetStoryId: string,
+    nextCustomAudio: CustomAudioType | undefined
+  ) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const hasCustom = Boolean(
+      nextCustomAudio && (nextCustomAudio.id || nextCustomAudio.src)
+    );
+    const normalizedCustom = hasCustom ? nextCustomAudio : undefined;
+
+    const nextTabs = currentTabs.map((tabItem, idx) => {
+      if (idx !== targetIdx) return tabItem;
+      const nextSegments = !normalizedCustom
+        ? (tabItem.manuscript?.segments || []).map((seg) =>
+            seg.customAudio ? seg : { ...seg, audioDuration: undefined }
+          )
+        : tabItem.manuscript?.segments || [];
+
+      return {
+        ...tabItem,
+        customAudio: normalizedCustom,
+        manuscript: {
+          ...tabItem.manuscript,
+          meta: {
+            ...tabItem.manuscript.meta,
+            customAudio: normalizedCustom,
+          },
+          segments: nextSegments,
+        },
+      };
+    });
+
+    if (generationId) {
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+  };
+
+  const handleExportBackup = () => {
+    if (!generationId) return;
+    try {
+      flushPendingSave();
+      const rawJson = exportGenerationBackup(generationId);
+      const blob = new Blob([rawJson], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      a.href = url;
+      a.download = `sauvegarde-${generationId}-${stamp}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      message.success("Sauvegarde JSON du projet téléchargée.");
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Impossible d'exporter la sauvegarde JSON."
+      );
+    }
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    try {
+      const rawJson = await file.text();
+      const imported = importGenerationBackupJson(rawJson);
+      const normalizedTabs = ensureUniqueTabStoryIds(imported.data || []);
+
+      loadedTargetIdRef.current = imported.id;
+      setConfig({ projectId: imported.projectId, config: imported.config });
+      setTabs(normalizedTabs);
+      setCurrentTabIndex(0);
+      setSelectedProject(imported.project);
+      setEdition(imported.edition);
+      setGenerationId(imported.id);
+      setSelectedTabKey(normalizedTabs[0] ? getTabStoryId(normalizedTabs[0], 0) : undefined);
+
+      form.setFieldsValue({
+        tabs: normalizedTabs,
+        config: imported.config,
+      });
+
+      window.history.pushState({}, "", `/${encodeURIComponent(imported.id)}`);
+      message.success(`Sauvegarde importée : ${imported.project.name}`);
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Fichier de sauvegarde JSON invalide."
+      );
+    }
   };
 
   const handleShare = () => {
@@ -452,7 +603,33 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             )}
           </Flex>
 
-          <Flex gap="small" align="center">
+          <Flex gap="small" align="center" wrap="wrap">
+            <input
+              ref={importFileInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) {
+                  void handleImportBackupFile(file);
+                }
+              }}
+            />
+            <Tooltip title="Exporter une sauvegarde JSON locale réimportable">
+              <Button icon={<DownloadOutlined />} onClick={handleExportBackup}>
+                Sauvegarde JSON
+              </Button>
+            </Tooltip>
+            <Tooltip title="Importer une sauvegarde JSON de projet">
+              <Button
+                icon={<UploadOutlined />}
+                onClick={() => importFileInputRef.current?.click()}
+              >
+                Importer JSON
+              </Button>
+            </Tooltip>
             <Tooltip title={fr.navigation.share}>
               <Button icon={<ShareAltOutlined />} onClick={handleShare}>
                 {fr.navigation.share}
@@ -549,6 +726,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 }
                                 onUpdateEditorialBeats={(nextBeats) =>
                                   handleUpdateEditorialBeats(uniqueId, nextBeats)
+                                }
+                                onUpdateTabCustomAudio={(nextCustomAudio) =>
+                                  handleUpdateTabCustomAudio(uniqueId, nextCustomAudio)
                                 }
                                 isSplitView={isSplitView}
                                 onToggleSplitView={() => setIsSplitView(!isSplitView)}
