@@ -126,7 +126,7 @@ export type BroadcastNewsCategory =
   | 'Économie'
   | 'À ne pas manquer';
 
-export type NewsSourceProvider = 'rss' | 'worldnews';
+export type NewsSourceProvider = 'rss' | 'worldnews' | 'mediastack';
 
 export interface WorldNewsQuotaStatus {
   configured: boolean;
@@ -134,6 +134,17 @@ export interface WorldNewsQuotaStatus {
   quotaLeft: number | null;
   quotaRequest: number | null;
   exhausted: boolean;
+  updatedAt: string | null;
+}
+
+export interface MediastackQuotaStatus {
+  configured: boolean;
+  month: string;
+  requestsUsed: number;
+  monthlyLimit: number;
+  requestsRemaining: number;
+  exhausted: boolean;
+  delayedNotice: string;
   updatedAt: string | null;
 }
 
@@ -867,9 +878,318 @@ async function extractArticleWithWorldNews(targetUrl: string): Promise<{
       publisher,
     };
   } catch (err) {
-    console.warn('[WorldNews Extract] Error:', err);
+    console.warn('[WorldNews Extract] Error:', sanitizeApiKeyLeak(String(err), apiKey));
     return { ok: false };
   }
+}
+
+const MEDIASTACK_BASE_URL = 'https://api.mediastack.com/v1/news';
+const MEDIASTACK_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const MEDIASTACK_MONTHLY_LIMIT = 100;
+const MEDIASTACK_DELAYED_NOTICE = 'données différées • non commercial';
+
+interface MediastackMonthUsage {
+  count: number;
+  updatedAt: string | null;
+}
+
+const mediastackSearchCache = new Map<
+  string,
+  {
+    items: RawNewsItem[];
+    cachedAt: string;
+    timestamp: number;
+  }
+>();
+
+function sanitizeApiKeyLeak(text: string, secret?: string): string {
+  let clean = text;
+  if (secret) {
+    clean = clean.split(secret).join('[REDACTED]');
+    clean = clean.split(encodeURIComponent(secret)).join('[REDACTED]');
+  }
+  return clean.replace(/([?&](?:access_key|apiKey|wskey|key)=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+export function resolveMediastackApiKey(): string | undefined {
+  loadEnvFiles();
+  const fromEnv = process.env.MEDIASTACK_API_KEY?.trim();
+  return fromEnv || undefined;
+}
+
+export function getMediastackUsageFilePath(): string {
+  return process.env.MEDIASTACK_USAGE_FILE
+    ? path.resolve(process.env.MEDIASTACK_USAGE_FILE)
+    : path.resolve(process.cwd(), 'data/mediastack-usage.json');
+}
+
+export function getCurrentYearMonthKey(date = new Date()): string {
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+function readMediastackUsageStore(
+  filePath = getMediastackUsageFilePath()
+): Record<string, MediastackMonthUsage> {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const store: Record<string, MediastackMonthUsage> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        store[key] = { count: Math.max(0, Math.floor(val)), updatedAt: null };
+      } else if (val && typeof val === 'object') {
+        const obj = val as { count?: unknown; updatedAt?: unknown };
+        const count = typeof obj.count === 'number' && Number.isFinite(obj.count)
+          ? Math.max(0, Math.floor(obj.count))
+          : 0;
+        const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : null;
+        store[key] = { count, updatedAt };
+      }
+    }
+    return store;
+  } catch (err) {
+    console.warn('[Mediastack] Error reading usage file:', err);
+    return {};
+  }
+}
+
+function incrementMediastackUsage(
+  filePath = getMediastackUsageFilePath(),
+  monthKey = getCurrentYearMonthKey()
+): MediastackMonthUsage {
+  const store = readMediastackUsageStore(filePath);
+  const prev = store[monthKey]?.count || 0;
+  const next: MediastackMonthUsage = {
+    count: prev + 1,
+    updatedAt: new Date().toISOString(),
+  };
+  store[monthKey] = next;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(store, null, 2), 'utf-8');
+  return next;
+}
+
+export function getMediastackQuotaStatus(
+  filePath = getMediastackUsageFilePath(),
+  monthKey = getCurrentYearMonthKey()
+): MediastackQuotaStatus {
+  const store = readMediastackUsageStore(filePath);
+  const current = store[monthKey] || { count: 0, updatedAt: null };
+  const used = Math.max(0, current.count);
+  const remaining = Math.max(0, MEDIASTACK_MONTHLY_LIMIT - used);
+  return {
+    configured: Boolean(resolveMediastackApiKey()),
+    month: monthKey,
+    requestsUsed: used,
+    monthlyLimit: MEDIASTACK_MONTHLY_LIMIT,
+    requestsRemaining: remaining,
+    exhausted: used >= MEDIASTACK_MONTHLY_LIMIT,
+    delayedNotice: MEDIASTACK_DELAYED_NOTICE,
+    updatedAt: current.updatedAt,
+  };
+}
+
+export async function fetchMediastackNews(options: {
+  languages?: string;
+  limit?: number;
+  forceRefresh?: boolean;
+} = {}): Promise<{
+  ok: boolean;
+  configured: boolean;
+  items: RawNewsItem[];
+  cachedAt: string | null;
+  isCached: boolean;
+  exhausted?: boolean;
+  status?: number;
+  error?: string;
+}> {
+  const apiKey = resolveMediastackApiKey();
+  if (!apiKey) {
+    return {
+      ok: false,
+      configured: false,
+      items: [],
+      cachedAt: null,
+      isCached: false,
+      error: 'MEDIASTACK_API_KEY non configurée sur le serveur.',
+    };
+  }
+
+  const languages = (options.languages || 'fr').trim() || 'fr';
+  const limit = Math.min(50, Math.max(1, Number(options.limit) || 50));
+  const cacheKey = `lang=${languages}|limit=${limit}`;
+  const cached = mediastackSearchCache.get(cacheKey);
+  const now = Date.now();
+
+  if (!options.forceRefresh && cached && now - cached.timestamp < MEDIASTACK_CACHE_TTL_MS) {
+    return {
+      ok: true,
+      configured: true,
+      items: cached.items,
+      cachedAt: cached.cachedAt,
+      isCached: true,
+    };
+  }
+
+  const quotaBefore = getMediastackQuotaStatus();
+  if (quotaBefore.exhausted) {
+    return {
+      ok: false,
+      configured: true,
+      items: cached?.items || [],
+      cachedAt: cached?.cachedAt || null,
+      isCached: Boolean(cached),
+      status: 429,
+      exhausted: true,
+      error: `Limite mensuelle Mediastack atteinte (${quotaBefore.requestsUsed}/${MEDIASTACK_MONTHLY_LIMIT} req/mois).`,
+    };
+  }
+
+  const endpoint = new URL(MEDIASTACK_BASE_URL);
+  endpoint.searchParams.set('access_key', apiKey);
+  endpoint.searchParams.set('languages', languages);
+  endpoint.searchParams.set('limit', String(limit));
+  endpoint.searchParams.set('sort', 'published_desc');
+
+  try {
+    const response = await fetch(endpoint.toString(), {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
+
+    // Record every outbound authenticated Mediastack call against the monthly quota
+    incrementMediastackUsage();
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      return {
+        ok: false,
+        configured: true,
+        items: cached?.items || [],
+        cachedAt: cached?.cachedAt || null,
+        isCached: Boolean(cached),
+        status: response.status,
+        error: sanitizeApiKeyLeak(
+          `Mediastack HTTP ${response.status}${errText ? ` : ${errText.slice(0, 140)}` : ''}`,
+          apiKey
+        ),
+      };
+    }
+
+    const payload = (await response.json()) as {
+      data?: Array<Record<string, unknown>>;
+      error?: { code?: string; message?: string };
+    };
+
+    if (payload?.error) {
+      return {
+        ok: false,
+        configured: true,
+        items: cached?.items || [],
+        cachedAt: cached?.cachedAt || null,
+        isCached: Boolean(cached),
+        status: 502,
+        error: sanitizeApiKeyLeak(
+          `Mediastack API (${payload.error.code || 'error'}) : ${payload.error.message || 'Erreur inconnue'}`,
+          apiKey
+        ),
+      };
+    }
+
+    const rawList = Array.isArray(payload?.data) ? payload.data : [];
+    const mappedItems: RawNewsItem[] = rawList
+      .filter((art) => art && typeof art.title === 'string' && typeof art.url === 'string')
+      .map((art, idx) => {
+        const title = String(art.title).replace(/\s+/g, ' ').trim();
+        const link = String(art.url).trim();
+        const description =
+          typeof art.description === 'string'
+            ? art.description.replace(/\s+/g, ' ').trim()
+            : undefined;
+        const author =
+          typeof art.author === 'string' && art.author.trim() ? art.author.trim() : undefined;
+        const publishDate =
+          typeof art.published_at === 'string' ? art.published_at : new Date().toISOString();
+        const countryCode =
+          typeof art.country === 'string' ? art.country.toLowerCase().trim() : undefined;
+        const rawCategory = typeof art.category === 'string' ? art.category : undefined;
+        const { category, broadcastCategory } = mapWorldNewsCategory(rawCategory, countryCode);
+        const sourceName =
+          typeof art.source === 'string' && art.source.trim()
+            ? art.source.trim()
+            : deriveWorldNewsSourceName(link, countryCode);
+        const image =
+          typeof art.image === 'string' && /^https?:\/\//i.test(art.image)
+            ? art.image.trim()
+            : undefined;
+
+        return {
+          id: `mediastack-${idx}-${Date.now().toString(36)}`,
+          title,
+          link,
+          pubDate: publishDate,
+          publish_date: publishDate,
+          eventDate: extractEventDateHint(`${title} ${description || ''}`),
+          source: sourceName,
+          sourceId: `mediastack-${countryCode || 'fr'}`,
+          sourceProvider: 'mediastack',
+          region: category,
+          category,
+          broadcastCategory,
+          contentSnippet: description,
+          description,
+          summary: description,
+          ...(author ? { authors: [author] } : {}),
+          ...(countryCode ? { source_country: countryCode } : {}),
+          ...(image ? { image, licenseValidated: false as const } : {}),
+        };
+      });
+
+    const cachedAt = new Date().toISOString();
+    mediastackSearchCache.set(cacheKey, {
+      items: mappedItems,
+      cachedAt,
+      timestamp: Date.now(),
+    });
+
+    return {
+      ok: true,
+      configured: true,
+      items: mappedItems,
+      cachedAt,
+      isCached: false,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      items: cached?.items || [],
+      cachedAt: cached?.cachedAt || null,
+      isCached: Boolean(cached),
+      error: `Mediastack indisponible : ${sanitizeApiKeyLeak(
+        err instanceof Error ? err.message : String(err),
+        apiKey
+      )}`,
+    };
+  }
+}
+
+export function resetNewsDiscoveryCachesForTesting(): void {
+  rssTrendingCache = null;
+  worldNewsSearchCache.clear();
+  mediastackSearchCache.clear();
+  worldNewsLastCallAt = 0;
+  worldNewsQuotaState = {
+    quotaUsed: null,
+    quotaLeft: null,
+    quotaRequest: null,
+    exhausted: false,
+    updatedAt: null,
+  };
 }
 
 export function loadConfiguredSources(
@@ -991,7 +1311,7 @@ export async function handleScrapingRequest(
   if (!req.url) return false;
   const fullUrl = new URL(req.url, 'http://127.0.0.1:3000');
 
-  if (fullUrl.pathname === '/api/scrape-url') {
+  if (fullUrl.pathname === '/api/scrape-url' || fullUrl.pathname === '/api/scrape') {
     if (req.method !== 'GET') {
       res.statusCode = 405;
       res.setHeader('Content-Type', 'application/json');
@@ -1070,7 +1390,7 @@ export async function handleScrapingRequest(
 
       if (!response.ok) {
         if ([402, 403, 451].includes(response.status)) {
-          if ((response.status === 402 || response.status === 403) && canUseWorldNewsExtract()) {
+          if ([402, 403, 451].includes(response.status) && canUseWorldNewsExtract()) {
             console.log(
               `[Scraper] HTTP ${response.status} on ${targetUrl} — attempting World News /extract-news fallback`
             );
@@ -1677,6 +1997,45 @@ export async function handleScrapingRequest(
         rateLimited: wnResult.rateLimited || false,
         quota: getWorldNewsQuotaStatus(),
         ...(wnResult.error ? { error: wnResult.error } : {}),
+      })
+    );
+    return true;
+  }
+
+  if (fullUrl.pathname === '/api/news/mediastack-quota' && req.method === 'GET') {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(getMediastackQuotaStatus()));
+    return true;
+  }
+
+  if (fullUrl.pathname === '/api/news/mediastack' && req.method === 'GET') {
+    const forceRefresh =
+      fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
+    const languages = fullUrl.searchParams.get('languages') || 'fr';
+    const limitParam = fullUrl.searchParams.get('limit');
+    const limit = limitParam ? Number(limitParam) : 50;
+
+    const msResult = await fetchMediastackNews({
+      languages,
+      limit,
+      forceRefresh,
+    });
+
+    const groupedItems = msResult.items.length > 0 ? groupSimilarNews(msResult.items, 0.4) : [];
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(
+      JSON.stringify({
+        success: msResult.ok,
+        configured: msResult.configured,
+        items: msResult.items,
+        groupedItems,
+        cachedAt: msResult.cachedAt,
+        isCached: msResult.isCached,
+        exhausted: msResult.exhausted || false,
+        quota: getMediastackQuotaStatus(),
+        ...(msResult.error ? { error: msResult.error } : {}),
       })
     );
     return true;

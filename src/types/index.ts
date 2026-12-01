@@ -133,6 +133,28 @@ export const tabSourceMetadataSchema = z.object({
 
 export type TabSourceMetadata = z.infer<typeof tabSourceMetadataSchema>;
 
+export const mediaProviderIdEnum = z.enum([
+  "pixabay",
+  "unsplash",
+  "europeana",
+  "openverse",
+  "wikimedia",
+]);
+
+export type MediaProviderId = z.infer<typeof mediaProviderIdEnum>;
+
+export type MediaAsset = {
+  provider: MediaProviderId;
+  mediaId: string;
+  url: string;
+  localPath?: string;
+  license: string;
+  attribution: string;
+  sourceUrl: string;
+  mediaType: "image" | "video";
+  editorialUseAllowed: boolean;
+};
+
 export const imageSchema = z.object({
   type: z.literal("image"),
   byline: z.string().optional(),
@@ -145,6 +167,11 @@ export const imageSchema = z.object({
   licenseUrl: z.string().optional(),
   licenseValidated: z.boolean().optional(),
   source: z.string().optional(),
+  provider: mediaProviderIdEnum.optional(),
+  mediaId: z.string().optional(),
+  sourceUrl: z.string().optional(),
+  localPath: z.string().optional(),
+  editorialUseAllowed: z.boolean().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -165,6 +192,11 @@ export const videoSchema = z.object({
   licenseUrl: z.string().optional(),
   licenseValidated: z.boolean().optional(),
   source: z.string().optional(),
+  provider: mediaProviderIdEnum.optional(),
+  mediaId: z.string().optional(),
+  sourceUrl: z.string().optional(),
+  localPath: z.string().optional(),
+  editorialUseAllowed: z.boolean().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -655,7 +687,7 @@ export interface ClusterArticle {
   link: string;
   source: string;
   sourceId?: string;
-  sourceProvider?: "rss" | "worldnews";
+  sourceProvider?: "rss" | "worldnews" | "mediastack";
   pubDate: string;
   eventDate?: string;
   category?: NewsCategory;
@@ -723,13 +755,24 @@ export interface WorldNewsQuotaStatus {
   updatedAt: string | null;
 }
 
+export interface MediastackQuotaStatus {
+  configured: boolean;
+  month: string;
+  requestsUsed: number;
+  monthlyLimit: number;
+  requestsRemaining: number;
+  exhausted: boolean;
+  delayedNotice: string;
+  updatedAt: string | null;
+}
+
 export interface NewsGroupItem {
   id: string;
   title: string;
   link: string;
   source: string;
   sourceId: string;
-  sourceProvider?: "rss" | "worldnews";
+  sourceProvider?: "rss" | "worldnews" | "mediastack";
   pubDate: string;
   eventDate?: string;
   region: LegacyNewsRegion;
