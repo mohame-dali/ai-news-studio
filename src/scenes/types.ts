@@ -70,6 +70,9 @@ export interface SceneRenderContext {
   storyNumber?: number;
   sourceDate?: string;
   editorialBeats?: EditorialBeats;
+  showChannelLogo?: boolean;
+  channelLogoUrl?: string;
+  channelLogoImage?: HTMLImageElement | null;
 }
 
 export interface SceneTemplateRenderer<

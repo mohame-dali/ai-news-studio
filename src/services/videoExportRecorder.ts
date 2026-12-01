@@ -16,7 +16,13 @@ import {
   renderVisualSceneFrame,
   resolveSceneFromSegment,
 } from "@/scenes/registry";
-import { drawKineticSubtitles } from "@/scenes/kineticTypography";
+import {
+  computeSegmentTransitionState,
+  drawBroadcastTvChrome,
+  drawKineticSubtitles,
+  drawSameStoryCutComposite,
+  drawStoryWipeTransition,
+} from "@/scenes/kineticTypography";
 
 function getMediaUrl(media?: MediaAssetType): string | undefined {
   if (!media) return undefined;
@@ -155,7 +161,11 @@ export async function recordPlayerVideo(
   // 1. Flatten segments
   let offset = 0;
   const isMultiStory = manuscripts.length > 1;
-  const allSegments: (SegmentType & { globalStart: number; globalEnd: number })[] = [];
+  const allSegments: (SegmentType & {
+    globalStart: number;
+    globalEnd: number;
+    manuscriptIndex: number;
+  })[] = [];
 
   manuscripts.forEach((m, mIdx) => {
     const storySourceDate =
@@ -174,6 +184,7 @@ export async function recordPlayerVideo(
         sourceDate: s.sourceDate ?? storySourceDate,
         globalStart,
         globalEnd,
+        manuscriptIndex: mIdx,
       });
     });
   });
@@ -207,11 +218,16 @@ export async function recordPlayerVideo(
     }
   }
 
-  // Preload logo
+  // Preload top-right brand logo & optional top-left channel logo
   let preloadedLogo: HTMLImageElement | null = null;
   if (options.logo && playerConfig?.logo) {
     preloadedLogo = await preloadImage(playerConfig.logo);
   }
+  const channelLogoUrl =
+    playerConfig?.channelLogoUrl?.trim() ||
+    motionConfig.editorialTheme.channelBranding.logoUrl;
+  const preloadedChannelLogo =
+    options.logo && channelLogoUrl ? await preloadImage(channelLogoUrl) : null;
 
   // 3. Setup AudioContext and Destination
   const AudioContextClass =
@@ -434,6 +450,12 @@ export async function recordPlayerVideo(
   };
 
   const sceneCache = createSceneGeometryCache();
+  const outgoingCanvas = document.createElement("canvas");
+  outgoingCanvas.width = width;
+  outgoingCanvas.height = height;
+  const outgoingCtx = outgoingCanvas.getContext("2d", { alpha: false });
+  let lastRenderedSegIdx = -1;
+
   let frame = 0;
   while (true) {
     await pauseWhileHidden();
@@ -450,6 +472,16 @@ export async function recordPlayerVideo(
     let segIdx = allSegments.findIndex((s) => currentTime >= s.globalStart && currentTime < s.globalEnd);
     if (segIdx === -1) segIdx = allSegments.length - 1;
     const seg = allSegments[segIdx];
+
+    // Capture last complete frame before switching segments for smooth Canvas transitions
+    if (segIdx !== lastRenderedSegIdx) {
+      if (lastRenderedSegIdx >= 0 && outgoingCtx) {
+        outgoingCtx.drawImage(canvas, 0, 0, width, height);
+      }
+      lastRenderedSegIdx = segIdx;
+    }
+
+    const transitionState = computeSegmentTransitionState(allSegments, segIdx, currentTime);
 
     const segDuration = seg.globalEnd - seg.globalStart;
     const progress = Math.max(0, Math.min(1, (currentTime - seg.globalStart) / segDuration));
@@ -491,9 +523,19 @@ export async function recordPlayerVideo(
       words: speech?.words,
       cache: sceneCache,
       playerConfig,
+      showChannelLogo: options.logo,
+      channelLogoUrl,
+      channelLogoImage: preloadedChannelLogo,
     });
 
     const hasActiveMediaRender = !resolvedScene && hasRealExternalMedia;
+    const isCutTransition = transitionState.active && transitionState.kind === "cut";
+    if (isCutTransition) {
+      const easeOut = 1 - Math.pow(1 - transitionState.progress, 3);
+      const slideX = Math.round((1 - easeOut) * width * 0.035);
+      ctx.save();
+      ctx.translate(slideX, 0);
+    }
 
     if (hasActiveMediaRender && videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) {
       ctx.save();
@@ -572,6 +614,7 @@ export async function recordPlayerVideo(
       }
 
       ctx.restore();
+      renderBroadcastOverlayChrome(ctx, sceneContext, null);
     } else if (hasActiveMediaRender && imgElem && imgElem.naturalWidth > 0) {
       ctx.save();
 
@@ -663,6 +706,10 @@ export async function recordPlayerVideo(
       );
     }
 
+    if (isCutTransition) {
+      ctx.restore();
+    }
+
     // DRAW VIGNETTE GRADIENTS
     const topGrad = ctx.createLinearGradient(0, 0, 0, height * 0.22);
     topGrad.addColorStop(0, "rgba(0,0,0,0.65)");
@@ -675,6 +722,41 @@ export async function recordPlayerVideo(
     botGrad.addColorStop(1, "rgba(0,0,0,0.85)");
     ctx.fillStyle = botGrad;
     ctx.fillRect(0, height * 0.7, width, height * 0.3);
+
+    // DRAW CAPTION CARTOUCHE WITH WORD-LEVEL SYNCHRONIZATION (shared safe-zone renderer)
+    if (cleanCaption.trim()) {
+      drawKineticSubtitles(ctx, {
+        text: cleanCaption,
+        words: speech?.words,
+        segmentTime: currentTime - seg.globalStart,
+        segmentDuration: segDuration,
+        canvasWidth: width,
+        canvasHeight: height,
+        placement: seg.style || "bottom",
+        motionPreset: "Actu",
+        backgroundColor: textBgColor,
+        textColor,
+      });
+    }
+
+    // 10-FRAME (0.33s) ANIMATED CUT OR DIRECTIONAL STORY WIPE TRANSITION
+    if (transitionState.active) {
+      if (transitionState.kind === "cut") {
+        drawSameStoryCutComposite(ctx, outgoingCanvas, width, height, transitionState.progress);
+      } else if (transitionState.kind === "story-wipe") {
+        drawStoryWipeTransition(ctx, {
+          width,
+          height,
+          safeZone: sceneContext.safeZone,
+          progress: transitionState.progress,
+          fromStoryNumber: transitionState.fromStoryNumber,
+          toStoryNumber: transitionState.toStoryNumber,
+          toCategory: transitionState.toCategory,
+          outgoingCanvas,
+        });
+      }
+      drawBroadcastTvChrome(ctx, sceneContext);
+    }
 
     // DRAW PROGRESS BARS AT TOP
     const barMargin = width * 0.04;
@@ -705,29 +787,13 @@ export async function recordPlayerVideo(
       }
     });
 
-    // DRAW BRAND LOGO
+    // DRAW TOP-RIGHT BRAND LOGO
     if (preloadedLogo && preloadedLogo.naturalWidth > 0) {
       const logoH = height * 0.045;
       const logoW = (preloadedLogo.naturalWidth / preloadedLogo.naturalHeight) * logoH;
       const logoX = width - barMargin - logoW;
       const logoY = barTop + barHeight + height * 0.02;
       ctx.drawImage(preloadedLogo, logoX, logoY, logoW, logoH);
-    }
-
-    // DRAW CAPTION CARTOUCHE WITH WORD-LEVEL SYNCHRONIZATION (shared safe-zone renderer)
-    if (cleanCaption.trim()) {
-      drawKineticSubtitles(ctx, {
-        text: cleanCaption,
-        words: speech?.words,
-        segmentTime: currentTime - seg.globalStart,
-        segmentDuration: segDuration,
-        canvasWidth: width,
-        canvasHeight: height,
-        placement: seg.style || "bottom",
-        motionPreset: "Actu",
-        backgroundColor: textBgColor,
-        textColor,
-      });
     }
 
     // DRAW PHOTO / FOOTAGE LEGAL CREDITS & WATERMARK (High-contrast badge in TOP-LEFT safe zone, safe from TikTok UI)

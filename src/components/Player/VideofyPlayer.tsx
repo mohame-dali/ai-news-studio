@@ -10,6 +10,7 @@ import {
   SoundOutlined,
 } from "@ant-design/icons";
 import { resolveSceneFromSegment } from "@/scenes/registry";
+import { computeSegmentTransitionState } from "@/scenes/kineticTypography";
 import SceneCanvasLayer from "./SceneCanvasLayer";
 
 interface Props {
@@ -107,14 +108,21 @@ export const VideofyPlayer: React.FC<Props> = ({
     return allSegments[allSegments.length - 1].globalEnd;
   }, [allSegments]);
 
-  // Current segment
-  const currentSegment = useMemo(() => {
-    if (allSegments.length === 0) return null;
-    const found = allSegments.find(
+  // Current segment & transition state
+  const currentSegmentIndex = useMemo(() => {
+    if (allSegments.length === 0) return -1;
+    const idx = allSegments.findIndex(
       (s) => currentTime >= s.globalStart && currentTime < s.globalEnd
     );
-    return found || allSegments[allSegments.length - 1];
+    return idx !== -1 ? idx : allSegments.length - 1;
   }, [allSegments, currentTime]);
+
+  const currentSegment = currentSegmentIndex >= 0 ? allSegments[currentSegmentIndex] : null;
+
+  const transitionState = useMemo(
+    () => computeSegmentTransitionState(allSegments, currentSegmentIndex, currentTime),
+    [allSegments, currentSegmentIndex, currentTime]
+  );
 
   // Preload Edge-TTS speech and word timestamps for all segments
   useEffect(() => {
@@ -336,32 +344,55 @@ export const VideofyPlayer: React.FC<Props> = ({
     return Math.max(0, Math.min(1, (currentTime - currentSegment.globalStart) / segLen));
   }, [currentSegment, currentTime]);
 
+  const cutSlideOffset = useMemo(() => {
+    if (!transitionState.active || transitionState.kind !== "cut") return "";
+    const eased = 1 - Math.pow(1 - transitionState.progress, 3);
+    const shiftPct = ((1 - eased) * 3.5).toFixed(2);
+    return ` translateX(${shiftPct}%)`;
+  }, [transitionState]);
+
+  const cutMediaOpacity = useMemo(() => {
+    if (!transitionState.active || transitionState.kind !== "cut") return 1;
+    const eased = 1 - Math.pow(1 - transitionState.progress, 3);
+    return Math.min(1, 0.35 + 0.65 * eased);
+  }, [transitionState]);
+
   const mediaTransform = useMemo(() => {
     if (!currentSegment) return "scale(1)";
     const cam = currentSegment.cameraMovement;
     const p = segmentProgress;
 
+    let baseTransform = "scale(1.02)";
     switch (cam) {
       case "zoom-in":
-        return `scale(${1 + p * 0.16})`;
+        baseTransform = `scale(${1 + p * 0.16})`;
+        break;
       case "zoom-out":
-        return `scale(${1.16 - p * 0.16})`;
+        baseTransform = `scale(${1.16 - p * 0.16})`;
+        break;
       case "pan-left":
-        return `scale(1.1) translateX(${(0.5 - p) * 6}%)`;
+        baseTransform = `scale(1.1) translateX(${(0.5 - p) * 6}%)`;
+        break;
       case "pan-right":
-        return `scale(1.1) translateX(${-(0.5 - p) * 6}%)`;
+        baseTransform = `scale(1.1) translateX(${-(0.5 - p) * 6}%)`;
+        break;
       case "pan-up":
-        return `scale(1.1) translateY(${(0.5 - p) * 6}%)`;
+        baseTransform = `scale(1.1) translateY(${(0.5 - p) * 6}%)`;
+        break;
       case "pan-down":
-        return `scale(1.1) translateY(${-(0.5 - p) * 6}%)`;
+        baseTransform = `scale(1.1) translateY(${-(0.5 - p) * 6}%)`;
+        break;
       case "zoom-rotate-left":
-        return `scale(${1 + p * 0.12}) rotate(${-(p * 1.5)}deg)`;
+        baseTransform = `scale(${1 + p * 0.12}) rotate(${-(p * 1.5)}deg)`;
+        break;
       case "zoom-rotate-right":
-        return `scale(${1 + p * 0.12}) rotate(${p * 1.5}deg)`;
+        baseTransform = `scale(${1 + p * 0.12}) rotate(${p * 1.5}deg)`;
+        break;
       default:
-        return "scale(1.02)";
+        baseTransform = "scale(1.02)";
     }
-  }, [currentSegment, segmentProgress]);
+    return `${baseTransform}${cutSlideOffset}`;
+  }, [currentSegment, segmentProgress, cutSlideOffset]);
 
   // Synchronized Subtitle rendering with word-level highlight
   const renderedSubtitle = useMemo(() => {
@@ -498,6 +529,7 @@ export const VideofyPlayer: React.FC<Props> = ({
             style={{
               backgroundImage: `url(${mediaUrl})`,
               transform: mediaTransform,
+              opacity: cutMediaOpacity,
               transformOrigin:
                 activeMedia && "hotspot" in activeMedia && activeMedia.hotspot
                   ? `${((activeMedia.hotspot.x_norm ?? 0.5) * 100).toFixed(0)}% ${((activeMedia.hotspot.y_norm ?? 0.5) * 100).toFixed(0)}%`
@@ -535,7 +567,7 @@ export const VideofyPlayer: React.FC<Props> = ({
               playsInline
               crossOrigin="anonymous"
               className="w-full h-full object-cover absolute inset-0"
-              style={{ transform: mediaTransform }}
+              style={{ transform: mediaTransform, opacity: cutMediaOpacity }}
             />
             {/* STEP 4: Blur Regions on Video */}
             {((activeMedia && "blurRegions" in activeMedia ? activeMedia.blurRegions : undefined) || currentSegment?.blurRegions)?.map((r: BlurRegion, bIdx: number) => (
@@ -574,6 +606,9 @@ export const VideofyPlayer: React.FC<Props> = ({
             storyNumber={currentSegment.storyNumber}
             sourceDate={currentSegment.sourceDate}
             editorialBeats={currentSegment.editorialBeats}
+            transitionState={transitionState}
+            showChannelLogo={!disabledLogo}
+            channelLogoUrl={playerConfig?.channelLogoUrl}
           />
         )}
 

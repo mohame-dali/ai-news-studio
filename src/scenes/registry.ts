@@ -417,6 +417,9 @@ export function buildSceneRenderContext(params: {
   storyNumber?: number;
   sourceDate?: string;
   editorialBeats?: SceneRenderContext["editorialBeats"];
+  showChannelLogo?: boolean;
+  channelLogoUrl?: string;
+  channelLogoImage?: HTMLImageElement | null;
 }): SceneRenderContext {
   const segmentDuration = Math.max(0.1, params.segmentEnd - params.segmentStart);
   const segmentTime = Math.max(0, params.currentTime - params.segmentStart);
@@ -444,6 +447,9 @@ export function buildSceneRenderContext(params: {
     storyNumber: params.storyNumber ?? params.segment.storyNumber,
     sourceDate: params.sourceDate ?? params.segment.sourceDate,
     editorialBeats: params.editorialBeats ?? params.segment.editorialBeats,
+    showChannelLogo: params.showChannelLogo,
+    channelLogoUrl: params.channelLogoUrl ?? params.playerConfig?.channelLogoUrl,
+    channelLogoImage: params.channelLogoImage,
   };
 }
 

@@ -3,6 +3,8 @@ export const motionConfig = {
   highlightColor: "#FFE500",
   popDurationSeconds: 0.16,
   popScale: 1.12,
+  transitionFrames: 10,
+  transitionDurationSeconds: 0.33,
   safeZones: {
     topPercent: 10,
     bottomPercent: 25,
@@ -115,6 +117,14 @@ export const motionConfig = {
         Économie: "#d97706",
         "À ne pas manquer": "#dc2626",
       },
+    },
+    channelBranding: {
+      logoUrl: "/brand-logo.png" as string,
+      broadcastLabel: "LE JOUR EN CLAIR",
+      badgeBg: "rgba(10, 18, 36, 0.88)",
+      badgeBorder: "rgba(255, 255, 255, 0.24)",
+      badgeAccent: "#ED1C24",
+      badgeText: "#ffffff",
     },
     disclosureBadge: {
       text: "Reconstitution visuelle",

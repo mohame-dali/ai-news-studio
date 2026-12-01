@@ -263,9 +263,80 @@ export function formatBroadcastCategoryLabel(
   return { label: trimmed.toUpperCase(), accent: accents.France };
 }
 
+type ChannelLogoEntry = {
+  status: "loading" | "loaded" | "error";
+  img: HTMLImageElement | null;
+  listeners: Set<() => void>;
+};
+
+const channelLogoCache = new Map<string, ChannelLogoEntry>();
+
 /**
- * Renders the modern TV-broadcast header pill (e.g. `01 • FRANCE`) and optional
- * source/date attribution tag inside the 9:16 safe zone.
+ * Loads and caches an optional channel logo image (e.g. /brand-logo.png or a
+ * configured URL/data-URI) without triggering per-frame reloads or errors.
+ */
+export function getCachedChannelLogo(
+  url?: string,
+  onLoad?: () => void
+): HTMLImageElement | null {
+  const cleanUrl = url?.trim();
+  if (!cleanUrl || typeof window === "undefined" || typeof Image === "undefined") {
+    return null;
+  }
+
+  const existing = channelLogoCache.get(cleanUrl);
+  if (existing) {
+    if (existing.status === "loaded" && existing.img && existing.img.naturalWidth > 0) {
+      return existing.img;
+    }
+    if (existing.status === "loading" && onLoad) {
+      existing.listeners.add(onLoad);
+    }
+    return null;
+  }
+
+  const entry: ChannelLogoEntry = {
+    status: "loading",
+    img: null,
+    listeners: new Set(onLoad ? [onLoad] : []),
+  };
+  channelLogoCache.set(cleanUrl, entry);
+
+  const loadWithCrossOrigin = (useCors: boolean) => {
+    const img = new Image();
+    if (useCors && !cleanUrl.startsWith("data:")) {
+      img.crossOrigin = "anonymous";
+    }
+    img.onload = () => {
+      if (img.naturalWidth > 0) {
+        entry.status = "loaded";
+        entry.img = img;
+        entry.listeners.forEach((cb) => cb());
+        entry.listeners.clear();
+      } else {
+        entry.status = "error";
+        entry.listeners.clear();
+      }
+    };
+    img.onerror = () => {
+      if (useCors && !cleanUrl.startsWith("data:")) {
+        loadWithCrossOrigin(false);
+        return;
+      }
+      entry.status = "error";
+      entry.listeners.clear();
+    };
+    img.src = cleanUrl;
+  };
+
+  loadWithCrossOrigin(true);
+  return null;
+}
+
+/**
+ * Renders the custom channel logo + "LE JOUR EN CLAIR" broadcast badge and the
+ * story header pill (e.g. `01 • FRANCE`) + optional source/date tag inside the
+ * top-left 9:16 safe zone.
  * Returns the pixel height consumed at the top of `safeZone` so subsequent
  * badges stack cleanly without overlap.
  */
@@ -273,29 +344,130 @@ export function drawBroadcastTvChrome(
   ctx: CanvasRenderingContext2D,
   context: Pick<
     SceneRenderContext,
-    "safeZone" | "width" | "isVertical" | "category" | "storyNumber" | "sourceDate"
+    | "safeZone"
+    | "width"
+    | "isVertical"
+    | "category"
+    | "storyNumber"
+    | "sourceDate"
+    | "showChannelLogo"
+    | "channelLogoUrl"
+    | "channelLogoImage"
   >
 ): number {
-  const { safeZone, width, isVertical, category, storyNumber, sourceDate } = context;
+  const {
+    safeZone,
+    width,
+    isVertical,
+    category,
+    storyNumber,
+    sourceDate,
+    showChannelLogo,
+    channelLogoUrl,
+    channelLogoImage,
+  } = context;
   const catInfo = formatBroadcastCategoryLabel(category);
   const hasStoryNum = typeof storyNumber === "number" && Number.isFinite(storyNumber) && storyNumber > 0;
   const cleanDate = sourceDate?.trim();
+  const branding = motionConfig.editorialTheme.channelBranding;
+  const resolvedLogoUrl = channelLogoUrl?.trim() || branding.logoUrl;
+  const logoImg =
+    showChannelLogo === false
+      ? null
+      : channelLogoImage && channelLogoImage.naturalWidth > 0
+      ? channelLogoImage
+      : getCachedChannelLogo(resolvedLogoUrl);
 
-  if (!catInfo && !hasStoryNum && !cleanDate) {
-    return 0;
-  }
+  const fontSize = Math.max(13, Math.round(width * (isVertical ? 0.023 : 0.014)));
+  const brandFontSize = Math.max(11, Math.round(width * (isVertical ? 0.0195 : 0.012)));
+  const brandPillH = Math.round(brandFontSize * 1.9);
+  const brandPadX = Math.round(brandFontSize * 0.78);
+  const row1Y = safeZone.top + Math.round(brandFontSize * 0.2);
 
-  const tv = motionConfig.editorialTheme.tvChrome;
-  const fontSize = Math.max(13, Math.round(width * (isVertical ? 0.024 : 0.0145)));
-  const pillH = Math.round(fontSize * 1.95);
-  const padX = Math.round(fontSize * 0.85);
-  const baseY = safeZone.top + Math.round(fontSize * 0.35);
-  let cursorX = safeZone.left;
-  let maxRowBottom = baseY;
+  let maxRowBottom = safeZone.top;
 
   ctx.save();
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
+
+  // Row 1 (Top-Left 9:16 Safe Zone): Optional local/configured Channel Logo + "LE JOUR EN CLAIR" broadcast badge
+  let row1CursorX = safeZone.left;
+  if (logoImg && logoImg.naturalWidth > 0 && logoImg.naturalHeight > 0) {
+    const maxLogoW = safeZone.width * motionConfig.logoMaxWidthSafeAreaRatio;
+    const rawLogoW = (logoImg.naturalWidth / logoImg.naturalHeight) * brandPillH;
+    const logoW = Math.min(maxLogoW, rawLogoW);
+    const logoH =
+      rawLogoW > maxLogoW
+        ? (logoImg.naturalHeight / logoImg.naturalWidth) * logoW
+        : brandPillH;
+    const logoY = row1Y + (brandPillH - logoH) / 2;
+
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+    ctx.shadowBlur = 8;
+    ctx.drawImage(logoImg, row1CursorX, logoY, logoW, logoH);
+    ctx.restore();
+
+    row1CursorX += logoW + Math.round(brandFontSize * 0.6);
+  }
+
+  const broadcastTitle = branding.broadcastLabel;
+  if (broadcastTitle) {
+    ctx.font = `900 ${brandFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const accentW = Math.max(3, Math.round(brandFontSize * 0.28));
+    const accentH = Math.round(brandPillH * 0.54);
+    const accentGap = Math.round(brandFontSize * 0.52);
+    const titleW = ctx.measureText(broadcastTitle).width;
+    const maxRemainingW = Math.max(60, safeZone.right - row1CursorX);
+    const badgeW = Math.min(maxRemainingW, brandPadX * 2 + accentW + accentGap + titleW);
+
+    ctx.fillStyle = branding.badgeBg;
+    ctx.beginPath();
+    ctx.roundRect(row1CursorX, row1Y, badgeW, brandPillH, 6);
+    ctx.fill();
+
+    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = branding.badgeBorder;
+    ctx.stroke();
+
+    // Red broadcast bar
+    ctx.fillStyle = branding.badgeAccent;
+    ctx.beginPath();
+    ctx.roundRect(
+      row1CursorX + brandPadX,
+      row1Y + (brandPillH - accentH) / 2,
+      accentW,
+      accentH,
+      accentW / 2
+    );
+    ctx.fill();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(row1CursorX, row1Y, badgeW - brandPadX * 0.4, brandPillH);
+    ctx.clip();
+    ctx.fillStyle = branding.badgeText;
+    ctx.fillText(
+      broadcastTitle,
+      row1CursorX + brandPadX + accentW + accentGap,
+      row1Y + brandPillH / 2 + 0.5
+    );
+    ctx.restore();
+  }
+
+  maxRowBottom = row1Y + brandPillH;
+
+  if (!catInfo && !hasStoryNum && !cleanDate) {
+    ctx.restore();
+    return Math.max(0, maxRowBottom - safeZone.top + Math.round(fontSize * 0.4));
+  }
+
+  const tv = motionConfig.editorialTheme.tvChrome;
+  const pillH = Math.round(fontSize * 1.9);
+  const padX = Math.round(fontSize * 0.85);
+  const baseY = maxRowBottom + Math.round(fontSize * 0.36);
+  let cursorX = safeZone.left;
+  maxRowBottom = baseY;
 
   if (catInfo || hasStoryNum) {
     const numPart = hasStoryNum ? String(storyNumber).padStart(2, "0") : "";
@@ -520,4 +692,303 @@ export function drawKineticHeadlineStage(
   });
 
   ctx.restore();
+}
+
+// ============================================================================
+// SHARED 10-FRAME (0.33s) BROADCAST SCENE & STORY TRANSITIONS
+// ============================================================================
+
+export interface SegmentTransitionInput {
+  storyNumber?: number;
+  manuscriptIndex?: number;
+  category?: string;
+  globalStart: number;
+  globalEnd: number;
+}
+
+export interface SegmentTransitionState {
+  active: boolean;
+  progress: number;
+  kind: "cut" | "story-wipe";
+  fromStoryNumber?: number;
+  toStoryNumber?: number;
+  toCategory?: string;
+}
+
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
+function easeOutCubic(t: number): number {
+  const c = clamp01(t);
+  return 1 - Math.pow(1 - c, 3);
+}
+
+function easeInOutCubic(t: number): number {
+  const c = clamp01(t);
+  return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+}
+
+function easeOutBack(t: number): number {
+  const c = clamp01(t);
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(c - 1, 3) + c1 * Math.pow(c - 1, 2);
+}
+
+/**
+ * Computes whether the current playback timestamp falls within the 10-frame
+ * (0.33s) entry transition of `allSegments[segIdx]`, distinguishing between
+ * same-story cuts ("cut") and multi-story transitions ("story-wipe").
+ */
+export function computeSegmentTransitionState(
+  allSegments: SegmentTransitionInput[],
+  segIdx: number,
+  currentTime: number
+): SegmentTransitionState {
+  if (segIdx <= 0 || segIdx >= allSegments.length) {
+    return { active: false, progress: 1, kind: "cut" };
+  }
+
+  const seg = allSegments[segIdx];
+  const prev = allSegments[segIdx - 1];
+  const duration = motionConfig.transitionDurationSeconds;
+  const segTime = currentTime - seg.globalStart;
+
+  if (segTime < 0 || segTime >= duration) {
+    return { active: false, progress: 1, kind: "cut" };
+  }
+
+  const hasExplicitStoryChange =
+    typeof prev.storyNumber === "number" &&
+    typeof seg.storyNumber === "number" &&
+    prev.storyNumber !== seg.storyNumber;
+  const hasManuscriptChange =
+    typeof prev.manuscriptIndex === "number" &&
+    typeof seg.manuscriptIndex === "number" &&
+    prev.manuscriptIndex !== seg.manuscriptIndex;
+  const isStoryChange = hasExplicitStoryChange || hasManuscriptChange;
+
+  return {
+    active: true,
+    progress: clamp01(segTime / duration),
+    kind: isStoryChange ? "story-wipe" : "cut",
+    fromStoryNumber:
+      typeof prev.storyNumber === "number"
+        ? prev.storyNumber
+        : typeof prev.manuscriptIndex === "number"
+        ? prev.manuscriptIndex + 1
+        : undefined,
+    toStoryNumber:
+      typeof seg.storyNumber === "number"
+        ? seg.storyNumber
+        : typeof seg.manuscriptIndex === "number"
+        ? seg.manuscriptIndex + 1
+        : undefined,
+    toCategory: seg.category,
+  };
+}
+
+/**
+ * Composites a smooth 10-frame (0.33s) crossfade + subtle horizontal slide
+ * between `outgoingCanvas` and the incoming frame already drawn on `ctx`.
+ */
+export function drawSameStoryCutComposite(
+  ctx: CanvasRenderingContext2D,
+  outgoingCanvas: HTMLCanvasElement,
+  width: number,
+  height: number,
+  progress: number
+): void {
+  const eased = easeOutCubic(progress);
+  const outgoingAlpha = Math.max(0, 1 - eased);
+  if (outgoingAlpha <= 0.005) return;
+
+  const slideShift = Math.round(eased * width * 0.035);
+  ctx.save();
+  ctx.globalAlpha = outgoingAlpha;
+  ctx.drawImage(outgoingCanvas, -slideShift, 0, width, height);
+  ctx.restore();
+}
+
+export interface StoryWipeTransitionOptions {
+  width: number;
+  height: number;
+  safeZone: SafeZoneRect;
+  progress: number;
+  fromStoryNumber?: number;
+  toStoryNumber?: number;
+  toCategory?: string;
+  outgoingCanvas?: HTMLCanvasElement | null;
+}
+
+/**
+ * Renders the 10-frame (0.33s) branded directional wipe + rolling story number
+ * bump (`01` -> `05`) when transitioning to a new story.
+ */
+export function drawStoryWipeTransition(
+  ctx: CanvasRenderingContext2D,
+  options: StoryWipeTransitionOptions
+): void {
+  const {
+    width,
+    height,
+    safeZone,
+    progress,
+    fromStoryNumber,
+    toStoryNumber,
+    toCategory,
+    outgoingCanvas,
+  } = options;
+
+  const p = clamp01(progress);
+  const skew = Math.round(width * 0.09);
+  const catInfo = formatBroadcastCategoryLabel(toCategory);
+  const accentColor = catInfo?.accent || motionConfig.editorialTheme.accent.alertRed;
+
+  // Phase 1 [0..0.46]: Directional wipe sweeps left -> right over outgoing frame
+  // Phase 2 [0.46..1.0]: Trailing edge sweeps off right, revealing incoming story
+  let curtainLeft = 0;
+  let curtainRight = 0;
+
+  if (p < 0.46) {
+    const enterT = easeOutCubic(p / 0.46);
+    curtainLeft = -skew;
+    curtainRight = enterT * (width + skew * 2);
+
+    if (outgoingCanvas && enterT < 0.98) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(curtainRight, 0);
+      ctx.lineTo(width + skew, 0);
+      ctx.lineTo(width + skew, height);
+      ctx.lineTo(curtainRight - skew, height);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(outgoingCanvas, 0, 0, width, height);
+      ctx.restore();
+    }
+  } else {
+    const exitT = easeInOutCubic((p - 0.46) / 0.54);
+    curtainLeft = -skew + exitT * (width + skew * 2);
+    curtainRight = width + skew * 2;
+  }
+
+  // Branded diagonal wipe ribbon
+  if (curtainRight > curtainLeft) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(curtainLeft, 0);
+    ctx.lineTo(curtainRight, 0);
+    ctx.lineTo(curtainRight - skew, height);
+    ctx.lineTo(curtainLeft - skew, height);
+    ctx.closePath();
+
+    const grad = ctx.createLinearGradient(curtainLeft, 0, curtainRight, height);
+    grad.addColorStop(0, "#081329");
+    grad.addColorStop(0.55, "#002664");
+    grad.addColorStop(1, "#1e3a8a");
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Cobalt trailing edge stripe
+    const stripeW = Math.max(10, Math.round(width * 0.018));
+    ctx.fillStyle = accentColor;
+    ctx.beginPath();
+    ctx.moveTo(curtainRight - stripeW, 0);
+    ctx.lineTo(curtainRight, 0);
+    ctx.lineTo(curtainRight - skew, height);
+    ctx.lineTo(curtainRight - skew - stripeW, height);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "#ED1C24";
+    ctx.beginPath();
+    ctx.moveTo(curtainLeft, 0);
+    ctx.lineTo(curtainLeft + stripeW, 0);
+    ctx.lineTo(curtainLeft + stripeW - skew, height);
+    ctx.lineTo(curtainLeft - skew, height);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Story Number Bump Card (e.g. 01 -> 02 ... 05)
+  if (typeof toStoryNumber === "number" && toStoryNumber > 0) {
+    let badgeAlpha = 1;
+    if (p < 0.14) {
+      badgeAlpha = clamp01(p / 0.14);
+    } else if (p > 0.72) {
+      badgeAlpha = clamp01((1 - p) / 0.28);
+    }
+
+    if (badgeAlpha > 0.02) {
+      const isVertical = height >= width;
+      const centerX = safeZone.left + safeZone.width / 2;
+      const centerY = safeZone.top + safeZone.height * 0.44;
+      const numSize = Math.round(isVertical ? width * 0.17 : width * 0.11);
+      const cardW = Math.min(safeZone.width * 0.72, numSize * 2.9);
+      const cardH = Math.round(numSize * 1.95);
+      const bumpT = clamp01((p - 0.16) / 0.56);
+      const popScale = 1 + Math.sin(bumpT * Math.PI) * 0.14;
+      const rollEase = easeOutBack(bumpT);
+
+      ctx.save();
+      ctx.globalAlpha = badgeAlpha;
+      ctx.translate(centerX, centerY);
+      ctx.scale(popScale, popScale);
+
+      // Broadcast shield container
+      ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+      ctx.shadowBlur = 24;
+      ctx.fillStyle = "rgba(8, 19, 41, 0.94)";
+      ctx.beginPath();
+      ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 18);
+      ctx.fill();
+
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = accentColor;
+      ctx.stroke();
+
+      // Clip interior for vertical number roll
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 18);
+      ctx.clip();
+
+      const nextStr = String(toStoryNumber).padStart(2, "0");
+      const prevStr =
+        typeof fromStoryNumber === "number" && fromStoryNumber > 0
+          ? String(fromStoryNumber).padStart(2, "0")
+          : null;
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = `900 ${numSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+
+      const numCenterY = catInfo ? -numSize * 0.14 : 0;
+      const travelY = numSize * 1.15;
+
+      if (prevStr && prevStr !== nextStr && bumpT < 0.7) {
+        ctx.save();
+        ctx.globalAlpha = badgeAlpha * clamp01(1 - bumpT * 1.6);
+        ctx.fillStyle = "#94a3b8";
+        ctx.fillText(prevStr, 0, numCenterY - rollEase * travelY);
+        ctx.restore();
+      }
+
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(nextStr, 0, numCenterY + (1 - rollEase) * travelY);
+
+      if (catInfo) {
+        const catSize = Math.max(14, Math.round(numSize * 0.2));
+        ctx.font = `800 ${catSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.fillStyle = accentColor;
+        ctx.fillText(catInfo.label, 0, cardH * 0.31);
+      }
+
+      ctx.restore();
+      ctx.restore();
+    }
+  }
 }

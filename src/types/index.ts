@@ -431,6 +431,7 @@ export const colorsSchema = z.object({
 export const playerSchema = z.object({
   assetBaseUrl: z.string().optional(),
   logo: z.string().optional(),
+  channelLogoUrl: z.string().optional(),
   logoStyle: z.string().optional(),
   defaultCameraMovements: z.array(cameraMovementsEnum).optional(),
   fonts: z.record(z.string(), z.string()).optional(),
