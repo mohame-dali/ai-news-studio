@@ -20,6 +20,7 @@ import {
   CalendarOutlined,
   CheckCircleFilled,
   CloseCircleOutlined,
+  GlobalOutlined,
   LinkOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -32,8 +33,11 @@ import {
   NEWS_CATEGORIES,
   NewsCategory,
   RankedNewsItem,
+  WorldNewsQuotaStatus,
   normalizeNewsCategory,
 } from "@/types";
+
+export type SourceProviderFilter = "all" | "rss" | "worldnews";
 
 export interface SourceStatus {
   id: string;
@@ -64,8 +68,12 @@ interface Props {
   rankingNotice: string | null;
   cachedAt: string | null;
   sourceStatuses: SourceStatus[];
+  worldNewsQuota?: WorldNewsQuotaStatus | null;
+  worldNewsLoading?: boolean;
+  worldNewsNotice?: string | null;
   disabled?: boolean;
   onRefresh: () => void;
+  onRefreshWorldNews?: () => void;
   onToggleSelect: (item: RankedNewsItem) => void;
   onSelectSuggested: () => void;
   onStartSingleStory: (item: RankedNewsItem) => void;
@@ -95,8 +103,12 @@ export const NewsroomQueue: FC<Props> = ({
   rankingNotice,
   cachedAt,
   sourceStatuses,
+  worldNewsQuota,
+  worldNewsLoading = false,
+  worldNewsNotice = null,
   disabled = false,
   onRefresh,
+  onRefreshWorldNews,
   onToggleSelect,
   onSelectSuggested,
   onStartSingleStory,
@@ -104,11 +116,30 @@ export const NewsroomQueue: FC<Props> = ({
 }) => {
   const { message } = App.useApp();
   const [activeCategory, setActiveCategory] = useState<"all" | NewsCategory>("all");
+  const [activeSourceFilter, setActiveSourceFilter] = useState<SourceProviderFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [clusterModalItem, setClusterModalItem] = useState<RankedNewsItem | null>(null);
   const [rssModalOpen, setRssModalOpen] = useState(false);
   const [addingRss, setAddingRss] = useState(false);
   const [rssForm] = Form.useForm<{ name: string; url: string; category: NewsCategory }>();
+
+  const hasWorldNewsProvider = (item: RankedNewsItem): boolean =>
+    item.sourceProvider === "worldnews" ||
+    (item.clusterArticles || []).some((c) => c.sourceProvider === "worldnews");
+
+  const hasRssProvider = (item: RankedNewsItem): boolean =>
+    item.sourceProvider !== "worldnews" ||
+    (item.clusterArticles || []).some((c) => c.sourceProvider !== "worldnews");
+
+  const sourceCounts = useMemo(() => {
+    let rss = 0;
+    let worldnews = 0;
+    for (const item of items) {
+      if (hasRssProvider(item)) rss += 1;
+      if (hasWorldNewsProvider(item)) worldnews += 1;
+    }
+    return { all: items.length, rss, worldnews };
+  }, [items]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<NewsCategory, number> = {
@@ -120,15 +151,20 @@ export const NewsroomQueue: FC<Props> = ({
       societe: 0,
     };
     for (const item of items) {
+      if (activeSourceFilter === "rss" && !hasRssProvider(item)) continue;
+      if (activeSourceFilter === "worldnews" && !hasWorldNewsProvider(item)) continue;
       const cat = normalizeNewsCategory(item.category || item.region);
       counts[cat] += 1;
     }
     return counts;
-  }, [items]);
+  }, [items, activeSourceFilter]);
 
   const filteredItems = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
+      if (activeSourceFilter === "rss" && !hasRssProvider(item)) return false;
+      if (activeSourceFilter === "worldnews" && !hasWorldNewsProvider(item)) return false;
+
       const cat = normalizeNewsCategory(item.category || item.region);
       if (activeCategory !== "all" && cat !== activeCategory) {
         return false;
@@ -146,7 +182,22 @@ export const NewsroomQueue: FC<Props> = ({
         clusterMatches
       );
     });
-  }, [items, activeCategory, searchQuery]);
+  }, [items, activeCategory, activeSourceFilter, searchQuery]);
+
+  const quotaBadge = useMemo(() => {
+    if (!worldNewsQuota || !worldNewsQuota.configured) {
+      return { color: "default", text: "World News API : non configurée" };
+    }
+    if (worldNewsQuota.exhausted) {
+      return { color: "error", text: "World News API : 0/50 pts (épuisé)" };
+    }
+    if (worldNewsQuota.quotaLeft !== null && worldNewsQuota.quotaLeft !== undefined) {
+      const left = Math.round(worldNewsQuota.quotaLeft);
+      const color = left > 15 ? "green" : left >= 5 ? "orange" : "red";
+      return { color, text: `World News API : ${left}/50 pts` };
+    }
+    return { color: "cyan", text: "World News API : prête (50 pts/j)" };
+  }, [worldNewsQuota]);
 
   const handleAddRssSource = async (values: { name: string; url: string; category: NewsCategory }) => {
     setAddingRss(true);
@@ -213,6 +264,17 @@ export const NewsroomQueue: FC<Props> = ({
         </div>
 
         <Flex gap="small" align="center" wrap="wrap">
+          <Tooltip
+            title={
+              worldNewsQuota?.updatedAt
+                ? `Dernière mise à jour du quota : ${formatDateFr(worldNewsQuota.updatedAt)}`
+                : "Quota journalier gratuit World News API (50 pts/jour, cache 45 min)"
+            }
+          >
+            <Tag color={quotaBadge.color} icon={<GlobalOutlined />} className="!mr-0">
+              {quotaBadge.text}
+            </Tag>
+          </Tooltip>
           {cachedAt && (
             <Typography.Text type="secondary" className="text-xs">
               Cache : {Math.max(0, Math.floor((Date.now() - new Date(cachedAt).getTime()) / 60000))} min
@@ -233,6 +295,32 @@ export const NewsroomQueue: FC<Props> = ({
           >
             Ajouter un flux RSS
           </Button>
+          {onRefreshWorldNews && (
+            <Tooltip
+              title={
+                !worldNewsQuota?.configured
+                  ? "Ajoutez WORLD_NEWS_API_KEY dans .env.local pour activer World News API"
+                  : worldNewsQuota?.exhausted
+                    ? "Quota quotidien World News API épuisé"
+                    : "Interroger World News API (consomme ~1,25 pt sur 50/j, cache 45 min)"
+              }
+            >
+              <Button
+                size="small"
+                icon={<GlobalOutlined />}
+                onClick={onRefreshWorldNews}
+                loading={worldNewsLoading}
+                disabled={
+                  disabled ||
+                  loading ||
+                  !worldNewsQuota?.configured ||
+                  Boolean(worldNewsQuota?.exhausted)
+                }
+              >
+                Actualiser World News
+              </Button>
+            </Tooltip>
+          )}
           <Button
             icon={<ReloadOutlined />}
             onClick={onRefresh}
@@ -244,16 +332,45 @@ export const NewsroomQueue: FC<Props> = ({
         </Flex>
       </Flex>
 
-      {/* Six category filters + search */}
+      {/* Source provider filter + Six category filters + search */}
       <Card size="small" className="mb-4 border-gray-200 dark:border-gray-800">
         <Flex vertical gap="middle">
+          <Flex wrap="wrap" gap="small" align="center" justify="space-between">
+            <Flex wrap="wrap" gap="small" align="center">
+              <Typography.Text type="secondary" className="text-xs font-medium mr-1">
+                Source :
+              </Typography.Text>
+              <Button
+                size="small"
+                type={activeSourceFilter === "all" ? "primary" : "default"}
+                onClick={() => setActiveSourceFilter("all")}
+              >
+                Tous ({sourceCounts.all})
+              </Button>
+              <Button
+                size="small"
+                type={activeSourceFilter === "rss" ? "primary" : "default"}
+                onClick={() => setActiveSourceFilter("rss")}
+              >
+                Flux RSS ({sourceCounts.rss})
+              </Button>
+              <Button
+                size="small"
+                type={activeSourceFilter === "worldnews" ? "primary" : "default"}
+                onClick={() => setActiveSourceFilter("worldnews")}
+              >
+                World News API ({sourceCounts.worldnews})
+              </Button>
+            </Flex>
+          </Flex>
+
           <Flex wrap="wrap" gap="small" align="center">
             <Button
               size="small"
               type={activeCategory === "all" ? "primary" : "default"}
               onClick={() => setActiveCategory("all")}
             >
-              Toutes ({items.length})
+              Toutes ({activeSourceFilter === "all" ? items.length : sourceCounts[activeSourceFilter]})
             </Button>
             {NEWS_CATEGORIES.map((category) => {
               const meta = CATEGORY_META[category];
@@ -290,6 +407,7 @@ export const NewsroomQueue: FC<Props> = ({
       </Card>
 
       {rankingNotice && <Alert className="mb-3" type="info" showIcon title={rankingNotice} />}
+      {worldNewsNotice && <Alert className="mb-3" type="warning" showIcon title={worldNewsNotice} />}
       {error && (
         <Alert
           className="mb-3"
@@ -341,6 +459,16 @@ export const NewsroomQueue: FC<Props> = ({
                         <Tag color={catMeta.color} className="!mr-0">
                           {catMeta.label}
                         </Tag>
+                        {hasWorldNewsProvider(item) && (
+                          <Tag color="cyan" className="!mr-0">
+                            World News API
+                          </Tag>
+                        )}
+                        {(item.text || "").trim().length >= 250 && (
+                          <Tag color="green" className="!mr-0">
+                            Texte complet
+                          </Tag>
+                        )}
                         <Tag color={item.isAiRanked ? "geekblue" : "default"} className="!mr-0">
                           {item.score}/10 · {item.isAiRanked ? "IA" : "Auto"}
                         </Tag>

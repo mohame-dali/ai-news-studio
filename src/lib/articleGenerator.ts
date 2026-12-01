@@ -31,7 +31,13 @@ export interface ScrapeArticleResult {
   ok: boolean;
   status: number;
   errorCode?: string;
-  extractionMethod?: "readability" | "json-ld" | "dom-paragraphs" | "meta-fallback";
+  extractionMethod?:
+    | "readability"
+    | "json-ld"
+    | "dom-paragraphs"
+    | "meta-fallback"
+    | "worldnews-extract"
+    | "worldnews-api";
   title?: string;
   content?: string;
   image?: string;
@@ -96,7 +102,13 @@ async function scrapeRealArticle(targetUrl: string): Promise<{
   author?: string;
   pubdate?: string;
   url: string;
-  extractionMethod?: "readability" | "json-ld" | "dom-paragraphs" | "meta-fallback";
+  extractionMethod?:
+    | "readability"
+    | "json-ld"
+    | "dom-paragraphs"
+    | "meta-fallback"
+    | "worldnews-extract"
+    | "worldnews-api";
 }> {
   const res = await scrapeArticleViaApi(targetUrl);
   if (!res.ok) {
@@ -815,6 +827,7 @@ export async function generateManuscriptFromInput(
     pubdate,
     eventDate,
     url: sourceUrl,
+    ...(articleImage ? { image: articleImage, imageLicenseValidated: false as const } : {}),
     content,
     importedAt: new Date().toISOString(),
     fetcherId,

@@ -125,12 +125,31 @@ export interface NewsSourceConfig {
   custom?: boolean;
 }
 
+export type BroadcastNewsCategory =
+  | 'France'
+  | 'Europe'
+  | 'International'
+  | 'Économie'
+  | 'À ne pas manquer';
+
+export type NewsSourceProvider = 'rss' | 'worldnews';
+
+export interface WorldNewsQuotaStatus {
+  configured: boolean;
+  quotaUsed: number | null;
+  quotaLeft: number | null;
+  quotaRequest: number | null;
+  exhausted: boolean;
+  updatedAt: string | null;
+}
+
 export interface ClusterArticle {
   id?: string;
   title: string;
   link: string;
   source: string;
   sourceId?: string;
+  sourceProvider?: NewsSourceProvider;
   pubDate: string;
   eventDate?: string;
   category?: NewsCategory;
@@ -144,10 +163,19 @@ export interface RawNewsItem {
   eventDate?: string;
   source: string;
   sourceId: string;
+  sourceProvider?: NewsSourceProvider;
   region: NewsCategory;
   category?: NewsCategory;
+  broadcastCategory?: BroadcastNewsCategory;
   contentSnippet?: string;
   description?: string;
+  text?: string;
+  summary?: string;
+  authors?: string[];
+  publish_date?: string;
+  source_country?: string;
+  image?: string;
+  licenseValidated?: false;
 }
 
 export interface NewsGroupItem {
@@ -156,12 +184,21 @@ export interface NewsGroupItem {
   link: string;
   source: string;
   sourceId: string;
+  sourceProvider?: NewsSourceProvider;
   pubDate: string;
   eventDate?: string;
   region: NewsCategory;
   category: NewsCategory;
+  broadcastCategory?: BroadcastNewsCategory;
   contentSnippet?: string;
   description?: string;
+  text?: string;
+  summary?: string;
+  authors?: string[];
+  publish_date?: string;
+  source_country?: string;
+  image?: string;
+  licenseValidated?: false;
   relatedSources: string[];
   sourceCount: number;
   clusterArticles: ClusterArticle[];
@@ -252,6 +289,7 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): New
       link: normalizedItem.link,
       source: normalizedItem.source,
       sourceId: normalizedItem.sourceId,
+      sourceProvider: normalizedItem.sourceProvider || 'rss',
       pubDate: normalizedItem.pubDate,
       eventDate: normalizedItem.eventDate,
       category: normalizedCategory,
@@ -264,11 +302,45 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): New
       if (!alreadyIncluded) {
         matchedGroup.clusterArticles.push(clusterEntry);
       }
-      // Prefer a direct publisher link over aggregator links like news.google.com
+      const repHasFullText = (matchedGroup.representative.text || '').trim().length >= 250;
+      const incomingHasFullText = (normalizedItem.text || '').trim().length >= 250;
+
+      // Prefer a direct publisher link over aggregator links like news.google.com,
+      // and enrich with World News full-text metadata when available.
       if (isAggregatorUrl(matchedGroup.representative.link) && !isAggregatorUrl(normalizedItem.link)) {
         matchedGroup.representative = { ...normalizedItem };
-      } else if (!matchedGroup.representative.eventDate && normalizedItem.eventDate) {
-        matchedGroup.representative.eventDate = normalizedItem.eventDate;
+      } else {
+        if (!matchedGroup.representative.eventDate && normalizedItem.eventDate) {
+          matchedGroup.representative.eventDate = normalizedItem.eventDate;
+        }
+        if (!repHasFullText && incomingHasFullText) {
+          matchedGroup.representative = {
+            ...matchedGroup.representative,
+            text: normalizedItem.text,
+            summary: normalizedItem.summary || matchedGroup.representative.summary,
+            authors: normalizedItem.authors?.length ? normalizedItem.authors : matchedGroup.representative.authors,
+            publish_date: normalizedItem.publish_date || matchedGroup.representative.publish_date,
+            source_country: normalizedItem.source_country || matchedGroup.representative.source_country,
+            image: normalizedItem.image || matchedGroup.representative.image,
+            licenseValidated: normalizedItem.image || matchedGroup.representative.image ? false : undefined,
+            broadcastCategory: normalizedItem.broadcastCategory || matchedGroup.representative.broadcastCategory,
+            sourceProvider: normalizedItem.sourceProvider || matchedGroup.representative.sourceProvider,
+          };
+        } else {
+          if (!matchedGroup.representative.summary && normalizedItem.summary) {
+            matchedGroup.representative.summary = normalizedItem.summary;
+          }
+          if (!matchedGroup.representative.authors?.length && normalizedItem.authors?.length) {
+            matchedGroup.representative.authors = normalizedItem.authors;
+          }
+          if (!matchedGroup.representative.image && normalizedItem.image) {
+            matchedGroup.representative.image = normalizedItem.image;
+            matchedGroup.representative.licenseValidated = false;
+          }
+          if (!matchedGroup.representative.broadcastCategory && normalizedItem.broadcastCategory) {
+            matchedGroup.representative.broadcastCategory = normalizedItem.broadcastCategory;
+          }
+        }
       }
     } else {
       groups.push({
@@ -290,12 +362,20 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.40): New
       link: rep.link,
       source: rep.source,
       sourceId: rep.sourceId,
+      sourceProvider: rep.sourceProvider || 'rss',
       pubDate: rep.pubDate,
       eventDate: rep.eventDate || g.clusterArticles.find((a) => a.eventDate)?.eventDate,
       region: repCat,
       category: repCat,
+      ...(rep.broadcastCategory ? { broadcastCategory: rep.broadcastCategory } : {}),
       contentSnippet: rep.contentSnippet,
       description: rep.description,
+      ...(rep.text ? { text: rep.text } : {}),
+      ...(rep.summary ? { summary: rep.summary } : {}),
+      ...(rep.authors?.length ? { authors: rep.authors } : {}),
+      ...(rep.publish_date ? { publish_date: rep.publish_date } : {}),
+      ...(rep.source_country ? { source_country: rep.source_country } : {}),
+      ...(rep.image ? { image: rep.image, licenseValidated: false as const } : {}),
       relatedSources: related,
       sourceCount: Math.max(1, uniqueSources.length),
       clusterArticles: g.clusterArticles,
@@ -354,15 +434,455 @@ export function saveCustomSource(
   return updated;
 }
 
-let trendingCache: {
+let rssTrendingCache: {
   data: {
-    items: NewsGroupItem[];
+    rawItems: RawNewsItem[];
     sources: Array<{ id: string; name: string; region: string; category: NewsCategory; ok: boolean; count: number; error?: string }>;
     cachedAt: string;
   };
   timestamp: number;
 } | null = null;
 const CACHE_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+
+// ==========================================
+// WORLD NEWS API CLIENT, QUOTA & CACHE
+// ==========================================
+const WORLD_NEWS_BASE_URL = 'https://api.worldnewsapi.com';
+const WORLD_NEWS_CACHE_TTL_MS = 45 * 60 * 1000; // 45 minutes
+const WORLD_NEWS_MIN_INTERVAL_MS = 1100; // 1 req/sec free tier limit
+
+const EUROPEAN_NEIGHBOR_COUNTRIES = new Set([
+  'be', 'ch', 'de', 'es', 'it', 'gb', 'uk', 'nl', 'pt', 'pl',
+  'se', 'dk', 'fi', 'at', 'ie', 'gr', 'eu', 'lu', 'cz', 'ro', 'hu', 'no',
+]);
+
+let worldNewsQuotaState: {
+  quotaUsed: number | null;
+  quotaLeft: number | null;
+  quotaRequest: number | null;
+  exhausted: boolean;
+  updatedAt: string | null;
+} = {
+  quotaUsed: null,
+  quotaLeft: null,
+  quotaRequest: null,
+  exhausted: false,
+  updatedAt: null,
+};
+
+const worldNewsSearchCache = new Map<
+  string,
+  {
+    items: RawNewsItem[];
+    cachedAt: string;
+    timestamp: number;
+  }
+>();
+
+let worldNewsLastCallAt = 0;
+let worldNewsRateLimitQueue: Promise<unknown> = Promise.resolve();
+
+function readEnvFileKey(filePath: string, keyName: string): string | undefined {
+  try {
+    if (!fs.existsSync(filePath)) return undefined;
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx === -1) continue;
+      const k = trimmed.slice(0, eqIdx).trim();
+      if (k !== keyName) continue;
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (val) return val;
+    }
+  } catch {
+    // ignore unreadable env file
+  }
+  return undefined;
+}
+
+export function resolveWorldNewsApiKey(): string | undefined {
+  const fromEnv = process.env.WORLD_NEWS_API_KEY?.trim();
+  if (fromEnv) return fromEnv;
+
+  const cwd = process.cwd();
+  const fromEnvLocal = readEnvFileKey(path.resolve(cwd, '.env.local'), 'WORLD_NEWS_API_KEY');
+  if (fromEnvLocal) {
+    process.env.WORLD_NEWS_API_KEY = fromEnvLocal;
+    return fromEnvLocal;
+  }
+  const fromDotEnv = readEnvFileKey(path.resolve(cwd, '.env'), 'WORLD_NEWS_API_KEY');
+  if (fromDotEnv) {
+    process.env.WORLD_NEWS_API_KEY = fromDotEnv;
+    return fromDotEnv;
+  }
+  return undefined;
+}
+
+export function getWorldNewsQuotaStatus(): WorldNewsQuotaStatus {
+  return {
+    configured: Boolean(resolveWorldNewsApiKey()),
+    quotaUsed: worldNewsQuotaState.quotaUsed,
+    quotaLeft: worldNewsQuotaState.quotaLeft,
+    quotaRequest: worldNewsQuotaState.quotaRequest,
+    exhausted: worldNewsQuotaState.exhausted,
+    updatedAt: worldNewsQuotaState.updatedAt,
+  };
+}
+
+function parseOptionalQuotaHeader(raw: string | null): number | null {
+  if (!raw) return null;
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function updateQuotaFromHeaders(headers: Headers, status?: number) {
+  const quotaRequest = parseOptionalQuotaHeader(headers.get('X-API-Quota-Request'));
+  const quotaUsed = parseOptionalQuotaHeader(headers.get('X-API-Quota-Used'));
+  const quotaLeft = parseOptionalQuotaHeader(headers.get('X-API-Quota-Left'));
+
+  const hasHeaderUpdate = quotaRequest !== null || quotaUsed !== null || quotaLeft !== null;
+  if (hasHeaderUpdate || status === 402) {
+    worldNewsQuotaState = {
+      quotaRequest: quotaRequest ?? worldNewsQuotaState.quotaRequest,
+      quotaUsed: quotaUsed ?? worldNewsQuotaState.quotaUsed,
+      quotaLeft: quotaLeft ?? (status === 402 ? 0 : worldNewsQuotaState.quotaLeft),
+      exhausted:
+        status === 402
+          ? true
+          : quotaLeft !== null
+            ? quotaLeft < 1
+            : worldNewsQuotaState.exhausted,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+}
+
+async function fetchWorldNewsRateLimited(url: string, apiKey: string, timeoutMs = 12000): Promise<Response> {
+  const run = worldNewsRateLimitQueue.then(async () => {
+    const now = Date.now();
+    const waitMs = Math.max(0, worldNewsLastCallAt + WORLD_NEWS_MIN_INTERVAL_MS - now);
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    worldNewsLastCallAt = Date.now();
+    const response = await fetch(url, {
+      headers: {
+        'x-api-key': apiKey,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    updateQuotaFromHeaders(response.headers, response.status);
+    return response;
+  });
+
+  worldNewsRateLimitQueue = run.catch(() => undefined);
+  return run;
+}
+
+export function mapWorldNewsCategory(
+  rawCategory?: string | string[] | null,
+  sourceCountry?: string | null
+): { category: NewsCategory; broadcastCategory: BroadcastNewsCategory } {
+  const firstCat = Array.isArray(rawCategory) ? rawCategory[0] : rawCategory;
+  const normalizedCat = (firstCat || '').toLowerCase().trim();
+  const country = (sourceCountry || '').toLowerCase().trim();
+
+  if (normalizedCat === 'business' || normalizedCat === 'economy' || normalizedCat === 'finance') {
+    return { category: 'economie', broadcastCategory: 'Économie' };
+  }
+  if (normalizedCat === 'technology' || normalizedCat === 'science') {
+    return { category: 'technologie', broadcastCategory: 'À ne pas manquer' };
+  }
+  if (
+    normalizedCat === 'health' ||
+    normalizedCat === 'environment' ||
+    normalizedCat === 'education' ||
+    normalizedCat === 'culture' ||
+    normalizedCat === 'lifestyle' ||
+    normalizedCat === 'sports' ||
+    normalizedCat === 'entertainment'
+  ) {
+    return { category: 'societe', broadcastCategory: 'À ne pas manquer' };
+  }
+  if (normalizedCat === 'world') {
+    return { category: 'international', broadcastCategory: 'International' };
+  }
+
+  if (country === 'fr') {
+    return { category: 'france', broadcastCategory: 'France' };
+  }
+  if (EUROPEAN_NEIGHBOR_COUNTRIES.has(country)) {
+    return { category: 'europe', broadcastCategory: 'Europe' };
+  }
+  if (country) {
+    return { category: 'international', broadcastCategory: 'International' };
+  }
+  return { category: 'france', broadcastCategory: 'France' };
+}
+
+function deriveWorldNewsSourceName(url?: string, country?: string): string {
+  if (url) {
+    try {
+      const host = new URL(url).hostname.replace(/^www\./i, '');
+      if (host) return host;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return country ? `World News (${country.toUpperCase()})` : 'World News API';
+}
+
+interface WorldNewsSearchOptions {
+  language?: string;
+  categories?: string;
+  sourceCountry?: string;
+  number?: number;
+  forceRefresh?: boolean;
+}
+
+async function fetchWorldNewsSearch(options: WorldNewsSearchOptions = {}): Promise<{
+  ok: boolean;
+  configured: boolean;
+  items: RawNewsItem[];
+  cachedAt: string | null;
+  isCached: boolean;
+  status?: number;
+  exhausted?: boolean;
+  rateLimited?: boolean;
+  error?: string;
+}> {
+  const apiKey = resolveWorldNewsApiKey();
+  if (!apiKey) {
+    return {
+      ok: false,
+      configured: false,
+      items: [],
+      cachedAt: null,
+      isCached: false,
+      error: 'WORLD_NEWS_API_KEY non configurée sur le serveur.',
+    };
+  }
+
+  const language = (options.language || 'fr').trim();
+  const categories = (options.categories || '').trim();
+  const sourceCountry = (options.sourceCountry || '').trim();
+  const count = Math.min(50, Math.max(1, Number(options.number) || 25));
+  const cacheKey = `lang=${language}|cat=${categories}|country=${sourceCountry}|n=${count}`;
+
+  const cached = worldNewsSearchCache.get(cacheKey);
+  const now = Date.now();
+  if (!options.forceRefresh && cached && now - cached.timestamp < WORLD_NEWS_CACHE_TTL_MS) {
+    return {
+      ok: true,
+      configured: true,
+      items: cached.items,
+      cachedAt: cached.cachedAt,
+      isCached: true,
+    };
+  }
+
+  if (worldNewsQuotaState.exhausted || (worldNewsQuotaState.quotaLeft !== null && worldNewsQuotaState.quotaLeft < 2)) {
+    return {
+      ok: false,
+      configured: true,
+      items: cached?.items || [],
+      cachedAt: cached?.cachedAt || null,
+      isCached: Boolean(cached),
+      status: 402,
+      exhausted: true,
+      error: 'Quota quotidien World News API insuffisant (< 2 pts restants).',
+    };
+  }
+
+  const searchUrl = new URL(`${WORLD_NEWS_BASE_URL}/search-news`);
+  searchUrl.searchParams.set('language', language);
+  searchUrl.searchParams.set('sort', 'publish-time');
+  searchUrl.searchParams.set('sort-direction', 'DESC');
+  searchUrl.searchParams.set('number', String(count));
+  if (categories) searchUrl.searchParams.set('categories', categories);
+  if (sourceCountry) searchUrl.searchParams.set('source-country', sourceCountry);
+
+  try {
+    const response = await fetchWorldNewsRateLimited(searchUrl.toString(), apiKey, 12000);
+
+    if (response.status === 402) {
+      return {
+        ok: false,
+        configured: true,
+        items: cached?.items || [],
+        cachedAt: cached?.cachedAt || null,
+        isCached: Boolean(cached),
+        status: 402,
+        exhausted: true,
+        error: 'Quota quotidien World News API épuisé (HTTP 402).',
+      };
+    }
+
+    if (response.status === 429) {
+      return {
+        ok: false,
+        configured: true,
+        items: cached?.items || [],
+        cachedAt: cached?.cachedAt || null,
+        isCached: Boolean(cached),
+        status: 429,
+        rateLimited: true,
+        error: 'Limite de requêtes World News API atteinte (HTTP 429). Réessayez dans quelques secondes.',
+      };
+    }
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      return {
+        ok: false,
+        configured: true,
+        items: cached?.items || [],
+        cachedAt: cached?.cachedAt || null,
+        isCached: Boolean(cached),
+        status: response.status,
+        error: `World News API HTTP ${response.status}${errText ? ` : ${errText.slice(0, 140)}` : ''}`,
+      };
+    }
+
+    const payload = (await response.json()) as { news?: Array<Record<string, any>> };
+    const newsList = Array.isArray(payload?.news) ? payload.news : [];
+
+    const mappedItems: RawNewsItem[] = newsList
+      .filter((art) => art && typeof art.title === 'string' && typeof art.url === 'string')
+      .map((art, idx) => {
+        const title = String(art.title).replace(/\s+/g, ' ').trim();
+        const text = typeof art.text === 'string' ? art.text.trim() : undefined;
+        const summary = typeof art.summary === 'string' ? art.summary.trim() : undefined;
+        const authors = Array.isArray(art.authors)
+          ? art.authors.filter((a: unknown): a is string => typeof a === 'string' && a.trim().length > 0)
+          : typeof art.author === 'string' && art.author.trim()
+            ? [art.author.trim()]
+            : undefined;
+        const publishDate = typeof art.publish_date === 'string' ? art.publish_date : new Date().toISOString();
+        const sourceCountryCode = typeof art.source_country === 'string' ? art.source_country.toLowerCase().trim() : undefined;
+        const rawCategory = typeof art.category === 'string' ? art.category : Array.isArray(art.categories) ? art.categories : undefined;
+        const { category, broadcastCategory } = mapWorldNewsCategory(rawCategory, sourceCountryCode);
+        const snippet = summary || (text ? text.slice(0, 260) : undefined);
+        const publisherName = deriveWorldNewsSourceName(art.url, sourceCountryCode);
+        const image = typeof art.image === 'string' && /^https?:\/\//i.test(art.image) ? art.image : undefined;
+
+        return {
+          id: `worldnews-${art.id ?? idx}-${Date.now().toString(36)}`,
+          title,
+          link: art.url,
+          pubDate: publishDate,
+          publish_date: publishDate,
+          eventDate: extractEventDateHint(`${title} ${snippet || ''}`),
+          source: publisherName,
+          sourceId: `worldnews-${sourceCountryCode || 'intl'}`,
+          sourceProvider: 'worldnews',
+          region: category,
+          category,
+          broadcastCategory,
+          contentSnippet: snippet,
+          description: snippet,
+          ...(text ? { text } : {}),
+          ...(summary ? { summary } : {}),
+          ...(authors?.length ? { authors } : {}),
+          ...(sourceCountryCode ? { source_country: sourceCountryCode } : {}),
+          ...(image ? { image, licenseValidated: false as const } : {}),
+        };
+      });
+
+    const cachedAt = new Date().toISOString();
+    worldNewsSearchCache.set(cacheKey, {
+      items: mappedItems,
+      cachedAt,
+      timestamp: Date.now(),
+    });
+
+    return {
+      ok: true,
+      configured: true,
+      items: mappedItems,
+      cachedAt,
+      isCached: false,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      configured: true,
+      items: cached?.items || [],
+      cachedAt: cached?.cachedAt || null,
+      isCached: Boolean(cached),
+      error: `World News API indisponible : ${err?.message || String(err)}`,
+    };
+  }
+}
+
+function canUseWorldNewsExtract(): boolean {
+  if (!resolveWorldNewsApiKey()) return false;
+  if (worldNewsQuotaState.exhausted) return false;
+  if (worldNewsQuotaState.quotaLeft !== null && worldNewsQuotaState.quotaLeft < 5) return false;
+  return true;
+}
+
+async function extractArticleWithWorldNews(targetUrl: string): Promise<{
+  ok: boolean;
+  title?: string;
+  text?: string;
+  image?: string;
+  author?: string;
+  pubdate?: string;
+  publisher?: string;
+}> {
+  const apiKey = resolveWorldNewsApiKey();
+  if (!apiKey || !canUseWorldNewsExtract()) {
+    return { ok: false };
+  }
+
+  const endpoint = new URL(`${WORLD_NEWS_BASE_URL}/extract-news`);
+  endpoint.searchParams.set('url', targetUrl);
+  endpoint.searchParams.set('analyze', 'false');
+
+  try {
+    const response = await fetchWorldNewsRateLimited(endpoint.toString(), apiKey, 15000);
+    if (!response.ok) {
+      console.warn(`[WorldNews Extract] HTTP ${response.status} for ${targetUrl}`);
+      return { ok: false };
+    }
+    const data = (await response.json()) as Record<string, any>;
+    const text = typeof data?.text === 'string' ? data.text.trim() : '';
+    if (!text || text.length < 50) {
+      return { ok: false };
+    }
+    const authors = Array.isArray(data?.authors)
+      ? data.authors.filter((a: unknown): a is string => typeof a === 'string' && a.trim().length > 0)
+      : [];
+    const author =
+      authors[0] || (typeof data?.author === 'string' && data.author.trim() ? data.author.trim() : undefined);
+    const image =
+      typeof data?.image === 'string' && /^https?:\/\//i.test(data.image) ? data.image : undefined;
+    const publisher = deriveWorldNewsSourceName(targetUrl, data?.source_country);
+
+    return {
+      ok: true,
+      title: typeof data?.title === 'string' ? data.title.trim() : undefined,
+      text,
+      image,
+      author,
+      pubdate: typeof data?.publish_date === 'string' ? data.publish_date : undefined,
+      publisher,
+    };
+  } catch (err) {
+    console.warn('[WorldNews Extract] Error:', err);
+    return { ok: false };
+  }
+}
 
 export function loadConfiguredSources(customFilePath = getCustomSourcesFilePath()): NewsSourceConfig[] {
   const custom = loadCustomSources(customFilePath);
@@ -560,6 +1080,33 @@ export function viteScrapingPlugin(): Plugin {
 
             if (!response.ok) {
               if ([402, 403, 451].includes(response.status)) {
+                if ((response.status === 402 || response.status === 403) && canUseWorldNewsExtract()) {
+                  console.log(`[Scraper] HTTP ${response.status} on ${targetUrl} — attempting World News /extract-news fallback`);
+                  const wnExtract = await extractArticleWithWorldNews(targetUrl);
+                  if (wnExtract.ok && wnExtract.text && wnExtract.text.length >= 200) {
+                    const wnParagraphs = wnExtract.text.split(/\n\s*\n/).filter(Boolean);
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(
+                      JSON.stringify({
+                        ok: true,
+                        success: true,
+                        extractionMethod: 'worldnews-extract',
+                        url: targetUrl,
+                        title: wnExtract.title || parsedTarget.hostname.replace(/^www\./, ''),
+                        content: wnExtract.text,
+                        image: wnExtract.image,
+                        imageLicenseValidated: false,
+                        publisher: wnExtract.publisher || parsedTarget.hostname.replace(/^www\./, ''),
+                        author: wnExtract.author,
+                        pubdate: wnExtract.pubdate || new Date().toISOString(),
+                        paragraphCount: wnParagraphs.length,
+                      })
+                    );
+                    return;
+                  }
+                }
+
                 res.statusCode = response.status;
                 res.setHeader('Content-Type', 'application/json');
                 const message = `Source protégée ou paywall (HTTP ${response.status}).`;
@@ -821,6 +1368,33 @@ export function viteScrapingPlugin(): Plugin {
               extractionMethod = chosen.method;
             }
 
+            type AllExtractionMethod = ExtractionMethod | 'worldnews-extract';
+            let finalExtractionMethod: AllExtractionMethod = extractionMethod;
+
+            // Paid World News /extract-news fallback when local HTML extraction yields < 200 chars
+            if (content.length < 200 && canUseWorldNewsExtract()) {
+              console.log(`[Scraper] Local extraction < 200 chars (${content.length}) — trying World News /extract-news fallback`);
+              const wnExtract = await extractArticleWithWorldNews(targetUrl);
+              if (
+                wnExtract.ok &&
+                wnExtract.text &&
+                (wnExtract.text.length >= 200 || wnExtract.text.length > content.length)
+              ) {
+                content = wnExtract.text;
+                paragraphs = wnExtract.text.split(/\n\s*\n/).filter(Boolean);
+                finalExtractionMethod = 'worldnews-extract';
+                if (wnExtract.title && (!title || title.length < 5)) {
+                  title = wnExtract.title;
+                }
+                if (wnExtract.image && !image) {
+                  image = wnExtract.image;
+                }
+                if (wnExtract.author && !author) {
+                  author = wnExtract.author;
+                }
+              }
+            }
+
             if (!content || content.length < 50) {
               res.statusCode = 422;
               res.setHeader('Content-Type', 'application/json');
@@ -838,7 +1412,7 @@ export function viteScrapingPlugin(): Plugin {
               return;
             }
 
-            console.log(`[Scraper] Extraction successful (${extractionMethod}, ${content.length} chars)`);
+            console.log(`[Scraper] Extraction successful (${finalExtractionMethod}, ${content.length} chars)`);
 
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
@@ -846,11 +1420,12 @@ export function viteScrapingPlugin(): Plugin {
               JSON.stringify({
                 ok: true,
                 success: true,
-                extractionMethod,
+                extractionMethod: finalExtractionMethod,
                 url: targetUrl,
                 title,
                 content,
                 image,
+                ...(image ? { imageLicenseValidated: false } : {}),
                 publisher,
                 author,
                 pubdate,
@@ -1048,8 +1623,8 @@ export function viteScrapingPlugin(): Plugin {
             };
 
             saveCustomSource(newSource);
-            // Invalidate cache so the new feed appears in trending
-            trendingCache = null;
+            // Invalidate RSS cache so the new feed appears in trending without spending World News quota
+            rssTrendingCache = null;
 
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
@@ -1073,83 +1648,60 @@ export function viteScrapingPlugin(): Plugin {
           return;
         }
 
-        // GET /api/news/trending: Multi-source feed aggregator with deduplication
+        // GET /api/news/worldnews-quota: Current World News API quota status
+        if (fullUrl.pathname === '/api/news/worldnews-quota' && req.method === 'GET') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify(getWorldNewsQuotaStatus()));
+          return;
+        }
+
+        // GET /api/news/worldnews: Query World News API with 45-min cache and quota conservation
+        if (fullUrl.pathname === '/api/news/worldnews' && req.method === 'GET') {
+          const forceRefresh = fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
+          const categories = fullUrl.searchParams.get('categories') || undefined;
+          const sourceCountry =
+            fullUrl.searchParams.get('source-country') ||
+            fullUrl.searchParams.get('sourceCountry') ||
+            undefined;
+          const language = fullUrl.searchParams.get('language') || 'fr';
+          const numberParam = fullUrl.searchParams.get('number');
+          const count = numberParam ? Number(numberParam) : 25;
+
+          const wnResult = await fetchWorldNewsSearch({
+            language,
+            categories,
+            sourceCountry,
+            number: count,
+            forceRefresh,
+          });
+
+          const groupedItems = wnResult.items.length > 0 ? groupSimilarNews(wnResult.items, 0.40) : [];
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              success: wnResult.ok,
+              configured: wnResult.configured,
+              items: wnResult.items,
+              groupedItems,
+              cachedAt: wnResult.cachedAt,
+              isCached: wnResult.isCached,
+              exhausted: wnResult.exhausted || false,
+              rateLimited: wnResult.rateLimited || false,
+              quota: getWorldNewsQuotaStatus(),
+              ...(wnResult.error ? { error: wnResult.error } : {}),
+            })
+          );
+          return;
+        }
+
+        // GET /api/news/trending: Multi-source feed aggregator (RSS + cached/eligible World News) with deduplication
         if (fullUrl.pathname === '/api/news/trending' && req.method === 'GET') {
           const forceRefresh = fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
 
-          // Return cached data if still fresh (15 minutes)
-          if (!forceRefresh && trendingCache && Date.now() - trendingCache.timestamp < CACHE_DURATION_MS) {
-            const ageMinutes = Math.floor((Date.now() - trendingCache.timestamp) / 60000);
-            res.statusCode = 200;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(
-              JSON.stringify({
-                success: true,
-                items: trendingCache.data.items,
-                sources: trendingCache.data.sources,
-                cachedAt: trendingCache.data.cachedAt,
-                cacheAgeMinutes: ageMinutes,
-                isCached: true,
-              })
-            );
-            return;
-          }
-
-          const allSources = loadConfiguredSources();
-          const enabledSources = allSources.filter((s) => s.enabled);
-          const parser = new Parser({
-            headers: {
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-              Accept: 'application/rss+xml, application/xml, text/xml, */*',
-              'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
-            },
-            timeout: 8000,
-          });
-
-          // Fetch all feeds concurrently with Promise.allSettled
-          const feedResults = await Promise.allSettled(
-            enabledSources.map(async (src) => {
-              // 1. SSRF check
-              if (await isUrlForbidden(src.url)) {
-                throw new Error('URL interdite par le filtre de sécurité SSRF');
-              }
-
-              // 2. Fetch with 8s timeout and 2MB limit
-              const xml = await fetchFeedLimited(src.url, 2 * 1024 * 1024, 8000);
-              const feed = await parser.parseString(xml);
-              const srcCategory = normalizeNewsCategory(src.category || src.region);
-              const items: RawNewsItem[] = (feed.items || []).map((item, idx) => {
-                const title = (item.title || 'Actualité sans titre').replace(/\s+/g, ' ').trim();
-                const rawDesc =
-                  (item as { description?: string }).description ||
-                  item.summary ||
-                  item.contentSnippet ||
-                  '';
-                const cleanSnippet = rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-                return {
-                  id: `${src.id}-${idx}-${Date.now().toString(36)}`,
-                  title,
-                  link: item.link || '',
-                  pubDate: item.pubDate || item.isoDate || new Date().toISOString(),
-                  eventDate: extractEventDateHint(`${title} ${cleanSnippet}`),
-                  source: src.name,
-                  sourceId: src.id,
-                  region: srcCategory,
-                  category: srcCategory,
-                  contentSnippet: cleanSnippet || undefined,
-                  description: cleanSnippet || undefined,
-                };
-              });
-
-              return {
-                source: src,
-                items,
-              };
-            })
-          );
-
-          const sourcesReport: Array<{
+          let rssRawItems: RawNewsItem[];
+          let rssSourcesReport: Array<{
             id: string;
             name: string;
             region: string;
@@ -1157,48 +1709,133 @@ export function viteScrapingPlugin(): Plugin {
             ok: boolean;
             count: number;
             error?: string;
-          }> = [];
+          }>;
+          let cachedAt: string;
+          let cacheAgeMinutes = 0;
+          let isCached = false;
 
-          const collectedRawItems: RawNewsItem[] = [];
+          if (!forceRefresh && rssTrendingCache && Date.now() - rssTrendingCache.timestamp < CACHE_DURATION_MS) {
+            rssRawItems = rssTrendingCache.data.rawItems;
+            rssSourcesReport = rssTrendingCache.data.sources;
+            cachedAt = rssTrendingCache.data.cachedAt;
+            cacheAgeMinutes = Math.floor((Date.now() - rssTrendingCache.timestamp) / 60000);
+            isCached = true;
+          } else {
+            const allSources = loadConfiguredSources();
+            const enabledSources = allSources.filter((s) => s.enabled);
+            const parser = new Parser({
+              headers: {
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                Accept: 'application/rss+xml, application/xml, text/xml, */*',
+                'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
+              },
+              timeout: 8000,
+            });
 
-          feedResults.forEach((resItem, i) => {
-            const src = enabledSources[i];
-            const srcCategory = normalizeNewsCategory(src.category || src.region);
-            if (resItem.status === 'fulfilled') {
-              sourcesReport.push({
-                id: src.id,
-                name: src.name,
-                region: srcCategory,
-                category: srcCategory,
-                ok: true,
-                count: resItem.value.items.length,
-              });
-              collectedRawItems.push(...resItem.value.items);
-            } else {
-              sourcesReport.push({
-                id: src.id,
-                name: src.name,
-                region: srcCategory,
-                category: srcCategory,
-                ok: false,
-                count: 0,
-                error: resItem.reason instanceof Error ? resItem.reason.message : String(resItem.reason),
-              });
+            const feedResults = await Promise.allSettled(
+              enabledSources.map(async (src) => {
+                if (await isUrlForbidden(src.url)) {
+                  throw new Error('URL interdite par le filtre de sécurité SSRF');
+                }
+
+                const xml = await fetchFeedLimited(src.url, 2 * 1024 * 1024, 8000);
+                const feed = await parser.parseString(xml);
+                const srcCategory = normalizeNewsCategory(src.category || src.region);
+                const items: RawNewsItem[] = (feed.items || []).map((item, idx) => {
+                  const title = (item.title || 'Actualité sans titre').replace(/\s+/g, ' ').trim();
+                  const rawDesc =
+                    (item as { description?: string }).description ||
+                    item.summary ||
+                    item.contentSnippet ||
+                    '';
+                  const cleanSnippet = rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                  return {
+                    id: `${src.id}-${idx}-${Date.now().toString(36)}`,
+                    title,
+                    link: item.link || '',
+                    pubDate: item.pubDate || item.isoDate || new Date().toISOString(),
+                    eventDate: extractEventDateHint(`${title} ${cleanSnippet}`),
+                    source: src.name,
+                    sourceId: src.id,
+                    sourceProvider: 'rss',
+                    region: srcCategory,
+                    category: srcCategory,
+                    contentSnippet: cleanSnippet || undefined,
+                    description: cleanSnippet || undefined,
+                  };
+                });
+
+                return { source: src, items };
+              })
+            );
+
+            rssSourcesReport = [];
+            rssRawItems = [];
+
+            feedResults.forEach((resItem, i) => {
+              const src = enabledSources[i];
+              const srcCategory = normalizeNewsCategory(src.category || src.region);
+              if (resItem.status === 'fulfilled') {
+                rssSourcesReport.push({
+                  id: src.id,
+                  name: src.name,
+                  region: srcCategory,
+                  category: srcCategory,
+                  ok: true,
+                  count: resItem.value.items.length,
+                });
+                rssRawItems.push(...resItem.value.items);
+              } else {
+                rssSourcesReport.push({
+                  id: src.id,
+                  name: src.name,
+                  region: srcCategory,
+                  category: srcCategory,
+                  ok: false,
+                  count: 0,
+                  error: resItem.reason instanceof Error ? resItem.reason.message : String(resItem.reason),
+                });
+              }
+            });
+
+            cachedAt = new Date().toISOString();
+            rssTrendingCache = {
+              data: {
+                rawItems: rssRawItems,
+                sources: rssSourcesReport,
+                cachedAt,
+              },
+              timestamp: Date.now(),
+            };
+          }
+
+          // Merge World News API items while honoring its 45-minute cache
+          // (Normal RSS refresh does NOT bypass the 45-min World News cache)
+          const sourcesReport = [...rssSourcesReport];
+          let mergedRawItems = [...rssRawItems];
+
+          if (resolveWorldNewsApiKey()) {
+            const wnRes = await fetchWorldNewsSearch({
+              language: 'fr',
+              number: 25,
+              forceRefresh: false,
+            });
+            if (wnRes.items.length > 0) {
+              mergedRawItems = [...rssRawItems, ...wnRes.items];
             }
-          });
+            sourcesReport.push({
+              id: 'worldnews-api',
+              name: 'World News API (FR)',
+              region: 'france',
+              category: 'france',
+              ok: wnRes.ok || wnRes.items.length > 0,
+              count: wnRes.items.length,
+              ...(wnRes.error ? { error: wnRes.error } : {}),
+            });
+          }
 
-          // Deduplicate and group news by topic similarity
-          const groupedItems = groupSimilarNews(collectedRawItems, 0.40);
-
-          const nowIso = new Date().toISOString();
-          trendingCache = {
-            data: {
-              items: groupedItems,
-              sources: sourcesReport,
-              cachedAt: nowIso,
-            },
-            timestamp: Date.now(),
-          };
+          const groupedItems = groupSimilarNews(mergedRawItems, 0.40);
 
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
@@ -1207,9 +1844,10 @@ export function viteScrapingPlugin(): Plugin {
               success: true,
               items: groupedItems,
               sources: sourcesReport,
-              cachedAt: nowIso,
-              cacheAgeMinutes: 0,
-              isCached: false,
+              cachedAt,
+              cacheAgeMinutes,
+              isCached,
+              worldNewsQuota: getWorldNewsQuotaStatus(),
             })
           );
           return;

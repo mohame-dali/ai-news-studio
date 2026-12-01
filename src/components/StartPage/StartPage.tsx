@@ -21,7 +21,14 @@ import {
   resetOllamaFallbackStatus,
   wasOllamaFallbackUsed,
 } from "@/services/ollamaClient";
-import { DurationOption, NewsGroupItem, ProjectOption, RankedNewsItem, normalizeNewsCategory } from "@/types";
+import {
+  DurationOption,
+  NewsGroupItem,
+  ProjectOption,
+  RankedNewsItem,
+  WorldNewsQuotaStatus,
+  normalizeNewsCategory,
+} from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import { getProjectList, saveGeneration, GenerationRecord } from "@/lib/storage";
 import { fr } from "@/lib/i18n";
@@ -67,6 +74,9 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [newsError, setNewsError] = useState<string | null>(null);
   const [newsCachedAt, setNewsCachedAt] = useState<string | null>(null);
   const [rankingNotice, setRankingNotice] = useState<string | null>(null);
+  const [worldNewsQuota, setWorldNewsQuota] = useState<WorldNewsQuotaStatus | null>(null);
+  const [worldNewsLoading, setWorldNewsLoading] = useState(false);
+  const [worldNewsNotice, setWorldNewsNotice] = useState<string | null>(null);
 
   const {
     setConfig,
@@ -124,6 +134,17 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     }
   }, [selectedBrandId, form]);
 
+  const fetchWorldNewsQuota = async () => {
+    try {
+      const response = await fetch("/api/news/worldnews-quota");
+      if (!response.ok) return;
+      const quota = (await response.json()) as WorldNewsQuotaStatus;
+      setWorldNewsQuota(quota);
+    } catch {
+      // ignore quota fetch failure
+    }
+  };
+
   const loadNewsroom = async (refresh = false) => {
     setNewsLoading(true);
     setNewsError(null);
@@ -139,6 +160,11 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
       setSourceStatuses(data.sources || []);
       setNewsCachedAt(data.cachedAt || ranking.cachedAt);
       setRankingNotice(ranking.notice || null);
+      if (data.worldNewsQuota) {
+        setWorldNewsQuota(data.worldNewsQuota as WorldNewsQuotaStatus);
+      } else {
+        void fetchWorldNewsQuota();
+      }
     } catch (error) {
       setNewsError(error instanceof Error ? error.message : "Impossible de charger les sources d'actualité.");
     } finally {
@@ -146,8 +172,51 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     }
   };
 
+  const handleRefreshWorldNews = async () => {
+    setWorldNewsLoading(true);
+    setWorldNewsNotice(null);
+    try {
+      const response = await fetch("/api/news/worldnews?refresh=true");
+      const data = await response.json();
+      if (data.quota) {
+        setWorldNewsQuota(data.quota as WorldNewsQuotaStatus);
+      } else {
+        void fetchWorldNewsQuota();
+      }
+
+      if (!data.configured) {
+        message.warning("Clé WORLD_NEWS_API_KEY non configurée côté serveur.");
+        return;
+      }
+
+      if (!data.success) {
+        const errMsg = data.error || "Impossible d'actualiser World News API.";
+        setWorldNewsNotice(errMsg);
+        message.warning(errMsg);
+      } else {
+        const count = Array.isArray(data.items) ? data.items.length : 0;
+        const left = data.quota?.quotaLeft;
+        message.success(
+          left !== null && left !== undefined
+            ? `World News API actualisée (${count} articles, ${Math.round(left)} pts restants).`
+            : `World News API actualisée (${count} articles).`
+        );
+      }
+
+      // Re-merge cached RSS + freshly cached World News items
+      await loadNewsroom(false);
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : "Erreur lors de l'actualisation World News API.";
+      setWorldNewsNotice(errMsg);
+      message.error(errMsg);
+    } finally {
+      setWorldNewsLoading(false);
+    }
+  };
+
   useEffect(() => {
     void loadNewsroom();
+    void fetchWorldNewsQuota();
   }, []);
 
   const handleToggleSelectStory = (item: RankedNewsItem) => {
@@ -292,11 +361,30 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
       baseConfig.manuscript.script_prompt = prompt || baseConfig.manuscript.script_prompt;
 
       setLoadingMessage(fr.start.generatingManuscript);
+      const preloadedFullText = sourceNewsItem?.text?.trim();
       const result = await generateManuscriptFromInput(
         fetcherId,
         values.inputs || {},
         baseConfig,
-        { durationOption: values.durationOption || "standard", onProgress: setLoadingMessage }
+        {
+          durationOption: values.durationOption || "standard",
+          onProgress: setLoadingMessage,
+          ...(preloadedFullText && preloadedFullText.length >= 250 && sourceNewsItem
+            ? {
+                overrideArticle: {
+                  title: sourceNewsItem.title,
+                  content: preloadedFullText,
+                  publisher: sourceNewsItem.source,
+                  author: sourceNewsItem.authors?.[0],
+                  pubdate: sourceNewsItem.publish_date || sourceNewsItem.pubDate,
+                  eventDate: sourceNewsItem.eventDate,
+                  url: sourceNewsItem.link,
+                  image: sourceNewsItem.image,
+                  extractionMethod: "worldnews-api" as const,
+                },
+              }
+            : {}),
+        }
       );
 
       const category = sourceNewsItem
@@ -492,8 +580,12 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             rankingNotice={rankingNotice}
             cachedAt={newsCachedAt}
             sourceStatuses={sourceStatuses}
+            worldNewsQuota={worldNewsQuota}
+            worldNewsLoading={worldNewsLoading}
+            worldNewsNotice={worldNewsNotice}
             disabled={anyBusy}
             onRefresh={() => void loadNewsroom(true)}
+            onRefreshWorldNews={() => void handleRefreshWorldNews()}
             onToggleSelect={handleToggleSelectStory}
             onSelectSuggested={handleSelectSuggested}
             onStartSingleStory={startFromNewsCard}

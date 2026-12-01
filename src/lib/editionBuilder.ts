@@ -64,7 +64,9 @@ export function assignBroadcastCategories(stories: RankedNewsItem[]): BroadcastN
 
   // First pass: assign stories whose natural category maps to an unused broadcast slot
   stories.forEach((story, idx) => {
-    const preferred = mapNewsCategoryToBroadcast(normalizeNewsCategory(story.category || story.region));
+    const preferred =
+      story.broadcastCategory ||
+      mapNewsCategoryToBroadcast(normalizeNewsCategory(story.category || story.region));
     if (!used.has(preferred)) {
       assigned[idx] = preferred;
       used.add(preferred);
@@ -234,44 +236,62 @@ export async function assembleDailyEdition(params: {
     }
 
     try {
-      // Stage 1: Attempt article scrape with deterministic paywall / <200 char RSS fallback
-      const scrape = await scrapeArticleViaApi(story.link);
-      const scrapedText = (scrape.content || "").trim();
+      // Stage 1: Full-text pass-through for World News API stories (>= 250 chars),
+      // otherwise attempt article scrape with deterministic paywall / <200 char RSS fallback
+      const preloadedFullText = (story.text || "").trim();
       let overrideArticle: GenerateManuscriptOptions["overrideArticle"];
 
-      if (scrape.ok && scrapedText.length >= 200) {
+      if (preloadedFullText.length >= 250) {
         overrideArticle = {
-          title: scrape.title || story.title,
-          content: scrapedText,
-          publisher: scrape.publisher || story.source,
-          author: scrape.author,
-          pubdate: scrape.pubdate || story.pubDate,
+          title: story.title,
+          content: preloadedFullText,
+          publisher: story.source,
+          author: story.authors?.[0],
+          pubdate: story.publish_date || story.pubDate,
           eventDate: story.eventDate,
-          url: scrape.url || story.link,
-          image: scrape.image,
-          extractionMethod: scrape.extractionMethod,
+          url: story.link,
+          image: story.image,
+          extractionMethod: "worldnews-api",
         };
       } else {
-        const rssSnippet = (story.contentSnippet || story.description || "").trim();
-        if (rssSnippet.length >= 80) {
+        const scrape = await scrapeArticleViaApi(story.link);
+        const scrapedText = (scrape.content || "").trim();
+
+        if (scrape.ok && scrapedText.length >= 200) {
           overrideArticle = {
             title: scrape.title || story.title,
-            content: rssSnippet,
+            content: scrapedText,
             publisher: scrape.publisher || story.source,
-            pubdate: scrape.pubdate || story.pubDate,
+            author: scrape.author || story.authors?.[0],
+            pubdate: scrape.pubdate || story.publish_date || story.pubDate,
             eventDate: story.eventDate,
-            url: story.link,
-            image: scrape.image,
-            extractionMethod: "rss-fallback",
-            extractionWarning: PAYWALL_PARTIAL_WARNING,
+            url: scrape.url || story.link,
+            image: scrape.image || story.image,
+            extractionMethod: scrape.extractionMethod,
           };
-          partialWarningCount += 1;
         } else {
-          const reason =
-            scrape.errorCode === "PAYWALL_BLOCKED"
-              ? `Source protégée (HTTP ${scrape.status}) et extrait RSS insuffisant (< 80 caractères).`
-              : scrape.message || "Contenu extrait inférieur à 200 caractères et aucun extrait RSS exploitable.";
-          throw new Error(reason);
+          const rssSnippet = (story.summary || story.contentSnippet || story.description || "").trim();
+          if (rssSnippet.length >= 80) {
+            overrideArticle = {
+              title: scrape.title || story.title,
+              content: rssSnippet,
+              publisher: scrape.publisher || story.source,
+              author: story.authors?.[0],
+              pubdate: scrape.pubdate || story.publish_date || story.pubDate,
+              eventDate: story.eventDate,
+              url: story.link,
+              image: scrape.image || story.image,
+              extractionMethod: "rss-fallback",
+              extractionWarning: PAYWALL_PARTIAL_WARNING,
+            };
+            partialWarningCount += 1;
+          } else {
+            const reason =
+              scrape.errorCode === "PAYWALL_BLOCKED"
+                ? `Source protégée (HTTP ${scrape.status}) et extrait RSS insuffisant (< 80 caractères).`
+                : scrape.message || "Contenu extrait inférieur à 200 caractères et aucun extrait RSS exploitable.";
+            throw new Error(reason);
+          }
         }
       }
 

@@ -556,6 +556,7 @@ export interface ClusterArticle {
   link: string;
   source: string;
   sourceId?: string;
+  sourceProvider?: "rss" | "worldnews";
   pubDate: string;
   eventDate?: string;
   category?: NewsCategory;
@@ -578,6 +579,8 @@ export interface ArticleSourceData {
   pubdate?: string;
   eventDate?: string;
   url?: string;
+  image?: string;
+  imageLicenseValidated?: false;
   content: string;
   importedAt: string;
   fetcherId: string;
@@ -589,6 +592,8 @@ export interface ArticleSourceData {
     | "dom-paragraphs"
     | "meta-fallback"
     | "rss-fallback"
+    | "worldnews-api"
+    | "worldnews-extract"
     | "manual";
   extractionWarning?: string;
 }
@@ -610,18 +615,36 @@ export interface EditorialRevision {
 
 export type DurationOption = "court" | "standard" | "long";
 
+export interface WorldNewsQuotaStatus {
+  configured: boolean;
+  quotaUsed: number | null;
+  quotaLeft: number | null;
+  quotaRequest?: number | null;
+  exhausted?: boolean;
+  updatedAt: string | null;
+}
+
 export interface NewsGroupItem {
   id: string;
   title: string;
   link: string;
   source: string;
   sourceId: string;
+  sourceProvider?: "rss" | "worldnews";
   pubDate: string;
   eventDate?: string;
   region: LegacyNewsRegion;
   category?: NewsCategory;
+  broadcastCategory?: BroadcastNewsCategory;
   contentSnippet?: string;
   description?: string;
+  text?: string;
+  summary?: string;
+  authors?: string[];
+  publish_date?: string;
+  source_country?: string;
+  image?: string;
+  licenseValidated?: false;
   relatedSources: string[];
   sourceCount: number;
   clusterArticles?: ClusterArticle[];
