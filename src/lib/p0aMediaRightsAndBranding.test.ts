@@ -86,6 +86,14 @@ function makeApprovedTab(
     articleUrl: `https://news.example.com/${storyId}`,
     projectId: storyId,
     editorialStatus: "under_review",
+    accessStatus: "readable",
+    sourceMetadata: {
+      accessStatus: "readable",
+      independentSourceCount: 1,
+      sourceTitle: title,
+      sourceUrl: `https://news.example.com/${storyId}`,
+      facts: [{ fact: "Le parlement européen vote aujourd'hui une nouvelle directive sur l'énergie." }],
+    },
     manuscript: {
       meta: {
         title,
@@ -357,10 +365,11 @@ describe("P0-A Unified Media Rights Gate and Branding Separation", () => {
     assert.match(blockedCheck.errorMessage || "", /Sujet #2/i);
 
     const seg2Certified = applySegmentLicenseCertification(seg2Uncertified, true).segment;
-    const tab2Fixed: Tab = {
+    const tab2Updated: Tab = {
       ...tab2,
       manuscript: { ...tab2.manuscript, segments: [seg2Certified] },
     };
+    const tab2Fixed = applyTabEditorialStatus([tab2Updated], "story-2", "approved", "OK")[0];
 
     const unblockedCheck = validateExportExecution({
       tabs: [tab1, tab2Fixed],
@@ -369,7 +378,7 @@ describe("P0-A Unified Media Rights Gate and Branding Separation", () => {
     assert.equal(unblockedCheck.allowed, true);
   });
 
-  it("Scenario 8: certifying media rights preserves Phase 2 story approval fingerprint and validity", () => {
+  it("Scenario 8: certifying media rights preserves Phase 2 script/metadata fingerprints and requires production re-approval under v3", () => {
     const uncertifiedSeg = makeSegment({ mainMedia: makeExternalImage() });
     const approvedTab = makeApprovedTab("story-p2", "Approbation Phase 2", [uncertifiedSeg]);
 
@@ -384,11 +393,17 @@ describe("P0-A Unified Media Rights Gate and Branding Separation", () => {
 
     assert.equal(computeTabScriptFingerprint(updatedTab), beforeScriptFp);
     assert.equal(computeTabMetadataFingerprint(updatedTab), beforeMetaFp);
-    assert.equal(isTabApprovalValid(updatedTab).valid, true);
-    assert.equal(evaluateEditionGate([updatedTab]).canExport, true);
 
-    const revalidated = revalidateApprovedTabs([updatedTab]);
-    assert.equal(revalidated.invalidatedStories.length, 0);
+    // v3 approval fingerprint binds media rights state: post-approval certification revokes approval until re-signed
+    const preReapprovalCheck = isTabApprovalValid(updatedTab);
+    assert.equal(preReapprovalCheck.valid, false);
+    assert.equal(preReapprovalCheck.reason, "production_changed");
+    assert.equal(revalidateApprovedTabs([updatedTab]).invalidatedStories.length, 1);
+
+    const reapprovedTab = applyTabEditorialStatus([updatedTab], "story-p2", "approved", "OK")[0];
+    assert.equal(isTabApprovalValid(reapprovedTab).valid, true);
+    assert.equal(evaluateEditionGate([reapprovedTab]).canExport, true);
+    assert.equal(revalidateApprovedTabs([reapprovedTab]).invalidatedStories.length, 0);
   });
 
   it("Scenario 9: attribution geometry stays in bottom-left safe area above subtitle box without overlapping top chrome or TikTok UI (9:16 & 16:9)", () => {

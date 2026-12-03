@@ -9,6 +9,7 @@ import { getDefaultTtsVoice, getSafeZoneRect, motionConfig } from "@/config/moti
 import { buildDeterministicHookVariants } from "@/lib/articleGenerator";
 import { buildDefaultConfig } from "@/lib/constants";
 import {
+  applySegmentAiVisualReview,
   applySegmentLicenseCertification,
   evaluateSegmentMediaRights,
   formatMediaAttributionText,
@@ -525,11 +526,14 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     // Local Python Kokoro non-zero exit / missing espeak-ng logs stderr reason and falls back cleanly to Edge-TTS
     delete process.env.KOKORO_TTS_URL;
     const pyTmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p3-py-espeak-"));
-    const fakePyPath = path.join(pyTmpDir, "fake-python.sh");
+    const isWin = process.platform === "win32";
+    const fakePyPath = path.join(pyTmpDir, isWin ? "mock-python.cmd" : "fake-python.sh");
     await fs.promises.writeFile(
       fakePyPath,
-      "#!/bin/sh\necho 'RuntimeError: espeak-ng not installed on system' >&2\nexit 1\n",
-      { mode: 0o755 }
+      isWin
+        ? "@echo off\r\necho RuntimeError: espeak-ng not installed on system 1>&2\r\nexit /b 1\r\n"
+        : "#!/bin/sh\necho 'RuntimeError: espeak-ng not installed on system' >&2\nexit 1\n",
+      isWin ? "utf8" : { mode: 0o755 }
     );
     process.env.KOKORO_PYTHON_PATH = fakePyPath;
     resetTtsCacheForTesting();
@@ -663,6 +667,8 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
           type: "image",
           provider: "generated",
           provenance: "AI_RECONSTRUCTION",
+          generatedByAi: true,
+          visualStatus: "pending_review",
           url: genJson.item.url,
           license: "AI Reconstruction (Local ComfyUI)",
           licenseValidated: false,
@@ -676,11 +682,23 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       const certAttempt = applySegmentLicenseCertification(aiSegment, true);
       assert.equal(certAttempt.ok, false);
 
-      const rightsEval = evaluateSegmentMediaRights(aiSegment);
+      // Unreviewed AI asset stays blocked until human visual review approves it
+      const unreviewedEval = evaluateSegmentMediaRights(aiSegment);
+      assert.equal(unreviewedEval.isAiReconstruction, true);
+      assert.equal(unreviewedEval.aiVisualStatus, "pending_review");
+      assert.equal(unreviewedEval.isBlocked, true);
+
+      const aiReviewed = applySegmentAiVisualReview(aiSegment, "approved", "Éditeur Chef");
+      assert.equal(aiReviewed.ok, true);
+      const rightsEval = evaluateSegmentMediaRights(aiReviewed.segment);
       assert.equal(rightsEval.isAiReconstruction, true);
+      assert.equal(rightsEval.aiVisualStatus, "approved");
       assert.equal(rightsEval.isBlocked, false);
       assert.equal(rightsEval.requiresCertification, false);
-      assert.match(formatMediaAttributionText(aiSegment.mainMedia), /^ⓘ Reconstitution visuelle/);
+      assert.match(
+        formatMediaAttributionText(aiReviewed.segment.mainMedia),
+        /^ⓘ Reconstitution visuelle/
+      );
 
       // Stripping provenance on a generated image triggers hard block
       const spoofedSeg = makeSegment({
@@ -699,7 +717,7 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       // Canvas frame renderer ALWAYS draws "Reconstitution visuelle" disclosure badge on ComfyUI image
       const manuscript: ProcessedManuscript = {
         meta: { title: "Reconstitution", pubdate: "2026-12-03", byline: "Rédaction" },
-        segments: [aiSegment],
+        segments: [aiReviewed.segment],
       };
       const { timelineSpec } = buildTimelineSpecFromManuscripts([manuscript]);
       const { ctx, texts } = makeRecordingCanvasContext();
@@ -1190,7 +1208,7 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       });
       assert.equal(polHtmlReject.ok, false);
 
-      // 5c. Enforce documentary certification ban & Canvas "Reconstitution visuelle" badge for all providers
+      // 5c. Enforce documentary certification ban, AI visual review gate & Canvas "Reconstitution visuelle" badge for all providers
       for (const item of [cfJson.item, polJson.item, geminiJson.item]) {
         const seg = makeSegment({
           id: `seg-${item.id}`,
@@ -1198,6 +1216,8 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
             type: "image",
             provider: "generated",
             provenance: "AI_RECONSTRUCTION",
+            generatedByAi: true,
+            visualStatus: "pending_review",
             url: item.url,
             license: item.license,
             licenseValidated: false,
@@ -1210,14 +1230,26 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
         assert.equal(isAiReconstructionMedia(seg.mainMedia), true);
         assert.equal(isDocumentaryPhotoCertificationAllowed(seg.mainMedia), false);
         assert.equal(applySegmentLicenseCertification(seg, true).ok, false);
-        const evalRes = evaluateSegmentMediaRights(seg);
+
+        // Unreviewed AI reconstruction must stay blocked until human visual review approves it
+        const unreviewedEval = evaluateSegmentMediaRights(seg);
+        assert.equal(unreviewedEval.isBlocked, true);
+        assert.equal(unreviewedEval.aiVisualStatus, "pending_review");
+
+        const reviewed = applySegmentAiVisualReview(seg, "approved", "Éditeur Chef");
+        assert.equal(reviewed.ok, true);
+        const evalRes = evaluateSegmentMediaRights(reviewed.segment);
         assert.equal(evalRes.isBlocked, false);
         assert.equal(evalRes.isAiReconstruction, true);
-        assert.match(formatMediaAttributionText(seg.mainMedia), /^ⓘ Reconstitution visuelle/);
+        assert.equal(evalRes.aiVisualStatus, "approved");
+        assert.match(
+          formatMediaAttributionText(reviewed.segment.mainMedia),
+          /^ⓘ Reconstitution visuelle/
+        );
 
         const manuscript: ProcessedManuscript = {
           meta: { title: "Reconstitution Cloud", pubdate: "2026-12-03", byline: "Rédaction" },
-          segments: [seg],
+          segments: [reviewed.segment],
         };
         const { timelineSpec } = buildTimelineSpecFromManuscripts([manuscript]);
         const { ctx, texts } = makeRecordingCanvasContext();

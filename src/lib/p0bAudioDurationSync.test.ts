@@ -99,6 +99,14 @@ function makeTab(storyId: string, title: string, segments: SegmentType[]): Tab {
     articleUrl: `https://news.example.com/${storyId}`,
     projectId: storyId,
     editorialStatus: "under_review",
+    accessStatus: "readable",
+    sourceMetadata: {
+      accessStatus: "readable",
+      independentSourceCount: 1,
+      sourceTitle: title,
+      sourceUrl: `https://news.example.com/${storyId}`,
+      facts: [{ fact: "Le budget européen est débattu cette semaine à Bruxelles." }],
+    },
     manuscript: {
       meta: {
         title,
@@ -357,18 +365,27 @@ describe("P0-B Persistent Actual TTS audioDuration Sync & Unified Audio Timeline
     assert.equal(processed.segments[1].start, 5.25);
     assert.equal(processed.segments[1].end, 8.75);
 
-    // Now simulate TTS measurement arriving -> audioDuration persisted -> P0-A & Phase 2 stay valid!
+    // Now simulate TTS measurement arriving -> audioDuration persisted -> media rights preserved; v3 approval requires re-signoff when durations change
     const measuredSync = syncEditionAudioTimeline([approvedTab], {
       "legacy-1": makeMockAudioBuffer(4.4),
       "legacy-2": makeMockAudioBuffer(3.1),
     });
     assert.equal(measuredSync.tabs[0].manuscript.segments[0].audioDuration, 4.4);
-    assert.equal(isTabApprovalValid(measuredSync.tabs[0]).valid, true);
-    assert.equal(revalidateApprovedTabs(measuredSync.tabs).invalidatedStories.length, 0);
-    assert.equal(evaluateEditionGate(measuredSync.tabs).canExport, true);
     assert.equal(evaluateEditionMediaRights(measuredSync.tabs).canExport, true);
+    assert.equal(isTabApprovalValid(measuredSync.tabs[0]).reason, "production_changed");
+
+    const reapprovedTabs = applyTabEditorialStatus(
+      measuredSync.tabs,
+      "legacy-story",
+      "approved",
+      "OK"
+    );
+    assert.equal(isTabApprovalValid(reapprovedTabs[0]).valid, true);
+    assert.equal(revalidateApprovedTabs(reapprovedTabs).invalidatedStories.length, 0);
+    assert.equal(evaluateEditionGate(reapprovedTabs).canExport, true);
+    assert.equal(evaluateEditionMediaRights(reapprovedTabs).canExport, true);
     assert.equal(
-      validateExportExecution({ tabs: measuredSync.tabs, exportType: "Vertical" }).allowed,
+      validateExportExecution({ tabs: reapprovedTabs, exportType: "Vertical" }).allowed,
       true
     );
   });

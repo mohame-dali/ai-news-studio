@@ -459,6 +459,14 @@ describe("P0-C Shared RenderSpec, TimelineSpec, renderFrameAtTime & /api/transco
       articleUrl: "https://news.example.com/p0c",
       projectId: "p0c-pres",
       editorialStatus: "under_review",
+      accessStatus: "readable",
+      sourceMetadata: {
+        accessStatus: "readable",
+        independentSourceCount: 1,
+        sourceTitle: "Préservation",
+        sourceUrl: "https://news.example.com/p0c",
+        facts: [{ fact: "La transition énergétique européenne s'accélère en 2026." }],
+      },
       manuscript: {
         meta: {
           title: "Préservation",
@@ -480,12 +488,24 @@ describe("P0-C Shared RenderSpec, TimelineSpec, renderFrameAtTime & /api/transco
     assert.equal(timelineSpec.segments[0].audioDuration, 3.8);
     assert.equal(timelineSpec.segments[0].effectiveDuration, 3.8);
     assert.equal(computeTabScriptFingerprint(rawTimeline.tabs[0]), fpBefore);
-    assert.equal(isTabApprovalValid(rawTimeline.tabs[0]).valid, true);
-    assert.equal(revalidateApprovedTabs(rawTimeline.tabs).invalidatedStories.length, 0);
-    assert.equal(evaluateEditionGate(rawTimeline.tabs).canExport, true);
     assert.equal(evaluateEditionMediaRights(rawTimeline.tabs).canExport, true);
+    assert.equal(isTabApprovalValid(rawTimeline.tabs[0]).reason, "production_changed");
+
+    const reapprovedTabs = applyTabEditorialStatus(
+      rawTimeline.tabs,
+      "p0c-pres",
+      "approved",
+      "OK"
+    );
+    const stableTimeline = buildTimelineSpecFromTabs(reapprovedTabs, {
+      "0:seg-pres": makeAudioBuffer(3.8),
+    });
+    assert.equal(isTabApprovalValid(stableTimeline.rawTimeline.tabs[0]).valid, true);
+    assert.equal(revalidateApprovedTabs(stableTimeline.rawTimeline.tabs).invalidatedStories.length, 0);
+    assert.equal(evaluateEditionGate(stableTimeline.rawTimeline.tabs).canExport, true);
+    assert.equal(evaluateEditionMediaRights(stableTimeline.rawTimeline.tabs).canExport, true);
     assert.equal(
-      validateExportExecution({ tabs: rawTimeline.tabs, exportType: "Vertical" }).allowed,
+      validateExportExecution({ tabs: stableTimeline.rawTimeline.tabs, exportType: "Vertical" }).allowed,
       true
     );
   });

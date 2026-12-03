@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { URL } from 'node:url';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import type { SegmentAudioAlignment, WordCue } from '../../src/types/index.ts';
@@ -452,18 +454,47 @@ export function runKokoroPythonSubprocess(
 ): Promise<Buffer> {
   const normalizedVoice = normalizeKokoroVoiceId(voice);
   return new Promise((resolve, reject) => {
+    const isWindowsBatch =
+      process.platform === 'win32' && /\.(cmd|bat)$/i.test(pythonPath);
+    let tempPyScriptPath: string | null = null;
+    let command = pythonPath;
+    let args = ['-c', KOKORO_PYTHON_SCRIPT];
+
+    if (isWindowsBatch) {
+      tempPyScriptPath = path.join(
+        os.tmpdir(),
+        `kokoro-tts-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.py`
+      );
+      fs.writeFileSync(tempPyScriptPath, KOKORO_PYTHON_SCRIPT, 'utf8');
+      command = process.env.ComSpec || 'cmd.exe';
+      args = ['/d', '/c', pythonPath, tempPyScriptPath];
+    }
+
+    const cleanupTempScript = () => {
+      if (tempPyScriptPath) {
+        try {
+          fs.rmSync(tempPyScriptPath, { force: true });
+        } catch {
+          // ignore temp cleanup failure
+        }
+        tempPyScriptPath = null;
+      }
+    };
+
     const child = execFile(
-      pythonPath,
-      ['-c', KOKORO_PYTHON_SCRIPT],
+      command,
+      args,
       {
         shell: false,
         timeout: 45000,
         maxBuffer: 25 * 1024 * 1024,
       },
       (error, stdout, stderr) => {
+        const secretsToRedact = [pythonPath, tempPyScriptPath ?? undefined];
+        cleanupTempScript();
         const stderrText = sanitizeLocalServiceError(
           (typeof stderr === 'string' ? stderr : String(stderr || '')).trim(),
-          [pythonPath]
+          secretsToRedact
         );
         if (error) {
           const rawCode = (error as NodeJS.ErrnoException & { code?: number | string }).code;
@@ -480,7 +511,7 @@ export function runKokoroPythonSubprocess(
             ? 'espeak-ng introuvable ou indisponible'
             : stderrText
               ? stderrText.slice(0, 240)
-              : sanitizeLocalServiceError(error.message, [pythonPath]);
+              : sanitizeLocalServiceError(error.message, secretsToRedact);
           reject(new Error(`Sous-processus Kokoro échoué (code=${exitCode}) : ${detail}`));
           return;
         }

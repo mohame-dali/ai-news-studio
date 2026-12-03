@@ -174,12 +174,22 @@ function getFfprobePath(): string {
     : path.join(path.dirname(ffmpegPath), `${probeName}${extension}`);
 }
 
+export function normalizeFfmpegPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/');
+}
+
+export function formatFfmpegConcatLine(filePath: string): string {
+  const normalized = normalizeFfmpegPath(filePath).replace(/'/g, "'\\''");
+  return `file '${normalized}'`;
+}
+
 export async function probeMedia(
   filePath: string,
   options: { timeoutMs?: number; abortSignal?: AbortSignal } = {}
 ) {
   const timeoutMs =
     options.timeoutMs ?? getPositiveEnvInt('FFPROBE_TIMEOUT_MS', DEFAULT_FFPROBE_TIMEOUT_MS);
+  const normalizedFilePath = normalizeFfmpegPath(filePath);
   const result = await activeCommandRunner(
     getFfprobePath(),
     [
@@ -189,7 +199,7 @@ export async function probeMedia(
       'format=format_name,duration:stream=codec_type,codec_name,width,height',
       '-of',
       'json',
-      filePath,
+      normalizedFilePath,
     ],
     { timeoutMs, abortSignal: options.abortSignal }
   );
@@ -514,6 +524,9 @@ export async function muxFrameSequenceToMp4(params: {
   const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
   const ffmpegTimeoutMs =
     params.timeoutMs ?? getPositiveEnvInt('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS);
+  const normalizedFramePattern = normalizeFfmpegPath(params.framePattern);
+  const normalizedAudioPath = normalizeFfmpegPath(params.audioPath);
+  const normalizedOutputPath = normalizeFfmpegPath(params.outputPath);
 
   const ffmpegArgs = [
     '-y',
@@ -522,9 +535,9 @@ export async function muxFrameSequenceToMp4(params: {
     '-framerate',
     String(params.fps),
     '-i',
-    params.framePattern,
+    normalizedFramePattern,
     '-i',
-    params.audioPath,
+    normalizedAudioPath,
     '-map',
     '0:v:0',
     '-map',
@@ -548,7 +561,7 @@ export async function muxFrameSequenceToMp4(params: {
     '-shortest',
     '-movflags',
     '+faststart',
-    params.outputPath,
+    normalizedOutputPath,
   ];
 
   console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} (${params.fps} FPS)`);
