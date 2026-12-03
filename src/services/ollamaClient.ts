@@ -464,10 +464,22 @@ export function fallbackRanking(
   items: NewsGroupItem[],
   notice = "Classement déterministe sans IA (Ollama indisponible ou ignoré)"
 ): RankingResult {
-  // Rank primarily by sourceCount (cross-media corroboration), then by pubDate recency
+  const computeBaseScore = (item: NewsGroupItem): number => {
+    const independent = item.independentSourceCount ?? item.sourceCount ?? 1;
+    const officialBonus = item.hasOfficialSource || item.accessStatus === "official" ? 1.5 : 0;
+    const fullTextBonus =
+      (item.text || "").trim().length >= 250 || item.accessStatus === "api_fulltext" ? 0.5 : 0;
+    const paywallPenalty = item.isPaywalled || item.accessStatus === "paywalled" ? -1.25 : 0;
+    const recencyBoost =
+      Date.now() - (new Date(item.pubDate).getTime() || 0) < 24 * 60 * 60 * 1000 ? 1 : 0;
+    return independent * 2 + officialBonus + fullTextBonus + paywallPenalty + recencyBoost;
+  };
+
+  // Rank primarily by independent cross-media corroboration and readability, then pubDate recency
   const sorted = [...items].sort((a, b) => {
-    if (b.sourceCount !== a.sourceCount) {
-      return b.sourceCount - a.sourceCount;
+    const scoreDiff = computeBaseScore(b) - computeBaseScore(a);
+    if (Math.abs(scoreDiff) > 0.01) {
+      return scoreDiff;
     }
     const timeA = new Date(a.pubDate).getTime() || 0;
     const timeB = new Date(b.pubDate).getTime() || 0;
@@ -476,16 +488,28 @@ export function fallbackRanking(
 
   const rankedAll: RankedNewsItem[] = sorted.map((item) => {
     const category = normalizeNewsCategory(item.category || item.region);
-    const recencyBoost =
-      Date.now() - (new Date(item.pubDate).getTime() || 0) < 24 * 60 * 60 * 1000 ? 1 : 0;
+    const independent = item.independentSourceCount ?? item.sourceCount ?? 1;
+    const score = Math.min(10, Math.max(1, Math.round(computeBaseScore(item) * 10) / 10));
+    const tags: string[] = [];
+    if (independent > 1) {
+      tags.push(`Corroboré par ${independent} médias indépendants`);
+    } else if (item.hasOfficialSource || item.accessStatus === "official") {
+      tags.push("Source institutionnelle officielle");
+    } else {
+      tags.push("Classé selon l'actualité récente");
+    }
+    if (item.hasOfficialSource && independent > 1) {
+      tags.push("source officielle incluse");
+    }
+    if (item.isPaywalled || item.accessStatus === "paywalled") {
+      tags.push("accès abonnés");
+    }
+
     return {
       ...item,
       category,
-      score: Math.min(10, Math.max(4, item.sourceCount * 2 + recencyBoost)),
-      reason:
-        item.sourceCount > 1
-          ? `Corroboré par ${item.sourceCount} rédactions.`
-          : "Classé selon l'actualité récente.",
+      score,
+      reason: `${tags.join(" · ")}.`,
       isAiRanked: false,
     };
   });
@@ -530,18 +554,22 @@ export async function rankNewsWithOllama(
     id: i.id,
     title: i.title,
     sourceCategory: normalizeNewsCategory(i.category || i.region),
+    independentSourceCount: i.independentSourceCount ?? i.sourceCount ?? 1,
+    hasOfficialSource: Boolean(i.hasOfficialSource || i.accessStatus === "official"),
+    accessStatus: i.accessStatus || "partial_rss",
   }));
 
-  const systemPrompt = `Tu es rédacteur en chef d'un JT quotidien français. Évalue chaque sujet selon sa pertinence pour les citoyens en France :
-- Pouvoir d'achat et coût de la vie
-- Politique française et services publics
-- Économie et emploi
-- Décisions européennes affectant la France
-- Développements majeurs en technologie et IA
-- Crises internationales ayant des conséquences françaises ou européennes
-Pénalise les rumeurs non confirmées, le sensationnalisme et les faits divers sans portée générale.
+  const systemPrompt = `Tu es rédacteur en chef d'un JT quotidien français. Évalue chaque sujet selon sa pertinence civique et éditoriale pour les citoyens en France :
+- Pouvoir d'achat, fiscalité, logement et coût de la vie
+- Politique nationale, lois adoptées et services publics (santé, éducation, transports)
+- Économie, emploi et industrie
+- Décisions européennes ayant un impact concret en France
+- Développements majeurs en technologie, cybersécurité et IA
+- Crises internationales ayant des répercussions françaises ou européennes
+Privilégie les sujets corroborés par plusieurs médias indépendants (independentSourceCount >= 2) ou appuyés par une source officielle (hasOfficialSource: true).
+Pénalise les rumeurs non confirmées, le sensationnalisme, les reprises sans portée générale et les sujets uniquement paywalled sans accès libre.
 Catégories autorisées : "france", "europe", "international", "economie", "technologie", "societe".
-Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exact", "score": 8, "category": "economie", "reason": "Impact direct sur le pouvoir d'achat."}]}`;
+Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exact", "score": 8, "category": "economie", "reason": "Impact direct sur le pouvoir d'achat, corroboré par 3 médias."}]}`;
 
   const userPrompt = `Voici les sujets d'actualité détectés aujourd'hui :\n${JSON.stringify(simplifiedPayload)}\n\nÉvalue chaque identifiant avec une note de 1 à 10, la catégorie ("france" | "europe" | "international" | "economie" | "technologie" | "societe") et une raison explicative en français de 15 mots maximum. Réponds UNIQUEMENT en JSON strict.`;
 
@@ -609,14 +637,17 @@ Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exac
       return fallbackRanking(items);
     }
 
-    // 2. Apply ratings and boost groups covered by multiple sources
+    // 2. Apply ratings and boost groups corroborated by independent & official sources
     const ratedById = new Map<string, RankedNewsItem>();
     for (const r of validRatings) {
       if (ratedById.has(r.id)) continue;
       const orig = idMap.get(r.id);
       if (!orig) continue;
-      const boost = Math.min(2.5, ((orig.sourceCount || 1) - 1) * 0.75);
-      const finalScore = Math.min(10, Math.round((r.score + boost) * 10) / 10);
+      const independentCount = orig.independentSourceCount ?? orig.sourceCount ?? 1;
+      const officialBoost = orig.hasOfficialSource || orig.accessStatus === "official" ? 0.5 : 0;
+      const paywallAdjust = orig.isPaywalled || orig.accessStatus === "paywalled" ? -0.75 : 0;
+      const boost = Math.min(2.5, (independentCount - 1) * 0.75) + officialBoost + paywallAdjust;
+      const finalScore = Math.min(10, Math.max(1, Math.round((r.score + boost) * 10) / 10));
       const category = normalizeNewsCategory(r.category || orig.category || orig.region);
       const cleanReason = (r.reason || "Sujet retenu par la rédaction")
         .replace(/^["'\s]+|["'\s]+$/g, "")
@@ -640,7 +671,7 @@ Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exac
       return (
         fb || {
           ...orig,
-          score: Math.min(10, Math.max(4, orig.sourceCount * 2)),
+          score: Math.min(10, Math.max(4, (orig.independentSourceCount ?? orig.sourceCount) * 2)),
           category: normalizeNewsCategory(orig.category || orig.region),
           reason: "Classé selon la date et les sources.",
           isAiRanked: false,
@@ -885,9 +916,14 @@ export async function extractFactsWithOllama(
   options: ExtractFactsOptions = {}
 ): Promise<ExtractedFact[]> {
   const minRequiredFacts = options.allowPartialFallback ? 2 : 5;
-  const systemPrompt = `Tu es un documentaliste de presse et vérificateur de faits (fact-checker). Lis l'article d'actualité et extrais entre 5 et 8 faits objectifs vérifiables sous forme de JSON strict. RÈGLE ABSOLUE : Zéro extrapolation, zéro déduction, zéro fait inventé. Si un protagoniste (who), un lieu (where), une date (when) ou un chiffre (number) est présent, renseigne-le précisément. Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description factuelle concise", "who": "Nom ou institution", "where": "Lieu", "when": "Date/Moment", "number": "Chiffre avec unité"}]}`;
+  const systemPrompt = `Tu es documentaliste de presse et vérificateur de faits (fact-checker) pour une rédaction francophone exigeante. Lis la source et extrais entre 5 et 8 faits objectifs vérifiables en français naturel et précis sous forme de JSON strict.
+RÈGLES ABSOLUES :
+- Zéro extrapolation, zéro déduction, zéro fait inventé, zéro anglicisme inutile.
+- Conserve les chiffres exacts avec leurs unités (%, milliards d'euros, Md€, M€, 1 500, etc.) et attribue clairement chaque déclaration à l'institution ou au protagoniste cité (ex: « selon l'INSEE », « d'après le ministère »).
+- Si un protagoniste (who), un lieu (where), une date (when) ou un chiffre (number) est présent, renseigne-le précisément.
+Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description factuelle concise et sourcée", "who": "Nom ou institution", "where": "Lieu", "when": "Date/Moment", "number": "Chiffre avec unité"}]}`;
 
-  const prompt = `${systemPrompt}\n\nArticle source :\n${sourceText.slice(0, 4000)}\n\nExtraits 5 à 8 faits bruts vérifiables en JSON.`;
+  const prompt = `${systemPrompt}\n\nArticle source :\n${sourceText.slice(0, 4000)}\n\nExtrais 5 à 8 faits bruts vérifiables en JSON.`;
 
   try {
     const status = await checkOllamaConnection(2000);

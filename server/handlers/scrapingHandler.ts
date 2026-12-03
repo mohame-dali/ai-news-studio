@@ -9,6 +9,16 @@ import { lookup } from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadEnvFiles } from '../env.ts';
+import type { SourceAccessStatus, SourceTier } from '../../src/types/index.ts';
+import {
+  analyzeClusterIndependence,
+  classifySourceTier,
+  detectPaywallSignals,
+  detectWireSyndication,
+  isAggregatorSource,
+  normalizeCanonicalPublisher,
+  selectPreferredClusterArticle,
+} from '../../src/lib/sourceIntelligence.ts';
 
 const FORBIDDEN_RANGES = new Set([
   'loopback',
@@ -114,6 +124,7 @@ export interface NewsSourceConfig {
   url: string;
   region: NewsCategory | 'monde';
   category?: NewsCategory;
+  sourceTier?: SourceTier;
   enabled: boolean;
   notes?: string;
   custom?: boolean;
@@ -158,6 +169,11 @@ export interface ClusterArticle {
   pubDate: string;
   eventDate?: string;
   category?: NewsCategory;
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
+  isSyndicated?: boolean;
 }
 
 export interface RawNewsItem {
@@ -181,6 +197,10 @@ export interface RawNewsItem {
   source_country?: string;
   image?: string;
   licenseValidated?: false;
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
 }
 
 export interface NewsGroupItem {
@@ -207,6 +227,14 @@ export interface NewsGroupItem {
   relatedSources: string[];
   sourceCount: number;
   clusterArticles: ClusterArticle[];
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
+  independentSourceCount?: number;
+  independenceScore?: number;
+  hasOfficialSource?: boolean;
+  wireEchoCount?: number;
 }
 
 export function extractEventDateHint(text: string): string | undefined {
@@ -267,11 +295,43 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.4): News
 
   for (const item of rawItems) {
     const normalizedCategory = normalizeNewsCategory(item.category || item.region);
+    const canonicalPublisher =
+      item.canonicalPublisher ||
+      normalizeCanonicalPublisher(item.source, item.link, item.sourceId);
+    const sourceTier =
+      item.sourceTier ||
+      classifySourceTier({
+        sourceName: item.source,
+        link: item.link,
+        sourceId: item.sourceId,
+        sourceProvider: item.sourceProvider,
+      });
+    const wireSignal = detectWireSyndication(`${item.title} ${item.contentSnippet || ''}`);
+    const paywallSignal = detectPaywallSignals({
+      status: 200,
+      extractedText: item.text || item.contentSnippet || item.title,
+      url: item.link,
+    });
+    const isPaywalled = Boolean(item.isPaywalled || paywallSignal.isPaywalled);
+    const accessStatus: SourceAccessStatus =
+      item.accessStatus ||
+      (isPaywalled
+        ? 'paywalled'
+        : sourceTier === 'official'
+          ? 'official'
+          : (item.text || '').trim().length >= 250 || item.sourceProvider === 'worldnews'
+            ? 'api_fulltext'
+            : 'partial_rss');
+
     const normalizedItem: RawNewsItem = {
       ...item,
       region: normalizedCategory,
       category: normalizedCategory,
       eventDate: item.eventDate || extractEventDateHint(item.title),
+      canonicalPublisher,
+      sourceTier,
+      accessStatus,
+      isPaywalled,
     };
     const tokens = normalizeTitleTokens(normalizedItem.title);
     let matchedGroup: (typeof groups)[0] | null = null;
@@ -298,6 +358,11 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.4): News
       pubDate: normalizedItem.pubDate,
       eventDate: normalizedItem.eventDate,
       category: normalizedCategory,
+      accessStatus,
+      isPaywalled,
+      canonicalPublisher,
+      sourceTier,
+      isSyndicated: wireSignal.isWireEcho,
     };
 
     if (matchedGroup) {
@@ -309,9 +374,28 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.4): News
       }
       const repHasFullText = (matchedGroup.representative.text || '').trim().length >= 250;
       const incomingHasFullText = (normalizedItem.text || '').trim().length >= 250;
+      const repIsAgg =
+        isAggregatorUrl(matchedGroup.representative.link) ||
+        isAggregatorSource(matchedGroup.representative.source, matchedGroup.representative.link);
+      const incomingIsAgg =
+        isAggregatorUrl(normalizedItem.link) ||
+        isAggregatorSource(normalizedItem.source, normalizedItem.link);
+      const repIsPaywalled = Boolean(matchedGroup.representative.isPaywalled);
 
-      if (isAggregatorUrl(matchedGroup.representative.link) && !isAggregatorUrl(normalizedItem.link)) {
-        matchedGroup.representative = { ...normalizedItem };
+      if ((repIsAgg && !incomingIsAgg) || (repIsPaywalled && !isPaywalled && !incomingIsAgg)) {
+        const preservedFullText = repHasFullText && !incomingHasFullText ? matchedGroup.representative : null;
+        matchedGroup.representative = {
+          ...normalizedItem,
+          ...(preservedFullText
+            ? {
+                text: preservedFullText.text,
+                summary: normalizedItem.summary || preservedFullText.summary,
+                image: normalizedItem.image || preservedFullText.image,
+                licenseValidated:
+                  normalizedItem.image || preservedFullText.image ? false : undefined,
+              }
+            : {}),
+        };
       } else {
         if (!matchedGroup.representative.eventDate && normalizedItem.eventDate) {
           matchedGroup.representative.eventDate = normalizedItem.eventDate;
@@ -364,12 +448,36 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.4): News
   }
 
   return groups.map((g, idx) => {
-    const rep = g.representative;
+    let rep = g.representative;
+    const preferred = selectPreferredClusterArticle(g.clusterArticles);
+    if (
+      preferred &&
+      preferred.link &&
+      preferred.link !== rep.link &&
+      (isAggregatorSource(rep.source, rep.link) || rep.isPaywalled) &&
+      !preferred.isPaywalled &&
+      preferred.sourceTier !== 'aggregator'
+    ) {
+      rep = {
+        ...rep,
+        title: preferred.title || rep.title,
+        link: preferred.link,
+        source: preferred.source,
+        sourceId: preferred.sourceId || rep.sourceId,
+        canonicalPublisher: preferred.canonicalPublisher,
+        sourceTier: preferred.sourceTier,
+        accessStatus: preferred.accessStatus,
+        isPaywalled: preferred.isPaywalled,
+      };
+    }
+
     const repCat = normalizeNewsCategory(rep.category || rep.region);
     const uniqueSources = Array.from(
       new Set(g.clusterArticles.map((a) => a.source).filter(Boolean))
     );
     const related = uniqueSources.filter((s) => s !== rep.source);
+    const analysis = analyzeClusterIndependence(g.clusterArticles, rep);
+
     return {
       id: `group-${idx + 1}-${rep.id.slice(0, 12)}`,
       title: rep.title,
@@ -393,6 +501,14 @@ export function groupSimilarNews(rawItems: RawNewsItem[], threshold = 0.4): News
       relatedSources: related,
       sourceCount: Math.max(1, uniqueSources.length),
       clusterArticles: g.clusterArticles,
+      accessStatus: analysis.accessStatus,
+      isPaywalled: analysis.isPaywalled,
+      canonicalPublisher: analysis.canonicalPublisher,
+      sourceTier: analysis.sourceTier,
+      independentSourceCount: analysis.independentSourceCount,
+      independenceScore: analysis.independenceScore,
+      hasOfficialSource: analysis.hasOfficialSource,
+      wireEchoCount: analysis.wireEchoCount,
     };
   });
 }
@@ -1714,6 +1830,7 @@ export async function handleScrapingRequest(
             const wnExtract = await extractArticleWithWorldNews(targetUrl);
             if (wnExtract.ok && wnExtract.text && wnExtract.text.length >= 200) {
               const wnParagraphs = wnExtract.text.split(/\n\s*\n/).filter(Boolean);
+              const wnPublisher = wnExtract.publisher || parsedTarget.hostname.replace(/^www\./, '');
               res.statusCode = 200;
               res.setHeader('Content-Type', 'application/json');
               res.end(
@@ -1721,12 +1838,20 @@ export async function handleScrapingRequest(
                   ok: true,
                   success: true,
                   extractionMethod: 'worldnews-extract',
+                  accessStatus: 'api_fulltext',
+                  isPaywalled: false,
+                  canonicalPublisher: normalizeCanonicalPublisher(wnPublisher, targetUrl),
+                  sourceTier: classifySourceTier({
+                    sourceName: wnPublisher,
+                    link: targetUrl,
+                    sourceProvider: 'worldnews',
+                  }),
                   url: targetUrl,
                   title: wnExtract.title || parsedTarget.hostname.replace(/^www\./, ''),
                   content: wnExtract.text,
                   image: wnExtract.image,
                   imageLicenseValidated: false,
-                  publisher: wnExtract.publisher || parsedTarget.hostname.replace(/^www\./, ''),
+                  publisher: wnPublisher,
                   author: wnExtract.author,
                   pubdate: wnExtract.pubdate || new Date().toISOString(),
                   paragraphCount: wnParagraphs.length,
@@ -1738,12 +1863,16 @@ export async function handleScrapingRequest(
 
           res.statusCode = response.status;
           res.setHeader('Content-Type', 'application/json');
+          const paywallReason = `Accès restreint par l'éditeur (HTTP ${response.status}). Aucun contournement effectué.`;
           const message = `Source protégée ou paywall (HTTP ${response.status}).`;
           res.end(
             JSON.stringify({
               ok: false,
               success: false,
               errorCode: 'PAYWALL_BLOCKED',
+              accessStatus: 'paywalled',
+              isPaywalled: true,
+              paywallReason,
               status: response.status,
               message,
               error: message,
@@ -1992,6 +2121,75 @@ export async function handleScrapingRequest(
         extractionMethod = chosen.method;
       }
 
+      const contentTierMeta =
+        $('meta[property="article:content_tier"]').attr('content') ||
+        $('meta[name="article:content_tier"]').attr('content') ||
+        $('meta[name="paywall"]').attr('content') ||
+        null;
+
+      let isAccessibleForFree: boolean | null = null;
+      const inspectAccessibleForFree = (node: unknown) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          node.forEach(inspectAccessibleForFree);
+          return;
+        }
+        const obj = node as Record<string, unknown>;
+        if (obj.isAccessibleForFree === false || obj.isAccessibleForFree === 'false') {
+          isAccessibleForFree = false;
+        }
+        if (obj['@graph']) {
+          inspectAccessibleForFree(obj['@graph']);
+        }
+      };
+      $('script[type="application/ld+json"]').each((_, el) => {
+        const rawJson = $(el).html();
+        if (!rawJson) return;
+        try {
+          inspectAccessibleForFree(JSON.parse(rawJson));
+        } catch {
+          // ignore malformed JSON-LD blocks
+        }
+      });
+
+      const localPaywallCheck = detectPaywallSignals({
+        status: response.status,
+        html,
+        extractedText: content,
+        url: currentUrl || targetUrl,
+        isAccessibleForFree,
+        contentTierMeta,
+      });
+
+      if (localPaywallCheck.isPaywalled) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'application/json');
+        const message =
+          localPaywallCheck.reason ||
+          "Article réservé aux abonnés (paywalled) : aucun contournement effectué.";
+        res.end(
+          JSON.stringify({
+            ok: false,
+            success: false,
+            errorCode: 'PAYWALL_BLOCKED',
+            accessStatus: 'paywalled',
+            isPaywalled: true,
+            paywallReason: localPaywallCheck.reason,
+            status: 403,
+            url: targetUrl,
+            title,
+            publisher,
+            pubdate,
+            ...(image ? { image } : {}),
+            canonicalPublisher: normalizeCanonicalPublisher(publisher, targetUrl),
+            sourceTier: classifySourceTier({ sourceName: publisher, link: targetUrl }),
+            message,
+            error: message,
+          })
+        );
+        return true;
+      }
+
       type AllExtractionMethod = ExtractionMethod | 'worldnews-extract';
       let finalExtractionMethod: AllExtractionMethod = extractionMethod;
 
@@ -2037,8 +2235,13 @@ export async function handleScrapingRequest(
         return true;
       }
 
+      const finalAccessStatus: SourceAccessStatus =
+        finalExtractionMethod === 'worldnews-extract'
+          ? 'api_fulltext'
+          : localPaywallCheck.accessStatus;
+
       console.log(
-        `[Scraper] Extraction successful (${finalExtractionMethod}, ${content.length} chars)`
+        `[Scraper] Extraction successful (${finalExtractionMethod}, ${content.length} chars, status=${finalAccessStatus})`
       );
 
       res.statusCode = 200;
@@ -2048,6 +2251,14 @@ export async function handleScrapingRequest(
           ok: true,
           success: true,
           extractionMethod: finalExtractionMethod,
+          accessStatus: finalAccessStatus,
+          isPaywalled: false,
+          canonicalPublisher: normalizeCanonicalPublisher(publisher, targetUrl),
+          sourceTier: classifySourceTier({
+            sourceName: publisher,
+            link: targetUrl,
+            sourceProvider: finalExtractionMethod === 'worldnews-extract' ? 'worldnews' : undefined,
+          }),
           url: targetUrl,
           title,
           content,
@@ -2452,10 +2663,11 @@ export async function handleScrapingRequest(
               item.contentSnippet ||
               '';
             const cleanSnippet = rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            const itemLink = item.link || '';
             return {
               id: `${src.id}-${idx}-${Date.now().toString(36)}`,
               title,
-              link: item.link || '',
+              link: itemLink,
               pubDate: item.pubDate || item.isoDate || new Date().toISOString(),
               eventDate: extractEventDateHint(`${title} ${cleanSnippet}`),
               source: src.name,
@@ -2465,6 +2677,8 @@ export async function handleScrapingRequest(
               category: srcCategory,
               contentSnippet: cleanSnippet || undefined,
               description: cleanSnippet || undefined,
+              ...(src.sourceTier ? { sourceTier: src.sourceTier } : {}),
+              canonicalPublisher: normalizeCanonicalPublisher(src.name, itemLink || src.url, src.id),
             };
           });
 

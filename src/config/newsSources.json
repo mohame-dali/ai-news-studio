@@ -1,5 +1,15 @@
 [
   {
+    "id": "vie-publique-actualites",
+    "name": "Vie-publique.fr (Institutionnel)",
+    "url": "https://www.vie-publique.fr/feeds/actualites.xml",
+    "region": "france",
+    "category": "france",
+    "sourceTier": "official",
+    "enabled": true,
+    "notes": "Direction de l'information légale et administrative — lois, rapports et documents officiels"
+  },
+  {
     "id": "lemonde-une",
     "name": "Le Monde (La Une)",
     "url": "https://www.lemonde.fr/rss/une.xml",

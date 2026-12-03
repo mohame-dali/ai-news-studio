@@ -37,6 +37,7 @@ import {
   WorldNewsQuotaStatus,
   normalizeNewsCategory,
 } from "@/types";
+import { buildCorroborationSummaryFr } from "@/lib/sourceIntelligence";
 
 export type SourceProviderFilter = "all" | "rss" | "worldnews" | "mediastack";
 
@@ -526,7 +527,11 @@ export const NewsroomQueue: FC<Props> = ({
             const cat = normalizeNewsCategory(item.category || item.region);
             const catMeta = CATEGORY_META[cat];
             const clusterCount = item.clusterArticles?.length || item.sourceCount || 1;
+            const independentCount = item.independentSourceCount ?? item.sourceCount ?? 1;
+            const isPaywalled = Boolean(item.isPaywalled || item.accessStatus === "paywalled");
+            const hasOfficial = Boolean(item.hasOfficialSource || item.accessStatus === "official");
             const isSuggested = suggestedIds.includes(item.id);
+            const corroborationTip = buildCorroborationSummaryFr(item);
 
             return (
               <Card
@@ -545,6 +550,16 @@ export const NewsroomQueue: FC<Props> = ({
                         <Tag color={catMeta.color} className="!mr-0">
                           {catMeta.label}
                         </Tag>
+                        {hasOfficial && (
+                          <Tag color="gold" className="!mr-0">
+                            Source officielle
+                          </Tag>
+                        )}
+                        {isPaywalled && (
+                          <Tag color="volcano" className="!mr-0">
+                            Paywalled · abonnés
+                          </Tag>
+                        )}
                         {hasWorldNewsProvider(item) && (
                           <Tag color="cyan" className="!mr-0">
                             World News API
@@ -614,16 +629,18 @@ export const NewsroomQueue: FC<Props> = ({
                             <LinkOutlined /> Source d&apos;origine
                           </a>
                         )}
-                        <Button
-                          type="link"
-                          size="small"
-                          className="!p-0 !h-auto text-xs"
-                          icon={<UnorderedListOutlined />}
-                          onClick={() => setClusterModalItem(item)}
-                        >
-                          {item.sourceCount} média{item.sourceCount > 1 ? "s" : ""} ({clusterCount} article
-                          {clusterCount > 1 ? "s" : ""})
-                        </Button>
+                        <Tooltip title={corroborationTip}>
+                          <Button
+                            type="link"
+                            size="small"
+                            className="!p-0 !h-auto text-xs"
+                            icon={<UnorderedListOutlined />}
+                            onClick={() => setClusterModalItem(item)}
+                          >
+                            {independentCount} média{independentCount > 1 ? "s" : ""} indépendant{independentCount > 1 ? "s" : ""} ({clusterCount} article
+                            {clusterCount > 1 ? "s" : ""})
+                          </Button>
+                        </Tooltip>
                       </Space>
                     </Flex>
 
@@ -724,14 +741,20 @@ export const NewsroomQueue: FC<Props> = ({
               type="info"
               showIcon
               title={clusterModalItem.title}
-              description="Vérifiez les sources d'origine et comparez les dates de publication avant de sélectionner ce sujet."
+              description={buildCorroborationSummaryFr(clusterModalItem)}
             />
             {clusterArticlesForModal.map((article, idx) => (
               <Card key={`${article.link}-${idx}`} size="small" className="border-gray-200 dark:border-gray-700">
                 <Flex vertical gap={4}>
                   <Flex justify="space-between" align="center" wrap="wrap" gap="small">
-                    <Space size="small">
+                    <Space size="small" wrap>
                       <Tag color="blue">{article.source}</Tag>
+                      {article.sourceTier === "official" && <Tag color="gold">Officiel</Tag>}
+                      {article.sourceTier === "aggregator" && <Tag color="default">Agrégateur</Tag>}
+                      {(article.isPaywalled || article.accessStatus === "paywalled") && (
+                        <Tag color="volcano">Paywalled</Tag>
+                      )}
+                      {article.isSyndicated && <Tag color="orange">Reprise agence</Tag>}
                       {article.category && (
                         <Tag color={CATEGORY_META[normalizeNewsCategory(article.category)].color}>
                           {CATEGORY_META[normalizeNewsCategory(article.category)].label}

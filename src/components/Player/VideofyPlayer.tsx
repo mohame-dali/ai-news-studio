@@ -5,6 +5,10 @@ import {
   parsePronunciationText,
 } from "@/lib/manuscriptProcessor";
 import { getRenderedMedia, isVectorOrDataScene } from "@/lib/renderedMedia";
+import {
+  rescaleSegmentAudioAlignment,
+  wordCuesToTimedWords,
+} from "@/lib/wordHighlight";
 import { createSceneGeometryCache } from "@/scenes/registry";
 import {
   getMediaAssetUrl,
@@ -498,13 +502,29 @@ export const VideofyPlayer: React.FC<Props> = ({
     const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) return;
 
+    const resolveSpeechWords = (lookupKey: string, speech: TtsSpeechData | null | undefined): TtsWord[] | undefined => {
+      if (!speech) return undefined;
+      const measuredDuration = audioBufferMap[lookupKey]?.duration;
+      if (speech.alignment?.words?.length) {
+        const effectiveAlignment =
+          typeof measuredDuration === "number" &&
+          measuredDuration > 0 &&
+          Math.abs(speech.alignment.audioDuration - measuredDuration) > 0.02
+            ? rescaleSegmentAudioAlignment(speech.alignment, measuredDuration)
+            : speech.alignment;
+        return wordCuesToTimedWords(effectiveAlignment.words);
+      }
+      return speech.words?.length ? speech.words : undefined;
+    };
+
     const wordsRecord: Record<string, TtsWord[]> = {};
     Object.entries(ttsMap).forEach(([key, speech]) => {
-      if (speech?.words?.length) {
-        wordsRecord[key] = speech.words;
+      const resolved = resolveSpeechWords(key, speech);
+      if (resolved?.length) {
+        wordsRecord[key] = resolved;
       }
     });
-    if (currentSegment && currentSpeech?.words?.length) {
+    if (currentSegment && currentSpeech) {
       const segId = String(
         currentSegment.id ??
           currentSegment.uniqueId ??
@@ -512,8 +532,11 @@ export const VideofyPlayer: React.FC<Props> = ({
           "seg-0"
       );
       const scopedKey = `${currentSegment.manuscriptIndex}:${segId}`;
-      if (!wordsRecord[scopedKey]) wordsRecord[scopedKey] = currentSpeech.words;
-      if (!wordsRecord[segId]) wordsRecord[segId] = currentSpeech.words;
+      const resolved = resolveSpeechWords(scopedKey, currentSpeech);
+      if (resolved?.length) {
+        if (!wordsRecord[scopedKey]) wordsRecord[scopedKey] = resolved;
+        if (!wordsRecord[segId]) wordsRecord[segId] = resolved;
+      }
     }
 
     const timeJump = Math.abs(currentTime - lastRenderedTimeRef.current);
@@ -572,6 +595,7 @@ export const VideofyPlayer: React.FC<Props> = ({
     playerConfig,
     disabledLogo,
     ttsMap,
+    audioBufferMap,
     assetRevision,
     isPlaying,
   ]);

@@ -11,6 +11,8 @@ import {
   NewsSceneSpec,
   SegmentSlotType,
   SegmentType,
+  SourceAccessStatus,
+  SourceTier,
   TabSourceMetadata,
   TextPlacement,
 } from "@/types";
@@ -32,6 +34,11 @@ export interface ScrapeArticleResult {
   ok: boolean;
   status: number;
   errorCode?: string;
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  paywallReason?: string;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
   extractionMethod?:
     | "readability"
     | "json-ld"
@@ -64,11 +71,24 @@ export async function scrapeArticleViaApi(targetUrl: string): Promise<ScrapeArti
     data = null;
   }
 
-  if (!response.ok || !data?.ok && !data?.success) {
+  if (!response.ok || (!data?.ok && !data?.success)) {
+    const isPaywalled = Boolean(
+      data?.isPaywalled ||
+        data?.accessStatus === "paywalled" ||
+        data?.errorCode === "PAYWALL_BLOCKED" ||
+        response.status === 402 ||
+        response.status === 403 ||
+        response.status === 451
+    );
     return {
       ok: false,
       status: data?.status || response.status,
-      errorCode: data?.errorCode || (response.status === 402 || response.status === 403 || response.status === 451 ? "PAYWALL_BLOCKED" : undefined),
+      errorCode: data?.errorCode || (isPaywalled ? "PAYWALL_BLOCKED" : undefined),
+      accessStatus: data?.accessStatus || (isPaywalled ? "paywalled" : undefined),
+      isPaywalled,
+      paywallReason: data?.paywallReason,
+      canonicalPublisher: data?.canonicalPublisher,
+      sourceTier: data?.sourceTier,
       url: targetUrl,
       title: data?.title,
       publisher: data?.publisher,
@@ -82,6 +102,10 @@ export async function scrapeArticleViaApi(targetUrl: string): Promise<ScrapeArti
     ok: true,
     status: response.status,
     extractionMethod: data.extractionMethod,
+    accessStatus: data.accessStatus || (data.extractionMethod === "worldnews-extract" ? "api_fulltext" : "readable"),
+    isPaywalled: Boolean(data.isPaywalled),
+    canonicalPublisher: data.canonicalPublisher,
+    sourceTier: data.sourceTier,
     title: data.title,
     content: data.content,
     image: data.image,
@@ -103,6 +127,11 @@ async function scrapeRealArticle(targetUrl: string): Promise<{
   author?: string;
   pubdate?: string;
   url: string;
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  paywallReason?: string;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
   extractionMethod?:
     | "readability"
     | "json-ld"
@@ -113,6 +142,11 @@ async function scrapeRealArticle(targetUrl: string): Promise<{
 }> {
   const res = await scrapeArticleViaApi(targetUrl);
   if (!res.ok) {
+    if (res.isPaywalled || res.accessStatus === "paywalled" || res.errorCode === "PAYWALL_BLOCKED") {
+      throw new Error(
+        `Article réservé aux abonnés (paywalled) — aucun contournement effectué. ${res.paywallReason || res.message || ""}`.trim()
+      );
+    }
     throw new Error(`Échec de l'extraction de l'article : ${res.message || `Code HTTP ${res.status}`}`);
   }
   if (!res.content || res.content.trim().length < 200) {
@@ -130,6 +164,11 @@ async function scrapeRealArticle(targetUrl: string): Promise<{
     author: res.author,
     pubdate: res.pubdate,
     url: res.url,
+    accessStatus: res.accessStatus,
+    isPaywalled: res.isPaywalled,
+    paywallReason: res.paywallReason,
+    canonicalPublisher: res.canonicalPublisher,
+    sourceTier: res.sourceTier,
     extractionMethod: res.extractionMethod,
   };
 }
@@ -194,6 +233,11 @@ export interface GenerateManuscriptOptions {
     image?: string;
     extractionMethod?: ArticleSourceData["extractionMethod"];
     extractionWarning?: string;
+    accessStatus?: SourceAccessStatus;
+    isPaywalled?: boolean;
+    paywallReason?: string;
+    canonicalPublisher?: string;
+    sourceTier?: SourceTier;
   };
 }
 
@@ -730,6 +774,11 @@ export async function generateManuscriptFromInput(
   let articleImage: string | undefined = undefined;
   let extractionMethod: ArticleSourceData["extractionMethod"] = undefined;
   let extractionWarning: string | undefined = undefined;
+  let accessStatus: SourceAccessStatus | undefined = undefined;
+  let isPaywalled: boolean | undefined = undefined;
+  let paywallReason: string | undefined = undefined;
+  let canonicalPublisher: string | undefined = undefined;
+  let sourceTier: SourceTier | undefined = undefined;
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
   let projectId = `proj-${fetcherId}-${randomSuffix}`;
 
@@ -746,6 +795,11 @@ export async function generateManuscriptFromInput(
     articleImage = ov.image;
     extractionMethod = ov.extractionMethod;
     extractionWarning = ov.extractionWarning;
+    accessStatus = ov.accessStatus;
+    isPaywalled = ov.isPaywalled;
+    paywallReason = ov.paywallReason;
+    canonicalPublisher = ov.canonicalPublisher;
+    sourceTier = ov.sourceTier;
     byline = author ? `${author} / ${publisher || "Rédaction"}` : `Rédaction / ${publisher || "Presse"}`;
     if (sourceUrl) {
       try {
@@ -779,6 +833,11 @@ export async function generateManuscriptFromInput(
     pubdate = scraped.pubdate || pubdate;
     sourceUrl = scraped.url || rawUrl;
     extractionMethod = scraped.extractionMethod;
+    accessStatus = scraped.accessStatus;
+    isPaywalled = scraped.isPaywalled;
+    paywallReason = scraped.paywallReason;
+    canonicalPublisher = scraped.canonicalPublisher;
+    sourceTier = scraped.sourceTier;
     byline = author ? `${author} / ${publisher}` : `Rédaction Web / ${publisher}`;
 
     const pathnameParts = new URL(rawUrl).pathname.split("/").filter(Boolean);
@@ -960,6 +1019,11 @@ export async function generateManuscriptFromInput(
     fetcherId,
     extractionMethod,
     extractionWarning,
+    ...(accessStatus ? { accessStatus } : {}),
+    ...(typeof isPaywalled === "boolean" ? { isPaywalled } : {}),
+    ...(paywallReason ? { paywallReason } : {}),
+    ...(canonicalPublisher ? { canonicalPublisher } : {}),
+    ...(sourceTier ? { sourceTier } : {}),
   };
 
   const durationOption = options.durationOption || "standard";
@@ -1321,6 +1385,8 @@ export async function generateManuscriptFromInput(
       extractedAt: new Date().toISOString(),
       sourceTitle: title,
       ...(sourceUrl ? { sourceUrl } : {}),
+      ...(accessStatus ? { accessStatus } : {}),
+      ...(canonicalPublisher ? { canonicalPublisher } : {}),
     };
 
     return {
@@ -1487,6 +1553,8 @@ export async function generateManuscriptFromInput(
     extractedAt: new Date().toISOString(),
     sourceTitle: title,
     ...(sourceUrl ? { sourceUrl } : {}),
+    ...(accessStatus ? { accessStatus } : {}),
+    ...(canonicalPublisher ? { canonicalPublisher } : {}),
   };
 
   return {

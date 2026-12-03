@@ -16,6 +16,11 @@ import {
   syncManuscriptAudioTimeline,
 } from "@/lib/manuscriptProcessor";
 import { getRenderedMedia, isVectorOrDataScene } from "@/lib/renderedMedia";
+import {
+  buildEstimatedAudioAlignment,
+  rescaleSegmentAudioAlignment,
+  wordCuesToTimedWords,
+} from "@/lib/wordHighlight";
 import { createSceneGeometryCache } from "@/scenes/registry";
 import {
   findActiveSlotIndex,
@@ -624,7 +629,17 @@ export async function recordPlayerVideo(
             if (!(segId in audioBuffersBySegmentId)) {
               audioBuffersBySegmentId[segId] = audioBuffer;
             }
-            ttsWordsMap.set(scopedKey, ttsData.words || []);
+            const exportAlignment = ttsData.alignment?.words?.length
+              ? rescaleSegmentAudioAlignment(ttsData.alignment, audioBuffer.duration)
+              : ttsData.words?.length
+              ? undefined
+              : buildEstimatedAudioAlignment(clean, audioBuffer.duration);
+            ttsWordsMap.set(
+              scopedKey,
+              exportAlignment
+                ? wordCuesToTimedWords(exportAlignment.words)
+                : ttsData.words || []
+            );
           }
         }
       }

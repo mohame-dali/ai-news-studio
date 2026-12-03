@@ -10,7 +10,7 @@ import {
 import {
   fitTextBoxToSafeArea,
   getWordHighlightState,
-  getWordTimings,
+  reconcileTimedWordsToDisplayTokens,
   type SafeTextBox,
   type TimedWord,
 } from "@/lib/wordHighlight";
@@ -98,7 +98,11 @@ export function drawKineticSubtitles(
     canvasWidth * (isVertical ? sub.verticalFontRatio : sub.horizontalFontRatio)
   );
 
-  const timedWords = getWordTimings(trimmed, words, Math.max(0.5, segmentDuration));
+  const timedWords = reconcileTimedWordsToDisplayTokens(
+    trimmed,
+    words,
+    Math.max(0.5, segmentDuration)
+  );
   const highlightState = getWordHighlightState(
     timedWords,
     Math.max(0, segmentTime),

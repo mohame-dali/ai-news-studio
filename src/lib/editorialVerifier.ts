@@ -69,11 +69,50 @@ const MONTH_NAMES = [
   "decembre",
 ];
 
+const FRENCH_INSTITUTIONAL_ACRONYMS = new Set([
+  "INSEE",
+  "BCE",
+  "SMIC",
+  "PLF",
+  "PLFSS",
+  "CAF",
+  "ANSM",
+  "ARCOM",
+  "CNIL",
+  "OFCE",
+  "HAS",
+  "ADEME",
+  "ASN",
+  "OCDE",
+  "FMI",
+  "OTAN",
+  "ONU",
+]);
+
 function cleanText(text: string): string {
   return text
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "");
+}
+
+function normalizeFrenchNumericCorpus(text: string): string {
+  return cleanText(text)
+    .replace(/(?<=\d)[\s\u00a0\u202f]+(?=\d{3}\b)/g, "")
+    .replace(/(\d),(\d)/g, "$1.$2");
+}
+
+function matchesNumericValue(sourceNumericClean: string, rawToken: string): boolean {
+  const normalizedToken = normalizeFrenchNumericCorpus(rawToken.replace(/%/g, "").trim());
+  const digitsOnly = normalizedToken.replace(/[.\s]/g, "");
+  if (!digitsOnly) return true;
+  if (
+    sourceNumericClean.includes(normalizedToken) ||
+    sourceNumericClean.replace(/[.\s]/g, "").includes(digitsOnly)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function verifyScriptAgainstSource(
@@ -91,9 +130,9 @@ export function verifyScriptAgainstSource(
         .join(" ")
     )
     .join(" ");
-  const sourceFullClean = cleanText(
-    `${sourceTitle} ${sourceContent} ${sourceArticle?.pubdate || ""} ${factsText}`
-  );
+  const sourceRawCombined = `${sourceTitle} ${sourceContent} ${sourceArticle?.pubdate || ""} ${factsText}`;
+  const sourceFullClean = cleanText(sourceRawCombined);
+  const sourceNumericClean = normalizeFrenchNumericCorpus(sourceRawCombined);
 
   if (!sourceContent.trim() && !factsText.trim()) {
     return {
@@ -124,14 +163,15 @@ export function verifyScriptAgainstSource(
 
     let segmentHadAlert = false;
 
-    // 1. Détection des chiffres numériques (ex: 12, 100, 3.5, 20%)
-    const digitMatches = segText.match(/\b\d+([.,]\d+)?%?\b/g) || [];
+    // 1. Détection des chiffres numériques (y compris séparateurs de milliers français : 1 500, 12,5%)
+    const digitMatches =
+      segText.match(/\b\d{1,3}(?:[\s\u00a0\u202f]\d{3})+(?:[.,]\d+)?%?\b|\b\d+(?:[.,]\d+)?%?\b/g) ||
+      [];
     for (const rawDigit of digitMatches) {
-      const cleanDigit = cleanText(rawDigit.replace(/[%.,]/g, ""));
-      if (cleanDigit && !sourceFullClean.includes(cleanDigit)) {
+      if (!matchesNumericValue(sourceNumericClean, rawDigit)) {
         segmentHadAlert = true;
         alerts.push({
-          id: `alert-num-${index}-${rawDigit}`,
+          id: `alert-num-${index}-${rawDigit.replace(/\s+/g, "_")}`,
           category: "chiffre",
           severity: "warning",
           segmentIndex: index + 1,
@@ -143,13 +183,32 @@ export function verifyScriptAgainstSource(
       }
     }
 
+    // 1b. Ordinaux français (1er, 2e, 3ème...)
+    const ordinalMatches = segText.match(/\b(\d+)(?:er|ère|ere|ème|eme|e)\b/gi) || [];
+    for (const rawOrd of ordinalMatches) {
+      const baseNum = rawOrd.match(/\d+/)?.[0];
+      if (baseNum && !matchesNumericValue(sourceNumericClean, baseNum)) {
+        segmentHadAlert = true;
+        alerts.push({
+          id: `alert-ord-${index}-${rawOrd}`,
+          category: "chiffre",
+          severity: "warning",
+          segmentIndex: index + 1,
+          segmentId: seg.id,
+          term: rawOrd,
+          explanation: `L'ordinal « ${rawOrd} » présent dans cette séquence n'apparaît pas dans la dépêche source.`,
+          suggestedAction: "Vérifiez ce rang ou cette date ordinale dans la source d'origine.",
+        });
+      }
+    }
+
     // 2. Détection des nombres écrits en lettres (ex: douze, vingt)
     const words = segText.toLowerCase().split(/[^\wà-öø-ÿ]+/);
     for (const w of words) {
       if (FRENCH_NUMBER_WORDS[w] !== undefined && w.length > 2) {
         const val = FRENCH_NUMBER_WORDS[w];
         const hasWord = sourceFullClean.includes(cleanText(w));
-        const hasDigit = sourceFullClean.includes(String(val));
+        const hasDigit = sourceNumericClean.includes(String(val));
         if (!hasWord && !hasDigit) {
           segmentHadAlert = true;
           alerts.push({
@@ -201,7 +260,28 @@ export function verifyScriptAgainstSource(
       }
     }
 
-    // 4. Détection des citations entre guillemets
+    // 4. Sigles institutionnels français / européens (INSEE, BCE, SMIC, etc.)
+    const acronymMatches = segText.match(/\b[A-Z]{2,8}\b/g) || [];
+    for (const acronym of acronymMatches) {
+      if (
+        FRENCH_INSTITUTIONAL_ACRONYMS.has(acronym) &&
+        !sourceFullClean.includes(cleanText(acronym))
+      ) {
+        segmentHadAlert = true;
+        alerts.push({
+          id: `alert-acronym-${index}-${acronym}`,
+          category: "entite",
+          severity: "warning",
+          segmentIndex: index + 1,
+          segmentId: seg.id,
+          term: acronym,
+          explanation: `L'organisme ou sigle « ${acronym} » n'apparaît pas dans la dépêche source.`,
+          suggestedAction: "Vérifiez si cet organisme est bien mentionné dans les faits source.",
+        });
+      }
+    }
+
+    // 5. Détection des citations entre guillemets
     const quoteMatches = segText.match(/(?:«([^»]+)»|"([^"]+)")/g) || [];
     for (const q of quoteMatches) {
       const cleanQuote = cleanText(q.replace(/[«»"]/g, "").trim());

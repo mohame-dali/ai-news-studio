@@ -475,6 +475,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
                   url: sourceNewsItem.link,
                   image: sourceNewsItem.image,
                   extractionMethod: "worldnews-api" as const,
+                  accessStatus: sourceNewsItem.accessStatus || "api_fulltext",
+                  isPaywalled: Boolean(sourceNewsItem.isPaywalled),
+                  canonicalPublisher: sourceNewsItem.canonicalPublisher,
+                  sourceTier: sourceNewsItem.sourceTier,
                 },
               }
             : {}),
@@ -486,6 +490,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         : undefined;
       const clusterArticles = sourceNewsItem?.clusterArticles;
       const eventDate = sourceNewsItem?.eventDate;
+      const resolvedAccessStatus = result.sourceArticle?.accessStatus ?? sourceNewsItem?.accessStatus;
+      const resolvedCanonicalPublisher =
+        result.sourceArticle?.canonicalPublisher ?? sourceNewsItem?.canonicalPublisher;
+      const resolvedIndependentCount = sourceNewsItem?.independentSourceCount;
 
       const cleanedManuscript = {
         ...result.manuscript,
@@ -505,6 +513,21 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           }
         : undefined;
 
+      const enrichedSourceMetadata = result.sourceMetadata
+        ? {
+            ...result.sourceMetadata,
+            ...(resolvedAccessStatus && !result.sourceMetadata.accessStatus
+              ? { accessStatus: resolvedAccessStatus }
+              : {}),
+            ...(resolvedCanonicalPublisher && !result.sourceMetadata.canonicalPublisher
+              ? { canonicalPublisher: resolvedCanonicalPublisher }
+              : {}),
+            ...(typeof resolvedIndependentCount === "number"
+              ? { independentSourceCount: resolvedIndependentCount }
+              : {}),
+          }
+        : undefined;
+
       const tabsData = [
         {
           storyId: cleanedManuscript.meta.uniqueId,
@@ -513,13 +536,14 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           manuscript: cleanedManuscript,
           editorialStatus: "script_generated" as const,
           originalArticle: enrichedSource,
-          ...(result.sourceMetadata ? { sourceMetadata: result.sourceMetadata } : {}),
+          ...(enrichedSourceMetadata ? { sourceMetadata: enrichedSourceMetadata } : {}),
           durationOption: values.durationOption || "standard",
           isSensitive: cleanedManuscript.meta.isSensitive,
           sources: cleanedManuscript.meta.sources,
           ...(category ? { category } : {}),
           ...(eventDate ? { eventDate } : {}),
           ...(clusterArticles ? { clusterArticles } : {}),
+          ...(resolvedAccessStatus ? { accessStatus: resolvedAccessStatus } : {}),
           originalScriptSnapshot: cleanedManuscript.segments.map((s) => s.text || ""),
           revisions: [
             {

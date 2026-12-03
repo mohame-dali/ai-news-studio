@@ -5,8 +5,12 @@
  */
 
 import { getDefaultTtsVoice, motionConfig } from "@/config/motionConfig";
-import type { CustomAudioType, Tab } from "@/types";
+import type { CustomAudioType, SegmentAudioAlignment, Tab } from "@/types";
 import { getAudioBlobRecord } from "@/lib/indexedDbStorage";
+import {
+  buildEstimatedAudioAlignment,
+  wordCuesToTimedWords,
+} from "@/lib/wordHighlight";
 import {
   type AudioBufferLike,
   type AudioBufferLookup,
@@ -41,6 +45,7 @@ export interface TtsSpeechData {
   audioBase64: string;
   durationSec: number;
   words: TtsWord[];
+  alignment?: SegmentAudioAlignment;
   mimeType: string;
   voice: string;
   providerUsed?: "kokoro" | "msedge-tts";
@@ -267,10 +272,26 @@ export async function fetchEdgeTts(
         throw new Error("La réponse TTS ne contient pas d’audio.");
       }
 
+      const durationSec = typeof data.durationSec === "number" ? data.durationSec : 0;
+      const rawAlignment =
+        data.alignment &&
+        typeof data.alignment === "object" &&
+        Array.isArray(data.alignment.words) &&
+        typeof data.alignment.audioDuration === "number"
+          ? (data.alignment as SegmentAudioAlignment)
+          : undefined;
+      const fallbackAlignment =
+        rawAlignment ?? buildEstimatedAudioAlignment(clean, durationSec);
+      const words =
+        Array.isArray(data.words) && data.words.length > 0
+          ? data.words
+          : wordCuesToTimedWords(fallbackAlignment.words);
+
       const speechData: TtsSpeechData = {
         audioBase64: data.audioBase64,
-        durationSec: data.durationSec || 0,
-        words: Array.isArray(data.words) ? data.words : [],
+        durationSec,
+        words,
+        alignment: fallbackAlignment,
         mimeType: data.mimeType || "audio/mp3",
         voice: typeof data.voice === "string" && data.voice.trim() ? data.voice : voice,
         providerUsed: data.providerUsed,

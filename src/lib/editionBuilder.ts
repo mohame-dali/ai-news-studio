@@ -17,6 +17,7 @@ import {
   PAYWALL_PARTIAL_WARNING,
   scrapeArticleViaApi,
 } from "@/lib/articleGenerator";
+import { selectPreferredClusterArticle } from "@/lib/sourceIntelligence";
 
 export type SingleStoryGenerationResult = Awaited<ReturnType<typeof generateManuscriptFromInput>>;
 
@@ -144,6 +145,9 @@ export function buildStoryTabFromResult(
 
   const extractionWarning = result.sourceArticle?.extractionWarning;
 
+  const accessStatus = result.sourceArticle?.accessStatus ?? story.accessStatus;
+  const canonicalPublisher = result.sourceArticle?.canonicalPublisher ?? story.canonicalPublisher;
+
   const sourceMetadata =
     result.sourceMetadata ??
     (Array.isArray((result as { facts?: unknown[] }).facts)
@@ -152,6 +156,11 @@ export function buildStoryTabFromResult(
           extractedAt: new Date().toISOString(),
           sourceTitle: cleanedManuscript.meta.title,
           ...(story.link ? { sourceUrl: story.link } : {}),
+          ...(accessStatus ? { accessStatus } : {}),
+          ...(canonicalPublisher ? { canonicalPublisher } : {}),
+          ...(typeof story.independentSourceCount === "number"
+            ? { independentSourceCount: story.independentSourceCount }
+            : {}),
         }
       : undefined);
 
@@ -162,7 +171,21 @@ export function buildStoryTabFromResult(
     manuscript: cleanedManuscript,
     editorialStatus: "script_generated",
     originalArticle: enrichedSource,
-    ...(sourceMetadata ? { sourceMetadata } : {}),
+    ...(sourceMetadata
+      ? {
+          sourceMetadata: {
+            ...sourceMetadata,
+            ...(accessStatus && !sourceMetadata.accessStatus ? { accessStatus } : {}),
+            ...(canonicalPublisher && !sourceMetadata.canonicalPublisher
+              ? { canonicalPublisher }
+              : {}),
+            ...(typeof story.independentSourceCount === "number" &&
+            sourceMetadata.independentSourceCount === undefined
+              ? { independentSourceCount: story.independentSourceCount }
+              : {}),
+          },
+        }
+      : {}),
     durationOption,
     isSensitive: cleanedManuscript.meta.isSensitive,
     sources: cleanedManuscript.meta.sources,
@@ -170,6 +193,7 @@ export function buildStoryTabFromResult(
     broadcastCategory: resolvedBroadcastCategory,
     eventDate,
     clusterArticles,
+    ...(accessStatus ? { accessStatus } : {}),
     storyOrder: orderIndex + 1,
     editorialBeats: result.editorialBeats,
     extractionWarning,
@@ -264,6 +288,10 @@ export async function assembleDailyEdition(params: {
           url: story.link,
           image: story.image,
           extractionMethod: "worldnews-api",
+          accessStatus: story.accessStatus || "api_fulltext",
+          isPaywalled: false,
+          canonicalPublisher: story.canonicalPublisher,
+          sourceTier: story.sourceTier,
         };
       } else {
         const scrape = await scrapeArticleViaApi(story.link);
@@ -280,29 +308,72 @@ export async function assembleDailyEdition(params: {
             url: scrape.url || story.link,
             image: scrape.image || story.image,
             extractionMethod: scrape.extractionMethod,
+            accessStatus: scrape.accessStatus || "readable",
+            isPaywalled: false,
+            canonicalPublisher: scrape.canonicalPublisher || story.canonicalPublisher,
+            sourceTier: scrape.sourceTier || story.sourceTier,
           };
         } else {
-          const rssSnippet = (story.summary || story.contentSnippet || story.description || "").trim();
-          if (rssSnippet.length >= 80) {
-            overrideArticle = {
-              title: scrape.title || story.title,
-              content: rssSnippet,
-              publisher: scrape.publisher || story.source,
-              author: story.authors?.[0],
-              pubdate: scrape.pubdate || story.publish_date || story.pubDate,
-              eventDate: story.eventDate,
-              url: story.link,
-              image: scrape.image || story.image,
-              extractionMethod: "rss-fallback",
-              extractionWarning: PAYWALL_PARTIAL_WARNING,
-            };
-            partialWarningCount += 1;
-          } else {
-            const reason =
-              scrape.errorCode === "PAYWALL_BLOCKED"
-                ? `Source protégée (HTTP ${scrape.status}) et extrait RSS insuffisant (< 80 caractères).`
-                : scrape.message || "Contenu extrait inférieur à 200 caractères et aucun extrait RSS exploitable.";
-            throw new Error(reason);
+          // If primary URL is paywalled or short, try an independent non-paywalled cluster source (zero bypass)
+          const alternativeCandidates = (story.clusterArticles || []).filter(
+            (c) =>
+              c.link &&
+              c.link !== story.link &&
+              !c.isPaywalled &&
+              c.accessStatus !== "paywalled" &&
+              c.sourceTier !== "aggregator"
+          );
+          const preferredAlt = selectPreferredClusterArticle(alternativeCandidates);
+          if (preferredAlt?.link) {
+            const altScrape = await scrapeArticleViaApi(preferredAlt.link);
+            const altText = (altScrape.content || "").trim();
+            if (altScrape.ok && altText.length >= 200) {
+              overrideArticle = {
+                title: altScrape.title || preferredAlt.title || story.title,
+                content: altText,
+                publisher: altScrape.publisher || preferredAlt.source,
+                author: altScrape.author || story.authors?.[0],
+                pubdate: altScrape.pubdate || preferredAlt.pubDate || story.pubDate,
+                eventDate: story.eventDate || preferredAlt.eventDate,
+                url: altScrape.url || preferredAlt.link,
+                image: altScrape.image || story.image,
+                extractionMethod: altScrape.extractionMethod,
+                accessStatus: altScrape.accessStatus || "readable",
+                isPaywalled: false,
+                canonicalPublisher: altScrape.canonicalPublisher || preferredAlt.canonicalPublisher,
+                sourceTier: altScrape.sourceTier || preferredAlt.sourceTier,
+              };
+            }
+          }
+
+          if (!overrideArticle) {
+            const rssSnippet = (story.summary || story.contentSnippet || story.description || "").trim();
+            if (rssSnippet.length >= 80) {
+              overrideArticle = {
+                title: scrape.title || story.title,
+                content: rssSnippet,
+                publisher: scrape.publisher || story.source,
+                author: story.authors?.[0],
+                pubdate: scrape.pubdate || story.publish_date || story.pubDate,
+                eventDate: story.eventDate,
+                url: story.link,
+                image: scrape.image || story.image,
+                extractionMethod: "rss-fallback",
+                extractionWarning: PAYWALL_PARTIAL_WARNING,
+                accessStatus: scrape.isPaywalled ? "paywalled" : "partial_rss",
+                isPaywalled: Boolean(scrape.isPaywalled),
+                paywallReason: scrape.paywallReason,
+                canonicalPublisher: scrape.canonicalPublisher || story.canonicalPublisher,
+                sourceTier: scrape.sourceTier || story.sourceTier,
+              };
+              partialWarningCount += 1;
+            } else {
+              const reason =
+                scrape.errorCode === "PAYWALL_BLOCKED" || scrape.isPaywalled
+                  ? `Source protégée / paywalled (HTTP ${scrape.status}) et extrait RSS insuffisant (< 80 caractères).`
+                  : scrape.message || "Contenu extrait inférieur à 200 caractères et aucun extrait RSS exploitable.";
+              throw new Error(reason);
+            }
           }
         }
       }

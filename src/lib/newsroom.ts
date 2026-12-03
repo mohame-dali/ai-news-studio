@@ -2,11 +2,20 @@ import { z } from 'zod';
 import {
   NEWS_CATEGORIES,
   normalizeNewsCategory,
+  sourceAccessStatusEnum,
+  sourceTierEnum,
   type ClusterArticle,
   type NewsCategory,
   type NewsGroupItem,
   type RankedNewsItem,
 } from '@/types';
+import {
+  analyzeClusterIndependence,
+  classifySourceTier,
+  detectWireSyndication,
+  normalizeCanonicalPublisher,
+  selectPreferredClusterArticle,
+} from '@/lib/sourceIntelligence';
 
 const categoryEnum = z.enum(NEWS_CATEGORIES);
 const regionOrCategorySchema = z.string().transform((val) => normalizeNewsCategory(val));
@@ -20,6 +29,11 @@ export const clusterArticleSchema = z.object({
   pubDate: z.string(),
   eventDate: z.string().optional(),
   category: categoryEnum.optional(),
+  accessStatus: sourceAccessStatusEnum.optional(),
+  isPaywalled: z.boolean().optional(),
+  canonicalPublisher: z.string().optional(),
+  sourceTier: sourceTierEnum.optional(),
+  isSyndicated: z.boolean().optional(),
 });
 
 export const sourceSchema = z.object({
@@ -28,6 +42,7 @@ export const sourceSchema = z.object({
   url: z.string().url().max(2048),
   region: regionOrCategorySchema,
   category: categoryEnum.optional(),
+  sourceTier: sourceTierEnum.optional(),
   enabled: z.boolean(),
   notes: z.string().max(500).optional(),
   custom: z.boolean().optional(),
@@ -47,6 +62,14 @@ export const newsItemSchema = z.object({
   relatedSources: z.array(z.string()),
   sourceCount: z.number().int().min(1),
   clusterArticles: z.array(clusterArticleSchema).optional(),
+  accessStatus: sourceAccessStatusEnum.optional(),
+  isPaywalled: z.boolean().optional(),
+  canonicalPublisher: z.string().optional(),
+  sourceTier: sourceTierEnum.optional(),
+  independentSourceCount: z.number().int().min(1).optional(),
+  independenceScore: z.number().optional(),
+  hasOfficialSource: z.boolean().optional(),
+  wireEchoCount: z.number().int().min(0).optional(),
 });
 
 export const trendingSchema = z.object({
@@ -110,15 +133,34 @@ export function groupNews(items: NewsGroupItem[], threshold = DUPLICATE_THRESHOL
       return Math.min(a.size, b.size) >= 3 && overlap / Math.max(a.size, b.size) >= threshold;
     });
 
+    const canonicalPublisher =
+      item.canonicalPublisher ||
+      normalizeCanonicalPublisher(item.source, item.link, item.sourceId);
+    const sourceTier =
+      item.sourceTier ||
+      classifySourceTier({
+        sourceName: item.source,
+        link: item.link,
+        sourceId: item.sourceId,
+        sourceProvider: item.sourceProvider,
+      });
+    const wire = detectWireSyndication(`${item.title} ${item.contentSnippet || ''}`);
+
     const entry: ClusterArticle = {
       id: item.id,
       title: item.title,
       link: item.link,
       source: item.source,
       sourceId: item.sourceId,
+      sourceProvider: item.sourceProvider,
       pubDate: item.pubDate,
       eventDate: item.eventDate,
       category: normalizedCat,
+      accessStatus: item.accessStatus,
+      isPaywalled: item.isPaywalled,
+      canonicalPublisher,
+      sourceTier,
+      isSyndicated: wire.isWireEcho,
     };
 
     if (group) {
@@ -131,6 +173,21 @@ export function groupNews(items: NewsGroupItem[], threshold = DUPLICATE_THRESHOL
       group.sourceCount = Math.max(1, new Set(cluster.map((c) => c.source)).size, group.relatedSources.length);
       if (!group.eventDate && item.eventDate) {
         group.eventDate = item.eventDate;
+      }
+      const preferred = selectPreferredClusterArticle(cluster);
+      if (preferred && preferred.link && preferred.link !== group.link) {
+        const repIsSuboptimal =
+          group.sourceTier === 'aggregator' || Boolean(group.isPaywalled);
+        if (repIsSuboptimal) {
+          group.link = preferred.link;
+          group.title = preferred.title;
+          group.source = preferred.source;
+          group.sourceId = preferred.sourceId || group.sourceId;
+          group.canonicalPublisher = preferred.canonicalPublisher;
+          group.sourceTier = preferred.sourceTier;
+          group.accessStatus = preferred.accessStatus;
+          group.isPaywalled = preferred.isPaywalled;
+        }
       }
     } else {
       const parsed = newsItemSchema.parse({
@@ -145,10 +202,26 @@ export function groupNews(items: NewsGroupItem[], threshold = DUPLICATE_THRESHOL
         relatedSources: item.relatedSources?.length ? [...new Set([item.source, ...item.relatedSources])] : [item.source],
         sourceCount: 1,
         clusterArticles: item.clusterArticles?.length ? [...item.clusterArticles] : [entry],
+        canonicalPublisher,
+        sourceTier,
       });
     }
   }
-  return groups;
+
+  return groups.map((group) => {
+    const analysis = analyzeClusterIndependence(group.clusterArticles || [], group);
+    return {
+      ...group,
+      canonicalPublisher: analysis.canonicalPublisher,
+      sourceTier: analysis.sourceTier,
+      accessStatus: group.accessStatus || analysis.accessStatus,
+      isPaywalled: group.isPaywalled ?? analysis.isPaywalled,
+      independentSourceCount: analysis.independentSourceCount,
+      independenceScore: analysis.independenceScore,
+      hasOfficialSource: analysis.hasOfficialSource,
+      wireEchoCount: analysis.wireEchoCount,
+    };
+  });
 }
 
 export function selectDiverse(items: RankedNewsItem[], limit = 5): RankedNewsItem[] {
@@ -175,18 +248,34 @@ export function selectDiverse(items: RankedNewsItem[], limit = 5): RankedNewsIte
 }
 
 export function automaticRanking(items: NewsGroupItem[]): RankedNewsItem[] {
+  const effectiveScore = (item: NewsGroupItem) => {
+    const independent = item.independentSourceCount ?? item.sourceCount ?? 1;
+    const officialBonus = item.hasOfficialSource || item.accessStatus === 'official' ? 1.5 : 0;
+    const paywallPenalty = item.isPaywalled || item.accessStatus === 'paywalled' ? -1.25 : 0;
+    return independent * 2 + officialBonus + paywallPenalty;
+  };
   const sorted = [...items].sort(
-    (a, b) => b.sourceCount - a.sourceCount || (Date.parse(b.pubDate) || 0) - (Date.parse(a.pubDate) || 0)
+    (a, b) =>
+      effectiveScore(b) - effectiveScore(a) ||
+      (Date.parse(b.pubDate) || 0) - (Date.parse(a.pubDate) || 0)
   );
   return selectDiverse(
-    sorted.map((i) => ({
-      ...i,
-      score: Math.min(10, i.sourceCount * 2),
-      category: normalizeNewsCategory(i.category || i.region),
-      reason:
-        i.sourceCount > 1 ? `Couvert par ${i.sourceCount} sources.` : 'Classé selon la date de publication.',
-      isAiRanked: false,
-    }))
+    sorted.map((i) => {
+      const independent = i.independentSourceCount ?? i.sourceCount ?? 1;
+      const officialNote = i.hasOfficialSource ? ' · source officielle incluse' : '';
+      return {
+        ...i,
+        score: Math.min(10, Math.max(1, Number(effectiveScore(i).toFixed(1)))),
+        category: normalizeNewsCategory(i.category || i.region),
+        reason:
+          independent > 1
+            ? `Corroboré par ${independent} médias indépendants${officialNote}.`
+            : i.hasOfficialSource
+              ? 'Source institutionnelle officielle.'
+              : 'Classé selon la date de publication.',
+        isAiRanked: false,
+      };
+    })
   );
 }
 
@@ -199,11 +288,16 @@ export function applyRatings(items: NewsGroupItem[], input: unknown): RankedNews
     const original = known.get(rating.id);
     if (!original || seen.has(rating.id)) continue;
     seen.add(rating.id);
+    const independent = original.independentSourceCount ?? original.sourceCount ?? 1;
+    const officialBoost = original.hasOfficialSource ? 0.75 : 0;
     rated.push({
       ...original,
       ...rating,
       category: normalizeNewsCategory(rating.category),
-      score: Math.min(10, rating.score + Math.min(2.5, (original.sourceCount - 1) * 0.75)),
+      score: Math.min(
+        10,
+        rating.score + Math.min(2.5, (independent - 1) * 0.75) + officialBoost
+      ),
       isAiRanked: true,
     });
   }

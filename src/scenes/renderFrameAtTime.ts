@@ -12,7 +12,11 @@ import {
   isAiReconstructionMedia,
   isVectorOrDataScene,
 } from "@/lib/renderedMedia";
-import type { SafeTextBox } from "@/lib/wordHighlight";
+import {
+  rescaleSegmentAudioAlignment,
+  wordCuesToTimedWords,
+  type SafeTextBox,
+} from "@/lib/wordHighlight";
 import {
   computeSegmentTransitionState,
   drawBroadcastTvChrome,
@@ -337,7 +341,18 @@ export function renderFrameAtTime(
   });
 
   const scopedKey = `${slot.tabIndex}:${slot.segmentId}`;
-  const segWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);
+  const runtimeWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);
+  const segWords =
+    runtimeWords && runtimeWords.length > 0
+      ? runtimeWords
+      : seg.audioAlignment?.words?.length
+      ? wordCuesToTimedWords(
+          seg.audioAlignment.audioDuration > 0 &&
+            Math.abs(seg.audioAlignment.audioDuration - segDuration) > 0.02
+            ? rescaleSegmentAudioAlignment(seg.audioAlignment, segDuration).words
+            : seg.audioAlignment.words
+        )
+      : undefined;
 
   const resolvedChannelLogoUrl =
     playerConfig?.channelLogoUrl?.trim() ||

@@ -5,6 +5,7 @@ import {
   SegmentType,
   Tab,
 } from "@/types";
+import { rescaleSegmentAudioAlignment } from "@/lib/wordHighlight";
 
 export interface AudioBufferLike {
   duration: number;
@@ -122,12 +123,13 @@ export function estimateSegmentDurationFromText(
  * Clears cached TTS audioDuration immediately when a segment's narration text is edited.
  */
 export function invalidateSegmentAudioDuration(segment: SegmentType): SegmentType {
-  if (segment.audioDuration === undefined) {
+  if (segment.audioDuration === undefined && segment.audioAlignment === undefined) {
     return segment;
   }
   return {
     ...segment,
     audioDuration: undefined,
+    audioAlignment: undefined,
   };
 }
 
@@ -171,6 +173,7 @@ export function updateSegmentNarrationText(
     text: nextText,
     texts: nextTexts,
     audioDuration: undefined,
+    audioAlignment: undefined,
   };
 }
 
@@ -396,12 +399,20 @@ function syncManuscriptListCore(
             ]
           : seg.texts;
 
+      const nextAudioAlignment =
+        seg.audioAlignment &&
+        nextAudioDuration !== undefined &&
+        Math.abs(seg.audioAlignment.audioDuration - nextAudioDuration) > 0.005
+          ? rescaleSegmentAudioAlignment(seg.audioAlignment, nextAudioDuration)
+          : seg.audioAlignment;
+
       const updatedSegment: SegmentType = segTimingChanged
         ? {
             ...seg,
             ...(nextAudioDuration !== undefined
               ? { audioDuration: nextAudioDuration }
               : {}),
+            ...(nextAudioAlignment ? { audioAlignment: nextAudioAlignment } : {}),
             start: tabStart,
             end: tabEnd,
             texts: nextTexts,

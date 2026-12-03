@@ -124,11 +124,35 @@ export const extractedFactSchema = z.object({
 
 export type PersistedExtractedFact = z.infer<typeof extractedFactSchema>;
 
+export const sourceAccessStatusEnum = z.enum([
+  "readable",
+  "paywalled",
+  "partial_rss",
+  "official",
+  "api_fulltext",
+]);
+
+export type SourceAccessStatus = z.infer<typeof sourceAccessStatusEnum>;
+
+export const sourceTierEnum = z.enum([
+  "official",
+  "independent_press",
+  "press",
+  "licensed_api",
+  "rss_feed",
+  "aggregator",
+]);
+
+export type SourceTier = z.infer<typeof sourceTierEnum>;
+
 export const tabSourceMetadataSchema = z.object({
   facts: z.array(extractedFactSchema).optional(),
   extractedAt: z.string().optional(),
   sourceTitle: z.string().optional(),
   sourceUrl: z.string().optional(),
+  accessStatus: sourceAccessStatusEnum.optional(),
+  canonicalPublisher: z.string().optional(),
+  independentSourceCount: z.number().int().positive().optional(),
 });
 
 export type TabSourceMetadata = z.infer<typeof tabSourceMetadataSchema>;
@@ -476,6 +500,40 @@ export const timelineSpecSchema = z.object({
 
 export type TimelineSpec = z.infer<typeof timelineSpecSchema>;
 
+export const wordCueSchema = z.object({
+  word: z.string(),
+  start: z.number().nonnegative(),
+  end: z.number().nonnegative(),
+  confidence: z.number().min(0).max(1),
+});
+
+export type WordCue = {
+  word: string;
+  start: number; // seconds
+  end: number;   // seconds
+  confidence: number;
+};
+
+export const alignmentSourceEnum = z.enum([
+  "edge_word_boundary",
+  "forced_alignment",
+  "estimated",
+]);
+
+export type AlignmentSource = z.infer<typeof alignmentSourceEnum>;
+
+export const segmentAudioAlignmentSchema = z.object({
+  audioDuration: z.number().nonnegative(),
+  alignmentSource: alignmentSourceEnum,
+  words: z.array(wordCueSchema),
+});
+
+export type SegmentAudioAlignment = {
+  audioDuration: number;
+  alignmentSource: "edge_word_boundary" | "forced_alignment" | "estimated";
+  words: WordCue[];
+};
+
 export const segmentSchema = z.object({
   id: z.union([z.number(), z.string()]),
   mood: moodEnum,
@@ -490,6 +548,7 @@ export const segmentSchema = z.object({
   start: z.number().optional(),
   end: z.number().optional(),
   audioDuration: z.number().positive().optional(),
+  audioAlignment: segmentAudioAlignmentSchema.optional(),
   renderSpec: renderSpecSchema.optional(),
   licenseValidated: z.boolean().optional(),
   graphicMode: graphicModeEnum.optional(),
@@ -718,6 +777,11 @@ export interface ClusterArticle {
   pubDate: string;
   eventDate?: string;
   category?: NewsCategory;
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
+  isSyndicated?: boolean;
 }
 
 export interface EditionMetadata {
@@ -754,6 +818,11 @@ export interface ArticleSourceData {
     | "worldnews-extract"
     | "manual";
   extractionWarning?: string;
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  paywallReason?: string;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
 }
 
 export type EditorialStatus =
@@ -817,6 +886,14 @@ export interface NewsGroupItem {
   relatedSources: string[];
   sourceCount: number;
   clusterArticles?: ClusterArticle[];
+  accessStatus?: SourceAccessStatus;
+  isPaywalled?: boolean;
+  canonicalPublisher?: string;
+  sourceTier?: SourceTier;
+  independentSourceCount?: number;
+  independenceScore?: number;
+  hasOfficialSource?: boolean;
+  wireEchoCount?: number;
 }
 
 export interface RankedNewsItem extends NewsGroupItem {
@@ -852,6 +929,7 @@ export type Tab = {
   editorialBeats?: EditorialBeats;
   extractionWarning?: string;
   voice?: string;
+  accessStatus?: SourceAccessStatus;
 };
 
 export interface GdeltContextPoint {

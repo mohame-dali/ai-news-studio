@@ -3,9 +3,18 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { URL } from 'node:url';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
+import type { SegmentAudioAlignment, WordCue } from '../../src/types/index.ts';
 import { loadEnvFiles } from '../env.ts';
 
+export type { SegmentAudioAlignment, WordCue };
+
 export interface TtsWord {
+  text: string;
+  offsetSec: number;
+  durationSec: number;
+}
+
+export interface RawEdgeWordBoundary {
   text: string;
   offsetSec: number;
   durationSec: number;
@@ -25,6 +34,7 @@ export interface TtsCacheEntry {
   audioBase64: string;
   durationSec: number;
   words: TtsWord[];
+  alignment?: SegmentAudioAlignment;
   mimeType: string;
   voice: string;
   providerUsed: 'msedge-tts' | 'kokoro';
@@ -210,6 +220,10 @@ export function parseWavDurationSeconds(wavBuffer: Buffer): number {
   return 0;
 }
 
+function roundMs(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
 export function estimateWordTimings(text: string, totalDurationSec: number): TtsWord[] {
   const tokens = text
     .split(/\s+/)
@@ -217,22 +231,137 @@ export function estimateWordTimings(text: string, totalDurationSec: number): Tts
     .filter(Boolean);
   if (tokens.length === 0 || totalDurationSec <= 0) return [];
 
+  const safeDuration = roundMs(Math.max(0.01, totalDurationSec));
   const weights = tokens.map((tok) => Math.max(2, tok.replace(/[^a-zA-Z0-9À-ÿ]/g, '').length));
   const totalWeight = weights.reduce((acc, w) => acc + w, 0) || tokens.length;
 
   const words: TtsWord[] = [];
   let cursor = 0;
   tokens.forEach((tok, idx) => {
-    const share = (weights[idx] / totalWeight) * totalDurationSec;
-    const durationSec = Math.max(0.05, Math.round(share * 1000) / 1000);
+    const share = (weights[idx] / totalWeight) * safeDuration;
+    const offsetSec = Math.min(safeDuration, roundMs(cursor));
+    const rawEnd = idx === tokens.length - 1 ? safeDuration : Math.min(safeDuration, roundMs(cursor + share));
+    const durationSec = Math.max(0, roundMs(rawEnd - offsetSec));
     words.push({
       text: tok,
-      offsetSec: Math.round(cursor * 1000) / 1000,
+      offsetSec,
       durationSec,
     });
     cursor += share;
   });
   return words;
+}
+
+export function buildEstimatedSegmentAlignment(
+  cleanText: string,
+  audioDuration: number
+): { alignment: SegmentAudioAlignment; words: TtsWord[] } {
+  const safeDuration =
+    Number.isFinite(audioDuration) && audioDuration > 0 ? roundMs(audioDuration) : 0;
+  const words = safeDuration > 0 ? estimateWordTimings(cleanText, safeDuration) : [];
+  const cues: WordCue[] = words.map((w) => {
+    const start = Math.max(0, Math.min(safeDuration, roundMs(w.offsetSec)));
+    const end = Math.max(start, Math.min(safeDuration, roundMs(w.offsetSec + w.durationSec)));
+    return {
+      word: w.text,
+      start,
+      end,
+      confidence: 0.5,
+    };
+  });
+  return {
+    alignment: {
+      audioDuration: safeDuration,
+      alignmentSource: 'estimated',
+      words: cues,
+    },
+    words,
+  };
+}
+
+export function validateAndNormalizeWordAlignment(options: {
+  rawBoundaries: RawEdgeWordBoundary[];
+  cleanText: string;
+  audioDuration: number;
+}): { alignment: SegmentAudioAlignment; words: TtsWord[] } {
+  const { rawBoundaries, cleanText, audioDuration } = options;
+  const safeDuration =
+    Number.isFinite(audioDuration) && audioDuration > 0 ? roundMs(audioDuration) : 0;
+
+  if (safeDuration <= 0 || !Array.isArray(rawBoundaries) || rawBoundaries.length === 0) {
+    return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+  }
+
+  // Completeness & lexical consistency check
+  const spokenLexicalTokens = (cleanText.match(/[\p{L}\p{N}]+/gu) || []).length;
+  let boundaryLexicalTokens = 0;
+  let prevOffset = -1;
+  const validatedCues: WordCue[] = [];
+
+  for (const raw of rawBoundaries) {
+    if (!raw || typeof raw.text !== 'string') {
+      return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+    }
+    const word = raw.text.trim();
+    if (!word) {
+      return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+    }
+    if (
+      !Number.isFinite(raw.offsetSec) ||
+      !Number.isFinite(raw.durationSec) ||
+      raw.offsetSec < 0 ||
+      raw.durationSec < 0
+    ) {
+      return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+    }
+    if (raw.offsetSec < prevOffset) {
+      return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+    }
+    prevOffset = raw.offsetSec;
+
+    const rawEnd = raw.offsetSec + raw.durationSec;
+    // Allow 2ms float rounding variance, reject genuine overshoots beyond audioDuration
+    if (rawEnd > safeDuration + 0.002) {
+      return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+    }
+
+    const start = Math.min(safeDuration, Math.max(0, roundMs(raw.offsetSec)));
+    const end = Math.min(safeDuration, Math.max(start, roundMs(rawEnd)));
+    boundaryLexicalTokens += (word.match(/[\p{L}\p{N}]+/gu) || []).length;
+
+    validatedCues.push({
+      word,
+      start,
+      end,
+      confidence: 0.95,
+    });
+  }
+
+  if (
+    spokenLexicalTokens >= 3 &&
+    validatedCues.length < Math.max(1, Math.floor(spokenLexicalTokens * 0.5))
+  ) {
+    return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+  }
+
+  if (spokenLexicalTokens > 0 && boundaryLexicalTokens === 0) {
+    return buildEstimatedSegmentAlignment(cleanText, safeDuration);
+  }
+
+  const normalizedWords: TtsWord[] = validatedCues.map((cue) => ({
+    text: cue.word,
+    offsetSec: cue.start,
+    durationSec: roundMs(Math.max(0, cue.end - cue.start)),
+  }));
+
+  return {
+    alignment: {
+      audioDuration: safeDuration,
+      alignmentSource: 'edge_word_boundary',
+      words: validatedCues,
+    },
+    words: normalizedWords,
+  };
 }
 
 function getKokoroEnvConfig(): { ttsUrl?: string; pythonPath?: string } {
@@ -445,11 +574,13 @@ async function synthesizeWithKokoro(
         : parsedDuration > 0
           ? parsedDuration
           : Math.max(1, Math.round((wavBuffer.length / 48000) * 100) / 100);
+    const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
 
     return {
       audioBase64: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
-      durationSec: Math.round(durationSec * 100) / 100,
-      words: estimateWordTimings(cleanText, durationSec),
+      durationSec: estimated.alignment.audioDuration,
+      words: estimated.words,
+      alignment: estimated.alignment,
       mimeType: 'audio/wav',
       voice,
       providerUsed: 'kokoro',
@@ -464,11 +595,13 @@ async function synthesizeWithKokoro(
       parsedDuration > 0
         ? parsedDuration
         : Math.max(1, Math.round((wavBuffer.length / 48000) * 100) / 100);
+    const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
 
     return {
       audioBase64: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
-      durationSec: Math.round(durationSec * 100) / 100,
-      words: estimateWordTimings(cleanText, durationSec),
+      durationSec: estimated.alignment.audioDuration,
+      words: estimated.words,
+      alignment: estimated.alignment,
       mimeType: 'audio/wav',
       voice,
       providerUsed: 'kokoro',
@@ -492,7 +625,7 @@ async function synthesizeWithEdgeTts(
 
   const resStream = await tts.toStream(cleanText);
   const audioChunks: Buffer[] = [];
-  const words: TtsWord[] = [];
+  const rawBoundaries: RawEdgeWordBoundary[] = [];
   let maxTimeSec = 0;
 
   if (resStream.metadataStream) {
@@ -501,19 +634,23 @@ async function synthesizeWithEdgeTts(
         const parsed = JSON.parse(chunk.toString('utf-8'));
         for (const item of parsed.Metadata || []) {
           if (item.Type === 'WordBoundary' && item.Data) {
-            const offsetSec = (item.Data.Offset || 0) / 10000000;
-            const durationSec = (item.Data.Duration || 0) / 10000000;
-            const wordText = item.Data.text?.Text || '';
-            words.push({
+            const rawOffset = Number(item.Data.Offset ?? 0);
+            const rawDuration = Number(item.Data.Duration ?? 0);
+            const offsetSec = rawOffset / 10000000;
+            const durationSec = rawDuration / 10000000;
+            const wordText = String(item.Data.text?.Text ?? '');
+            rawBoundaries.push({
               text: wordText,
-              offsetSec: Math.round(offsetSec * 1000) / 1000,
-              durationSec: Math.round(durationSec * 1000) / 1000,
+              offsetSec,
+              durationSec,
             });
-            const endSec = offsetSec + durationSec;
-            if (endSec > maxTimeSec) maxTimeSec = endSec;
+            if (Number.isFinite(offsetSec) && Number.isFinite(durationSec)) {
+              const endSec = offsetSec + durationSec;
+              if (endSec > maxTimeSec) maxTimeSec = endSec;
+            }
           } else if (item.Type === 'SentenceBoundary' && item.Data) {
-            const sEnd = ((item.Data.Offset || 0) + (item.Data.Duration || 0)) / 10000000;
-            if (sEnd > maxTimeSec) maxTimeSec = sEnd;
+            const sEnd = (Number(item.Data.Offset ?? 0) + Number(item.Data.Duration ?? 0)) / 10000000;
+            if (Number.isFinite(sEnd) && sEnd > maxTimeSec) maxTimeSec = sEnd;
           }
         }
       } catch {
@@ -540,6 +677,7 @@ async function synthesizeWithEdgeTts(
       : Promise.resolve(),
   ]);
 
+  // Associate WordBoundary events with the synthesized audio buffer only after the stream completes
   const totalBuffer = Buffer.concat(audioChunks);
   const audioBase64 = `data:audio/mp3;base64,${totalBuffer.toString('base64')}`;
 
@@ -547,11 +685,18 @@ async function synthesizeWithEdgeTts(
   if (durationSec <= 0) {
     durationSec = Math.max(1, Math.round((totalBuffer.length / 6000) * 10) / 10);
   }
+  const resolvedDuration = roundMs(durationSec);
+  const { alignment, words } = validateAndNormalizeWordAlignment({
+    rawBoundaries,
+    cleanText,
+    audioDuration: resolvedDuration,
+  });
 
   return {
     audioBase64,
-    durationSec: Math.round(durationSec * 100) / 100,
+    durationSec: alignment.audioDuration,
     words,
+    alignment,
     mimeType: 'audio/mp3',
     voice: effectiveEdgeVoice,
     providerUsed: 'msedge-tts',
@@ -578,6 +723,11 @@ export async function synthesizeSpeechServer(options: {
       audioBase64: '',
       durationSec: 0,
       words: [],
+      alignment: {
+        audioDuration: 0,
+        alignmentSource: 'estimated',
+        words: [],
+      },
       mimeType: useKokoro ? 'audio/wav' : 'audio/mp3',
       voice: canonicalVoice,
       providerUsed: useKokoro ? 'kokoro' : 'msedge-tts',
@@ -606,8 +756,20 @@ export async function synthesizeSpeechServer(options: {
         `[Kokoro-TTS] Unavailable (${safeReason}), falling back to Edge-TTS (${DEFAULT_EDGE_VOICE}).`
       );
       const fallback = await edgeFn(cleanText, DEFAULT_EDGE_VOICE);
+      const ensured =
+        fallback.alignment ??
+        validateAndNormalizeWordAlignment({
+          rawBoundaries: (fallback.words || []).map((w) => ({
+            text: w.text,
+            offsetSec: w.offsetSec,
+            durationSec: w.durationSec,
+          })),
+          cleanText,
+          audioDuration: fallback.durationSec,
+        }).alignment;
       resultPayload = {
         ...fallback,
+        alignment: ensured,
         voice: normalizeEdgeVoiceId(fallback.voice),
         providerUsed: 'msedge-tts',
         fallbackUsed: true,
@@ -615,7 +777,22 @@ export async function synthesizeSpeechServer(options: {
       };
     }
   } else {
-    resultPayload = await edgeFn(cleanText, canonicalVoice);
+    const edgeRes = await edgeFn(cleanText, canonicalVoice);
+    const ensured =
+      edgeRes.alignment ??
+      validateAndNormalizeWordAlignment({
+        rawBoundaries: (edgeRes.words || []).map((w) => ({
+          text: w.text,
+          offsetSec: w.offsetSec,
+          durationSec: w.durationSec,
+        })),
+        cleanText,
+        audioDuration: edgeRes.durationSec,
+      }).alignment;
+    resultPayload = {
+      ...edgeRes,
+      alignment: ensured,
+    };
   }
 
   if (ttsCache.size > 150) {
