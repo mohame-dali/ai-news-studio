@@ -7,6 +7,7 @@ import {
   Flex,
   Input,
   Segmented,
+  Select,
   Spin,
   Tag,
   Typography,
@@ -20,10 +21,11 @@ import {
   LinkOutlined,
 } from "@ant-design/icons";
 import {
-  ComfyUiHealthStatus,
+  AiGeneratorId,
+  AiProvidersStatus,
   fetchMediaFromOpenverse,
-  generateComfyUiReconstruction,
-  getComfyUiHealth,
+  generateAiReconstruction,
+  getAiProvidersStatus,
   getMediaProvidersStatus,
   MediaProviderId,
   MediaProviderStatus,
@@ -81,20 +83,40 @@ export const ReplaceMedia: React.FC<Props> = ({
   const [isSearching, setIsSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<MediaResult[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
-  const [comfyHealth, setComfyHealth] = useState<ComfyUiHealthStatus>({
-    configured: true,
-    available: false,
+  const [aiProviders, setAiProviders] = useState<AiProvidersStatus>({
+    comfyui: { configured: true, available: false, label: "ComfyUI (Local)" },
+    "cloudflare-ai": {
+      configured: false,
+      available: false,
+      label: "Cloudflare Workers AI (FLUX)",
+    },
+    pollinations: {
+      configured: false,
+      available: true,
+      label: "Pollinations (FLUX)",
+    },
   });
-  const [comfyPrompt, setComfyPrompt] = useState("");
-  const [isGeneratingComfy, setIsGeneratingComfy] = useState(false);
+  const [aiGenerator, setAiGenerator] = useState<AiGeneratorId>("pollinations");
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [isGeneratingAi, setIsGeneratingAi] = useState(false);
 
   useEffect(() => {
     let active = true;
     void getMediaProvidersStatus().then((status) => {
       if (active) setProviderStatus(status);
     });
-    void getComfyUiHealth().then((health) => {
-      if (active) setComfyHealth(health);
+    void getAiProvidersStatus().then((providers) => {
+      if (!active) return;
+      setAiProviders(providers);
+      if (providers["cloudflare-ai"].available) {
+        setAiGenerator("cloudflare-ai");
+      } else if (providers.pollinations.configured) {
+        setAiGenerator("pollinations");
+      } else if (providers.comfyui.available) {
+        setAiGenerator("comfyui");
+      } else {
+        setAiGenerator("pollinations");
+      }
     });
     return () => {
       active = false;
@@ -258,22 +280,31 @@ export const ReplaceMedia: React.FC<Props> = ({
     }
   };
 
-  const handleGenerateComfy = async () => {
-    const cleanPrompt = comfyPrompt.trim();
+  const selectedAiStatus = aiProviders[aiGenerator];
+  const canRunSelectedAiGenerator = Boolean(selectedAiStatus?.available);
+
+  const handleGenerateAi = async () => {
+    const cleanPrompt = aiPrompt.trim();
     if (!cleanPrompt) {
       message.warning("Décrivez la scène à reconstituer visuellement.");
       return;
     }
-    setIsGeneratingComfy(true);
+    setIsGeneratingAi(true);
     try {
-      const res = await generateComfyUiReconstruction({ prompt: cleanPrompt });
+      const res = await generateAiReconstruction({
+        prompt: cleanPrompt,
+        provider: aiGenerator,
+      });
       if (!res.ok || !res.item) {
-        message.error(res.error || "La génération ComfyUI locale a échoué.");
+        message.error(
+          res.error ||
+            `La génération via ${selectedAiStatus?.label || aiGenerator} a échoué.`
+        );
         return;
       }
       handleSelectMediaResult(res.item);
     } finally {
-      setIsGeneratingComfy(false);
+      setIsGeneratingAi(false);
     }
   };
 
@@ -446,36 +477,80 @@ export const ReplaceMedia: React.FC<Props> = ({
         </Flex>
       </div>
 
-      {/* Local ComfyUI Visual Reconstruction (AI_RECONSTRUCTION) */}
+      {/* AI Visual Reconstruction (ComfyUI / Cloudflare Workers AI / Pollinations) */}
       <div className="mb-4 p-3 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 space-y-2">
         <Flex justify="space-between" align="center" wrap="wrap" gap="small">
           <Typography.Text strong className="text-xs text-amber-900 dark:text-amber-200">
-            Reconstitution visuelle par IA locale (ComfyUI)
+            Reconstitution visuelle par IA (Illustration conceptuelle)
           </Typography.Text>
-          <Tag
-            color={comfyHealth.available ? "gold" : "default"}
-            className="text-[10px] m-0"
-          >
-            {comfyHealth.available ? "ComfyUI locale prête" : "ComfyUI hors ligne"}
-          </Tag>
+          <Flex gap={4} wrap="wrap">
+            {(["comfyui", "cloudflare-ai", "pollinations"] as AiGeneratorId[]).map((genId) => {
+              const st = aiProviders[genId];
+              const shortName =
+                genId === "comfyui"
+                  ? "ComfyUI"
+                  : genId === "cloudflare-ai"
+                    ? "Cloudflare"
+                    : "Pollinations";
+              const isReady = genId === "pollinations" ? st.configured : st.available;
+              return (
+                <Tag
+                  key={genId}
+                  color={isReady ? "gold" : "default"}
+                  className="text-[10px] !mr-0"
+                >
+                  {shortName}
+                  {genId === "comfyui"
+                    ? st.available
+                      ? " (prêt)"
+                      : " (hors ligne)"
+                    : st.configured
+                      ? " (configuré)"
+                      : genId === "pollinations"
+                        ? " (sans clé / optionnelle)"
+                        : " (clé requise)"}
+                </Tag>
+              );
+            })}
+          </Flex>
         </Flex>
         <div className="text-[11px] text-amber-800 dark:text-amber-300">
           Usage strictement réservé à l&apos;illustration conceptuelle : la mention « Reconstitution visuelle » est incrustée automatiquement et l&apos;image ne peut pas être certifiée comme photo documentaire.
         </div>
+        <Select
+          size="small"
+          className="w-full"
+          value={aiGenerator}
+          onChange={(val) => setAiGenerator(val as AiGeneratorId)}
+          options={[
+            {
+              value: "comfyui",
+              label: `ComfyUI (Local)${aiProviders.comfyui.available ? " — prêt" : " — hors ligne"}`,
+            },
+            {
+              value: "cloudflare-ai",
+              label: `Cloudflare Workers AI (FLUX)${aiProviders["cloudflare-ai"].configured ? " — configuré" : " — clé requise"}`,
+            },
+            {
+              value: "pollinations",
+              label: `Pollinations (FLUX)${aiProviders.pollinations.configured ? " — configuré" : " — clé optionnelle"}`,
+            },
+          ]}
+        />
         <Flex gap="small">
           <Input
             size="small"
             placeholder="Ex : schéma d'un câble sous-marin européen, style éditorial sobre..."
-            value={comfyPrompt}
-            onChange={(e) => setComfyPrompt(e.target.value)}
-            onPressEnter={() => void handleGenerateComfy()}
-            disabled={!comfyHealth.available || isGeneratingComfy}
+            value={aiPrompt}
+            onChange={(e) => setAiPrompt(e.target.value)}
+            onPressEnter={() => void handleGenerateAi()}
+            disabled={!canRunSelectedAiGenerator || isGeneratingAi}
           />
           <Button
             size="small"
-            onClick={() => void handleGenerateComfy()}
-            loading={isGeneratingComfy}
-            disabled={!comfyHealth.available}
+            onClick={() => void handleGenerateAi()}
+            loading={isGeneratingAi}
+            disabled={!canRunSelectedAiGenerator}
           >
             Générer (IA)
           </Button>

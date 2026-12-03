@@ -242,7 +242,9 @@ function inferMediaSource(media: MediaAssetType): string {
   if (url.includes("pixabay.com")) return "Pixabay";
   if (url.includes("unsplash.com")) return "Unsplash";
   if (url.includes("europeana.eu")) return "Europeana";
-  if (url.includes("/api/media/generated/")) return "ComfyUI (IA locale)";
+  if (url.includes("/api/media/cached/") || url.includes("/api/media/generated/")) {
+    return "Reconstitution visuelle (IA)";
+  }
   return "Média externe";
 }
 

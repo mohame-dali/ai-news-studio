@@ -36,6 +36,8 @@ import {
   resetNewsDiscoveryCachesForTesting,
 } from "../../server/handlers/scrapingHandler.ts";
 import {
+  generateCloudflareAiImageServer,
+  generatePollinationsImageServer,
   resetMediaProviderCachesForTesting,
   validateLocalComfyUiUrl,
 } from "../../server/handlers/mediaHandler.ts";
@@ -55,6 +57,10 @@ const ENV_KEYS = [
   "COMFYUI_BASE_URL",
   "COMFYUI_MEDIA_DIR",
   "COMFYUI_OUTPUT_DIR",
+  "MEDIA_CACHE_DIR",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "CLOUDFLARE_API_TOKEN",
+  "POLLINATIONS_API_KEY",
 ] as const;
 
 const savedEnv: Record<string, string | undefined> = {};
@@ -806,5 +812,291 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     assert.ok(layout!.container.x + layout!.container.width <= safeZone.right);
     assert.ok(layout!.container.y >= safeZone.top);
     assert.ok(layout!.container.y + layout!.container.height < safeZone.bottom);
+  });
+
+  it("5. Supports cloudflare-ai & pollinations AI reconstruction providers, /api/media/cached storage, missing-key guards, and mandatory Reconstitution visuelle badge", async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p3-cloud-ai-"));
+    const cacheDir = path.join(tmpDir, "cached-media");
+    await fs.promises.mkdir(path.join(tmpDir, "dist"), { recursive: true });
+    process.env.MEDIA_CACHE_DIR = cacheDir;
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    delete process.env.POLLINATIONS_API_KEY;
+    process.env.COMFYUI_BASE_URL = "http://127.0.0.1:19888";
+
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN9cAAAAASUVORK5CYII=",
+      "base64"
+    );
+
+    const outboundCalls: Array<{
+      url: string;
+      method: string;
+      authHeader: string | null;
+      bodyText: string;
+    }> = [];
+
+    let pollinationsRequireAuth = true;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (urlStr.startsWith("http://127.0.0.1:")) {
+        return originalFetch(input, init);
+      }
+      const headersObj = new Headers(init?.headers || {});
+      const authHeader = headersObj.get("authorization");
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      outboundCalls.push({
+        url: urlStr,
+        method: init?.method || "GET",
+        authHeader,
+        bodyText,
+      });
+
+      if (urlStr.startsWith("https://api.cloudflare.com/client/v4/accounts/")) {
+        return new Response(tinyPng, {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        });
+      }
+
+      if (urlStr.startsWith("https://gen.pollinations.ai/image/")) {
+        if (pollinationsRequireAuth && !authHeader) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return new Response(tinyPng, {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        });
+      }
+
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { server, baseUrl } = await makeServer(tmpDir);
+    try {
+      // 5a. Missing credentials status & guards
+      const statusMissing = await (
+        await originalFetch(`${baseUrl}/api/media/ai-providers`)
+      ).json();
+      assert.equal(statusMissing.success, true);
+      assert.equal(statusMissing.providers["cloudflare-ai"].configured, false);
+      assert.equal(statusMissing.providers["cloudflare-ai"].available, false);
+      assert.equal(statusMissing.providers.pollinations.configured, false);
+
+      const cfMissingRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "cloudflare-ai",
+          prompt: "Architecture solaire européenne",
+        }),
+      });
+      assert.equal(cfMissingRes.status, 503);
+      const cfMissingJson = await cfMissingRes.json();
+      assert.equal(cfMissingJson.success, false);
+      assert.equal(cfMissingJson.configured, false);
+      assert.equal(outboundCalls.length, 0);
+
+      // Missing Pollinations key omits Authorization header and handles 401 cleanly
+      const polMissingRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "pollinations",
+          prompt: "Pont ferroviaire européen",
+        }),
+      });
+      assert.equal(polMissingRes.status, 503);
+      const polMissingJson = await polMissingRes.json();
+      assert.equal(polMissingJson.success, false);
+      assert.equal(polMissingJson.configured, false);
+      assert.match(polMissingJson.error, /POLLINATIONS_API_KEY/);
+      assert.equal(outboundCalls[0].authHeader, null);
+
+      // 5b. Configure credentials and test both providers via HTTP endpoints
+      const cfAccount = "cf_acct_test_123456";
+      const cfToken = "cf_secret_token_abcdef";
+      const polKey = "pol_secret_key_xyz789";
+      process.env.CLOUDFLARE_ACCOUNT_ID = cfAccount;
+      process.env.CLOUDFLARE_API_TOKEN = cfToken;
+      process.env.POLLINATIONS_API_KEY = polKey;
+      pollinationsRequireAuth = false;
+
+      const statusConfigured = await (
+        await originalFetch(`${baseUrl}/api/media/ai-providers`)
+      ).json();
+      assert.equal(statusConfigured.providers["cloudflare-ai"].configured, true);
+      assert.equal(statusConfigured.providers["cloudflare-ai"].available, true);
+      assert.equal(statusConfigured.providers.pollinations.configured, true);
+      assert.equal(statusConfigured.providers.pollinations.available, true);
+
+      // Cloudflare Workers AI route -> binary PNG -> /api/media/cached/...
+      const cfRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "cloudflare-ai",
+          prompt: "Réseau électrique européen",
+        }),
+      });
+      assert.equal(cfRes.status, 200);
+      const cfJson = await cfRes.json();
+      assert.equal(cfJson.success, true);
+      assert.equal(cfJson.item.provider, "generated");
+      assert.equal(cfJson.item.provenance, "AI_RECONSTRUCTION");
+      assert.equal(cfJson.item.editorialUseAllowed, true);
+      assert.ok(cfJson.item.url.startsWith("/api/media/cached/ai-cf-"));
+      assert.equal(JSON.stringify(cfJson).includes(cfAccount), false);
+      assert.equal(JSON.stringify(cfJson).includes(cfToken), false);
+      assert.equal(JSON.stringify(cfJson).includes(cacheDir), false);
+
+      const cfOutbound = outboundCalls.find((c) =>
+        c.url.includes("/ai/run/@cf/black-forest-labs/flux-1-schnell")
+      );
+      assert.ok(cfOutbound);
+      assert.equal(
+        cfOutbound.url,
+        `https://api.cloudflare.com/client/v4/accounts/${cfAccount}/ai/run/@cf/black-forest-labs/flux-1-schnell`
+      );
+      assert.equal(cfOutbound.authHeader, `Bearer ${cfToken}`);
+      assert.deepEqual(JSON.parse(cfOutbound.bodyText), {
+        prompt: "Réseau électrique européen",
+        width: 1080,
+        height: 1920,
+      });
+
+      // Verify Cloudflare JSON base64 envelope decoding too
+      const cfJsonEnvelope = await generateCloudflareAiImageServer({
+        prompt: "Éolienne en mer du Nord",
+        mediaDir: cacheDir,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              success: true,
+              result: { image: tinyPng.toString("base64") },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )) as typeof fetch,
+      });
+      assert.equal(cfJsonEnvelope.ok, true);
+      assert.ok(cfJsonEnvelope.item?.url.startsWith("/api/media/cached/ai-cf-"));
+      assert.equal(cfJsonEnvelope.item?.provenance, "AI_RECONSTRUCTION");
+
+      // Pollinations route -> GET https://gen.pollinations.ai/image/... -> /api/media/cached/...
+      const polRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "pollinations",
+          prompt: "Câble sous-marin Atlantique",
+        }),
+      });
+      assert.equal(polRes.status, 200);
+      const polJson = await polRes.json();
+      assert.equal(polJson.success, true);
+      assert.equal(polJson.item.provider, "generated");
+      assert.equal(polJson.item.provenance, "AI_RECONSTRUCTION");
+      assert.equal(polJson.item.editorialUseAllowed, true);
+      assert.ok(polJson.item.url.startsWith("/api/media/cached/ai-pollinations-"));
+      assert.equal(JSON.stringify(polJson).includes(polKey), false);
+      assert.equal(JSON.stringify(polJson).includes(cacheDir), false);
+
+      const polOutbound = outboundCalls.find((c) =>
+        c.url.startsWith(
+          `https://gen.pollinations.ai/image/${encodeURIComponent("Câble sous-marin Atlantique")}`
+        )
+      );
+      assert.ok(polOutbound);
+      assert.equal(
+        polOutbound.url,
+        `https://gen.pollinations.ai/image/${encodeURIComponent("Câble sous-marin Atlantique")}?model=flux&width=1080&height=1920&nologo=true`
+      );
+      assert.equal(polOutbound.authHeader, `Bearer ${polKey}`);
+
+      // Verify /api/media/cached/:filename serves with nosniff and blocks traversal
+      const cachedCfRes = await originalFetch(`${baseUrl}${cfJson.item.url}`);
+      assert.equal(cachedCfRes.status, 200);
+      assert.equal(cachedCfRes.headers.get("x-content-type-options"), "nosniff");
+
+      const cachedPolRes = await originalFetch(`${baseUrl}${polJson.item.url}`);
+      assert.equal(cachedPolRes.status, 200);
+      assert.equal(cachedPolRes.headers.get("x-content-type-options"), "nosniff");
+
+      const cachedTraversal = await originalFetch(
+        `${baseUrl}/api/media/cached/..%2Fpackage.json`
+      );
+      assert.ok(cachedTraversal.status === 400 || cachedTraversal.status === 404);
+
+      // Rejects HTML/SVG payload spoofing via Pollinations
+      const polHtmlReject = await generatePollinationsImageServer({
+        prompt: "Test HTML reject",
+        mediaDir: cacheDir,
+        fetchImpl: (async () =>
+          new Response("<svg><script>alert(1)</script></svg>", {
+            status: 200,
+            headers: { "Content-Type": "image/svg+xml" },
+          })) as typeof fetch,
+      });
+      assert.equal(polHtmlReject.ok, false);
+
+      // 5c. Enforce documentary certification ban & Canvas "Reconstitution visuelle" badge for both
+      for (const item of [cfJson.item, polJson.item]) {
+        const seg = makeSegment({
+          id: `seg-${item.id}`,
+          mainMedia: {
+            type: "image",
+            provider: "generated",
+            provenance: "AI_RECONSTRUCTION",
+            url: item.url,
+            license: item.license,
+            licenseValidated: false,
+            author: item.author,
+            source: item.source,
+            editorialUseAllowed: true,
+            imageAsset: { id: item.id, size: { width: 1080, height: 1920 } },
+          },
+        });
+        assert.equal(isAiReconstructionMedia(seg.mainMedia), true);
+        assert.equal(isDocumentaryPhotoCertificationAllowed(seg.mainMedia), false);
+        assert.equal(applySegmentLicenseCertification(seg, true).ok, false);
+        const evalRes = evaluateSegmentMediaRights(seg);
+        assert.equal(evalRes.isBlocked, false);
+        assert.equal(evalRes.isAiReconstruction, true);
+        assert.match(formatMediaAttributionText(seg.mainMedia), /^ⓘ Reconstitution visuelle/);
+
+        const manuscript: ProcessedManuscript = {
+          meta: { title: "Reconstitution Cloud", pubdate: "2026-12-03", byline: "Rédaction" },
+          segments: [seg],
+        };
+        const { timelineSpec } = buildTimelineSpecFromManuscripts([manuscript]);
+        const { ctx, texts } = makeRecordingCanvasContext();
+        const loadedImages = new Map<string, HTMLImageElement | null>([
+          [item.url, { naturalWidth: 1080, naturalHeight: 1920 } as HTMLImageElement],
+        ]);
+        renderFrameAtTime(ctx, {
+          timeSec: 1.0,
+          manuscripts: [manuscript],
+          timelineSpec,
+          width: 1080,
+          height: 1920,
+          loadedImages,
+          sceneCache: createSceneGeometryCache(),
+          showLogo: false,
+        });
+        assert.ok(
+          texts.some((t) => t.text.includes("Reconstitution visuelle")),
+          `Canvas must render 'Reconstitution visuelle' badge for ${item.source}`
+        );
+      }
+    } finally {
+      await closeServer(server);
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

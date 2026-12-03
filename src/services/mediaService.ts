@@ -21,6 +21,22 @@ export interface MediaProviderStatus {
   generated?: boolean;
 }
 
+export type AiGeneratorId = "comfyui" | "cloudflare-ai" | "pollinations";
+
+export interface AiProviderEntryStatus {
+  configured: boolean;
+  available: boolean;
+  label: string;
+  comfyVersion?: string;
+  error?: string;
+}
+
+export interface AiProvidersStatus {
+  comfyui: AiProviderEntryStatus;
+  "cloudflare-ai": AiProviderEntryStatus;
+  pollinations: AiProviderEntryStatus;
+}
+
 export interface ComfyUiHealthStatus {
   configured: boolean;
   available: boolean;
@@ -60,14 +76,22 @@ const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
   europeana: "Europeana",
   openverse: "Openverse",
   wikimedia: "Wikimedia Commons",
-  generated: "ComfyUI (IA locale)",
+  generated: "Reconstitution visuelle (IA)",
 };
 
 function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
   if (item.provider) return item.provider;
   const src = (item.source || "").toLowerCase();
   const url = (item.url || "").toLowerCase();
-  if (src.includes("comfyui") || url.includes("/api/media/generated/")) return "generated";
+  if (
+    src.includes("comfyui") ||
+    src.includes("cloudflare") ||
+    src.includes("pollinations") ||
+    url.includes("/api/media/cached/") ||
+    url.includes("/api/media/generated/")
+  ) {
+    return "generated";
+  }
   if (src.includes("pixabay") || url.includes("pixabay.com")) return "pixabay";
   if (src.includes("unsplash") || url.includes("unsplash.com")) return "unsplash";
   if (src.includes("europeana") || url.includes("europeana.eu")) return "europeana";
@@ -149,6 +173,86 @@ function mapApiItemToMediaResult(
   };
 }
 
+export async function getAiProvidersStatus(): Promise<AiProvidersStatus> {
+  const fallback: AiProvidersStatus = {
+    comfyui: { configured: true, available: false, label: "ComfyUI (Local)" },
+    "cloudflare-ai": {
+      configured: false,
+      available: false,
+      label: "Cloudflare Workers AI (FLUX)",
+    },
+    pollinations: {
+      configured: false,
+      available: true,
+      label: "Pollinations (FLUX)",
+    },
+  };
+  try {
+    const res = await fetch("/api/media/ai-providers");
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as {
+      providers?: Partial<AiProvidersStatus>;
+    };
+    if (!data?.providers) return fallback;
+    return {
+      comfyui: data.providers.comfyui || fallback.comfyui,
+      "cloudflare-ai": data.providers["cloudflare-ai"] || fallback["cloudflare-ai"],
+      pollinations: data.providers.pollinations || fallback.pollinations,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function generateAiReconstruction(params: {
+  prompt: string;
+  provider?: AiGeneratorId;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+}): Promise<{ ok: boolean; item?: MediaResult; error?: string }> {
+  const prompt = params.prompt.trim();
+  if (!prompt) {
+    return { ok: false, error: "Veuillez saisir une description visuelle." };
+  }
+  const provider: AiGeneratorId = params.provider || "comfyui";
+  try {
+    const res = await fetch("/api/media/ai/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...params, provider }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      item?: any;
+      error?: string;
+    };
+    if (!res.ok || !data.success || !data.item) {
+      return {
+        ok: false,
+        error: data.error || `Génération IA indisponible (HTTP ${res.status}).`,
+      };
+    }
+    const mapped = mapApiItemToMediaResult(
+      {
+        ...data.item,
+        provider: "generated",
+        provenance: "AI_RECONSTRUCTION",
+        editorialUseAllowed: true,
+        license: data.item.license || `AI Reconstruction (${provider})`,
+      },
+      "generated"
+    );
+    return { ok: true, item: mapped };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Erreur réseau génération IA.",
+    };
+  }
+}
+
 export async function getComfyUiHealth(): Promise<ComfyUiHealthStatus> {
   try {
     const res = await fetch("/api/media/comfyui/health");
@@ -168,43 +272,7 @@ export async function generateComfyUiReconstruction(params: {
   height?: number;
   steps?: number;
 }): Promise<{ ok: boolean; item?: MediaResult; error?: string }> {
-  const prompt = params.prompt.trim();
-  if (!prompt) {
-    return { ok: false, error: "Veuillez saisir une description visuelle." };
-  }
-  try {
-    const res = await fetch("/api/media/comfyui/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      success?: boolean;
-      item?: any;
-      error?: string;
-    };
-    if (!res.ok || !data.success || !data.item) {
-      return {
-        ok: false,
-        error: data.error || `Génération ComfyUI indisponible (HTTP ${res.status}).`,
-      };
-    }
-    const mapped = mapApiItemToMediaResult(
-      {
-        ...data.item,
-        provider: "generated",
-        provenance: "AI_RECONSTRUCTION",
-        license: data.item.license || "AI Reconstruction (Local ComfyUI)",
-      },
-      "generated"
-    );
-    return { ok: true, item: mapped };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : "Erreur réseau ComfyUI.",
-    };
-  }
+  return generateAiReconstruction({ ...params, provider: "comfyui" });
 }
 
 export async function getMediaProvidersStatus(): Promise<MediaProviderStatus> {

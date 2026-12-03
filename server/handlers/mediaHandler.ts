@@ -78,7 +78,9 @@ function sanitizeMediaError(raw: string, secrets: Array<string | undefined>): st
     clean = clean.split(secret).join('[REDACTED]');
     clean = clean.split(encodeURIComponent(secret)).join('[REDACTED]');
   }
-  return clean.replace(/([?&](?:key|wskey|access_key|client_id)=)[^&\s]+/gi, '$1[REDACTED]');
+  return clean
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/([?&](?:key|wskey|access_key|client_id|token)=)[^&\s]+/gi, '$1[REDACTED]');
 }
 
 export function resolveMediaProviderKeys() {
@@ -87,6 +89,15 @@ export function resolveMediaProviderKeys() {
     pixabay: process.env.PIXABAY_API_KEY?.trim() || undefined,
     unsplash: process.env.UNSPLASH_ACCESS_KEY?.trim() || undefined,
     europeana: process.env.EUROPEANA_API_KEY?.trim() || undefined,
+  };
+}
+
+export function resolveAiProviderKeys() {
+  loadEnvFiles();
+  return {
+    cloudflareAccountId: process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || undefined,
+    cloudflareApiToken: process.env.CLOUDFLARE_API_TOKEN?.trim() || undefined,
+    pollinationsApiKey: process.env.POLLINATIONS_API_KEY?.trim() || undefined,
   };
 }
 
@@ -1308,6 +1319,93 @@ export async function handleMediaRequest(
     return true;
   }
 
+  if (fullUrl.pathname === '/api/media/ai-providers' && req.method === 'GET') {
+    const providers = await getAiProvidersStatusServer();
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ success: true, providers }));
+    return true;
+  }
+
+  if (fullUrl.pathname === '/api/media/ai/generate') {
+    if (req.method !== 'POST') {
+      res.statusCode = 405;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez POST.' }));
+      return true;
+    }
+
+    try {
+      const bodyStr = await readMediaJsonBody(req);
+      const parsed = bodyStr ? (JSON.parse(bodyStr) as Record<string, unknown>) : {};
+      const prompt = typeof parsed.prompt === 'string' ? parsed.prompt.trim() : '';
+      if (!prompt) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: 'Un prompt descriptif est requis pour la reconstitution visuelle.',
+          })
+        );
+        return true;
+      }
+
+      const rawProvider = typeof parsed.provider === 'string' ? parsed.provider.trim().toLowerCase() : 'comfyui';
+      if (
+        rawProvider !== 'comfyui' &&
+        rawProvider !== 'cloudflare-ai' &&
+        rawProvider !== 'pollinations'
+      ) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: 'Fournisseur IA inconnu. Valeurs autorisées : comfyui, cloudflare-ai, pollinations.',
+          })
+        );
+        return true;
+      }
+
+      const result = await generateAiImageServer({
+        provider: rawProvider,
+        prompt,
+        negativePrompt:
+          typeof parsed.negativePrompt === 'string' ? parsed.negativePrompt : undefined,
+        width: typeof parsed.width === 'number' ? parsed.width : undefined,
+        height: typeof parsed.height === 'number' ? parsed.height : undefined,
+        steps: typeof parsed.steps === 'number' ? parsed.steps : undefined,
+        seed: typeof parsed.seed === 'number' ? parsed.seed : undefined,
+        checkpoint: typeof parsed.checkpoint === 'string' ? parsed.checkpoint : undefined,
+      });
+
+      res.statusCode = result.ok ? 200 : 503;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: result.ok,
+          ...(typeof result.configured === 'boolean' ? { configured: result.configured } : {}),
+          item: result.item || null,
+          ...(result.error ? { error: result.error } : {}),
+        })
+      );
+    } catch (err) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Requête invalide pour la génération visuelle IA.',
+        })
+      );
+    }
+    return true;
+  }
+
   if (fullUrl.pathname === '/api/media/comfyui/health' && req.method === 'GET') {
     const health = await checkComfyUiHealthServer();
     res.statusCode = 200;
@@ -1376,37 +1474,15 @@ export async function handleMediaRequest(
     return true;
   }
 
+  if (fullUrl.pathname.startsWith('/api/media/cached/') && req.method === 'GET') {
+    const rawName = fullUrl.pathname.slice('/api/media/cached/'.length);
+    serveCachedMediaFile(rawName, res);
+    return true;
+  }
+
   if (fullUrl.pathname.startsWith('/api/media/generated/') && req.method === 'GET') {
     const rawName = fullUrl.pathname.slice('/api/media/generated/'.length);
-    const safeName = path.basename(rawName);
-    if (!/^comfy-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i.test(safeName)) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Nom de fichier média invalide.' }));
-      return true;
-    }
-
-    const baseDir = getComfyUiMediaDir();
-    const resolved = path.resolve(baseDir, safeName);
-    if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) {
-      res.statusCode = 404;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Image générée introuvable.' }));
-      return true;
-    }
-
-    const ext = path.extname(safeName).toLowerCase();
-    const mime =
-      ext === '.jpg' || ext === '.jpeg'
-        ? 'image/jpeg'
-        : ext === '.webp'
-          ? 'image/webp'
-          : 'image/png';
-    res.statusCode = 200;
-    res.setHeader('Content-Type', mime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    fs.createReadStream(resolved).pipe(res);
+    serveCachedMediaFile(rawName, res);
     return true;
   }
 
@@ -1415,11 +1491,50 @@ export async function handleMediaRequest(
 
 const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
 const ALLOWED_LOCAL_COMFY_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const SAFE_CACHED_MEDIA_NAME_RE =
+  /^(?:comfy|ai-cf|ai-pollinations|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i;
+
+export function getCachedMediaDir(): string {
+  loadEnvFiles();
+  const custom =
+    process.env.MEDIA_CACHE_DIR?.trim() || process.env.COMFYUI_MEDIA_DIR?.trim();
+  return custom ? path.resolve(custom) : path.resolve(process.cwd(), 'data', 'cached-media');
+}
 
 export function getComfyUiMediaDir(): string {
-  loadEnvFiles();
-  const custom = process.env.COMFYUI_MEDIA_DIR?.trim();
-  return custom ? path.resolve(custom) : path.resolve(process.cwd(), 'data', 'generated-media');
+  return getCachedMediaDir();
+}
+
+function serveCachedMediaFile(rawName: string, res: ServerResponse): void {
+  const safeName = path.basename(rawName);
+  if (!SAFE_CACHED_MEDIA_NAME_RE.test(safeName)) {
+    res.statusCode = 400;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ success: false, error: 'Nom de fichier média invalide.' }));
+    return;
+  }
+
+  const baseDir = getCachedMediaDir();
+  const resolved = path.resolve(baseDir, safeName);
+  if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) {
+    res.statusCode = 404;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ success: false, error: 'Image générée introuvable.' }));
+    return;
+  }
+
+  const ext = path.extname(safeName).toLowerCase();
+  const mime =
+    ext === '.jpg' || ext === '.jpeg'
+      ? 'image/jpeg'
+      : ext === '.webp'
+        ? 'image/webp'
+        : 'image/png';
+  res.statusCode = 200;
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  fs.createReadStream(resolved).pipe(res);
 }
 
 export function validateLocalComfyUiUrl(rawUrl?: string): URL {
@@ -1754,12 +1869,13 @@ export async function generateComfyUiImageServer(options: {
     const ext =
       rawExt === '.jpg' || rawExt === '.jpeg' || rawExt === '.webp' ? rawExt : '.png';
     const mediaId = `comfy-${crypto.randomUUID()}`;
-    const safeFilename = `${mediaId}${ext}`;
-    const mediaDir = options.mediaDir ? path.resolve(options.mediaDir) : getComfyUiMediaDir();
-    fs.mkdirSync(mediaDir, { recursive: true });
-    fs.writeFileSync(path.join(mediaDir, safeFilename), bytes);
+    const saved = saveCachedAiImageBuffer({
+      bytes,
+      mediaId,
+      ext,
+      mediaDir: options.mediaDir,
+    });
 
-    const publicUrl = `/api/media/generated/${safeFilename}`;
     const item: NormalizedMediaItem = {
       id: mediaId,
       mediaId,
@@ -1767,15 +1883,15 @@ export async function generateComfyUiImageServer(options: {
       provenance: 'AI_RECONSTRUCTION',
       type: 'image',
       mediaType: 'image',
-      url: publicUrl,
-      thumbnail: publicUrl,
+      url: saved.publicUrl,
+      thumbnail: saved.publicUrl,
       author: 'IA locale ComfyUI',
       width,
       height,
       license: 'AI Reconstruction (Local ComfyUI)',
       licenseUrl: '',
       source: 'ComfyUI (Reconstitution visuelle)',
-      sourceUrl: publicUrl,
+      sourceUrl: saved.publicUrl,
       attribution: 'ⓘ Reconstitution visuelle · IA locale ComfyUI',
       editorialUseAllowed: true,
       title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
@@ -1789,4 +1905,412 @@ export async function generateComfyUiImageServer(options: {
       error: `ComfyUI local indisponible : ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+export type AiGeneratorId = 'comfyui' | 'cloudflare-ai' | 'pollinations';
+
+export interface AiProvidersStatusMap {
+  comfyui: {
+    configured: boolean;
+    available: boolean;
+    label: string;
+    comfyVersion?: string;
+    error?: string;
+  };
+  'cloudflare-ai': {
+    configured: boolean;
+    available: boolean;
+    label: string;
+  };
+  pollinations: {
+    configured: boolean;
+    available: boolean;
+    label: string;
+  };
+}
+
+export async function getAiProvidersStatusServer(options: {
+  fetchImpl?: typeof fetch;
+} = {}): Promise<AiProvidersStatusMap> {
+  const [comfyHealth, aiKeys] = await Promise.all([
+    checkComfyUiHealthServer({ fetchImpl: options.fetchImpl }),
+    Promise.resolve(resolveAiProviderKeys()),
+  ]);
+  const cloudflareReady = Boolean(aiKeys.cloudflareAccountId && aiKeys.cloudflareApiToken);
+  return {
+    comfyui: {
+      configured: comfyHealth.configured,
+      available: comfyHealth.available,
+      label: 'ComfyUI (Local)',
+      ...(comfyHealth.comfyVersion ? { comfyVersion: comfyHealth.comfyVersion } : {}),
+      ...(comfyHealth.error ? { error: comfyHealth.error } : {}),
+    },
+    'cloudflare-ai': {
+      configured: cloudflareReady,
+      available: cloudflareReady,
+      label: 'Cloudflare Workers AI (FLUX)',
+    },
+    pollinations: {
+      configured: Boolean(aiKeys.pollinationsApiKey),
+      available: true,
+      label: 'Pollinations (FLUX)',
+    },
+  };
+}
+
+function detectSafeRasterExtension(
+  bytes: Buffer,
+  contentType?: string | null
+): '.png' | '.jpg' | '.webp' | null {
+  if (bytes.length < 8) return null;
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return '.png';
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return '.jpg';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return '.webp';
+  }
+  const ct = (contentType || '').toLowerCase();
+  if (ct.includes('image/png')) return '.png';
+  if (ct.includes('image/jpeg') || ct.includes('image/jpg')) return '.jpg';
+  if (ct.includes('image/webp')) return '.webp';
+  return null;
+}
+
+function saveCachedAiImageBuffer(params: {
+  bytes: Buffer;
+  mediaId: string;
+  ext: '.png' | '.jpg' | '.jpeg' | '.webp';
+  mediaDir?: string;
+}): { safeFilename: string; publicUrl: string } {
+  const safeFilename = `${params.mediaId}${params.ext}`;
+  const mediaDir = params.mediaDir ? path.resolve(params.mediaDir) : getCachedMediaDir();
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const resolved = path.resolve(mediaDir, safeFilename);
+  if (!resolved.startsWith(mediaDir + path.sep)) {
+    throw new Error('Chemin de stockage média non autorisé.');
+  }
+  fs.writeFileSync(resolved, params.bytes);
+  return {
+    safeFilename,
+    publicUrl: `/api/media/cached/${safeFilename}`,
+  };
+}
+
+export async function generateCloudflareAiImageServer(options: {
+  prompt: string;
+  width?: number;
+  height?: number;
+  fetchImpl?: typeof fetch;
+  mediaDir?: string;
+}): Promise<{ ok: boolean; configured?: boolean; item?: NormalizedMediaItem; error?: string }> {
+  const { cloudflareAccountId, cloudflareApiToken } = resolveAiProviderKeys();
+  if (!cloudflareAccountId || !cloudflareApiToken) {
+    return {
+      ok: false,
+      configured: false,
+      error:
+        'Cloudflare Workers AI non configuré sur le serveur (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN requis).',
+    };
+  }
+  if (!/^[a-zA-Z0-9_-]{6,128}$/.test(cloudflareAccountId)) {
+    return {
+      ok: false,
+      configured: false,
+      error: 'Format de CLOUDFLARE_ACCOUNT_ID invalide.',
+    };
+  }
+
+  const prompt = options.prompt.replace(/\s+/g, ' ').trim();
+  if (!prompt) {
+    return { ok: false, configured: true, error: 'Prompt vide.' };
+  }
+
+  const width =
+    typeof options.width === 'number' && Number.isFinite(options.width)
+      ? Math.min(1344, Math.max(256, Math.round(options.width)))
+      : 1080;
+  const height =
+    typeof options.height === 'number' && Number.isFinite(options.height)
+      ? Math.min(1920, Math.max(256, Math.round(options.height)))
+      : 1920;
+
+  const fetchFn = options.fetchImpl || fetch;
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${cloudflareAccountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
+
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cloudflareApiToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'image/png, image/jpeg, image/webp, application/json',
+      },
+      body: JSON.stringify({ prompt, width, height }),
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return {
+        ok: false,
+        configured: true,
+        error: sanitizeMediaError(
+          `Cloudflare Workers AI HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 160)}` : ''}`,
+          [cloudflareAccountId, cloudflareApiToken]
+        ),
+      };
+    }
+
+    let bytes: Buffer;
+    let ext: '.png' | '.jpg' | '.webp' | null = null;
+
+    if (contentType.toLowerCase().includes('application/json')) {
+      const json = (await res.json()) as {
+        success?: boolean;
+        result?: { image?: string } | string;
+        errors?: Array<{ message?: string }>;
+      };
+      if (json.success === false) {
+        const msg = json.errors?.[0]?.message || 'Échec Cloudflare Workers AI.';
+        return {
+          ok: false,
+          configured: true,
+          error: sanitizeMediaError(msg, [cloudflareAccountId, cloudflareApiToken]),
+        };
+      }
+      const rawImage =
+        typeof json.result === 'string'
+          ? json.result
+          : typeof json.result?.image === 'string'
+            ? json.result.image
+            : '';
+      const cleanB64 = rawImage.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '').trim();
+      if (!cleanB64) {
+        return {
+          ok: false,
+          configured: true,
+          error: 'Réponse JSON Cloudflare Workers AI sans image.',
+        };
+      }
+      bytes = Buffer.from(cleanB64, 'base64');
+      ext = detectSafeRasterExtension(bytes, 'image/png');
+    } else {
+      bytes = Buffer.from(await res.arrayBuffer());
+      ext = detectSafeRasterExtension(bytes, contentType);
+    }
+
+    if (!ext || bytes.length === 0) {
+      return {
+        ok: false,
+        configured: true,
+        error: 'Flux image retourné par Cloudflare Workers AI invalide ou vide.',
+      };
+    }
+
+    const mediaId = `ai-cf-${crypto.randomUUID()}`;
+    const saved = saveCachedAiImageBuffer({
+      bytes,
+      mediaId,
+      ext,
+      mediaDir: options.mediaDir,
+    });
+
+    const item: NormalizedMediaItem = {
+      id: mediaId,
+      mediaId,
+      provider: 'generated',
+      provenance: 'AI_RECONSTRUCTION',
+      type: 'image',
+      mediaType: 'image',
+      url: saved.publicUrl,
+      thumbnail: saved.publicUrl,
+      author: 'Cloudflare Workers AI (FLUX)',
+      width,
+      height,
+      license: 'AI Reconstruction (Cloudflare Workers AI · FLUX)',
+      licenseUrl: '',
+      source: 'Cloudflare Workers AI (FLUX)',
+      sourceUrl: saved.publicUrl,
+      attribution: 'ⓘ Reconstitution visuelle · Cloudflare Workers AI (FLUX)',
+      editorialUseAllowed: true,
+      title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
+      description: prompt,
+    };
+
+    return { ok: true, configured: true, item };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      error: sanitizeMediaError(
+        `Cloudflare Workers AI indisponible : ${err instanceof Error ? err.message : String(err)}`,
+        [cloudflareAccountId, cloudflareApiToken]
+      ),
+    };
+  }
+}
+
+export async function generatePollinationsImageServer(options: {
+  prompt: string;
+  width?: number;
+  height?: number;
+  fetchImpl?: typeof fetch;
+  mediaDir?: string;
+}): Promise<{ ok: boolean; configured?: boolean; item?: NormalizedMediaItem; error?: string }> {
+  const { pollinationsApiKey } = resolveAiProviderKeys();
+  const prompt = options.prompt.replace(/\s+/g, ' ').trim();
+  if (!prompt) {
+    return {
+      ok: false,
+      configured: Boolean(pollinationsApiKey),
+      error: 'Prompt vide.',
+    };
+  }
+
+  const width =
+    typeof options.width === 'number' && Number.isFinite(options.width)
+      ? Math.min(1344, Math.max(256, Math.round(options.width)))
+      : 1080;
+  const height =
+    typeof options.height === 'number' && Number.isFinite(options.height)
+      ? Math.min(1920, Math.max(256, Math.round(options.height)))
+      : 1920;
+
+  const fetchFn = options.fetchImpl || fetch;
+  const endpoint = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=flux&width=${width}&height=${height}&nologo=true`;
+  const headers: Record<string, string> = {
+    Accept: 'image/png, image/jpeg, image/webp',
+  };
+  if (pollinationsApiKey) {
+    headers.Authorization = `Bearer ${pollinationsApiKey}`;
+  }
+
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    if (!res.ok) {
+      const authHint =
+        (res.status === 401 || res.status === 403) && !pollinationsApiKey
+          ? 'Clé POLLINATIONS_API_KEY requise ou manquante sur le serveur.'
+          : `Pollinations HTTP ${res.status}.`;
+      return {
+        ok: false,
+        configured: Boolean(pollinationsApiKey),
+        error: sanitizeMediaError(authHint, [pollinationsApiKey]),
+      };
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const ext = detectSafeRasterExtension(bytes, contentType);
+    if (!ext || bytes.length === 0) {
+      return {
+        ok: false,
+        configured: Boolean(pollinationsApiKey),
+        error: 'Flux image retourné par Pollinations invalide ou vide.',
+      };
+    }
+
+    const mediaId = `ai-pollinations-${crypto.randomUUID()}`;
+    const saved = saveCachedAiImageBuffer({
+      bytes,
+      mediaId,
+      ext,
+      mediaDir: options.mediaDir,
+    });
+
+    const item: NormalizedMediaItem = {
+      id: mediaId,
+      mediaId,
+      provider: 'generated',
+      provenance: 'AI_RECONSTRUCTION',
+      type: 'image',
+      mediaType: 'image',
+      url: saved.publicUrl,
+      thumbnail: saved.publicUrl,
+      author: 'Pollinations (FLUX)',
+      width,
+      height,
+      license: 'AI Reconstruction (Pollinations · FLUX)',
+      licenseUrl: '',
+      source: 'Pollinations (FLUX)',
+      sourceUrl: saved.publicUrl,
+      attribution: 'ⓘ Reconstitution visuelle · Pollinations (FLUX)',
+      editorialUseAllowed: true,
+      title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
+      description: prompt,
+    };
+
+    return { ok: true, configured: Boolean(pollinationsApiKey), item };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: Boolean(pollinationsApiKey),
+      error: sanitizeMediaError(
+        `Pollinations indisponible : ${err instanceof Error ? err.message : String(err)}`,
+        [pollinationsApiKey]
+      ),
+    };
+  }
+}
+
+export async function generateAiImageServer(options: {
+  provider?: AiGeneratorId;
+  prompt: string;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  seed?: number;
+  checkpoint?: string;
+  fetchImpl?: typeof fetch;
+  mediaDir?: string;
+}): Promise<{ ok: boolean; configured?: boolean; item?: NormalizedMediaItem; error?: string }> {
+  const provider: AiGeneratorId = options.provider || 'comfyui';
+  if (provider === 'cloudflare-ai') {
+    return generateCloudflareAiImageServer({
+      prompt: options.prompt,
+      width: options.width,
+      height: options.height,
+      fetchImpl: options.fetchImpl,
+      mediaDir: options.mediaDir,
+    });
+  }
+  if (provider === 'pollinations') {
+    return generatePollinationsImageServer({
+      prompt: options.prompt,
+      width: options.width,
+      height: options.height,
+      fetchImpl: options.fetchImpl,
+      mediaDir: options.mediaDir,
+    });
+  }
+  return generateComfyUiImageServer({
+    prompt: options.prompt,
+    negativePrompt: options.negativePrompt,
+    width: options.width,
+    height: options.height,
+    steps: options.steps,
+    seed: options.seed,
+    checkpoint: options.checkpoint,
+    fetchImpl: options.fetchImpl,
+    mediaDir: options.mediaDir,
+  });
 }
