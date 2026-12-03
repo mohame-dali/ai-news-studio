@@ -256,6 +256,8 @@ export type MediaAsset = {
   promptSummary?: string;
   aiGeneratorProvider?: string;
   aiTypeLabel?: "Illustration générée par IA" | "Reconstitution visuelle";
+  disclosureLabel?: string;
+  stylePreset?: "editorial_illustration" | "photorealistic_editorial_reconstruction";
   fitScore?: number;
 };
 
@@ -289,6 +291,10 @@ export const imageSchema = z.object({
   promptSummary: z.string().optional(),
   aiGeneratorProvider: z.string().optional(),
   aiTypeLabel: z.enum(["Illustration générée par IA", "Reconstitution visuelle"]).optional(),
+  disclosureLabel: z.string().optional(),
+  stylePreset: z
+    .enum(["editorial_illustration", "photorealistic_editorial_reconstruction"])
+    .optional(),
   fitScore: z.number().min(0).max(100).optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
@@ -328,6 +334,10 @@ export const videoSchema = z.object({
   promptSummary: z.string().optional(),
   aiGeneratorProvider: z.string().optional(),
   aiTypeLabel: z.enum(["Illustration générée par IA", "Reconstitution visuelle"]).optional(),
+  disclosureLabel: z.string().optional(),
+  stylePreset: z
+    .enum(["editorial_illustration", "photorealistic_editorial_reconstruction"])
+    .optional(),
   fitScore: z.number().min(0).max(100).optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
@@ -640,11 +650,27 @@ export const imageBriefModeEnum = z.enum([
   "reconstitution",
 ]);
 export type ImageBriefMode = z.infer<typeof imageBriefModeEnum>;
+export type VisualIntent = ImageBriefMode;
+
+export const imageStylePresetEnum = z.enum([
+  "editorial_illustration",
+  "photorealistic_editorial_reconstruction",
+]);
+export type ImageStylePreset = z.infer<typeof imageStylePresetEnum>;
 
 export const imageBriefSchema = z.object({
   segmentId: z.string(),
   visualMode: imageBriefModeEnum,
+  visualIntent: imageBriefModeEnum.optional(),
+  stylePreset: imageStylePresetEnum.optional(),
+  subject: z.string().optional(),
   subjectSummary: z.string(),
+  context: z.string().optional(),
+  requiredElements: z.array(z.string()).optional(),
+  sourceFactIds: z.array(z.string()).optional(),
+  aspectRatio: z.string().optional(),
+  bottomSafeAreaReserved: z.boolean().optional(),
+  disclosureLabel: z.string().optional(),
   scenePrompt: z.string(),
   styleDirectives: z.array(z.string()),
   forbiddenElements: z.array(z.string()),
@@ -681,6 +707,8 @@ export const aiImageCandidateSchema = z.object({
   aiTypeLabel: z
     .enum(["Illustration générée par IA", "Reconstitution visuelle"])
     .optional(),
+  stylePreset: imageStylePresetEnum.optional(),
+  disclosureLabel: z.string().optional(),
   fitCheck: imageFitCheckSchema.optional(),
   width: z.number().optional(),
   height: z.number().optional(),

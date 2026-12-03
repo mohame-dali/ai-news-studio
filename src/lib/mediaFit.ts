@@ -1,7 +1,10 @@
 import type {
   BroadcastNewsCategory,
   GraphicMode,
+  ImageBrief,
+  ImageBriefMode,
   ImageFitCheck,
+  ImageStylePreset,
   MediaFitScore,
   NewsSceneSpec,
   PersistedExtractedFact,
@@ -48,6 +51,8 @@ export interface MediaFitCandidateInput {
   type?: "image" | "video";
   mediaType?: "image" | "video";
   provider?: string;
+  stylePreset?: ImageStylePreset;
+  visualIntent?: ImageBriefMode;
 }
 
 export interface MediaFitContext {
@@ -58,6 +63,8 @@ export interface MediaFitContext {
   minWidth?: number;
   minHeight?: number;
   minScore?: number;
+  stylePreset?: ImageStylePreset;
+  visualIntent?: ImageBriefMode;
 }
 
 export function scoreMediaCandidateFit(
@@ -106,7 +113,8 @@ export function scoreMediaCandidateFit(
   ]
     .join(" ")
     .trim();
-  const candidateCorpusClean = normalizeFitText(candidateCorpusRaw);
+  const candidatePositiveRaw = stripNegatedEditorialClauses(candidateCorpusRaw);
+  const candidateCorpusClean = normalizeFitText(candidatePositiveRaw);
   const candidateTokens = tokenizeFitTerms(candidateCorpusRaw);
 
   let matchedCount = 0;
@@ -524,14 +532,156 @@ export function routeSemanticSceneForSegment(
 // P1-G: AI & Editorial Image Fit + Misleading-Risk Evaluation
 // ============================================================================
 
+export function stripNegatedEditorialClauses(rawText?: string | null): string {
+  const input = (rawText || "").trim();
+  if (!input) return "";
+  return input
+    .replace(
+      /(?:^|[.;\n])\s*(?:negative\s+constraints?|contraintes?\s+n[eé]gatives?|negatives?|exclusions?)\s*:[^.;\n]*/gi,
+      " "
+    )
+    .replace(
+      /\b(?:no|without|sans|aucun|aucune|avoid|exclure)\s+[^.,;\n]+/gi,
+      " "
+    )
+    .replace(
+      /\b(?:reserved|r[eé]serv[eé]e?)\s+(?:for|aux?)\s+(?:subtitles|captions|sous[- ]?titres?|lower[- ]?thirds?(?:\s+banners?)?|bandeaux?)[^.,;\n]*/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const NON_PERSON_PROPER_WORDS = new Set([
+  "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux", "en", "dans",
+  "sur", "sous", "pour", "par", "avec", "sans", "vers", "chez", "entre", "selon",
+  "apres", "avant", "pendant", "the", "a", "an", "in", "on", "at", "for", "by",
+  "with", "from", "of", "to", "into",
+  "paris", "lyon", "marseille", "toulouse", "bordeaux", "lille", "nantes", "strasbourg",
+  "nice", "rennes", "dunkerque", "flamanville", "france", "europe", "bruxelles", "brussels",
+  "berlin", "londres", "london", "madrid", "rome", "washington", "pekin", "beijing",
+  "tokyo", "kyiv", "kiev", "moscou", "ukraine", "russie", "chine", "allemagne",
+  "italie", "espagne", "etats", "unis", "royaume", "uni", "proche", "orient", "moyen",
+  "normandie", "bretagne", "occitanie", "aquitaine", "provence", "alsace", "corse",
+  "ile", "defense", "champs", "elysees", "notre", "dame", "tour", "eiffel", "gare",
+  "nord", "sud", "est", "ouest", "port", "havre", "maison", "blanche", "white", "house",
+  "wall", "street", "downing", "palais", "elysee", "kremlin", "monde", "figaro",
+  "liberation", "reuters", "afp", "bloomberg", "bfmtv", "franceinfo",
+  "union", "europeenne", "european", "parlement", "parliament", "commission", "banque",
+  "centrale", "central", "bank", "conseil", "council", "constitutionnel", "municipal",
+  "assemblee", "assembly", "nationale", "national", "senat", "senate", "cour", "court",
+  "supreme", "comptes", "gouvernement", "government", "ministere", "ministry", "agence",
+  "agency", "nations", "unies", "united", "world", "mondiale", "fond", "monetaire",
+  "croix", "rouge", "red", "cross", "air", "credit", "agricole",
+  "transition", "energetique", "plan", "climat", "climate", "budget", "accord", "sommet",
+  "summit", "crise", "crisis", "loi", "projet", "project", "rapport", "report", "etude",
+  "study", "secteur", "sector", "marche", "market", "systeme", "system", "reseau",
+  "network", "centrale", "usine", "factory", "hopital", "hospital", "universite",
+  "university", "tribunal", "justice", "economie", "economy", "industrie", "industry",
+  "energie", "energy", "agriculture", "transport", "sante", "health", "securite", "security",
+  "editorial", "photographic", "reconstruction", "illustration", "reconstitution",
+  "visuelle", "visual", "subject", "sujet", "context", "contexte", "required", "elements",
+  "composition", "negative", "constraints", "format", "mobile", "frame", "cadre",
+  "jour", "clair", "actu", "direct", "news", "press", "media",
+  "janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout", "septembre",
+  "octobre", "novembre", "decembre", "january", "february", "march", "april", "may",
+  "june", "july", "august", "september", "october", "november", "december",
+]);
+
+const EXPLICIT_LIKENESS_CUE_RE =
+  /\b(?:photorealistic\s+(?:portrait|likeness|face)|portrait\s+photorealiste|portrait\s+realiste|exact\s+likeness|likeness\s+of|deepfake|sosie|ressemblance\s+exacte|identifiable\s+(?:person|individual|face|politician)|visage\s+identifiable|real\s+named\s+individual)\b/i;
+
+const HONORIFIC_PERSON_RE =
+  /(?:^|[\s'’"«(])(?:M\.|Mme|Monsieur|Madame|Pr[eé]sident(?:e)?|Ministre|Premier\s+ministre|Prime\s+Minister|Chancelier|Chanceli[eè]re|Chancellor|S[eé]nateur|D[eé]put[eé]|Maire|Mayor|PDG|CEO|Juge|Judge|Procureur|G[eé]n[eé]ral|Dr|Prof)\s+([A-ZÀ-Ö][a-zà-ö'’-]{2,20}(?:\s+(?:von|van|de|du|des|la|le|der|den|ten|ter|del|da|dos|das)){0,2}(?:\s+[A-ZÀ-Ö][a-zà-ö'’-]{2,20})?)/;
+
+const CAPITALIZED_PERSON_PAIR_RE =
+  /(?:^|[\s'’"«(])([A-ZÀ-Ö][a-zà-ö-]{2,20}(?:\s+(?:von|van|de|du|des|la|le|der|den|ten|ter|del|da|dos|das)){0,2}\s+[A-ZÀ-Ö][a-zà-ö-]{2,20})(?=$|[\s.,;:!?)'"»])/g;
+
+const NAMED_PORTRAIT_OF_RE =
+  /\b(?:portrait|face|visage|likeness|photo(?:graph(?:ie)?)?|headshot)\s+(?:of|de|d['’])\s+([A-ZÀ-Ö][a-zà-ö-]{2,20}(?:(?:\s+(?:von|van|de|du|des|la|le|der|den|ten|ter|del|da|dos|das)){0,2}\s+[A-ZÀ-Ö][a-zà-ö-]{2,20})?)/;
+
+const SURNAME_PARTICLES = new Set([
+  "von", "van", "de", "du", "des", "la", "le", "der", "den", "ten", "ter", "del", "da", "dos", "das",
+]);
+
+export function detectNamedPersonLikenessRisk(
+  rawText?: string | null,
+  options: { checkCapitalizedNames?: boolean } = {}
+): { flagged: boolean; reason?: string; matchedName?: string } {
+  const positiveText = stripNegatedEditorialClauses(rawText);
+  if (!positiveText) return { flagged: false };
+
+  const normalizedPositive = normalizeFitText(positiveText);
+  if (EXPLICIT_LIKENESS_CUE_RE.test(normalizedPositive)) {
+    return {
+      flagged: true,
+      reason:
+        "Risque de ressemblance photoréaliste d'une personne réelle ou d'un portrait non documentaire.",
+    };
+  }
+
+  const portraitMatch = positiveText.match(NAMED_PORTRAIT_OF_RE);
+  if (portraitMatch?.[1]) {
+    const tokens = normalizeFitText(portraitMatch[1])
+      .split(/\s+/)
+      .filter((t) => !SURNAME_PARTICLES.has(t));
+    const hasNonStop = tokens.some((t) => !NON_PERSON_PROPER_WORDS.has(t));
+    if (hasNonStop) {
+      return {
+        flagged: true,
+        matchedName: portraitMatch[1].trim(),
+        reason: `Portrait ou ressemblance photoréaliste d'une personne nommée (${portraitMatch[1].trim()}) interdit.`,
+      };
+    }
+  }
+
+  if (options.checkCapitalizedNames !== false) {
+    const honorificMatch = positiveText.match(HONORIFIC_PERSON_RE);
+    if (honorificMatch?.[1]) {
+      const candidateName = honorificMatch[1].trim();
+      const tokens = normalizeFitText(candidateName)
+        .split(/\s+/)
+        .filter((t) => !SURNAME_PARTICLES.has(t));
+      if (tokens.some((t) => !NON_PERSON_PROPER_WORDS.has(t))) {
+        return {
+          flagged: true,
+          matchedName: candidateName,
+          reason: `Représentation photoréaliste d'une personne réelle nommée (${candidateName}) interdite.`,
+        };
+      }
+    }
+
+    CAPITALIZED_PERSON_PAIR_RE.lastIndex = 0;
+    let pairMatch: RegExpExecArray | null;
+    while ((pairMatch = CAPITALIZED_PERSON_PAIR_RE.exec(positiveText)) !== null) {
+      const rawCandidate = pairMatch[1].trim();
+      const tokens = normalizeFitText(rawCandidate)
+        .split(/\s+/)
+        .filter((t) => !SURNAME_PARTICLES.has(t));
+      if (
+        tokens.length >= 2 &&
+        tokens.every((t) => t.length >= 2 && !NON_PERSON_PROPER_WORDS.has(t))
+      ) {
+        return {
+          flagged: true,
+          matchedName: rawCandidate,
+          reason: `Représentation photoréaliste d'une personne réelle nommée (${rawCandidate}) interdite.`,
+        };
+      }
+    }
+  }
+
+  return { flagged: false };
+}
+
 const VISIBLE_TEXT_RISK_RE =
-  /\b(?:text|texte|letters?|typography|headline|banner|newspaper|journal|caption|watermark|filigrane|panneau|pancarte|ecrit|chiffres)\b/i;
+  /\b(?:text|texte|letters?|typography|headline|banner|newspaper|journal|caption|watermark|filigrane|panneau|pancarte|ecrit|chiffres|chyron)\b/i;
 
 const FAKE_ARCHIVE_CLAIM_RE =
-  /\b(?:archive\s*photo|breaking\s*news|live\s*cam|surveillance\s*footage|photo\s*afp|reuters\s*photo|authentic\s*photo|photo\s*reelle)\b/i;
+  /\b(?:archive\s*photo|photo\s*d['’]?archive|breaking\s*news|live\s*cam|surveillance\s*footage|videosurveillance|photo\s*afp|afp\s*photo|reuters\s*photo|ap\s*photo|authentic\s*photo|photo\s*authentique|photo\s*reelle|photo\s*officielle|documentary\s*proof|preuve\s*documentaire|documentary\s*stamp|tampon\s*d['’]?archive)\b/i;
 
 const LIKENESS_RISK_RE =
-  /\b(?:photorealistic\s+portrait|exact\s+likeness|deepfake|sosie|portrait\s+realiste)\b/i;
+  /\b(?:photorealistic\s+(?:portrait|likeness|face)|exact\s+likeness|deepfake|sosie|portrait\s+realiste|portrait\s+photorealiste)\b/i;
 
 export function evaluateImageFitAndRisk(
   candidate: MediaFitCandidateInput & {
@@ -540,25 +690,32 @@ export function evaluateImageFitAndRisk(
   },
   context: MediaFitContext = {}
 ): ImageFitCheck {
+  const effectiveStylePreset = candidate.stylePreset || context.stylePreset;
+  const effectiveVisualIntent = candidate.visualIntent || context.visualIntent;
+
   const baseFit = scoreMediaCandidateFit(
     {
       ...candidate,
       description: candidate.description || candidate.prompt,
+      stylePreset: effectiveStylePreset,
+      visualIntent: effectiveVisualIntent,
     },
     {
       ...context,
+      stylePreset: effectiveStylePreset,
+      visualIntent: effectiveVisualIntent,
       minScore: context.minScore ?? 60,
     }
   );
 
-  const combinedText = normalizeFitText(
-    [
-      candidate.prompt || "",
-      candidate.title || "",
-      candidate.description || "",
-      candidate.attribution || "",
-    ].join(" ")
-  );
+  const combinedRaw = [
+    candidate.prompt || "",
+    candidate.title || "",
+    candidate.description || "",
+    candidate.attribution || "",
+  ].join(" ");
+  const positiveRaw = stripNegatedEditorialClauses(combinedRaw);
+  const combinedText = normalizeFitText(positiveRaw);
 
   const reasons = [...baseFit.reasons];
   let misleadingRisk = 0;
@@ -572,14 +729,21 @@ export function evaluateImageFitAndRisk(
   if (FAKE_ARCHIVE_CLAIM_RE.test(combinedText)) {
     misleadingRisk += 65;
     reasons.push(
-      "Risque trompeur élevé : mention d'archive photo authentique ou de direct non compatible avec une illustration."
+      "Risque trompeur élevé : mention d'archive photo authentique, de tampon documentaire ou de direct incompatible avec un visuel généré."
     );
   }
 
-  if (LIKENESS_RISK_RE.test(combinedText)) {
-    misleadingRisk += 40;
+  const likenessResult = detectNamedPersonLikenessRisk(positiveRaw, {
+    checkCapitalizedNames:
+      effectiveStylePreset === "photorealistic_editorial_reconstruction" ||
+      Boolean(candidate.isAiGenerated),
+  });
+
+  if (LIKENESS_RISK_RE.test(combinedText) || likenessResult.flagged) {
+    misleadingRisk += 65;
     reasons.push(
-      "Risque de ressemblance trompeuse avec une personne réelle."
+      likenessResult.reason ||
+        "Risque critique de ressemblance photoréaliste trompeuse avec une personne réelle."
     );
   }
 
@@ -614,5 +778,56 @@ export function evaluateImageFitAndRisk(
     blocked,
     reasons: Array.from(new Set(reasons)),
   };
+}
+
+function isImageBriefLike(
+  input: (MediaFitCandidateInput & { prompt?: string; isAiGenerated?: boolean }) | ImageBrief
+): input is ImageBrief {
+  return "scenePrompt" in input && typeof input.scenePrompt === "string";
+}
+
+export function evaluateImageFit(
+  input:
+    | (MediaFitCandidateInput & { prompt?: string; isAiGenerated?: boolean })
+    | ImageBrief,
+  context: MediaFitContext = {}
+): ImageFitCheck {
+  if (isImageBriefLike(input)) {
+    const briefCandidate: MediaFitCandidateInput & {
+      prompt?: string;
+      isAiGenerated?: boolean;
+    } = {
+      url: "/api/media/cached/brief-preview.png",
+      prompt: input.scenePrompt,
+      title: input.subject || input.subjectSummary,
+      description: [
+        input.subject || input.subjectSummary,
+        input.context || "",
+        ...(input.requiredElements || []),
+      ]
+        .filter(Boolean)
+        .join(" "),
+      width: context.orientation === "landscape" ? 1920 : 1080,
+      height: context.orientation === "landscape" ? 1080 : 1920,
+      isAiGenerated: true,
+      stylePreset: input.stylePreset || context.stylePreset,
+      visualIntent: input.visualIntent || input.visualMode || context.visualIntent,
+    };
+
+    const inferredSegmentText =
+      context.segmentText ||
+      input.normalizedNarration ||
+      input.subject ||
+      input.subjectSummary;
+
+    return evaluateImageFitAndRisk(briefCandidate, {
+      ...context,
+      segmentText: inferredSegmentText,
+      stylePreset: briefCandidate.stylePreset,
+      visualIntent: briefCandidate.visualIntent,
+    });
+  }
+
+  return evaluateImageFitAndRisk(input, context);
 }
 

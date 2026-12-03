@@ -82,6 +82,8 @@ export interface MediaResult {
   imageSha256?: string;
   sidecarImageSha256?: string;
   aiTypeLabel?: "Illustration générée par IA" | "Reconstitution visuelle";
+  disclosureLabel?: string;
+  stylePreset?: "editorial_illustration" | "photorealistic_editorial_reconstruction";
   promptSummary?: string;
   aiGeneratorProvider?: string;
   seed?: number;

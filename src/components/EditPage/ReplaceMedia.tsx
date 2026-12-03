@@ -3,6 +3,7 @@ import type {
   AiImageCandidate,
   ImageBrief,
   ImageFitCheck,
+  ImageStylePreset,
   MediaAssetType,
   SegmentType,
   Tab,
@@ -55,11 +56,19 @@ import {
   isFreeEditorialProviderLicense,
 } from "@/lib/renderedMedia";
 import {
+  applyPhotorealisticEditorialReconstructionPreset,
+  EDITORIAL_ILLUSTRATION_PRESET,
   generateImageBriefFromSegment,
   getActiveSegmentText,
+  MANDATORY_RECONSTRUCTION_DISCLOSURE,
   normalizeNarrationForImageBrief,
+  PHOTOREALISTIC_EDITORIAL_RECONSTRUCTION_PRESET,
+  resolveReconstructionPresetPair,
 } from "@/lib/imageBriefGenerator";
-import { evaluateImageFitAndRisk } from "@/lib/imageFitScoring";
+import {
+  detectNamedPersonLikenessRisk,
+  evaluateImageFit,
+} from "@/lib/imageFitScoring";
 import { fr } from "@/lib/i18n";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
 
@@ -146,6 +155,27 @@ export const ReplaceMedia: React.FC<Props> = ({
       ? currentMedia.aiTypeLabel
       : "Reconstitution visuelle"
   );
+  const [aiStylePreset, setAiStylePreset] = useState<ImageStylePreset>(() => {
+    const initialLabel =
+      currentMedia && "aiTypeLabel" in currentMedia && currentMedia.aiTypeLabel
+        ? currentMedia.aiTypeLabel
+        : "Reconstitution visuelle";
+    if (initialLabel !== "Reconstitution visuelle") {
+      return "editorial_illustration";
+    }
+    if (currentMedia && "stylePreset" in currentMedia && currentMedia.stylePreset) {
+      return currentMedia.stylePreset;
+    }
+    return segment?.imageBrief?.stylePreset || "editorial_illustration";
+  });
+  const presetPair = useMemo(
+    () =>
+      resolveReconstructionPresetPair({
+        aiTypeLabel,
+        requestedStylePreset: aiStylePreset,
+      }),
+    [aiTypeLabel, aiStylePreset]
+  );
   const [aiBrief, setAiBrief] = useState<ImageBrief | null>(
     () => segment?.imageBrief || null
   );
@@ -216,13 +246,15 @@ export const ReplaceMedia: React.FC<Props> = ({
         segment,
         tab,
         requireReadyDossier: false,
+        visualIntent: presetPair.visualIntent,
+        stylePreset: presetPair.stylePreset,
       });
       setAiBrief(brief);
       setAiPrompt(brief.scenePrompt);
     } catch {
-      // narration may be empty initially
+      // narration may be empty initially or rejected under strict likeness rules
     }
-  }, [segment, tab, aiPrompt]);
+  }, [segment, tab, aiPrompt, presetPair.visualIntent, presetPair.stylePreset]);
 
   const activeCandidate = useMemo(() => {
     if (candidates.length === 0) return null;
@@ -237,6 +269,59 @@ export const ReplaceMedia: React.FC<Props> = ({
     onUpdateAiCandidates?.(nextCandidates);
   };
 
+  const applyPresetToCurrentBrief = (
+    nextLabel: AiTypeLabel,
+    nextStylePreset: ImageStylePreset
+  ) => {
+    const resolved = resolveReconstructionPresetPair({
+      aiTypeLabel: nextLabel,
+      requestedStylePreset: nextStylePreset,
+    });
+    if (!segment && !aiBrief) return;
+
+    try {
+      let nextBrief: ImageBrief | null = null;
+      if (resolved.stylePreset === "photorealistic_editorial_reconstruction") {
+        const sourceBrief =
+          aiBrief ||
+          (segment
+            ? generateImageBriefFromSegment({
+                segment,
+                tab,
+                requireReadyDossier: false,
+                visualIntent: "reconstitution",
+              })
+            : null);
+        if (sourceBrief) {
+          nextBrief = applyPhotorealisticEditorialReconstructionPreset(sourceBrief, {
+            visualIntent: "reconstitution",
+          });
+        }
+      } else if (segment) {
+        nextBrief = generateImageBriefFromSegment({
+          segment,
+          tab,
+          requireReadyDossier: false,
+          visualIntent: resolved.visualIntent,
+          stylePreset: "editorial_illustration",
+        });
+      }
+
+      if (nextBrief) {
+        setBriefBlocker(null);
+        setAiBrief(nextBrief);
+        setAiPrompt(nextBrief.scenePrompt);
+      }
+    } catch (err) {
+      const reason =
+        err instanceof Error
+          ? err.message
+          : "Impossible d'appliquer le style photoréaliste à ce brief.";
+      setBriefBlocker(reason);
+      message.warning(reason);
+    }
+  };
+
   const handlePrefillBrief = () => {
     if (!segment) {
       message.warning("Aucune séquence active pour extraire un brief.");
@@ -247,11 +332,17 @@ export const ReplaceMedia: React.FC<Props> = ({
         segment,
         tab,
         requireReadyDossier: Boolean(tab?.youtubeDossier),
+        visualIntent: presetPair.visualIntent,
+        stylePreset: presetPair.stylePreset,
       });
       setBriefBlocker(null);
       setAiBrief(brief);
       setAiPrompt(brief.scenePrompt);
-      message.success("Brief visuel généré à partir du script et des faits vérifiés.");
+      message.success(
+        presetPair.stylePreset === "photorealistic_editorial_reconstruction"
+          ? `Brief photoréaliste 9:16 généré avec mention « ${MANDATORY_RECONSTRUCTION_DISCLOSURE} ».`
+          : "Brief visuel généré à partir du script et des faits vérifiés."
+      );
     } catch (err) {
       const reason =
         err instanceof Error
@@ -392,6 +483,8 @@ export const ReplaceMedia: React.FC<Props> = ({
             generatedByAi: true,
             visualStatus: item.visualStatus || ("pending_review" as const),
             aiTypeLabel: resolvedAiLabel,
+            ...(item.disclosureLabel ? { disclosureLabel: item.disclosureLabel } : {}),
+            ...(item.stylePreset ? { stylePreset: item.stylePreset } : {}),
             ...(item.provenanceSidecarUrl
               ? { provenanceSidecarUrl: item.provenanceSidecarUrl }
               : {}),
@@ -479,7 +572,7 @@ export const ReplaceMedia: React.FC<Props> = ({
         return;
       }
 
-      const fitCheck: ImageFitCheck = evaluateImageFitAndRisk(
+      const fitCheck: ImageFitCheck = evaluateImageFit(
         {
           prompt: promptToUse,
           title: res.item.title,
@@ -489,11 +582,15 @@ export const ReplaceMedia: React.FC<Props> = ({
           width: res.item.width || 1080,
           height: res.item.height || 1920,
           isAiGenerated: true,
+          stylePreset: presetPair.stylePreset,
+          visualIntent: presetPair.visualIntent,
         },
         {
           segmentText: activeNarrationText || segment?.text,
           articleTitle: tab?.manuscript?.meta?.title || tab?.originalArticle?.title,
           orientation: "portrait",
+          stylePreset: presetPair.stylePreset,
+          visualIntent: presetPair.visualIntent,
         }
       );
 
@@ -510,8 +607,10 @@ export const ReplaceMedia: React.FC<Props> = ({
         seed: res.item.seed ?? seedToUse,
         width: res.item.width || 1080,
         height: res.item.height || 1920,
-        aiTypeLabel,
-        visualStatus: "pending_review",
+        aiTypeLabel: presetPair.aiTypeLabel,
+        stylePreset: presetPair.stylePreset,
+        disclosureLabel: presetPair.disclosureLabel,
+        visualStatus: presetPair.initialVisualStatus,
         fitCheck,
         createdAt: new Date().toISOString(),
       };
@@ -556,6 +655,19 @@ export const ReplaceMedia: React.FC<Props> = ({
       message.warning("Décrivez la scène à illustrer ou utilisez le préremplissage depuis le script.");
       return;
     }
+    if (presetPair.stylePreset === "photorealistic_editorial_reconstruction") {
+      const likenessCheck = detectNamedPersonLikenessRisk(cleanPrompt, {
+        checkCapitalizedNames: true,
+      });
+      if (likenessCheck.flagged) {
+        const msg =
+          likenessCheck.reason ||
+          "Génération bloquée : ressemblance photoréaliste d'une personne réelle nommée interdite.";
+        setBriefBlocker(msg);
+        message.error(msg);
+        return;
+      }
+    }
     await runAiGeneration(cleanPrompt, aiSeed);
   };
 
@@ -598,12 +710,24 @@ export const ReplaceMedia: React.FC<Props> = ({
         return;
       }
 
+      const resolvedStylePreset = candidate.stylePreset || presetPair.stylePreset;
+      const resolvedAiTypeLabel =
+        resolvedStylePreset === "photorealistic_editorial_reconstruction"
+          ? "Reconstitution visuelle"
+          : candidate.aiTypeLabel || aiTypeLabel;
+      const resolvedDisclosureLabel =
+        resolvedStylePreset === "photorealistic_editorial_reconstruction"
+          ? MANDATORY_RECONSTRUCTION_DISCLOSURE
+          : candidate.disclosureLabel || resolvedAiTypeLabel;
+
       const verifiedCandidate: AiImageCandidate = {
         ...candidate,
         imageSha256: candidate.imageSha256 || check.imageSha256,
         sidecarImageSha256: check.imageSha256,
         sidecarVerified: true,
-        aiTypeLabel,
+        aiTypeLabel: resolvedAiTypeLabel,
+        stylePreset: resolvedStylePreset,
+        disclosureLabel: resolvedDisclosureLabel,
         visualStatus: "approved",
       };
       const nextList = candidates.map((c) =>
@@ -625,12 +749,26 @@ export const ReplaceMedia: React.FC<Props> = ({
       );
       return;
     }
-    if (!candidate.sidecarVerified || !candidate.sidecarImageSha256) {
+    if (
+      candidate.visualStatus !== "approved" ||
+      !candidate.sidecarVerified ||
+      !candidate.sidecarImageSha256
+    ) {
       message.warning(
         "Validez d'abord le sidecar SHA-256 via « Valider ce visuel IA » avant d'appliquer."
       );
       return;
     }
+
+    const resolvedStylePreset = candidate.stylePreset || presetPair.stylePreset;
+    const effectiveAiTypeLabel: AiTypeLabel =
+      resolvedStylePreset === "photorealistic_editorial_reconstruction"
+        ? "Reconstitution visuelle"
+        : candidate.aiTypeLabel || aiTypeLabel;
+    const effectiveDisclosure =
+      resolvedStylePreset === "photorealistic_editorial_reconstruction"
+        ? MANDATORY_RECONSTRUCTION_DISCLOSURE
+        : candidate.disclosureLabel || effectiveAiTypeLabel;
 
     const mediaItem: MediaResult = {
       id: candidate.id,
@@ -646,27 +784,29 @@ export const ReplaceMedia: React.FC<Props> = ({
       author: `${candidate.provider} (IA)`,
       width: candidate.width,
       height: candidate.height,
-      license: `${aiTypeLabel} (${candidate.provider})`,
+      license: `${effectiveDisclosure} (${candidate.provider})`,
       licenseUrl: "",
       source: candidate.provider,
       sourceUrl: candidate.url,
-      attribution: `ⓘ ${aiTypeLabel} · ${candidate.provider}`,
+      attribution: `ⓘ ${effectiveDisclosure} · ${candidate.provider}`,
       editorialUseAllowed: true,
-      title: `${aiTypeLabel} : ${candidate.prompt.slice(0, 72)}`,
+      title: `${effectiveDisclosure} : ${candidate.prompt.slice(0, 72)}`,
       description: candidate.prompt,
       provenanceSidecarUrl: candidate.provenanceSidecarUrl,
       imageSha256: candidate.imageSha256,
       sidecarImageSha256: candidate.sidecarImageSha256,
-      aiTypeLabel,
+      aiTypeLabel: effectiveAiTypeLabel,
+      disclosureLabel: effectiveDisclosure,
+      stylePreset: resolvedStylePreset,
       promptSummary: candidate.prompt,
       aiGeneratorProvider: candidate.provider,
       seed: candidate.seed,
     };
 
-    const asset = buildAssetFromMediaResult(mediaItem, aiTypeLabel);
+    const asset = buildAssetFromMediaResult(mediaItem, effectiveAiTypeLabel);
     onSelectMedia(asset);
     onValidateLicense?.(false);
-    message.success(`Visuel IA appliqué à la séquence (${aiTypeLabel}).`);
+    message.success(`Visuel IA appliqué à la séquence (${effectiveDisclosure}).`);
   };
 
   const currentEditorialDisallowed = Boolean(
@@ -1112,7 +1252,17 @@ export const ReplaceMedia: React.FC<Props> = ({
                   size="small"
                   className="w-full"
                   value={aiTypeLabel}
-                  onChange={(val: AiTypeLabel) => setAiTypeLabel(val)}
+                  onChange={(val: AiTypeLabel) => {
+                    setAiTypeLabel(val);
+                    const nextStyle: ImageStylePreset =
+                      val === "Reconstitution visuelle"
+                        ? aiStylePreset
+                        : "editorial_illustration";
+                    if (val !== "Reconstitution visuelle") {
+                      setAiStylePreset("editorial_illustration");
+                    }
+                    applyPresetToCurrentBrief(val, nextStyle);
+                  }}
                   options={[
                     {
                       value: "Reconstitution visuelle",
@@ -1126,6 +1276,42 @@ export const ReplaceMedia: React.FC<Props> = ({
                 />
               </div>
             </div>
+
+            {aiTypeLabel === "Reconstitution visuelle" && (
+              <div className="space-y-1.5">
+                <Typography.Text className="text-[11px] text-gray-600 dark:text-gray-300 block">
+                  Style de reconstitution visuelle :
+                </Typography.Text>
+                <Select
+                  size="small"
+                  className="w-full"
+                  value={presetPair.stylePreset}
+                  onChange={(val: ImageStylePreset) => {
+                    setAiStylePreset(val);
+                    applyPresetToCurrentBrief("Reconstitution visuelle", val);
+                  }}
+                  options={[
+                    {
+                      value: "editorial_illustration",
+                      label: EDITORIAL_ILLUSTRATION_PRESET.labelFr,
+                    },
+                    {
+                      value: "photorealistic_editorial_reconstruction",
+                      label: PHOTOREALISTIC_EDITORIAL_RECONSTRUCTION_PRESET.labelFr,
+                    },
+                  ]}
+                />
+                {presetPair.stylePreset === "photorealistic_editorial_reconstruction" && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    className="text-[11px]"
+                    title={`Mention obligatoire associée : « ${MANDATORY_RECONSTRUCTION_DISCLOSURE} »`}
+                    description="Cadrage 9:16 avec zone de sécurité inférieure (25 %) pour sous-titres. Le visuel reste en attente de validation humaine (pending_review) jusqu'au clic sur « Valider ce visuel IA »."
+                  />
+                )}
+              </div>
+            )}
 
             {normalizedNarrationPreview && (
               <div className="p-2 rounded bg-white/80 dark:bg-gray-900/60 border border-amber-200/80 dark:border-amber-800/60 text-[11px]">
@@ -1189,7 +1375,7 @@ export const ReplaceMedia: React.FC<Props> = ({
                     className="w-full h-full object-cover"
                   />
                   <div className="absolute bottom-1 left-1 right-1 px-1 py-0.5 bg-black/75 text-white text-[9px] rounded text-center truncate">
-                    ⓘ {aiTypeLabel}
+                    ⓘ {activeCandidate.disclosureLabel || aiTypeLabel}
                   </div>
                 </div>
 
