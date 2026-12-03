@@ -7,6 +7,7 @@ import { handleMediaRequest } from './handlers/mediaHandler.ts';
 import { handleExportAuthRequest } from './handlers/exportAuthHandler.ts';
 import { handleTranscodeRequest } from './handlers/transcodeHandler.ts';
 import { handleOllamaProxyRequest } from './handlers/ollamaProxyHandler.ts';
+import { handleYouTubeRequest } from './handlers/youtubeHandler.ts';
 
 /**
  * Shared Node HTTP API router used by both Vite dev middleware (`plugins/*`)
@@ -30,6 +31,7 @@ export async function handleApiRequest(
   if (await handleExportAuthRequest(req, res)) return true;
   if (await handleTranscodeRequest(req, res)) return true;
   if (await handleOllamaProxyRequest(req, res)) return true;
+  if (await handleYouTubeRequest(req, res)) return true;
 
   res.statusCode = 404;
   res.setHeader('Content-Type', 'application/json');

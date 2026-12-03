@@ -33,6 +33,7 @@ import {
   SoundOutlined,
   ThunderboltOutlined,
   WarningOutlined,
+  YoutubeOutlined,
 } from "@ant-design/icons";
 import {
   ArticleSourceData,
@@ -68,6 +69,7 @@ import {
   fetchGdeltCoverageContextClient,
 } from "@/services/gdeltService";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
+import YouTubeResearchModal from "./YouTubeResearchModal";
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -123,6 +125,7 @@ export const EditorialWorkspace: FC<Props> = ({
   const [voiceOptions, setVoiceOptions] = useState<TtsVoiceOption[]>([]);
   const [kokoroAvailable, setKokoroAvailable] = useState(false);
   const [gdeltLoading, setGdeltLoading] = useState(false);
+  const [showYouTubeModal, setShowYouTubeModal] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -689,6 +692,15 @@ export const EditorialWorkspace: FC<Props> = ({
                 </Button>
               </Tooltip>
             )}
+            <Tooltip title="Recherche documentaire YouTube Data API v3 (optionnel, sans téléchargement)">
+              <Button
+                size="small"
+                icon={<YoutubeOutlined className="text-red-600" />}
+                onClick={() => setShowYouTubeModal(true)}
+              >
+                Recherche YouTube
+              </Button>
+            </Tooltip>
           </Flex>
 
           <Flex align="center" gap="small" wrap="wrap">
@@ -1053,6 +1065,12 @@ export const EditorialWorkspace: FC<Props> = ({
           )}
         </div>
       </Modal>
+
+      <YouTubeResearchModal
+        open={showYouTubeModal}
+        onClose={() => setShowYouTubeModal(false)}
+        tab={tab}
+      />
     </div>
   );
 };
