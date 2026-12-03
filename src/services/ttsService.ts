@@ -51,6 +51,7 @@ export interface TtsSpeechData {
 export interface TtsVoiceOption {
   id: string;
   name: string;
+  label?: string;
   gender: "Female" | "Male";
   provider: "msedge-tts" | "kokoro";
   langCode?: string;
@@ -122,8 +123,9 @@ export async function fetchAvailableTtsVoices(): Promise<{
     const fallback: TtsVoiceOption[] = [
       {
         id: DEFAULT_FRENCH_TTS_VOICE,
-        name: "Denise (Française - Naturelle)",
-        gender: "Female",
+        name: "Rémy (Multilingue)",
+        label: "Rémy (Multilingue)",
+        gender: "Male",
         provider: "msedge-tts",
         available: true,
       },
@@ -162,13 +164,13 @@ export function clearClientTtsCaches(): void {
   clientAudioBufferCache.clear();
 }
 
-export function getTtsCacheKey(text: string, voice = "fr-FR-DeniseNeural"): string {
+export function getTtsCacheKey(text: string, voice = DEFAULT_FRENCH_TTS_VOICE): string {
   return `${voice}:::${cleanSpokenText(text)}`;
 }
 
 export function getCachedTtsSpeech(
   text: string,
-  voice = "fr-FR-DeniseNeural"
+  voice = DEFAULT_FRENCH_TTS_VOICE
 ): TtsSpeechData | null {
   const clean = cleanSpokenText(text);
   if (!clean) return null;
@@ -177,7 +179,7 @@ export function getCachedTtsSpeech(
 
 export function getCachedTtsAudioBuffer(
   text: string,
-  voice = "fr-FR-DeniseNeural"
+  voice = DEFAULT_FRENCH_TTS_VOICE
 ): AudioBuffer | null {
   const clean = cleanSpokenText(text);
   if (!clean) return null;
@@ -326,7 +328,7 @@ export async function decodeAndCacheTtsAudioBuffer(
   speechData: TtsSpeechData,
   audioCtx?: AudioContext | null
 ): Promise<AudioBuffer | null> {
-  const voice = speechData.voice || "fr-FR-DeniseNeural";
+  const voice = speechData.voice || DEFAULT_FRENCH_TTS_VOICE;
   const cached = getCachedTtsAudioBuffer(spokenText, voice);
   if (cached) {
     return cached;

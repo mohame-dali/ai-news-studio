@@ -216,8 +216,9 @@ export const EditConfig: FC = () => {
                       : [
                           {
                             id: DEFAULT_FRENCH_TTS_VOICE,
-                            name: "Denise (Française - Naturelle)",
-                            gender: "Female" as const,
+                            name: "Rémy (Multilingue)",
+                            label: "Rémy (Multilingue)",
+                            gender: "Male" as const,
                             provider: "msedge-tts" as const,
                             available: true,
                           },
@@ -227,8 +228,8 @@ export const EditConfig: FC = () => {
                       disabled: v.provider === "kokoro" && !v.available,
                       label:
                         v.provider === "kokoro"
-                          ? `${v.name} — Kokoro local${v.available ? "" : " (indisponible)"}`
-                          : v.name,
+                          ? `${v.label || v.name} — Kokoro local${v.available ? "" : " (indisponible)"}`
+                          : (v.label || v.name),
                     }))}
                   />
                 </div>

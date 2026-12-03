@@ -352,6 +352,10 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
 
       const voicesJson = await (await originalFetch(`${baseUrl}/api/tts/voices`)).json();
       assert.equal(voicesJson.kokoroAvailable, true);
+      assert.equal(voicesJson.defaultVoice, "fr-FR-RemyMultilingualNeural");
+      assert.equal(voicesJson.voices[0].id, "fr-FR-RemyMultilingualNeural");
+      assert.equal(voicesJson.voices[0].label, "Rémy (Multilingue)");
+      assert.equal(voicesJson.voices[0].provider, "msedge-tts");
       assert.ok(voicesJson.voices.some((v: { id: string }) => v.id === "ff_siwis"));
 
       // Direct Kokoro synthesis produces WAV and exact duration
@@ -364,7 +368,30 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       assert.equal(kokoroRes.durationSec, 1.5);
       assert.ok(kokoroRes.words.length === 3);
 
-      // Voice resolution honors tab override -> config.people.default.voice -> Denise fallback
+      // Explicit Edge-TTS neural voices route directly to msedge-tts even when Kokoro is active
+      for (const explicitEdgeVoice of ["fr-FR-RemyMultilingualNeural", "fr-FR-DeniseNeural"]) {
+        let routedEdgeVoice = "";
+        const explicitEdgeRes = await synthesizeSpeechServer({
+          text: `Test explicite ${explicitEdgeVoice}.`,
+          voice: explicitEdgeVoice,
+          edgeSynthesizer: async (_text, voice) => {
+            routedEdgeVoice = voice;
+            return {
+              audioBase64: Buffer.from("ID3").toString("base64"),
+              durationSec: 1.25,
+              words: [{ text: "Test", offsetSec: 0, durationSec: 0.4 }],
+              mimeType: "audio/mpeg",
+              voice,
+              providerUsed: "msedge-tts",
+            };
+          },
+        });
+        assert.equal(explicitEdgeRes.providerUsed, "msedge-tts");
+        assert.equal(routedEdgeVoice, explicitEdgeVoice);
+        assert.equal(explicitEdgeRes.voice, explicitEdgeVoice);
+      }
+
+      // Voice resolution honors tab override -> config.people.default.voice -> Remy fallback
       assert.equal(
         resolveEffectiveVoice({ tabVoice: "ff_siwis", configVoice: "fr-FR-HenriNeural" }),
         "ff_siwis"
@@ -372,6 +399,10 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       assert.equal(
         resolveEffectiveVoice({ configVoice: "fr-FR-HenriNeural" }),
         "fr-FR-HenriNeural"
+      );
+      assert.equal(
+        resolveEffectiveVoice({ configVoice: "fr-FR-RemyMultilingualNeural", kokoroActive: true }),
+        "fr-FR-RemyMultilingualNeural"
       );
 
       // Synchronized audio export queries per-tab / global voice rather than hardcoded Denise
@@ -443,15 +474,15 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     fallbackReason = fbRes.fallbackReason || "";
     assert.equal(fbRes.providerUsed, "msedge-tts");
     assert.equal(fbRes.fallbackUsed, true);
-    assert.equal(fbRes.voice, "fr-FR-DeniseNeural");
+    assert.equal(fbRes.voice, "fr-FR-RemyMultilingualNeural");
     assert.equal(fallbackReason.includes("127.0.0.1:19999"), false);
 
     // Voice normalization & legacy 'fr-FR-standard' migration checks
-    assert.equal(motionConfig.tts.defaultVoice, "fr-FR-DeniseNeural");
-    assert.equal(getDefaultTtsVoice(false), "fr-FR-DeniseNeural");
+    assert.equal(motionConfig.tts.defaultVoice, "fr-FR-RemyMultilingualNeural");
+    assert.equal(getDefaultTtsVoice(false), "fr-FR-RemyMultilingualNeural");
     assert.equal(getDefaultTtsVoice(true), "ff_siwis");
-    assert.equal(buildDefaultConfig().people.default.voice, "fr-FR-DeniseNeural");
-    assert.equal(resolveEffectiveVoice({ configVoice: "fr-FR-standard" }), "fr-FR-DeniseNeural");
+    assert.equal(buildDefaultConfig().people.default.voice, "fr-FR-RemyMultilingualNeural");
+    assert.equal(resolveEffectiveVoice({ configVoice: "fr-FR-standard" }), "fr-FR-RemyMultilingualNeural");
     assert.equal(
       resolveEffectiveVoice({ configVoice: "fr-FR-standard", kokoroActive: true }),
       "ff_siwis"
@@ -462,13 +493,14 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     assert.equal(normalizeKokoroVoiceId("unknown-voice"), "ff_siwis");
     assert.equal(normalizeKokoroVoiceId("kokoro:ff_siwis"), "ff_siwis");
 
-    assert.equal(normalizeEdgeVoiceId("fr-FR-standard"), "fr-FR-DeniseNeural");
-    assert.equal(normalizeEdgeVoiceId(""), "fr-FR-DeniseNeural");
-    assert.equal(normalizeEdgeVoiceId("unknown-voice"), "fr-FR-DeniseNeural");
-    assert.equal(normalizeEdgeVoiceId("ff_siwis"), "fr-FR-DeniseNeural");
+    assert.equal(normalizeEdgeVoiceId("fr-FR-standard"), "fr-FR-RemyMultilingualNeural");
+    assert.equal(normalizeEdgeVoiceId(""), "fr-FR-RemyMultilingualNeural");
+    assert.equal(normalizeEdgeVoiceId("unknown-voice"), "fr-FR-RemyMultilingualNeural");
+    assert.equal(normalizeEdgeVoiceId("ff_siwis"), "fr-FR-RemyMultilingualNeural");
     assert.equal(normalizeEdgeVoiceId("fr-FR-HenriNeural"), "fr-FR-HenriNeural");
+    assert.equal(normalizeEdgeVoiceId("fr-FR-DeniseNeural"), "fr-FR-DeniseNeural");
 
-    // Legacy 'fr-FR-standard' sent to synthesizeSpeechServer normalizes to fr-FR-DeniseNeural before Edge-TTS
+    // Legacy 'fr-FR-standard' sent to synthesizeSpeechServer normalizes to fr-FR-RemyMultilingualNeural before Edge-TTS
     resetTtsCacheForTesting();
     let seenEdgeVoice = "";
     const legacyRes = await synthesizeSpeechServer({
@@ -486,8 +518,8 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
         };
       },
     });
-    assert.equal(seenEdgeVoice, "fr-FR-DeniseNeural");
-    assert.equal(legacyRes.voice, "fr-FR-DeniseNeural");
+    assert.equal(seenEdgeVoice, "fr-FR-RemyMultilingualNeural");
+    assert.equal(legacyRes.voice, "fr-FR-RemyMultilingualNeural");
 
     // Local Python Kokoro non-zero exit / missing espeak-ng logs stderr reason and falls back cleanly to Edge-TTS
     delete process.env.KOKORO_TTS_URL;
@@ -521,7 +553,7 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       });
       assert.equal(espeakFbRes.providerUsed, "msedge-tts");
       assert.equal(espeakFbRes.fallbackUsed, true);
-      assert.equal(espeakFbRes.voice, "fr-FR-DeniseNeural");
+      assert.equal(espeakFbRes.voice, "fr-FR-RemyMultilingualNeural");
       assert.ok(
         warnLogs.some((msg) => msg.includes("espeak-ng")),
         `Expected stderr warn mentioning espeak-ng, got: ${warnLogs.join(" | ")}`

@@ -14,6 +14,7 @@ export interface TtsWord {
 export interface TtsVoiceOption {
   id: string;
   name: string;
+  label: string;
   gender: 'Female' | 'Male';
   provider: 'msedge-tts' | 'kokoro';
   langCode?: string;
@@ -39,8 +40,17 @@ export interface KokoroAvailability {
 
 const EDGE_VOICES: TtsVoiceOption[] = [
   {
+    id: 'fr-FR-RemyMultilingualNeural',
+    name: 'Rémy (Multilingue)',
+    label: 'Rémy (Multilingue)',
+    gender: 'Male',
+    provider: 'msedge-tts',
+    available: true,
+  },
+  {
     id: 'fr-FR-DeniseNeural',
     name: 'Denise (Française - Naturelle)',
+    label: 'Denise (Française - Naturelle)',
     gender: 'Female',
     provider: 'msedge-tts',
     available: true,
@@ -48,6 +58,7 @@ const EDGE_VOICES: TtsVoiceOption[] = [
   {
     id: 'fr-FR-HenriNeural',
     name: 'Henri (Français - Posé)',
+    label: 'Henri (Français - Posé)',
     gender: 'Male',
     provider: 'msedge-tts',
     available: true,
@@ -55,14 +66,8 @@ const EDGE_VOICES: TtsVoiceOption[] = [
   {
     id: 'fr-FR-EloiseNeural',
     name: 'Eloise (Française - Dynamique)',
+    label: 'Eloise (Française - Dynamique)',
     gender: 'Female',
-    provider: 'msedge-tts',
-    available: true,
-  },
-  {
-    id: 'fr-FR-RemyMultilingualNeural',
-    name: 'Rémy (Multilingue)',
-    gender: 'Male',
     provider: 'msedge-tts',
     available: true,
   },
@@ -71,6 +76,7 @@ const EDGE_VOICES: TtsVoiceOption[] = [
 const KOKORO_VOICE_OPTION: TtsVoiceOption = {
   id: 'ff_siwis',
   name: 'Siwis (Française - Kokoro 82M locale)',
+  label: 'Siwis (Française - Kokoro 82M locale)',
   gender: 'Female',
   provider: 'kokoro',
   langCode: 'f',
@@ -120,7 +126,7 @@ export function resetTtsCacheForTesting(): void {
   ttsCache.clear();
 }
 
-const DEFAULT_EDGE_VOICE = 'fr-FR-DeniseNeural';
+const DEFAULT_EDGE_VOICE = 'fr-FR-RemyMultilingualNeural';
 const DEFAULT_KOKORO_VOICE = 'ff_siwis';
 const KNOWN_KOKORO_VOICES = new Set(['ff_siwis']);
 const KNOWN_EDGE_VOICE_MAP = new Map(
@@ -650,7 +656,7 @@ export async function handleTtsRequest(
       JSON.stringify({
         status: 'ok',
         provider: 'msedge-tts',
-        defaultVoice: 'fr-FR-DeniseNeural',
+        defaultVoice: DEFAULT_EDGE_VOICE,
         kokoro,
       })
     );
@@ -668,6 +674,7 @@ export async function handleTtsRequest(
     res.setHeader('Content-Type', 'application/json');
     res.end(
       JSON.stringify({
+        defaultVoice: DEFAULT_EDGE_VOICE,
         voices,
         allVoices: [...EDGE_VOICES, kokoroOption],
         kokoroAvailable: kokoro.available,

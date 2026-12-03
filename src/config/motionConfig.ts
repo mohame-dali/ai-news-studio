@@ -139,7 +139,7 @@ export const motionConfig = {
     },
   },
   tts: {
-    defaultVoice: "fr-FR-DeniseNeural" as string,
+    defaultVoice: "fr-FR-RemyMultilingualNeural" as string,
     kokoroDefaultVoice: "ff_siwis" as string,
   },
 } as const;

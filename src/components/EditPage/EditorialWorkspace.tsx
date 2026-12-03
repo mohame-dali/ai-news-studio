@@ -568,8 +568,9 @@ export const EditorialWorkspace: FC<Props> = ({
                   : [
                       {
                         id: DEFAULT_FRENCH_TTS_VOICE,
-                        name: "Denise (Française - Naturelle)",
-                        gender: "Female" as const,
+                        name: "Rémy (Multilingue)",
+                        label: "Rémy (Multilingue)",
+                        gender: "Male" as const,
                         provider: "msedge-tts" as const,
                         available: true,
                       },
@@ -579,8 +580,8 @@ export const EditorialWorkspace: FC<Props> = ({
                   disabled: v.provider === "kokoro" && !v.available,
                   label:
                     v.provider === "kokoro"
-                      ? `${v.name} · Kokoro local${v.available ? "" : " (hors ligne)"}`
-                      : v.name,
+                      ? `${v.label || v.name} · Kokoro local${v.available ? "" : " (hors ligne)"}`
+                      : (v.label || v.name),
                 })),
               ]}
             />
