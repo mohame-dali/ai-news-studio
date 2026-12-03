@@ -95,6 +95,11 @@ export const ReplaceMedia: React.FC<Props> = ({
       available: true,
       label: "Pollinations (FLUX)",
     },
+    "google-ai-studio": {
+      configured: false,
+      available: false,
+      label: "Google AI Studio",
+    },
   });
   const [aiGenerator, setAiGenerator] = useState<AiGeneratorId>("pollinations");
   const [aiPrompt, setAiPrompt] = useState("");
@@ -110,6 +115,8 @@ export const ReplaceMedia: React.FC<Props> = ({
       setAiProviders(providers);
       if (providers["cloudflare-ai"].available) {
         setAiGenerator("cloudflare-ai");
+      } else if (providers["google-ai-studio"].available) {
+        setAiGenerator("google-ai-studio");
       } else if (providers.pollinations.configured) {
         setAiGenerator("pollinations");
       } else if (providers.comfyui.available) {
@@ -294,6 +301,8 @@ export const ReplaceMedia: React.FC<Props> = ({
       const res = await generateAiReconstruction({
         prompt: cleanPrompt,
         provider: aiGenerator,
+        width: 1080,
+        height: 1920,
       });
       if (!res.ok || !res.item) {
         message.error(
@@ -477,21 +486,25 @@ export const ReplaceMedia: React.FC<Props> = ({
         </Flex>
       </div>
 
-      {/* AI Visual Reconstruction (ComfyUI / Cloudflare Workers AI / Pollinations) */}
+      {/* AI Visual Reconstruction (ComfyUI / Cloudflare Workers AI / Pollinations / Google AI Studio) */}
       <div className="mb-4 p-3 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 space-y-2">
         <Flex justify="space-between" align="center" wrap="wrap" gap="small">
           <Typography.Text strong className="text-xs text-amber-900 dark:text-amber-200">
             Reconstitution visuelle par IA (Illustration conceptuelle)
           </Typography.Text>
           <Flex gap={4} wrap="wrap">
-            {(["comfyui", "cloudflare-ai", "pollinations"] as AiGeneratorId[]).map((genId) => {
+            {(
+              ["comfyui", "cloudflare-ai", "pollinations", "google-ai-studio"] as AiGeneratorId[]
+            ).map((genId) => {
               const st = aiProviders[genId];
               const shortName =
                 genId === "comfyui"
                   ? "ComfyUI"
                   : genId === "cloudflare-ai"
                     ? "Cloudflare"
-                    : "Pollinations";
+                    : genId === "google-ai-studio"
+                      ? "Google AI Studio"
+                      : "Pollinations";
               const isReady = genId === "pollinations" ? st.configured : st.available;
               return (
                 <Tag
@@ -529,11 +542,15 @@ export const ReplaceMedia: React.FC<Props> = ({
             },
             {
               value: "cloudflare-ai",
-              label: `Cloudflare Workers AI (FLUX)${aiProviders["cloudflare-ai"].configured ? " — configuré" : " — clé requise"}`,
+              label: `Cloudflare Workers AI${aiProviders["cloudflare-ai"].configured ? " — configuré" : " — clé requise"}`,
             },
             {
               value: "pollinations",
-              label: `Pollinations (FLUX)${aiProviders.pollinations.configured ? " — configuré" : " — clé optionnelle"}`,
+              label: `Pollinations AI${aiProviders.pollinations.configured ? " — configuré" : " — clé optionnelle"}`,
+            },
+            {
+              value: "google-ai-studio",
+              label: `Google AI Studio${aiProviders["google-ai-studio"].configured ? " — configuré" : " — clé requise"}`,
             },
           ]}
         />

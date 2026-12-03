@@ -80,6 +80,7 @@ function sanitizeMediaError(raw: string, secrets: Array<string | undefined>): st
   }
   return clean
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/(x-goog-api-key[:\s=]+)[A-Za-z0-9._~+/-]+/gi, '$1[REDACTED]')
     .replace(/([?&](?:key|wskey|access_key|client_id|token)=)[^&\s]+/gi, '$1[REDACTED]');
 }
 
@@ -98,6 +99,7 @@ export function resolveAiProviderKeys() {
     cloudflareAccountId: process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || undefined,
     cloudflareApiToken: process.env.CLOUDFLARE_API_TOKEN?.trim() || undefined,
     pollinationsApiKey: process.env.POLLINATIONS_API_KEY?.trim() || undefined,
+    geminiApiKey: process.env.GEMINI_API_KEY?.trim() || undefined,
   };
 }
 
@@ -1355,14 +1357,16 @@ export async function handleMediaRequest(
       if (
         rawProvider !== 'comfyui' &&
         rawProvider !== 'cloudflare-ai' &&
-        rawProvider !== 'pollinations'
+        rawProvider !== 'pollinations' &&
+        rawProvider !== 'google-ai-studio'
       ) {
         res.statusCode = 400;
         res.setHeader('Content-Type', 'application/json');
         res.end(
           JSON.stringify({
             success: false,
-            error: 'Fournisseur IA inconnu. Valeurs autorisées : comfyui, cloudflare-ai, pollinations.',
+            error:
+              'Fournisseur IA inconnu. Valeurs autorisées : comfyui, cloudflare-ai, pollinations, google-ai-studio.',
           })
         );
         return true;
@@ -1380,7 +1384,7 @@ export async function handleMediaRequest(
         checkpoint: typeof parsed.checkpoint === 'string' ? parsed.checkpoint : undefined,
       });
 
-      res.statusCode = result.ok ? 200 : 503;
+      res.statusCode = result.ok ? 200 : (result.statusCode || 503);
       res.setHeader('Content-Type', 'application/json');
       res.end(
         JSON.stringify({
@@ -1492,7 +1496,7 @@ export async function handleMediaRequest(
 const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
 const ALLOWED_LOCAL_COMFY_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const SAFE_CACHED_MEDIA_NAME_RE =
-  /^(?:comfy|ai-cf|ai-pollinations|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i;
+  /^(?:comfy|ai-cf|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i;
 
 export function getCachedMediaDir(): string {
   loadEnvFiles();
@@ -1907,7 +1911,7 @@ export async function generateComfyUiImageServer(options: {
   }
 }
 
-export type AiGeneratorId = 'comfyui' | 'cloudflare-ai' | 'pollinations';
+export type AiGeneratorId = 'comfyui' | 'cloudflare-ai' | 'pollinations' | 'google-ai-studio';
 
 export interface AiProvidersStatusMap {
   comfyui: {
@@ -1927,6 +1931,11 @@ export interface AiProvidersStatusMap {
     available: boolean;
     label: string;
   };
+  'google-ai-studio': {
+    configured: boolean;
+    available: boolean;
+    label: string;
+  };
 }
 
 export async function getAiProvidersStatusServer(options: {
@@ -1937,6 +1946,7 @@ export async function getAiProvidersStatusServer(options: {
     Promise.resolve(resolveAiProviderKeys()),
   ]);
   const cloudflareReady = Boolean(aiKeys.cloudflareAccountId && aiKeys.cloudflareApiToken);
+  const geminiReady = Boolean(aiKeys.geminiApiKey);
   return {
     comfyui: {
       configured: comfyHealth.configured,
@@ -1954,6 +1964,11 @@ export async function getAiProvidersStatusServer(options: {
       configured: Boolean(aiKeys.pollinationsApiKey),
       available: true,
       label: 'Pollinations (FLUX)',
+    },
+    'google-ai-studio': {
+      configured: geminiReady,
+      available: geminiReady,
+      label: 'Google AI Studio',
     },
   };
 }
@@ -2271,6 +2286,187 @@ export async function generatePollinationsImageServer(options: {
   }
 }
 
+export async function generateGoogleAiStudioImageServer(options: {
+  prompt: string;
+  width?: number;
+  height?: number;
+  fetchImpl?: typeof fetch;
+  mediaDir?: string;
+}): Promise<{
+  ok: boolean;
+  configured?: boolean;
+  statusCode?: number;
+  item?: NormalizedMediaItem;
+  error?: string;
+}> {
+  const { geminiApiKey } = resolveAiProviderKeys();
+  if (!geminiApiKey) {
+    return {
+      ok: false,
+      configured: false,
+      statusCode: 503,
+      error: 'Google AI Studio non configuré sur le serveur (GEMINI_API_KEY requis).',
+    };
+  }
+
+  const prompt = options.prompt.replace(/\s+/g, ' ').trim();
+  if (!prompt) {
+    return { ok: false, configured: true, statusCode: 400, error: 'Prompt vide.' };
+  }
+
+  const width =
+    typeof options.width === 'number' && Number.isFinite(options.width)
+      ? Math.min(1344, Math.max(256, Math.round(options.width)))
+      : 1080;
+  const height =
+    typeof options.height === 'number' && Number.isFinite(options.height)
+      ? Math.min(1920, Math.max(256, Math.round(options.height)))
+      : 1920;
+
+  const fetchFn = options.fetchImpl || fetch;
+  const endpoint =
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent';
+
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': geminiApiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseModalities: ['IMAGE'],
+          imageConfig: {
+            aspectRatio: '9:16',
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    if (res.status === 429) {
+      return {
+        ok: false,
+        configured: true,
+        statusCode: 429,
+        error: sanitizeMediaError(
+          'Quota Google AI Studio dépassé (HTTP 429). Réessayez plus tard ou sélectionnez un autre générateur.',
+          [geminiApiKey]
+        ),
+      };
+    }
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return {
+        ok: false,
+        configured: true,
+        statusCode: 503,
+        error: sanitizeMediaError(
+          `Google AI Studio HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 160)}` : ''}`,
+          [geminiApiKey]
+        ),
+      };
+    }
+
+    const json = (await res.json()) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{
+            inlineData?: { mimeType?: string; data?: string };
+            inline_data?: { mime_type?: string; data?: string };
+          }>;
+        };
+      }>;
+      error?: { message?: string };
+    };
+
+    if (json.error?.message) {
+      return {
+        ok: false,
+        configured: true,
+        statusCode: 503,
+        error: sanitizeMediaError(json.error.message, [geminiApiKey]),
+      };
+    }
+
+    const parts = json.candidates?.[0]?.content?.parts || [];
+    const imgPart = parts.find(
+      (part) =>
+        Boolean(part?.inlineData?.data && part.inlineData.data.trim()) ||
+        Boolean(part?.inline_data?.data && part.inline_data.data.trim())
+    );
+    const rawBase64 = imgPart?.inlineData?.data || imgPart?.inline_data?.data || '';
+    const mimeType =
+      imgPart?.inlineData?.mimeType || imgPart?.inline_data?.mime_type || 'image/png';
+
+    const cleanB64 = rawBase64.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '').trim();
+    if (!cleanB64) {
+      return {
+        ok: false,
+        configured: true,
+        statusCode: 503,
+        error: 'Réponse Google AI Studio sans image exploitable.',
+      };
+    }
+
+    const bytes = Buffer.from(cleanB64, 'base64');
+    const ext = detectSafeRasterExtension(bytes, mimeType);
+    if (!ext || bytes.length === 0) {
+      return {
+        ok: false,
+        configured: true,
+        statusCode: 503,
+        error: 'Flux image retourné par Google AI Studio invalide ou vide.',
+      };
+    }
+
+    const mediaId = `ai-google-${crypto.randomUUID()}`;
+    const saved = saveCachedAiImageBuffer({
+      bytes,
+      mediaId,
+      ext,
+      mediaDir: options.mediaDir,
+    });
+
+    const item: NormalizedMediaItem = {
+      id: mediaId,
+      mediaId,
+      provider: 'generated',
+      provenance: 'AI_RECONSTRUCTION',
+      type: 'image',
+      mediaType: 'image',
+      url: saved.publicUrl,
+      thumbnail: saved.publicUrl,
+      author: 'Google AI Studio (Gemini 2.5 Flash Image)',
+      width,
+      height,
+      license: 'AI Reconstruction (Google AI Studio · Gemini 2.5 Flash Image)',
+      licenseUrl: '',
+      source: 'Google AI Studio',
+      sourceUrl: saved.publicUrl,
+      attribution: 'ⓘ Reconstitution visuelle · Google AI Studio',
+      editorialUseAllowed: true,
+      title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
+      description: prompt,
+    };
+
+    return { ok: true, configured: true, item };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      statusCode: 503,
+      error: sanitizeMediaError(
+        `Google AI Studio indisponible : ${err instanceof Error ? err.message : String(err)}`,
+        [geminiApiKey]
+      ),
+    };
+  }
+}
+
 export async function generateAiImageServer(options: {
   provider?: AiGeneratorId;
   prompt: string;
@@ -2282,7 +2478,13 @@ export async function generateAiImageServer(options: {
   checkpoint?: string;
   fetchImpl?: typeof fetch;
   mediaDir?: string;
-}): Promise<{ ok: boolean; configured?: boolean; item?: NormalizedMediaItem; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  configured?: boolean;
+  statusCode?: number;
+  item?: NormalizedMediaItem;
+  error?: string;
+}> {
   const provider: AiGeneratorId = options.provider || 'comfyui';
   if (provider === 'cloudflare-ai') {
     return generateCloudflareAiImageServer({
@@ -2295,6 +2497,15 @@ export async function generateAiImageServer(options: {
   }
   if (provider === 'pollinations') {
     return generatePollinationsImageServer({
+      prompt: options.prompt,
+      width: options.width,
+      height: options.height,
+      fetchImpl: options.fetchImpl,
+      mediaDir: options.mediaDir,
+    });
+  }
+  if (provider === 'google-ai-studio') {
+    return generateGoogleAiStudioImageServer({
       prompt: options.prompt,
       width: options.width,
       height: options.height,

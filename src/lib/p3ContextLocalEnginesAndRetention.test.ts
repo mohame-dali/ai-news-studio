@@ -61,6 +61,7 @@ const ENV_KEYS = [
   "CLOUDFLARE_ACCOUNT_ID",
   "CLOUDFLARE_API_TOKEN",
   "POLLINATIONS_API_KEY",
+  "GEMINI_API_KEY",
 ] as const;
 
 const savedEnv: Record<string, string | undefined> = {};
@@ -846,7 +847,7 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     assert.ok(layout!.container.y + layout!.container.height < safeZone.bottom);
   });
 
-  it("5. Supports cloudflare-ai & pollinations AI reconstruction providers, /api/media/cached storage, missing-key guards, and mandatory Reconstitution visuelle badge", async () => {
+  it("5. Supports cloudflare-ai, pollinations & google-ai-studio AI reconstruction providers, /api/media/cached storage, missing-key/429 guards, and mandatory Reconstitution visuelle badge", async () => {
     const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p3-cloud-ai-"));
     const cacheDir = path.join(tmpDir, "cached-media");
     await fs.promises.mkdir(path.join(tmpDir, "dist"), { recursive: true });
@@ -854,6 +855,7 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     delete process.env.CLOUDFLARE_ACCOUNT_ID;
     delete process.env.CLOUDFLARE_API_TOKEN;
     delete process.env.POLLINATIONS_API_KEY;
+    delete process.env.GEMINI_API_KEY;
     process.env.COMFYUI_BASE_URL = "http://127.0.0.1:19888";
 
     const tinyPng = Buffer.from(
@@ -865,10 +867,12 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       url: string;
       method: string;
       authHeader: string | null;
+      googApiKey: string | null;
       bodyText: string;
     }> = [];
 
     let pollinationsRequireAuth = true;
+    let geminiForce429 = false;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr =
@@ -882,11 +886,13 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       }
       const headersObj = new Headers(init?.headers || {});
       const authHeader = headersObj.get("authorization");
+      const googApiKey = headersObj.get("x-goog-api-key");
       const bodyText = typeof init?.body === "string" ? init.body : "";
       outboundCalls.push({
         url: urlStr,
         method: init?.method || "GET",
         authHeader,
+        googApiKey,
         bodyText,
       });
 
@@ -907,6 +913,37 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
         });
       }
 
+      if (
+        urlStr ===
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+      ) {
+        if (geminiForce429) {
+          return new Response(
+            JSON.stringify({ error: { code: 429, message: "Resource exhausted" } }),
+            { status: 429, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: "image/png",
+                        data: tinyPng.toString("base64"),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
       return new Response("Not found", { status: 404 });
     }) as typeof fetch;
 
@@ -920,6 +957,8 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       assert.equal(statusMissing.providers["cloudflare-ai"].configured, false);
       assert.equal(statusMissing.providers["cloudflare-ai"].available, false);
       assert.equal(statusMissing.providers.pollinations.configured, false);
+      assert.equal(statusMissing.providers["google-ai-studio"].configured, false);
+      assert.equal(statusMissing.providers["google-ai-studio"].available, false);
 
       const cfMissingRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
         method: "POST",
@@ -933,6 +972,21 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       const cfMissingJson = await cfMissingRes.json();
       assert.equal(cfMissingJson.success, false);
       assert.equal(cfMissingJson.configured, false);
+      assert.equal(outboundCalls.length, 0);
+
+      const geminiMissingRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "google-ai-studio",
+          prompt: "Réseau ferroviaire européen",
+        }),
+      });
+      assert.equal(geminiMissingRes.status, 503);
+      const geminiMissingJson = await geminiMissingRes.json();
+      assert.equal(geminiMissingJson.success, false);
+      assert.equal(geminiMissingJson.configured, false);
+      assert.match(geminiMissingJson.error, /GEMINI_API_KEY/);
       assert.equal(outboundCalls.length, 0);
 
       // Missing Pollinations key omits Authorization header and handles 401 cleanly
@@ -951,13 +1005,15 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       assert.match(polMissingJson.error, /POLLINATIONS_API_KEY/);
       assert.equal(outboundCalls[0].authHeader, null);
 
-      // 5b. Configure credentials and test both providers via HTTP endpoints
+      // 5b. Configure credentials and test all cloud providers via HTTP endpoints
       const cfAccount = "cf_acct_test_123456";
       const cfToken = "cf_secret_token_abcdef";
       const polKey = "pol_secret_key_xyz789";
+      const geminiKey = "AIzaGeminiTestSecret987654";
       process.env.CLOUDFLARE_ACCOUNT_ID = cfAccount;
       process.env.CLOUDFLARE_API_TOKEN = cfToken;
       process.env.POLLINATIONS_API_KEY = polKey;
+      process.env.GEMINI_API_KEY = geminiKey;
       pollinationsRequireAuth = false;
 
       const statusConfigured = await (
@@ -967,6 +1023,8 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       assert.equal(statusConfigured.providers["cloudflare-ai"].available, true);
       assert.equal(statusConfigured.providers.pollinations.configured, true);
       assert.equal(statusConfigured.providers.pollinations.available, true);
+      assert.equal(statusConfigured.providers["google-ai-studio"].configured, true);
+      assert.equal(statusConfigured.providers["google-ai-studio"].available, true);
 
       // Cloudflare Workers AI route -> binary PNG -> /api/media/cached/...
       const cfRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
@@ -1051,6 +1109,57 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       );
       assert.equal(polOutbound.authHeader, `Bearer ${polKey}`);
 
+      // Google AI Studio route -> POST gemini-2.5-flash-image:generateContent -> /api/media/cached/ai-google-*
+      const geminiRes = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "google-ai-studio",
+          prompt: "Hémicycle parlementaire européen",
+          width: 1080,
+          height: 1920,
+        }),
+      });
+      assert.equal(geminiRes.status, 200);
+      const geminiJson = await geminiRes.json();
+      assert.equal(geminiJson.success, true);
+      assert.equal(geminiJson.item.provider, "generated");
+      assert.equal(geminiJson.item.provenance, "AI_RECONSTRUCTION");
+      assert.equal(geminiJson.item.editorialUseAllowed, true);
+      assert.ok(geminiJson.item.url.startsWith("/api/media/cached/ai-google-"));
+      assert.equal(JSON.stringify(geminiJson).includes(geminiKey), false);
+      assert.equal(JSON.stringify(geminiJson).includes(cacheDir), false);
+
+      const geminiOutbound = outboundCalls.find((c) =>
+        c.url.includes("gemini-2.5-flash-image:generateContent")
+      );
+      assert.ok(geminiOutbound);
+      assert.equal(geminiOutbound.googApiKey, geminiKey);
+      assert.deepEqual(JSON.parse(geminiOutbound.bodyText), {
+        contents: [{ parts: [{ text: "Hémicycle parlementaire européen" }] }],
+        generationConfig: {
+          responseModalities: ["IMAGE"],
+          imageConfig: { aspectRatio: "9:16" },
+        },
+      });
+
+      // Verify Google AI Studio HTTP 429 quota error is sanitized and returned clearly
+      geminiForce429 = true;
+      const gemini429Res = await originalFetch(`${baseUrl}/api/media/ai/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "google-ai-studio",
+          prompt: "Test quota",
+        }),
+      });
+      assert.equal(gemini429Res.status, 429);
+      const gemini429Json = await gemini429Res.json();
+      assert.equal(gemini429Json.success, false);
+      assert.match(gemini429Json.error, /Quota Google AI Studio/i);
+      assert.equal(JSON.stringify(gemini429Json).includes(geminiKey), false);
+      geminiForce429 = false;
+
       // Verify /api/media/cached/:filename serves with nosniff and blocks traversal
       const cachedCfRes = await originalFetch(`${baseUrl}${cfJson.item.url}`);
       assert.equal(cachedCfRes.status, 200);
@@ -1059,6 +1168,10 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       const cachedPolRes = await originalFetch(`${baseUrl}${polJson.item.url}`);
       assert.equal(cachedPolRes.status, 200);
       assert.equal(cachedPolRes.headers.get("x-content-type-options"), "nosniff");
+
+      const cachedGeminiRes = await originalFetch(`${baseUrl}${geminiJson.item.url}`);
+      assert.equal(cachedGeminiRes.status, 200);
+      assert.equal(cachedGeminiRes.headers.get("x-content-type-options"), "nosniff");
 
       const cachedTraversal = await originalFetch(
         `${baseUrl}/api/media/cached/..%2Fpackage.json`
@@ -1077,8 +1190,8 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       });
       assert.equal(polHtmlReject.ok, false);
 
-      // 5c. Enforce documentary certification ban & Canvas "Reconstitution visuelle" badge for both
-      for (const item of [cfJson.item, polJson.item]) {
+      // 5c. Enforce documentary certification ban & Canvas "Reconstitution visuelle" badge for all providers
+      for (const item of [cfJson.item, polJson.item, geminiJson.item]) {
         const seg = makeSegment({
           id: `seg-${item.id}`,
           mainMedia: {

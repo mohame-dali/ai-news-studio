@@ -21,7 +21,7 @@ export interface MediaProviderStatus {
   generated?: boolean;
 }
 
-export type AiGeneratorId = "comfyui" | "cloudflare-ai" | "pollinations";
+export type AiGeneratorId = "comfyui" | "cloudflare-ai" | "pollinations" | "google-ai-studio";
 
 export interface AiProviderEntryStatus {
   configured: boolean;
@@ -35,6 +35,7 @@ export interface AiProvidersStatus {
   comfyui: AiProviderEntryStatus;
   "cloudflare-ai": AiProviderEntryStatus;
   pollinations: AiProviderEntryStatus;
+  "google-ai-studio": AiProviderEntryStatus;
 }
 
 export interface ComfyUiHealthStatus {
@@ -87,6 +88,8 @@ function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
     src.includes("comfyui") ||
     src.includes("cloudflare") ||
     src.includes("pollinations") ||
+    src.includes("google ai studio") ||
+    src.includes("gemini") ||
     url.includes("/api/media/cached/") ||
     url.includes("/api/media/generated/")
   ) {
@@ -186,6 +189,11 @@ export async function getAiProvidersStatus(): Promise<AiProvidersStatus> {
       available: true,
       label: "Pollinations (FLUX)",
     },
+    "google-ai-studio": {
+      configured: false,
+      available: false,
+      label: "Google AI Studio",
+    },
   };
   try {
     const res = await fetch("/api/media/ai-providers");
@@ -198,6 +206,7 @@ export async function getAiProvidersStatus(): Promise<AiProvidersStatus> {
       comfyui: data.providers.comfyui || fallback.comfyui,
       "cloudflare-ai": data.providers["cloudflare-ai"] || fallback["cloudflare-ai"],
       pollinations: data.providers.pollinations || fallback.pollinations,
+      "google-ai-studio": data.providers["google-ai-studio"] || fallback["google-ai-studio"],
     };
   } catch {
     return fallback;
@@ -221,7 +230,12 @@ export async function generateAiReconstruction(params: {
     const res = await fetch("/api/media/ai/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...params, provider }),
+      body: JSON.stringify({
+        ...params,
+        provider,
+        width: params.width ?? 1080,
+        height: params.height ?? 1920,
+      }),
     });
     const data = (await res.json().catch(() => ({}))) as {
       success?: boolean;
