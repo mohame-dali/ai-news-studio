@@ -1,4 +1,4 @@
-import React, { FC, useMemo, useState } from "react";
+import React, { FC, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Badge,
@@ -25,9 +25,12 @@ import {
   CheckCircleOutlined,
   ExclamationCircleOutlined,
   EyeOutlined,
+  GlobalOutlined,
   HistoryOutlined,
   LinkOutlined,
   SafetyCertificateOutlined,
+  SoundOutlined,
+  ThunderboltOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
 import {
@@ -35,6 +38,7 @@ import {
   CustomAudioType,
   EditorialBeats,
   EditorialStatus,
+  NewsSceneSpec,
   SegmentType,
   Tab,
 } from "@/types";
@@ -43,6 +47,15 @@ import { verifyScriptAgainstSource } from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import { hasValidStoryScript } from "@/lib/editorialGate";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
+import {
+  DEFAULT_FRENCH_TTS_VOICE,
+  fetchAvailableTtsVoices,
+  type TtsVoiceOption,
+} from "@/services/ttsService";
+import {
+  buildGdeltD3ChartScene,
+  fetchGdeltCoverageContextClient,
+} from "@/services/gdeltService";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
 
 const { Title, Text, Paragraph } = Typography;
@@ -51,9 +64,13 @@ interface Props {
   tab: Tab;
   storyOrder?: number;
   totalStories?: number;
+  defaultVoice?: string;
   onUpdateStatus: (newStatus: EditorialStatus, note?: string, scriptSnapshot?: string[]) => void;
   onUpdateEditorialBeats?: (beats: EditorialBeats) => void;
   onUpdateTabCustomAudio?: (customAudio: CustomAudioType | undefined) => void;
+  onSelectHookVariant?: (variantText: string) => void;
+  onChangeTabVoice?: (voice: string | undefined) => void;
+  onInsertGdeltChart?: (spec: NewsSceneSpec) => void;
   isSplitView: boolean;
   onToggleSplitView: () => void;
 }
@@ -73,9 +90,13 @@ export const EditorialWorkspace: FC<Props> = ({
   tab,
   storyOrder,
   totalStories,
+  defaultVoice,
   onUpdateStatus,
   onUpdateEditorialBeats,
   onUpdateTabCustomAudio,
+  onSelectHookVariant,
+  onChangeTabVoice,
+  onInsertGdeltChart,
   isSplitView,
   onToggleSplitView,
 }) => {
@@ -84,6 +105,21 @@ export const EditorialWorkspace: FC<Props> = ({
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [approvalNote, setApprovalNote] = useState("");
   const [sourceSearchTerm, setSourceSearchTerm] = useState("");
+  const [voiceOptions, setVoiceOptions] = useState<TtsVoiceOption[]>([]);
+  const [kokoroAvailable, setKokoroAvailable] = useState(false);
+  const [gdeltLoading, setGdeltLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void fetchAvailableTtsVoices().then((res) => {
+      if (!active) return;
+      setVoiceOptions(res.allVoices.length > 0 ? res.allVoices : res.voices);
+      setKokoroAvailable(res.kokoroAvailable);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const currentStatus: EditorialStatus = tab.editorialStatus || "under_review";
   const source: ArticleSourceData | undefined = tab.originalArticle;
@@ -92,6 +128,10 @@ export const EditorialWorkspace: FC<Props> = ({
   const storyTitle = tab.manuscript?.meta?.title || "Article sans titre";
   const catMeta = tab.category ? CATEGORY_META[tab.category] : undefined;
   const extractionWarning = tab.extractionWarning || source?.extractionWarning;
+  const firstSegment = segments[0];
+  const hookVariants = firstSegment?.hookVariants || [];
+  const selectedVoiceValue = tab.voice ?? tab.manuscript?.meta?.voice ?? undefined;
+  const effectiveDefaultVoice = defaultVoice || DEFAULT_FRENCH_TTS_VOICE;
   const activeBeats: EditorialBeats = useMemo(() => {
     const segBeats = segments.find((s) => s.editorialBeats)?.editorialBeats;
     return {
@@ -167,6 +207,44 @@ export const EditorialWorkspace: FC<Props> = ({
   const handleRevokeApproval = () => {
     onUpdateStatus("under_review", "Réouverture de la révision par le journaliste");
     message.warning("Validation éditoriale révoquée : retour en révision.");
+  };
+
+  const handleQuickGdeltChart = async () => {
+    if (!onInsertGdeltChart) return;
+    const rawKeywords = storyTitle
+      .replace(/[«»"'(),.!?;:—–-]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .split(" ")
+      .filter((w) => w.length >= 4)
+      .slice(0, 3)
+      .join(" ");
+    const query = rawKeywords || storyTitle.slice(0, 48).trim();
+    if (!query) {
+      message.warning("Titre insuffisant pour interroger GDELT.");
+      return;
+    }
+    setGdeltLoading(true);
+    try {
+      const ctx = await fetchGdeltCoverageContextClient({
+        query,
+        timespan: "7d",
+        mode: "timelinevol",
+      });
+      if (!ctx.success || ctx.degraded || ctx.points.length === 0) {
+        message.warning(
+          ctx.error || "GDELT indisponible ou aucune donnée pour ce sujet (sans blocage)."
+        );
+        return;
+      }
+      const chartSpec = buildGdeltD3ChartScene(ctx, {
+        title: `Couverture : ${query}`,
+      });
+      onInsertGdeltChart(chartSpec);
+      message.success("Courbe GDELT ajoutée à la scène analytique du sujet.");
+    } finally {
+      setGdeltLoading(false);
+    }
   };
 
   return (
@@ -405,6 +483,41 @@ export const EditorialWorkspace: FC<Props> = ({
           </Col>
         </Row>
 
+        {hookVariants.length > 1 && (
+          <div className="p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/70 space-y-1.5">
+            <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+              <Space size={6}>
+                <ThunderboltOutlined className="text-amber-600" />
+                <Text strong className="text-[11px] uppercase tracking-wider text-amber-900 dark:text-amber-200">
+                  Variantes d&apos;accroche A/B (0–3s)
+                </Text>
+              </Space>
+              <Text type="secondary" className="text-[11px]">
+                Basculez en 1 clic l&apos;accroche d&apos;ouverture du sujet
+              </Text>
+            </Flex>
+            <Flex vertical gap={4}>
+              {hookVariants.map((variant, vIdx) => {
+                const isActive = firstSegment?.text?.trim() === variant.trim();
+                const letter = String.fromCharCode(65 + vIdx);
+                return (
+                  <Button
+                    key={`hook-var-${vIdx}`}
+                    size="small"
+                    type={isActive ? "primary" : "default"}
+                    disabled={currentStatus === "approved"}
+                    onClick={() => onSelectHookVariant?.(variant)}
+                    className="text-left justify-start h-auto py-1 px-2.5 whitespace-normal"
+                  >
+                    <span className="font-bold mr-1.5">Accroche {letter} :</span>
+                    <span>{variant}</span>
+                  </Button>
+                );
+              })}
+            </Flex>
+          </div>
+        )}
+
         <Flex
           justify="space-between"
           align="center"
@@ -412,24 +525,78 @@ export const EditorialWorkspace: FC<Props> = ({
           gap="small"
           className="pt-2 border-t border-gray-100 dark:border-gray-800"
         >
-          <Space size="small">
-            <Text strong className="text-[11px] uppercase tracking-wider text-gray-500">
-              Voix off du sujet :
-            </Text>
+          <Flex align="center" gap="small" wrap="wrap">
+            <Space size={6}>
+              <SoundOutlined className="text-blue-600" />
+              <Text strong className="text-[11px] uppercase tracking-wider text-gray-500">
+                Voix TTS du sujet :
+              </Text>
+            </Space>
+            <Select
+              size="small"
+              className="min-w-[230px]"
+              disabled={currentStatus === "approved"}
+              value={selectedVoiceValue ?? "__default__"}
+              onChange={(val) =>
+                onChangeTabVoice?.(val === "__default__" ? undefined : val)
+              }
+              options={[
+                {
+                  value: "__default__",
+                  label: `Défaut global (${effectiveDefaultVoice})`,
+                },
+                ...(voiceOptions.length > 0
+                  ? voiceOptions
+                  : [
+                      {
+                        id: DEFAULT_FRENCH_TTS_VOICE,
+                        name: "Denise (Française - Naturelle)",
+                        gender: "Female" as const,
+                        provider: "msedge-tts" as const,
+                        available: true,
+                      },
+                    ]
+                ).map((v) => ({
+                  value: v.id,
+                  disabled: v.provider === "kokoro" && !v.available,
+                  label:
+                    v.provider === "kokoro"
+                      ? `${v.name} · Kokoro local${v.available ? "" : " (hors ligne)"}`
+                      : v.name,
+                })),
+              ]}
+            />
+            {kokoroAvailable && (
+              <Tag color="purple" className="!mr-0 text-[10px]">
+                Kokoro-82M prêt
+              </Tag>
+            )}
+            {onInsertGdeltChart && (
+              <Tooltip title="Ajouter un graphique GDELT DOC 2.0 (Données publiques) sur ce sujet">
+                <Button
+                  size="small"
+                  icon={<GlobalOutlined />}
+                  loading={gdeltLoading}
+                  disabled={currentStatus === "approved"}
+                  onClick={() => void handleQuickGdeltChart()}
+                >
+                  Graphique GDELT
+                </Button>
+              </Tooltip>
+            )}
+          </Flex>
+
+          <Flex align="center" gap="small" wrap="wrap">
             {tab.customAudio?.id || tab.customAudio?.src ? (
               <Tag color="green" className="!mr-0 text-[10px]">
-                Narration enregistrée active (prioritaire sur Edge-TTS)
+                Narration enregistrée active (prioritaire sur TTS)
               </Tag>
-            ) : (
-              <Text type="secondary" className="text-[11px]">
-                Optionnel — remplace la synthèse vocale Edge-TTS de l&apos;onglet
-              </Text>
-            )}
-          </Space>
-          <AudioRecorder
-            value={tab.customAudio}
-            onChange={(nextCustomAudio) => onUpdateTabCustomAudio?.(nextCustomAudio)}
-          />
+            ) : null}
+            <AudioRecorder
+              value={tab.customAudio}
+              onChange={(nextCustomAudio) => onUpdateTabCustomAudio?.(nextCustomAudio)}
+            />
+          </Flex>
         </Flex>
       </div>
 

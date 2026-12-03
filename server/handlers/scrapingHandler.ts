@@ -1178,10 +1178,327 @@ export async function fetchMediastackNews(options: {
   }
 }
 
+const GDELT_DOC_BASE_URL = 'https://api.gdeltproject.org/api/v2/doc/doc';
+const GDELT_CACHE_TTL_MS = 60 * 60 * 1000;
+const GDELT_MIN_INTERVAL_MS = 5200;
+
+export type GdeltTimespan = '24h' | '7d' | '30d';
+export type GdeltMode = 'timelinevol' | 'timelinetone';
+
+export interface GdeltContextPoint {
+  date: string;
+  label: string;
+  value: number;
+}
+
+export interface GdeltCoverageResult {
+  success: boolean;
+  degraded?: boolean;
+  query: string;
+  timespan: GdeltTimespan;
+  mode: GdeltMode;
+  windowLabel: string;
+  subtitle: string;
+  sourceLabel: string;
+  unit: string;
+  fetchedAt: string;
+  isCached: boolean;
+  points: GdeltContextPoint[];
+  summary?: {
+    latestValue: number;
+    peakValue: number;
+    peakLabel: string;
+    averageValue: number;
+  };
+  error?: string;
+}
+
+const gdeltContextCache = new Map<
+  string,
+  {
+    result: GdeltCoverageResult;
+    timestamp: number;
+  }
+>();
+
+let gdeltRequestQueue: Promise<void> = Promise.resolve();
+let gdeltLastRequestAt = 0;
+
+function normalizeGdeltTimespan(raw?: string | null): GdeltTimespan {
+  if (raw === '24h' || raw === '7d' || raw === '30d') return raw;
+  return '7d';
+}
+
+function normalizeGdeltMode(raw?: string | null): GdeltMode {
+  if (raw === 'timelinetone' || raw === 'timelinevol') return raw;
+  return 'timelinevol';
+}
+
+function getGdeltWindowLabel(timespan: GdeltTimespan): string {
+  switch (timespan) {
+    case '24h':
+      return 'Dernières 24 heures';
+    case '30d':
+      return '30 derniers jours';
+    case '7d':
+    default:
+      return '7 derniers jours';
+  }
+}
+
+function formatGdeltDateLabel(rawDate: string, timespan: GdeltTimespan): string {
+  const clean = rawDate.trim();
+  const compactMatch = clean.match(/^(\d{4})(\d{2})(\d{2})T?(\d{2})(\d{2})(\d{2})Z?$/);
+  let dateObj: Date | null = null;
+  if (compactMatch) {
+    const [, y, m, d, hh, mm, ss] = compactMatch;
+    dateObj = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss)));
+  } else {
+    const parsed = new Date(clean);
+    if (!Number.isNaN(parsed.getTime())) {
+      dateObj = parsed;
+    }
+  }
+  if (!dateObj) return clean.slice(0, 10);
+  if (timespan === '24h') {
+    const day = String(dateObj.getUTCDate()).padStart(2, '0');
+    const hour = String(dateObj.getUTCHours()).padStart(2, '0');
+    return `${day} · ${hour}h`;
+  }
+  const day = String(dateObj.getUTCDate()).padStart(2, '0');
+  const month = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
+  return `${day}/${month}`;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function enqueueGdeltCall<T>(task: () => Promise<T>, minIntervalMs = GDELT_MIN_INTERVAL_MS): Promise<T> {
+  const run = gdeltRequestQueue.then(async () => {
+    const now = Date.now();
+    const waitMs = Math.max(0, minIntervalMs - (now - gdeltLastRequestAt));
+    if (waitMs > 0) {
+      await sleepMs(waitMs);
+    }
+    gdeltLastRequestAt = Date.now();
+    return task();
+  });
+  gdeltRequestQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+export async function fetchGdeltCoverageContext(options: {
+  query: string;
+  timespan?: string;
+  mode?: string;
+  forceRefresh?: boolean;
+  fetchImpl?: typeof fetch;
+  minIntervalMs?: number;
+}): Promise<GdeltCoverageResult> {
+  const cleanQuery = (options.query || '').replace(/\s+/g, ' ').trim();
+  const timespan = normalizeGdeltTimespan(options.timespan);
+  const mode = normalizeGdeltMode(options.mode);
+  const windowLabel = getGdeltWindowLabel(timespan);
+  const subtitle = 'Couverture médiatique mondiale — GDELT';
+  const unit = mode === 'timelinetone' ? 'ton' : '% vol.';
+  const nowIso = new Date().toISOString();
+
+  if (!cleanQuery) {
+    return {
+      success: false,
+      degraded: true,
+      query: '',
+      timespan,
+      mode,
+      windowLabel,
+      subtitle,
+      sourceLabel: subtitle,
+      unit,
+      fetchedAt: nowIso,
+      isCached: false,
+      points: [],
+      error: 'Requête éditoriale vide pour le contexte GDELT.',
+    };
+  }
+
+  const cacheKey = `${mode}::${timespan}::${cleanQuery.toLowerCase()}`;
+  const cached = gdeltContextCache.get(cacheKey);
+  if (!options.forceRefresh && cached && Date.now() - cached.timestamp < GDELT_CACHE_TTL_MS) {
+    return {
+      ...cached.result,
+      isCached: true,
+    };
+  }
+
+  const fetchFn = options.fetchImpl || fetch;
+  const endpoint = new URL(GDELT_DOC_BASE_URL);
+  endpoint.searchParams.set('query', cleanQuery);
+  endpoint.searchParams.set('mode', mode);
+  endpoint.searchParams.set('timespan', timespan);
+  endpoint.searchParams.set('format', 'json');
+
+  try {
+    const result = await enqueueGdeltCall(async () => {
+      const response = await fetchFn(endpoint.toString(), {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'AINewsStudio/1.0',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+
+      if (!response.ok) {
+        return {
+          success: false,
+          degraded: true,
+          query: cleanQuery,
+          timespan,
+          mode,
+          windowLabel,
+          subtitle,
+          sourceLabel: subtitle,
+          unit,
+          fetchedAt: new Date().toISOString(),
+          isCached: false,
+          points: [],
+          error:
+            response.status === 429
+              ? 'GDELT temporairement limité (HTTP 429). Réessayez dans quelques secondes.'
+              : `GDELT indisponible (HTTP ${response.status}).`,
+        } satisfies GdeltCoverageResult;
+      }
+
+      const rawText = await response.text();
+      let payload: {
+        timeline?: Array<{
+          series?: string;
+          data?: Array<{ date?: string; value?: number }>;
+        }>;
+      };
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        return {
+          success: false,
+          degraded: true,
+          query: cleanQuery,
+          timespan,
+          mode,
+          windowLabel,
+          subtitle,
+          sourceLabel: subtitle,
+          unit,
+          fetchedAt: new Date().toISOString(),
+          isCached: false,
+          points: [],
+          error: 'Réponse GDELT non JSON ou requête trop générale.',
+        } satisfies GdeltCoverageResult;
+      }
+
+      const firstSeries = Array.isArray(payload?.timeline) ? payload.timeline[0] : undefined;
+      const rawPoints = Array.isArray(firstSeries?.data) ? firstSeries.data : [];
+      const points: GdeltContextPoint[] = rawPoints
+        .filter((pt) => pt && typeof pt.date === 'string' && typeof pt.value === 'number' && Number.isFinite(pt.value))
+        .map((pt) => {
+          const rounded = Math.round(pt.value! * 1000) / 1000;
+          return {
+            date: pt.date!,
+            label: formatGdeltDateLabel(pt.date!, timespan),
+            value: rounded,
+          };
+        });
+
+      const fetchedAt = new Date().toISOString();
+      if (points.length === 0) {
+        return {
+          success: false,
+          degraded: true,
+          query: cleanQuery,
+          timespan,
+          mode,
+          windowLabel,
+          subtitle,
+          sourceLabel: subtitle,
+          unit,
+          fetchedAt,
+          isCached: false,
+          points: [],
+          error: 'Aucune série temporelle GDELT retournée pour cette requête.',
+        } satisfies GdeltCoverageResult;
+      }
+
+      let peak = points[0];
+      let sum = 0;
+      for (const p of points) {
+        sum += p.value;
+        if (p.value > peak.value) peak = p;
+      }
+      const latest = points[points.length - 1];
+      const averageValue = Math.round((sum / points.length) * 1000) / 1000;
+
+      const built: GdeltCoverageResult = {
+        success: true,
+        degraded: false,
+        query: cleanQuery,
+        timespan,
+        mode,
+        windowLabel,
+        subtitle,
+        sourceLabel: subtitle,
+        unit,
+        fetchedAt,
+        isCached: false,
+        points,
+        summary: {
+          latestValue: latest.value,
+          peakValue: peak.value,
+          peakLabel: peak.label,
+          averageValue,
+        },
+      };
+
+      gdeltContextCache.set(cacheKey, {
+        result: built,
+        timestamp: Date.now(),
+      });
+      return built;
+    }, options.minIntervalMs ?? GDELT_MIN_INTERVAL_MS);
+
+    return result;
+  } catch (err) {
+    return {
+      success: false,
+      degraded: true,
+      query: cleanQuery,
+      timespan,
+      mode,
+      windowLabel,
+      subtitle,
+      sourceLabel: subtitle,
+      unit,
+      fetchedAt: new Date().toISOString(),
+      isCached: false,
+      points: [],
+      error: `Contexte GDELT indisponible : ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function resetGdeltCacheForTesting(): void {
+  gdeltContextCache.clear();
+  gdeltLastRequestAt = 0;
+  gdeltRequestQueue = Promise.resolve();
+}
+
 export function resetNewsDiscoveryCachesForTesting(): void {
   rssTrendingCache = null;
   worldNewsSearchCache.clear();
   mediastackSearchCache.clear();
+  resetGdeltCacheForTesting();
   worldNewsLastCallAt = 0;
   worldNewsQuotaState = {
     quotaUsed: null,
@@ -2038,6 +2355,46 @@ export async function handleScrapingRequest(
         ...(msResult.error ? { error: msResult.error } : {}),
       })
     );
+    return true;
+  }
+
+  if (fullUrl.pathname === '/api/news/gdelt-context') {
+    if (req.method !== 'GET') {
+      res.statusCode = 405;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      return true;
+    }
+    const query = (
+      fullUrl.searchParams.get('query') ||
+      fullUrl.searchParams.get('q') ||
+      ''
+    ).trim();
+    if (!query) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: false,
+          error: "Le paramètre 'query' est requis pour interroger GDELT DOC 2.0.",
+        })
+      );
+      return true;
+    }
+    const timespan = fullUrl.searchParams.get('timespan') || '7d';
+    const mode = fullUrl.searchParams.get('mode') || 'timelinevol';
+    const forceRefresh =
+      fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
+
+    const gdeltRes = await fetchGdeltCoverageContext({
+      query,
+      timespan,
+      mode,
+      forceRefresh,
+    });
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(gdeltRes));
     return true;
   }
 

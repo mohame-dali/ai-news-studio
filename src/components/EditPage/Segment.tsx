@@ -102,6 +102,11 @@ export const Segment: FC<SegmentProps> = ({
     : null;
 
   const statusTag = (() => {
+    if (rightsEvaluation?.isAiReconstruction) {
+      return rightsEvaluation.isBlocked
+        ? { color: "error" as const, label: "IA non conforme" }
+        : { color: "gold" as const, label: "Reconstitution IA" };
+    }
     switch (rightsEvaluation?.status) {
       case "licensed":
         return { color: "success" as const, label: "Licence certifiée" };

@@ -119,7 +119,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
 
   const downloadAudio = async (title: string) => {
     const { synced, wav } = await buildSynchronizedAudioOnlyExport(tabs, {
-      voice: "fr-FR-DeniseNeural",
+      voice: config?.config?.people?.default?.voice,
     });
 
     if (synced.changed) {
@@ -295,6 +295,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
           audio: Boolean(values.audio),
           voice: Boolean(values.voice),
           music: Boolean(values.music),
+          defaultVoice: config?.config?.people?.default?.voice,
         },
         (prog) => {
           setExportProgress(prog);

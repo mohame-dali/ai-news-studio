@@ -72,6 +72,13 @@ interface CachedD3ChartGeometry {
   linePoints: CachedLinePoint[];
   baselineY: number;
   timelineNodes: CachedTimelineNode[];
+  calloutTerm: string;
+  calloutLines: string[];
+  calloutFontSize: number;
+  calloutY: number;
+  calloutH: number;
+  calloutPadX: number;
+  calloutPadY: number;
 }
 
 function easeOutCubic(t: number): number {
@@ -204,14 +211,35 @@ function buildD3ChartGeometry(
     noteLines.length > 0 ? noteLines.length * noteFontSize * 1.28 + 12 : 0;
   const noteStartY = safeZone.bottom - noteBlockH + 8;
 
+  const calloutTerm = spec.callout?.term?.trim() || "";
+  const calloutDef = spec.callout?.definition?.trim() || "";
+  const hasCallout = Boolean(calloutTerm || calloutDef);
+  const calloutFontSize = Math.max(12, Math.round(labelFontSize * 0.84));
+  const calloutPadX = Math.round(calloutFontSize * 0.85);
+  const calloutPadY = Math.round(calloutFontSize * 0.55);
+  const plotX = safeZone.left + Math.round(safeZone.width * 0.02);
+  const plotW = Math.max(120, safeZone.width * 0.96);
+
+  let calloutLines: string[] = [];
+  let calloutH = 0;
+  let calloutY = noteStartY;
+  if (hasCallout) {
+    const combinedCallout = calloutTerm && calloutDef
+      ? `${calloutTerm} : ${calloutDef}`
+      : calloutTerm || calloutDef;
+    ctx.font = `600 ${calloutFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    calloutLines = wrapCanvasLines(ctx, combinedCallout, Math.max(80, plotW - calloutPadX * 2 - 10)).slice(0, 2);
+    calloutH = calloutPadY * 2 + Math.max(1, calloutLines.length) * calloutFontSize * 1.28;
+    calloutY = noteStartY - calloutH - 8;
+  }
+
   const topPadding =
     (titleLines.length > 0 || subtitleLines.length > 0 ? 18 : 8) +
     titleBlockH +
     subtitleBlockH;
-  const plotX = safeZone.left + Math.round(safeZone.width * 0.02);
   const plotY = titleStartY + topPadding;
-  const plotW = Math.max(120, safeZone.width * 0.96);
-  const plotH = Math.max(120, noteStartY - plotY - 12);
+  const plotBottomLimit = hasCallout ? calloutY - 10 : noteStartY - 12;
+  const plotH = Math.max(120, plotBottomLimit - plotY);
 
   const values = items.map((d) => (Number.isFinite(d.value) ? d.value : 0));
   const rawMax = Math.max(0, ...values);
@@ -431,6 +459,13 @@ function buildD3ChartGeometry(
     linePoints,
     baselineY,
     timelineNodes,
+    calloutTerm,
+    calloutLines,
+    calloutFontSize,
+    calloutY,
+    calloutH,
+    calloutPadX,
+    calloutPadY,
   };
 }
 
@@ -444,7 +479,7 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
     drawChartBackdrop(ctx, width, height, isDramatic);
 
     const cacheKey = [
-      "d3-chart-v2",
+      "d3-chart-v3",
       width,
       height,
       spec.chartKind,
@@ -453,6 +488,8 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
       spec.unit ?? "",
       spec.note ?? "",
       spec.accentColor ?? "",
+      spec.callout?.term ?? "",
+      spec.callout?.definition ?? "",
       spec.data
         .map((d) => `${d.label}=${d.value}|${d.formattedValue ?? ""}|${d.highlight ? 1 : 0}|${d.color ?? ""}`)
         .join(";"),
@@ -893,7 +930,41 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
       });
     }
 
-    // 3. Optional source/methodology note at bottom of safeZone
+    // 3. Optional micro-context term callout inside safeZone
+    if (geom.calloutLines.length > 0 && geom.calloutH > 0) {
+      const calloutAlpha = clamp((progress - 0.1) / 0.25, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = calloutAlpha;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+      ctx.beginPath();
+      ctx.roundRect(geom.plotX, geom.calloutY, geom.plotW, geom.calloutH, 10);
+      ctx.fill();
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+      ctx.stroke();
+
+      // Left accent strip
+      ctx.fillStyle = spec.accentColor || theme.accent.highlightYellow;
+      ctx.beginPath();
+      ctx.roundRect(geom.plotX + 8, geom.calloutY + 8, 4, geom.calloutH - 16, 2);
+      ctx.fill();
+
+      ctx.font = `600 ${geom.calloutFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+      ctx.fillStyle = theme.text.secondary;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      geom.calloutLines.forEach((lineText, idx) => {
+        ctx.fillText(
+          lineText,
+          geom.plotX + geom.calloutPadX + 10,
+          geom.calloutY + geom.calloutPadY + idx * geom.calloutFontSize * 1.28,
+          geom.plotW - geom.calloutPadX * 2 - 12
+        );
+      });
+      ctx.restore();
+    }
+
+    // 4. Optional source/methodology note at bottom of safeZone
     if (geom.noteLines.length > 0) {
       ctx.font = `600 ${geom.noteFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
       ctx.fillStyle = theme.text.muted;

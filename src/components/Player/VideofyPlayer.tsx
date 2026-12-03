@@ -22,6 +22,7 @@ import {
   fetchEdgeTts,
   hasCustomAudioOverride,
   resolveCustomAudioToBlobAndBuffer,
+  resolveEffectiveVoice,
   TtsSpeechData,
   type TtsWord,
 } from "@/services/ttsService";
@@ -38,6 +39,7 @@ interface Props {
   width?: number;
   height?: number;
   playerConfig?: PlayerConfig;
+  defaultVoice?: string;
   style?: React.CSSProperties;
   voice?: boolean;
   backgroundMusic?: boolean;
@@ -50,6 +52,7 @@ export const VideofyPlayer: React.FC<Props> = ({
   width = 1080,
   height = 1920,
   playerConfig,
+  defaultVoice,
   style,
   voice = true,
   backgroundMusic = true,
@@ -140,10 +143,15 @@ export const VideofyPlayer: React.FC<Props> = ({
 
   // Stable signature of spoken narration texts + custom audio overrides
   const spokenSegmentsSignature = useMemo(() => {
+    const resolvedDefault = resolveEffectiveVoice({ configVoice: defaultVoice });
     return (manuscripts || [])
       .map((m, mIdx) => {
         const tabCa = m?.meta?.customAudio;
         const tabCaSig = `${tabCa?.id || ""}:${tabCa?.src || ""}:${tabCa?.duration || ""}`;
+        const tabVoice = resolveEffectiveVoice({
+          manuscriptVoice: m?.meta?.voice,
+          configVoice: resolvedDefault,
+        });
         const segSigs = (m?.segments || [])
           .map((s, sIdx) => {
             const segId = String(
@@ -156,13 +164,13 @@ export const VideofyPlayer: React.FC<Props> = ({
             const [, spokenText] = parsePronunciationText(rawText);
             const segCa = s?.customAudio;
             const segCaSig = `${segCa?.id || ""}:${segCa?.src || ""}:${segCa?.duration || ""}`;
-            return `${mIdx}:${segId}:${cleanSpokenText(spokenText)}:${segCaSig}`;
+            return `${mIdx}:${tabVoice}:${segId}:${cleanSpokenText(spokenText)}:${segCaSig}`;
           })
           .join("|");
-        return `${tabCaSig}#${segSigs}`;
+        return `${tabVoice}#${tabCaSig}#${segSigs}`;
       })
       .join("||");
-  }, [manuscripts]);
+  }, [manuscripts, defaultVoice]);
 
   const currentSegmentIndex = useMemo(() => {
     if (allSegments.length === 0) return -1;
@@ -350,6 +358,10 @@ export const VideofyPlayer: React.FC<Props> = ({
       for (let mIdx = 0; mIdx < safeManuscripts.length; mIdx++) {
         const m = safeManuscripts[mIdx];
         if (!m) continue;
+        const tabVoice = resolveEffectiveVoice({
+          manuscriptVoice: m.meta?.voice,
+          configVoice: defaultVoice,
+        });
 
         const tabCustom = m.meta?.customAudio;
         const hasTabOverride = hasCustomAudioOverride(tabCustom);
@@ -406,7 +418,7 @@ export const VideofyPlayer: React.FC<Props> = ({
             continue;
           }
 
-          // Tab-level recorded voiceover overrides Edge-TTS for uncovered segments
+          // Tab-level recorded voiceover overrides TTS for uncovered segments
           if (hasTabOverride) {
             continue;
           }
@@ -417,7 +429,7 @@ export const VideofyPlayer: React.FC<Props> = ({
           if (!clean) continue;
 
           try {
-            const data = await fetchEdgeTts(clean, "fr-FR-DeniseNeural");
+            const data = await fetchEdgeTts(clean, tabVoice);
             if (isCancelled) {
               revokeCreatedUrls(createdUrls);
               return;
@@ -427,7 +439,10 @@ export const VideofyPlayer: React.FC<Props> = ({
               if (!(segId in nextTtsBatch)) {
                 nextTtsBatch[segId] = data;
               }
-              const buffer = await decodeAndCacheTtsAudioBuffer(clean, data);
+              const buffer = await decodeAndCacheTtsAudioBuffer(clean, {
+                ...data,
+                voice: tabVoice,
+              });
               if (isCancelled) {
                 revokeCreatedUrls(createdUrls);
                 return;
@@ -694,7 +709,11 @@ export const VideofyPlayer: React.FC<Props> = ({
         const [, spokenText] = parsePronunciationText(rawText);
         const clean = cleanSpokenText(spokenText);
         if (clean) {
-          fetchEdgeTts(clean, "fr-FR-DeniseNeural")
+          const segVoice = resolveEffectiveVoice({
+            manuscriptVoice: manuscripts?.[currentSegment.manuscriptIndex]?.meta?.voice,
+            configVoice: defaultVoice,
+          });
+          fetchEdgeTts(clean, segVoice)
             .then(async (data) => {
               if (data.audioBase64 && ttsAudioRef.current) {
                 setTtsMap((prev) => ({
@@ -707,7 +726,10 @@ export const VideofyPlayer: React.FC<Props> = ({
                 const relTime = Math.max(0, currentTime - currentSegment.globalStart);
                 ttsAudioRef.current.currentTime = relTime;
                 ttsAudioRef.current.play().catch(() => {});
-                const buffer = await decodeAndCacheTtsAudioBuffer(clean, data);
+                const buffer = await decodeAndCacheTtsAudioBuffer(clean, {
+                  ...data,
+                  voice: segVoice,
+                });
                 if (buffer && buffer.duration > 0) {
                   const update = { [scopedSegKey]: buffer, [segId]: buffer };
                   setAudioBufferMap((prev) => ({ ...prev, ...update }));

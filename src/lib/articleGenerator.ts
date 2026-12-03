@@ -377,9 +377,84 @@ function pickHighlightWords(sentence: string): string[] {
 
 interface SynthesizedTikTokBeats {
   hook: string;
+  hookVariants: string[];
   beats: EditorialBeats;
   flashLines: [string, string];
   closing: string;
+}
+
+function normalizeHookKey(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+export function buildDeterministicHookVariants(params: {
+  primaryHook: string;
+  title: string;
+  facts: ExtractedFact[];
+  beats?: Partial<EditorialBeats>;
+  teaseStoryTitle?: string;
+}): string[] {
+  const { primaryHook, title, facts, beats, teaseStoryTitle } = params;
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (raw?: string) => {
+    if (!raw) return;
+    const cleaned = sanitizeSpokenFrenchSentence(raw, 15);
+    if (!cleaned) return;
+    const key = normalizeHookKey(cleaned);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    candidates.push(cleaned);
+  };
+
+  pushUnique(primaryHook);
+
+  const numberFact = facts.find((f) => f.number) || facts[0];
+  if (numberFact?.number) {
+    const cleanTopic = title
+      .replace(/[:\-–|].*$/, "")
+      .split(/\s+/)
+      .slice(0, 6)
+      .join(" ");
+    pushUnique(`${numberFact.number} : ${cleanTopic || numberFact.fact}`);
+  }
+
+  for (const fact of facts) {
+    pushUnique(fact.fact);
+    if (candidates.length >= 4) break;
+  }
+
+  if (beats?.pourLaFrance) {
+    pushUnique(`En France : ${beats.pourLaFrance}`);
+  }
+  if (beats?.pourquoi) {
+    pushUnique(`Pourquoi maintenant ? ${beats.pourquoi}`);
+  }
+
+  if (teaseStoryTitle) {
+    const shortTopic = teaseStoryTitle
+      .replace(/[:\-–|].*$/, "")
+      .split(/\s+/)
+      .slice(0, 5)
+      .join(" ");
+    if (shortTopic) {
+      const base = (facts[0]?.fact || title).replace(/[.?!]+$/, "");
+      pushUnique(`${base.split(/\s+/).slice(0, 7).join(" ")} — et à suivre : ${shortTopic}.`);
+    }
+  }
+
+  const shortTitle = title.replace(/[:\-–|].*$/, "").trim();
+  if (shortTitle) {
+    pushUnique(`${shortTitle} : ce qui change dès aujourd'hui.`);
+    pushUnique(`Ce que révèle l'actualité sur ${shortTitle}.`);
+  }
+
+  return candidates.slice(0, 3);
 }
 
 async function synthesizeTikTokStoryBeats(params: {
@@ -410,6 +485,7 @@ RÈGLES STRICTES :
 - Zéro transition creuse ("en effet", "par ailleurs", "il est à noter que").
 - 1 idée = 1 phrase courte (8 à 14 mots maximum par phrase).
 - Accroche ("hook") : 0-3s, maximum 15 mots, basée sur le chiffre le plus marquant, la tension ou la conséquence directe en France. ${teaseHint}
+- Propose aussi "hookVariants" : exactement 3 variantes distinctes d'accroche 0-3s (<= 15 mots chacune : angle chiffre/fait, angle impact direct, angle enjeu/tension).
 - Sujet sensible (${isSensitive ? "OUI — ton sobre, aucune question d'engagement" : "NON"}).
 
 Catégorie : ${broadcastCategory || "Actualité"}
@@ -420,6 +496,7 @@ ${factsSummary}
 Réponds UNIQUEMENT en JSON strict :
 {
   "hook": "...",
+  "hookVariants": ["...", "...", "..."],
   "quoi": "...",
   "pourquoi": "...",
   "pourLaFrance": "...",
@@ -453,7 +530,16 @@ Réponds UNIQUEMENT en JSON strict :
         raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
         const match = raw.match(/\{[\s\S]*\}/);
         if (match) {
-          const parsed = JSON.parse(match[0]) as Partial<Record<string, string>>;
+          const parsed = JSON.parse(match[0]) as {
+            hook?: string;
+            hookVariants?: unknown;
+            quoi?: string;
+            pourquoi?: string;
+            pourLaFrance?: string;
+            flash1?: string;
+            flash2?: string;
+            closing?: string;
+          };
           const hook = sanitizeSpokenFrenchSentence(parsed.hook || "", 15);
           const quoi = sanitizeSpokenFrenchSentence(parsed.quoi || "", 14);
           const pourquoi = sanitizeSpokenFrenchSentence(parsed.pourquoi || "", 14);
@@ -463,8 +549,30 @@ Réponds UNIQUEMENT en JSON strict :
           const closing = sanitizeSpokenFrenchSentence(parsed.closing || "", 14);
 
           if (hook && quoi && pourquoi && pourLaFrance) {
+            const rawVariants = Array.isArray(parsed.hookVariants)
+              ? parsed.hookVariants.filter((v): v is string => typeof v === "string")
+              : [];
+            const fallbackVariants = buildDeterministicHookVariants({
+              primaryHook: hook,
+              title,
+              facts,
+              beats: { quoi, pourquoi, pourLaFrance },
+              teaseStoryTitle,
+            });
+            const mergedVariants: string[] = [];
+            const seenKeys = new Set<string>();
+            for (const candidate of [hook, ...rawVariants, ...fallbackVariants]) {
+              const cleanVar = sanitizeSpokenFrenchSentence(candidate, 15);
+              const k = normalizeHookKey(cleanVar);
+              if (cleanVar && k && !seenKeys.has(k)) {
+                seenKeys.add(k);
+                mergedVariants.push(cleanVar);
+              }
+              if (mergedVariants.length >= 3) break;
+            }
             return {
               hook,
+              hookVariants: mergedVariants,
               beats: { quoi, pourquoi, pourLaFrance },
               flashLines: [flash1 || quoi, flash2 || pourLaFrance],
               closing:
@@ -525,13 +633,22 @@ Réponds UNIQUEMENT en JSON strict :
         14
       );
 
+  const fallbackBeats: EditorialBeats = {
+    quoi: fact1,
+    pourquoi: fact2,
+    pourLaFrance: fact3,
+  };
+
   return {
     hook: rawHook,
-    beats: {
-      quoi: fact1,
-      pourquoi: fact2,
-      pourLaFrance: fact3,
-    },
+    hookVariants: buildDeterministicHookVariants({
+      primaryHook: rawHook,
+      title,
+      facts,
+      beats: fallbackBeats,
+      teaseStoryTitle,
+    }),
+    beats: fallbackBeats,
     flashLines: [fact1, fact3],
     closing,
   };
@@ -1172,6 +1289,9 @@ export async function generateManuscriptFromInput(
         editorialBeats: synthesized.beats,
         slotType: slot.slotType,
         slotLabel: slot.slotLabel,
+        ...(index === 0 && synthesized.hookVariants.length > 0
+          ? { hookVariants: synthesized.hookVariants }
+          : {}),
         start,
         end,
       };
@@ -1328,6 +1448,16 @@ export async function generateManuscriptFromInput(
       editorialBeats: derivedBeats,
       slotType: standardSlotTypes[index],
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, standardSlotNames[index] || `SÉQUENCE ${index + 1}`),
+      ...(index === 0
+        ? {
+            hookVariants: buildDeterministicHookVariants({
+              primaryHook: sentence,
+              title,
+              facts,
+              beats: derivedBeats,
+            }),
+          }
+        : {}),
       start,
       end,
     };

@@ -59,6 +59,10 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
                 ...tab.manuscript,
                 meta: {
                   ...tab.manuscript.meta,
+                  voice:
+                    tab.voice ??
+                    tab.manuscript.meta.voice ??
+                    config.people?.default?.voice,
                   customAudio: tab.customAudio ?? tab.manuscript.meta.customAudio,
                 },
               },
@@ -157,6 +161,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
             width={previewType === "Vertical" ? 1080 : 1920}
             manuscripts={processedManuscripts || []}
             playerConfig={playerConfig}
+            defaultVoice={config?.people?.default?.voice}
             onAudioBuffersMeasured={handleAudioBuffersMeasured}
             style={{
               maxHeight: previewType === "Vertical" ? "75vh" : "50vh",

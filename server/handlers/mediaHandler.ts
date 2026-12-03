@@ -1,8 +1,23 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { URL } from 'node:url';
 import { loadEnvFiles } from '../env.ts';
 
-export type MediaProviderId = 'pixabay' | 'unsplash' | 'europeana' | 'openverse' | 'wikimedia';
+export type MediaProviderId =
+  | 'pixabay'
+  | 'unsplash'
+  | 'europeana'
+  | 'openverse'
+  | 'wikimedia'
+  | 'generated';
+
+export type MediaProvenance =
+  | 'VERIFIED_PRESS'
+  | 'PUBLIC_DATA'
+  | 'ORIGINAL_GRAPHIC'
+  | 'AI_RECONSTRUCTION';
 
 export interface MediaAsset {
   provider: MediaProviderId;
@@ -14,6 +29,7 @@ export interface MediaAsset {
   sourceUrl: string;
   mediaType: 'image' | 'video';
   editorialUseAllowed: boolean;
+  provenance?: MediaProvenance;
 }
 
 export interface NormalizedMediaItem extends MediaAsset {
@@ -40,6 +56,7 @@ export interface MediaProviderStatus {
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
+  generated?: boolean;
 }
 
 const PROVIDER_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -1291,5 +1308,485 @@ export async function handleMediaRequest(
     return true;
   }
 
+  if (fullUrl.pathname === '/api/media/comfyui/health' && req.method === 'GET') {
+    const health = await checkComfyUiHealthServer();
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(health));
+    return true;
+  }
+
+  if (fullUrl.pathname === '/api/media/comfyui/generate') {
+    if (req.method !== 'POST') {
+      res.statusCode = 405;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez POST.' }));
+      return true;
+    }
+
+    try {
+      const bodyStr = await readMediaJsonBody(req);
+      const parsed = bodyStr ? (JSON.parse(bodyStr) as Record<string, unknown>) : {};
+      const prompt = typeof parsed.prompt === 'string' ? parsed.prompt.trim() : '';
+      if (!prompt) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: 'Un prompt descriptif est requis pour la reconstitution visuelle.',
+          })
+        );
+        return true;
+      }
+
+      const result = await generateComfyUiImageServer({
+        prompt,
+        negativePrompt:
+          typeof parsed.negativePrompt === 'string' ? parsed.negativePrompt : undefined,
+        width: typeof parsed.width === 'number' ? parsed.width : undefined,
+        height: typeof parsed.height === 'number' ? parsed.height : undefined,
+        steps: typeof parsed.steps === 'number' ? parsed.steps : undefined,
+        seed: typeof parsed.seed === 'number' ? parsed.seed : undefined,
+        checkpoint: typeof parsed.checkpoint === 'string' ? parsed.checkpoint : undefined,
+      });
+
+      res.statusCode = result.ok ? 200 : 503;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: result.ok,
+          item: result.item || null,
+          ...(result.error ? { error: result.error } : {}),
+        })
+      );
+    } catch (err) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Requête invalide pour la génération ComfyUI.',
+        })
+      );
+    }
+    return true;
+  }
+
+  if (fullUrl.pathname.startsWith('/api/media/generated/') && req.method === 'GET') {
+    const rawName = fullUrl.pathname.slice('/api/media/generated/'.length);
+    const safeName = path.basename(rawName);
+    if (!/^comfy-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i.test(safeName)) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: false, error: 'Nom de fichier média invalide.' }));
+      return true;
+    }
+
+    const baseDir = getComfyUiMediaDir();
+    const resolved = path.resolve(baseDir, safeName);
+    if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: false, error: 'Image générée introuvable.' }));
+      return true;
+    }
+
+    const ext = path.extname(safeName).toLowerCase();
+    const mime =
+      ext === '.jpg' || ext === '.jpeg'
+        ? 'image/jpeg'
+        : ext === '.webp'
+          ? 'image/webp'
+          : 'image/png';
+    res.statusCode = 200;
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(resolved).pipe(res);
+    return true;
+  }
+
   return false;
+}
+
+const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
+const ALLOWED_LOCAL_COMFY_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+export function getComfyUiMediaDir(): string {
+  loadEnvFiles();
+  const custom = process.env.COMFYUI_MEDIA_DIR?.trim();
+  return custom ? path.resolve(custom) : path.resolve(process.cwd(), 'data', 'generated-media');
+}
+
+export function validateLocalComfyUiUrl(rawUrl?: string): URL {
+  const candidate = (rawUrl || DEFAULT_COMFYUI_BASE_URL).trim();
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Protocole ComfyUI non autorisé.');
+  }
+  const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!ALLOWED_LOCAL_COMFY_HOSTS.has(cleanHost)) {
+    throw new Error(
+      "L'URL ComfyUI doit rester strictement locale (127.0.0.1 ou localhost)."
+    );
+  }
+  return parsed;
+}
+
+function getValidatedComfyUiOrigin(): string {
+  loadEnvFiles();
+  const parsed = validateLocalComfyUiUrl(process.env.COMFYUI_BASE_URL);
+  return `${parsed.protocol}//${parsed.host}`;
+}
+
+function readMediaJsonBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk.toString();
+      if (body.length > 256 * 1024) {
+        reject(new Error('Corps de requête trop volumineux.'));
+      }
+    });
+    req.on('end', () => resolve(body));
+    req.on('error', reject);
+  });
+}
+
+export interface ComfyUiHealthResult {
+  configured: boolean;
+  available: boolean;
+  comfyVersion?: string;
+  devicesCount?: number;
+  error?: string;
+}
+
+export async function checkComfyUiHealthServer(options: {
+  fetchImpl?: typeof fetch;
+} = {}): Promise<ComfyUiHealthResult> {
+  const fetchFn = options.fetchImpl || fetch;
+  let origin: string;
+  try {
+    origin = getValidatedComfyUiOrigin();
+  } catch (err) {
+    return {
+      configured: false,
+      available: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  try {
+    const res = await fetchFn(`${origin}/system_stats`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) {
+      return {
+        configured: true,
+        available: false,
+        error: `ComfyUI local a répondu HTTP ${res.status}.`,
+      };
+    }
+    const stats = (await res.json().catch(() => ({}))) as {
+      system?: { comfyui_version?: string };
+      devices?: unknown[];
+    };
+    return {
+      configured: true,
+      available: true,
+      comfyVersion: stats?.system?.comfyui_version,
+      devicesCount: Array.isArray(stats?.devices) ? stats.devices.length : undefined,
+    };
+  } catch {
+    return {
+      configured: true,
+      available: false,
+      error: 'Instance ComfyUI locale hors ligne.',
+    };
+  }
+}
+
+export function buildComfyUiTextToImageWorkflow(params: {
+  prompt: string;
+  negativePrompt?: string;
+  width: number;
+  height: number;
+  steps: number;
+  seed: number;
+  checkpoint: string;
+}): Record<string, unknown> {
+  const neg =
+    params.negativePrompt?.trim() ||
+    'text, watermark, signature, blurry, deformed, low quality, photorealistic news camera timestamp';
+  return {
+    '3': {
+      class_type: 'KSampler',
+      inputs: {
+        seed: params.seed,
+        steps: params.steps,
+        cfg: 7.0,
+        sampler_name: 'euler',
+        scheduler: 'normal',
+        denoise: 1,
+        model: ['4', 0],
+        positive: ['6', 0],
+        negative: ['7', 0],
+        latent_image: ['5', 0],
+      },
+    },
+    '4': {
+      class_type: 'CheckpointLoaderSimple',
+      inputs: {
+        ckpt_name: params.checkpoint,
+      },
+    },
+    '5': {
+      class_type: 'EmptyLatentImage',
+      inputs: {
+        width: params.width,
+        height: params.height,
+        batch_size: 1,
+      },
+    },
+    '6': {
+      class_type: 'CLIPTextEncode',
+      inputs: {
+        text: params.prompt,
+        clip: ['4', 1],
+      },
+    },
+    '7': {
+      class_type: 'CLIPTextEncode',
+      inputs: {
+        text: neg,
+        clip: ['4', 1],
+      },
+    },
+    '8': {
+      class_type: 'VAEDecode',
+      inputs: {
+        samples: ['3', 0],
+        vae: ['4', 2],
+      },
+    },
+    '9': {
+      class_type: 'SaveImage',
+      inputs: {
+        filename_prefix: 'ainews_reconstruction',
+        images: ['8', 0],
+      },
+    },
+  };
+}
+
+export async function generateComfyUiImageServer(options: {
+  prompt: string;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  seed?: number;
+  checkpoint?: string;
+  fetchImpl?: typeof fetch;
+  mediaDir?: string;
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+}): Promise<{ ok: boolean; item?: NormalizedMediaItem; error?: string }> {
+  const fetchFn = options.fetchImpl || fetch;
+  let origin: string;
+  try {
+    origin = getValidatedComfyUiOrigin();
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  const prompt = options.prompt.replace(/\s+/g, ' ').trim();
+  if (!prompt) {
+    return { ok: false, error: 'Prompt vide.' };
+  }
+
+  const align8 = (n: number, def: number) =>
+    Math.min(1344, Math.max(512, Math.round((Number.isFinite(n) ? n : def) / 8) * 8));
+  const width = align8(options.width ?? 768, 768);
+  const height = align8(options.height ?? 1280, 1280);
+  const steps = Math.min(40, Math.max(4, Math.round(options.steps ?? 20)));
+  const seed =
+    typeof options.seed === 'number' && Number.isFinite(options.seed)
+      ? Math.max(0, Math.floor(options.seed))
+      : Math.floor(Math.random() * 2_000_000_000);
+
+  let checkpoint = options.checkpoint?.trim() || '';
+  if (!checkpoint) {
+    try {
+      const infoRes = await fetchFn(`${origin}/object_info/CheckpointLoaderSimple`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(2000),
+      });
+      if (infoRes.ok) {
+        const info = (await infoRes.json()) as {
+          CheckpointLoaderSimple?: {
+            input?: { required?: { ckpt_name?: [string[]] } };
+          };
+        };
+        const availableCkpts = info?.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0];
+        if (Array.isArray(availableCkpts) && availableCkpts.length > 0) {
+          checkpoint = String(availableCkpts[0]);
+        }
+      }
+    } catch {
+      // Fallback to default checkpoint name
+    }
+    if (!checkpoint) {
+      checkpoint = 'v1-5-pruned-emaonly.safetensors';
+    }
+  }
+
+  const clientId = crypto.randomUUID();
+  const workflow = buildComfyUiTextToImageWorkflow({
+    prompt,
+    negativePrompt: options.negativePrompt,
+    width,
+    height,
+    steps,
+    seed,
+    checkpoint,
+  });
+
+  try {
+    const promptRes = await fetchFn(`${origin}/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: workflow, client_id: clientId }),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!promptRes.ok) {
+      return {
+        ok: false,
+        error: `ComfyUI local a refusé le workflow (HTTP ${promptRes.status}).`,
+      };
+    }
+
+    const queued = (await promptRes.json()) as { prompt_id?: string };
+    const promptId = queued?.prompt_id;
+    if (!promptId) {
+      return { ok: false, error: 'Identifiant prompt_id manquant dans la réponse ComfyUI.' };
+    }
+
+    const timeoutMs = Math.max(1000, options.timeoutMs ?? 90_000);
+    const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 750);
+    const deadline = Date.now() + timeoutMs;
+
+    let outputImageMeta: { filename: string; subfolder?: string; type?: string } | null = null;
+
+    while (Date.now() < deadline) {
+      const histRes = await fetchFn(`${origin}/history/${encodeURIComponent(promptId)}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(3000),
+      });
+      if (histRes.ok) {
+        const histPayload = (await histRes.json()) as Record<
+          string,
+          {
+            status?: { status_str?: string; completed?: boolean };
+            outputs?: Record<
+              string,
+              { images?: Array<{ filename?: string; subfolder?: string; type?: string }> }
+            >;
+          }
+        >;
+        const entry = histPayload?.[promptId];
+        if (entry?.status?.status_str === 'error') {
+          return { ok: false, error: 'Erreur d’exécution du workflow ComfyUI local.' };
+        }
+        if (entry?.outputs) {
+          for (const nodeOut of Object.values(entry.outputs)) {
+            const firstImg = nodeOut?.images?.[0];
+            if (firstImg?.filename) {
+              outputImageMeta = {
+                filename: firstImg.filename,
+                subfolder: firstImg.subfolder || '',
+                type: firstImg.type || 'output',
+              };
+              break;
+            }
+          }
+        }
+        if (outputImageMeta) break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+
+    if (!outputImageMeta) {
+      return {
+        ok: false,
+        error: 'Délai dépassé lors de la génération locale ComfyUI.',
+      };
+    }
+
+    const viewUrl = new URL(`${origin}/view`);
+    viewUrl.searchParams.set('filename', outputImageMeta.filename);
+    viewUrl.searchParams.set('subfolder', outputImageMeta.subfolder || '');
+    viewUrl.searchParams.set('type', outputImageMeta.type || 'output');
+
+    const imgRes = await fetchFn(viewUrl.toString(), {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!imgRes.ok) {
+      return {
+        ok: false,
+        error: `Impossible de récupérer l'image générée (HTTP ${imgRes.status}).`,
+      };
+    }
+
+    const bytes = Buffer.from(await imgRes.arrayBuffer());
+    if (bytes.length === 0) {
+      return { ok: false, error: 'Image ComfyUI générée vide.' };
+    }
+
+    const rawExt = path.extname(outputImageMeta.filename).toLowerCase();
+    const ext =
+      rawExt === '.jpg' || rawExt === '.jpeg' || rawExt === '.webp' ? rawExt : '.png';
+    const mediaId = `comfy-${crypto.randomUUID()}`;
+    const safeFilename = `${mediaId}${ext}`;
+    const mediaDir = options.mediaDir ? path.resolve(options.mediaDir) : getComfyUiMediaDir();
+    fs.mkdirSync(mediaDir, { recursive: true });
+    fs.writeFileSync(path.join(mediaDir, safeFilename), bytes);
+
+    const publicUrl = `/api/media/generated/${safeFilename}`;
+    const item: NormalizedMediaItem = {
+      id: mediaId,
+      mediaId,
+      provider: 'generated',
+      provenance: 'AI_RECONSTRUCTION',
+      type: 'image',
+      mediaType: 'image',
+      url: publicUrl,
+      thumbnail: publicUrl,
+      author: 'IA locale ComfyUI',
+      width,
+      height,
+      license: 'AI Reconstruction (Local ComfyUI)',
+      licenseUrl: '',
+      source: 'ComfyUI (Reconstitution visuelle)',
+      sourceUrl: publicUrl,
+      attribution: 'ⓘ Reconstitution visuelle · IA locale ComfyUI',
+      editorialUseAllowed: true,
+      title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
+      description: prompt,
+    };
+
+    return { ok: true, item };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `ComfyUI local indisponible : ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }

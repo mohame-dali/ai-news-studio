@@ -42,6 +42,72 @@ export interface TtsSpeechData {
   words: TtsWord[];
   mimeType: string;
   voice: string;
+  providerUsed?: "kokoro" | "msedge-tts";
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
+}
+
+export interface TtsVoiceOption {
+  id: string;
+  name: string;
+  gender: "Female" | "Male";
+  provider: "msedge-tts" | "kokoro";
+  langCode?: string;
+  available: boolean;
+}
+
+export const DEFAULT_FRENCH_TTS_VOICE = "fr-FR-DeniseNeural";
+
+export function resolveEffectiveVoice(options: {
+  tabVoice?: string | null;
+  manuscriptVoice?: string | null;
+  configVoice?: string | null;
+  fallbackVoice?: string | null;
+} = {}): string {
+  const candidate =
+    options.tabVoice ||
+    options.manuscriptVoice ||
+    options.configVoice ||
+    options.fallbackVoice ||
+    DEFAULT_FRENCH_TTS_VOICE;
+  const trimmed = candidate.trim();
+  return trimmed || DEFAULT_FRENCH_TTS_VOICE;
+}
+
+export async function fetchAvailableTtsVoices(): Promise<{
+  voices: TtsVoiceOption[];
+  allVoices: TtsVoiceOption[];
+  kokoroAvailable: boolean;
+}> {
+  try {
+    const response = await fetch("/api/tts/voices");
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as {
+      voices?: TtsVoiceOption[];
+      allVoices?: TtsVoiceOption[];
+      kokoroAvailable?: boolean;
+    };
+    const voices = Array.isArray(payload.voices) ? payload.voices : [];
+    const allVoices = Array.isArray(payload.allVoices) ? payload.allVoices : voices;
+    return {
+      voices,
+      allVoices,
+      kokoroAvailable: Boolean(payload.kokoroAvailable),
+    };
+  } catch {
+    const fallback: TtsVoiceOption[] = [
+      {
+        id: DEFAULT_FRENCH_TTS_VOICE,
+        name: "Denise (Française - Naturelle)",
+        gender: "Female",
+        provider: "msedge-tts",
+        available: true,
+      },
+    ];
+    return { voices: fallback, allVoices: fallback, kokoroAvailable: false };
+  }
 }
 
 // Client-side caches: textKey -> TtsSpeechData / decoded AudioBuffer
@@ -181,7 +247,10 @@ export async function fetchEdgeTts(
         durationSec: data.durationSec || 0,
         words: Array.isArray(data.words) ? data.words : [],
         mimeType: data.mimeType || "audio/mp3",
-        voice,
+        voice: typeof data.voice === "string" && data.voice.trim() ? data.voice : voice,
+        providerUsed: data.providerUsed,
+        fallbackUsed: Boolean(data.fallbackUsed),
+        fallbackReason: data.fallbackReason,
       };
 
       clientTtsCache.set(cacheKey, speechData);
@@ -338,13 +407,18 @@ export async function resolveEditionTtsAudioBuffers(
   audioBuffersBySegmentId: Record<string, AudioBufferLike>;
   wordsBySegmentId: Record<string, TtsWord[]>;
 }> {
-  const voice = options.voice || "fr-FR-DeniseNeural";
+  const defaultVoice = resolveEffectiveVoice({ configVoice: options.voice });
   const fetcher = options.fetcher || fetchEdgeTts;
   const audioBuffersBySegmentId: Record<string, AudioBufferLike> = {};
   const wordsBySegmentId: Record<string, TtsWord[]> = {};
 
   for (let tabIndex = 0; tabIndex < tabs.length; tabIndex++) {
     const tab = tabs[tabIndex];
+    const tabVoice = resolveEffectiveVoice({
+      tabVoice: tab?.voice,
+      manuscriptVoice: tab?.manuscript?.meta?.voice,
+      configVoice: defaultVoice,
+    });
     const tabCustomAudio = tab?.customAudio || tab?.manuscript?.meta?.customAudio;
     const hasTabOverride = hasCustomAudioOverride(tabCustomAudio);
 
@@ -389,7 +463,7 @@ export async function resolveEditionTtsAudioBuffers(
         continue;
       }
 
-      // Skip Edge-TTS synthesis when the parent tab has an active custom voiceover recording
+      // Skip TTS synthesis when the parent tab has an active custom voiceover recording
       if (hasTabOverride) {
         continue;
       }
@@ -399,19 +473,19 @@ export async function resolveEditionTtsAudioBuffers(
       const clean = cleanSpokenText(spokenText);
       if (!clean) continue;
 
-      const speechData = await fetcher(clean, voice);
+      const speechData = await fetcher(clean, tabVoice);
       wordsBySegmentId[scopedKey] = speechData.words || [];
       wordsBySegmentId[segId] = speechData.words || [];
 
-      let buffer = getCachedTtsAudioBuffer(clean, voice);
+      let buffer = getCachedTtsAudioBuffer(clean, tabVoice);
       if (!buffer && speechData.audioBase64) {
         if (options.decoder && options.audioCtx) {
           buffer = await options.decoder(options.audioCtx, speechData.audioBase64);
-          if (buffer) setCachedTtsAudioBuffer(clean, voice, buffer);
+          if (buffer) setCachedTtsAudioBuffer(clean, tabVoice, buffer);
         } else {
           buffer = await decodeAndCacheTtsAudioBuffer(
             clean,
-            speechData,
+            { ...speechData, voice: tabVoice },
             options.audioCtx
           );
         }

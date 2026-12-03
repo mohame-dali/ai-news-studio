@@ -29,6 +29,15 @@ interface CachedWhiteboardScene {
   labelFontSize: number;
   frameDrawables: Drawable[];
   elements: CachedWhiteboardElement[];
+  calloutFrame: Drawable | null;
+  calloutLines: string[];
+  calloutFontSize: number;
+  calloutX: number;
+  calloutY: number;
+  calloutW: number;
+  calloutH: number;
+  calloutPadX: number;
+  calloutPadY: number;
 }
 
 function hashSegmentSeed(segmentId: string, explicitSeed?: number): number {
@@ -151,9 +160,42 @@ function buildWhiteboardScene(
     ),
   ];
 
-  // Sketch plot box below headline
+  const calloutTerm = spec.callout?.term?.trim() || "";
+  const calloutDef = spec.callout?.definition?.trim() || "";
+  const hasCallout = Boolean(calloutTerm || calloutDef);
+  const calloutFontSize = Math.max(12, Math.round(labelFontSize * 0.84));
+  const calloutPadX = Math.round(calloutFontSize * 0.85);
+  const calloutPadY = Math.round(calloutFontSize * 0.55);
+  const calloutX = safeZone.left + 4;
+  const calloutW = Math.max(100, safeZone.width - 8);
+
+  let calloutLines: string[] = [];
+  let calloutH = 0;
+  let calloutY = safeZone.bottom - 10;
+  let calloutFrame: Drawable | null = null;
+  if (hasCallout) {
+    const combinedCallout = calloutTerm && calloutDef
+      ? `${calloutTerm} : ${calloutDef}`
+      : calloutTerm || calloutDef;
+    ctx.font = `700 ${calloutFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    calloutLines = wrapCanvasLines(ctx, combinedCallout, Math.max(80, calloutW - calloutPadX * 2)).slice(0, 2);
+    calloutH = calloutPadY * 2 + Math.max(1, calloutLines.length) * calloutFontSize * 1.26;
+    calloutY = safeZone.bottom - calloutH - 8;
+    calloutFrame = gen.rectangle(calloutX, calloutY, calloutW, calloutH, {
+      seed: baseSeed + 19,
+      stroke: spec.accentColor || palette.inkHighlight,
+      strokeWidth: 2.5,
+      fill: palette.calloutFill,
+      fillStyle: "hachure",
+      fillWeight: 1.0,
+      hachureGap: 10,
+      roughness: 1.2,
+    });
+  }
+
+  // Sketch plot box below headline (and above optional callout inside safeZone)
   const sketchTop = headlineY + headlineBlockH + (headlineLines.length > 0 ? 28 : 8);
-  const sketchBottom = safeZone.bottom - 10;
+  const sketchBottom = hasCallout ? calloutY - 12 : safeZone.bottom - 10;
   const sketchH = Math.max(140, sketchBottom - sketchTop);
   const sketchLeft = safeZone.left;
   const sketchW = safeZone.width;
@@ -341,6 +383,15 @@ function buildWhiteboardScene(
     labelFontSize,
     frameDrawables,
     elements,
+    calloutFrame,
+    calloutLines,
+    calloutFontSize,
+    calloutX,
+    calloutY,
+    calloutW,
+    calloutH,
+    calloutPadX,
+    calloutPadY,
   };
 }
 
@@ -400,7 +451,7 @@ export const whiteboardRenderer: SceneTemplateRenderer<WhiteboardSceneSpec> = {
     drawPaperBackdrop(ctx, width, height, paperStyle);
 
     const cacheKey = [
-      "whiteboard-v2",
+      "whiteboard-v3",
       width,
       height,
       segmentId,
@@ -409,6 +460,8 @@ export const whiteboardRenderer: SceneTemplateRenderer<WhiteboardSceneSpec> = {
       spec.headline ?? "",
       spec.title ?? "",
       spec.accentColor ?? "",
+      spec.callout?.term ?? "",
+      spec.callout?.definition ?? "",
       spec.elements.length > 0
         ? spec.elements
             .map(
@@ -487,6 +540,29 @@ export const whiteboardRenderer: SceneTemplateRenderer<WhiteboardSceneSpec> = {
 
       ctx.restore();
     });
+
+    // Optional micro-context term callout card inside safeZone
+    if (cached.calloutFrame && cached.calloutLines.length > 0) {
+      const calloutReveal = easeOutBack((progress - 0.14) / 0.24);
+      if (calloutReveal > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = calloutReveal;
+        rc.draw(cached.calloutFrame);
+        ctx.fillStyle = palette.inkPrimary;
+        ctx.font = `700 ${cached.calloutFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        cached.calloutLines.forEach((lineText, idx) => {
+          ctx.fillText(
+            lineText,
+            cached.calloutX + cached.calloutPadX,
+            cached.calloutY + cached.calloutPadY + idx * cached.calloutFontSize * 1.26,
+            cached.calloutW - cached.calloutPadX * 2
+          );
+        });
+        ctx.restore();
+      }
+    }
 
     ctx.restore();
   },

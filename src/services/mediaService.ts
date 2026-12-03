@@ -18,11 +18,21 @@ export interface MediaProviderStatus {
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
+  generated?: boolean;
+}
+
+export interface ComfyUiHealthStatus {
+  configured: boolean;
+  available: boolean;
+  comfyVersion?: string;
+  devicesCount?: number;
+  error?: string;
 }
 
 export interface MediaResult {
   id?: string | number;
   provider?: MediaProviderId;
+  provenance?: "VERIFIED_PRESS" | "PUBLIC_DATA" | "ORIGINAL_GRAPHIC" | "AI_RECONSTRUCTION";
   mediaId?: string;
   url: string;
   localPath?: string;
@@ -50,12 +60,14 @@ const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
   europeana: "Europeana",
   openverse: "Openverse",
   wikimedia: "Wikimedia Commons",
+  generated: "ComfyUI (IA locale)",
 };
 
 function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
   if (item.provider) return item.provider;
   const src = (item.source || "").toLowerCase();
   const url = (item.url || "").toLowerCase();
+  if (src.includes("comfyui") || url.includes("/api/media/generated/")) return "generated";
   if (src.includes("pixabay") || url.includes("pixabay.com")) return "pixabay";
   if (src.includes("unsplash") || url.includes("unsplash.com")) return "unsplash";
   if (src.includes("europeana") || url.includes("europeana.eu")) return "europeana";
@@ -84,6 +96,11 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
     sourceUrl,
     mediaType,
     editorialUseAllowed: item.editorialUseAllowed ?? true,
+    ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION"
+      ? { provenance: "AI_RECONSTRUCTION" as const }
+      : item.provenance
+        ? { provenance: item.provenance }
+        : {}),
   };
 }
 
@@ -102,6 +119,11 @@ function mapApiItemToMediaResult(
   return {
     id: item.id || mediaId,
     provider,
+    ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION"
+      ? { provenance: "AI_RECONSTRUCTION" as const }
+      : item.provenance
+        ? { provenance: item.provenance }
+        : {}),
     mediaId,
     url: item.url,
     ...(item.localPath ? { localPath: item.localPath } : {}),
@@ -125,6 +147,64 @@ function mapApiItemToMediaResult(
     description: item.description,
     ...(item.downloadLocation ? { downloadLocation: item.downloadLocation } : {}),
   };
+}
+
+export async function getComfyUiHealth(): Promise<ComfyUiHealthStatus> {
+  try {
+    const res = await fetch("/api/media/comfyui/health");
+    if (!res.ok) {
+      return { configured: true, available: false, error: `HTTP ${res.status}` };
+    }
+    return (await res.json()) as ComfyUiHealthStatus;
+  } catch {
+    return { configured: true, available: false, error: "ComfyUI local hors ligne." };
+  }
+}
+
+export async function generateComfyUiReconstruction(params: {
+  prompt: string;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+}): Promise<{ ok: boolean; item?: MediaResult; error?: string }> {
+  const prompt = params.prompt.trim();
+  if (!prompt) {
+    return { ok: false, error: "Veuillez saisir une description visuelle." };
+  }
+  try {
+    const res = await fetch("/api/media/comfyui/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      item?: any;
+      error?: string;
+    };
+    if (!res.ok || !data.success || !data.item) {
+      return {
+        ok: false,
+        error: data.error || `Génération ComfyUI indisponible (HTTP ${res.status}).`,
+      };
+    }
+    const mapped = mapApiItemToMediaResult(
+      {
+        ...data.item,
+        provider: "generated",
+        provenance: "AI_RECONSTRUCTION",
+        license: data.item.license || "AI Reconstruction (Local ComfyUI)",
+      },
+      "generated"
+    );
+    return { ok: true, item: mapped };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Erreur réseau ComfyUI.",
+    };
+  }
 }
 
 export async function getMediaProvidersStatus(): Promise<MediaProviderStatus> {

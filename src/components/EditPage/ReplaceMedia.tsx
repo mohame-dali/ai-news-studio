@@ -20,7 +20,10 @@ import {
   LinkOutlined,
 } from "@ant-design/icons";
 import {
+  ComfyUiHealthStatus,
   fetchMediaFromOpenverse,
+  generateComfyUiReconstruction,
+  getComfyUiHealth,
   getMediaProvidersStatus,
   MediaProviderId,
   MediaProviderStatus,
@@ -35,11 +38,12 @@ import {
 import {
   buildMediaRightsAuditEntry,
   hasKnownVerifiedLicense,
+  isAiReconstructionMedia,
   isFreeEditorialProviderLicense,
 } from "@/lib/renderedMedia";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
 
-type ProviderFilter = "all" | MediaProviderId;
+type ProviderFilter = "all" | Exclude<MediaProviderId, "generated">;
 type MediaTypeFilter = "all" | "image" | "video";
 
 const PROVIDER_LABELS: Record<MediaProviderId, { label: string; color: string }> = {
@@ -48,6 +52,7 @@ const PROVIDER_LABELS: Record<MediaProviderId, { label: string; color: string }>
   europeana: { label: "Europeana", color: "purple" },
   openverse: { label: "Openverse", color: "cyan" },
   wikimedia: { label: "Wikimedia", color: "blue" },
+  generated: { label: "ComfyUI IA", color: "gold" },
 };
 
 interface Props {
@@ -76,11 +81,20 @@ export const ReplaceMedia: React.FC<Props> = ({
   const [isSearching, setIsSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<MediaResult[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
+  const [comfyHealth, setComfyHealth] = useState<ComfyUiHealthStatus>({
+    configured: true,
+    available: false,
+  });
+  const [comfyPrompt, setComfyPrompt] = useState("");
+  const [isGeneratingComfy, setIsGeneratingComfy] = useState(false);
 
   useEffect(() => {
     let active = true;
     void getMediaProvidersStatus().then((status) => {
       if (active) setProviderStatus(status);
+    });
+    void getComfyUiHealth().then((health) => {
+      if (active) setComfyHealth(health);
     });
     return () => {
       active = false;
@@ -152,7 +166,9 @@ export const ReplaceMedia: React.FC<Props> = ({
     const mediaId = String(item.mediaId || item.id || item.url);
     const sourceUrl = item.sourceUrl || item.url;
     const editorialUseAllowed = item.editorialUseAllowed !== false;
+    const isAiRec = provider === "generated" || item.provenance === "AI_RECONSTRUCTION";
     const verifiedEditorialLicense =
+      !isAiRec &&
       editorialUseAllowed &&
       hasKnownVerifiedLicense(item.license) &&
       isFreeEditorialProviderLicense(item.license) &&
@@ -171,6 +187,7 @@ export const ReplaceMedia: React.FC<Props> = ({
         licenseValidated: verifiedEditorialLicense,
         source: item.source || providerDisplay,
         provider,
+        ...(isAiRec ? { provenance: "AI_RECONSTRUCTION" as const } : {}),
         mediaId,
         sourceUrl,
         ...(item.localPath ? { localPath: item.localPath } : {}),
@@ -189,11 +206,14 @@ export const ReplaceMedia: React.FC<Props> = ({
         byline: item.author,
         author: item.author,
         description: item.title || item.description,
-        license: item.license || "",
+        license: isAiRec
+          ? item.license || "AI Reconstruction (Local ComfyUI)"
+          : item.license || "",
         licenseUrl: item.licenseUrl || "",
         licenseValidated: verifiedEditorialLicense,
         source: item.source || providerDisplay,
         provider,
+        ...(isAiRec ? { provenance: "AI_RECONSTRUCTION" as const } : {}),
         mediaId,
         sourceUrl,
         ...(item.localPath ? { localPath: item.localPath } : {}),
@@ -221,7 +241,11 @@ export const ReplaceMedia: React.FC<Props> = ({
     onSelectMedia(asset);
     onValidateLicense?.(verifiedEditorialLicense);
 
-    if (!editorialUseAllowed) {
+    if (isAiRec) {
+      message.info(
+        "Reconstitution visuelle sélectionnée : la mention « Reconstitution visuelle » sera incrustée sur la vidéo."
+      );
+    } else if (!editorialUseAllowed) {
       message.warning(
         `Ce média (${providerDisplay}) comporte une restriction éditoriale (${item.license || "droits réservés"}) : export bloqué.`
       );
@@ -234,6 +258,26 @@ export const ReplaceMedia: React.FC<Props> = ({
     }
   };
 
+  const handleGenerateComfy = async () => {
+    const cleanPrompt = comfyPrompt.trim();
+    if (!cleanPrompt) {
+      message.warning("Décrivez la scène à reconstituer visuellement.");
+      return;
+    }
+    setIsGeneratingComfy(true);
+    try {
+      const res = await generateComfyUiReconstruction({ prompt: cleanPrompt });
+      if (!res.ok || !res.item) {
+        message.error(res.error || "La génération ComfyUI locale a échoué.");
+        return;
+      }
+      handleSelectMediaResult(res.item);
+    } finally {
+      setIsGeneratingComfy(false);
+    }
+  };
+
+  const currentIsAiReconstruction = isAiReconstructionMedia(currentMedia);
   const currentEditorialDisallowed =
     Boolean(
       currentMedia &&
@@ -242,7 +286,10 @@ export const ReplaceMedia: React.FC<Props> = ({
     );
   const currentLicenseKnown = hasKnownVerifiedLicense(currentMedia?.license);
   const isCurrentCertified = Boolean(
-    currentMedia?.licenseValidated && currentLicenseKnown && !currentEditorialDisallowed
+    !currentIsAiReconstruction &&
+      currentMedia?.licenseValidated &&
+      currentLicenseKnown &&
+      !currentEditorialDisallowed
   );
 
   return (
@@ -267,7 +314,11 @@ export const ReplaceMedia: React.FC<Props> = ({
             >
               <SafetyCertificateOutlined /> Carte de Droits d&apos;Auteur
             </Typography.Text>
-            {isCurrentCertified ? (
+            {currentIsAiReconstruction ? (
+              <Tag color="gold" className="text-[11px] font-semibold">
+                ⓘ Reconstitution visuelle (Non certifiable photo)
+              </Tag>
+            ) : isCurrentCertified ? (
               <Tag color="success" className="text-[11px] font-semibold">
                 <CheckCircleOutlined /> Licence Validée
               </Tag>
@@ -330,7 +381,7 @@ export const ReplaceMedia: React.FC<Props> = ({
             Rechercher des médias libres et archives éditoriales :
           </Typography.Text>
           <Flex gap={4} wrap="wrap">
-            {(["pixabay", "unsplash", "europeana", "openverse", "wikimedia"] as MediaProviderId[]).map(
+            {(["pixabay", "unsplash", "europeana", "openverse", "wikimedia"] as Exclude<MediaProviderId, "generated">[]).map(
               (prov) => (
                 <Tag
                   key={prov}
@@ -391,6 +442,42 @@ export const ReplaceMedia: React.FC<Props> = ({
           />
           <Button type="primary" onClick={handleSearch} loading={isSearching}>
             Rechercher
+          </Button>
+        </Flex>
+      </div>
+
+      {/* Local ComfyUI Visual Reconstruction (AI_RECONSTRUCTION) */}
+      <div className="mb-4 p-3 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 space-y-2">
+        <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+          <Typography.Text strong className="text-xs text-amber-900 dark:text-amber-200">
+            Reconstitution visuelle par IA locale (ComfyUI)
+          </Typography.Text>
+          <Tag
+            color={comfyHealth.available ? "gold" : "default"}
+            className="text-[10px] m-0"
+          >
+            {comfyHealth.available ? "ComfyUI locale prête" : "ComfyUI hors ligne"}
+          </Tag>
+        </Flex>
+        <div className="text-[11px] text-amber-800 dark:text-amber-300">
+          Usage strictement réservé à l&apos;illustration conceptuelle : la mention « Reconstitution visuelle » est incrustée automatiquement et l&apos;image ne peut pas être certifiée comme photo documentaire.
+        </div>
+        <Flex gap="small">
+          <Input
+            size="small"
+            placeholder="Ex : schéma d'un câble sous-marin européen, style éditorial sobre..."
+            value={comfyPrompt}
+            onChange={(e) => setComfyPrompt(e.target.value)}
+            onPressEnter={() => void handleGenerateComfy()}
+            disabled={!comfyHealth.available || isGeneratingComfy}
+          />
+          <Button
+            size="small"
+            onClick={() => void handleGenerateComfy()}
+            loading={isGeneratingComfy}
+            disabled={!comfyHealth.available}
+          >
+            Générer (IA)
           </Button>
         </Flex>
       </div>

@@ -34,6 +34,7 @@ import {
   fetchEdgeTts,
   hasCustomAudioOverride,
   resolveCustomAudioToBlobAndBuffer,
+  resolveEffectiveVoice,
   setCachedTtsAudioBuffer,
   TtsWord,
 } from "@/services/ttsService";
@@ -49,6 +50,7 @@ export interface ExportOptions {
   audio: boolean;
   voice: boolean;
   music: boolean;
+  defaultVoice?: string;
 }
 
 export interface ExportProgress {
@@ -560,6 +562,10 @@ export async function recordPlayerVideo(
     try {
       for (let mIdx = 0; mIdx < manuscripts.length; mIdx++) {
         const m = manuscripts[mIdx];
+        const tabVoice = resolveEffectiveVoice({
+          manuscriptVoice: m?.meta?.voice,
+          configVoice: options.defaultVoice,
+        });
         const tabCustom = m?.meta?.customAudio;
         const hasTabOverride = hasCustomAudioOverride(tabCustom);
 
@@ -605,7 +611,7 @@ export async function recordPlayerVideo(
           const clean = cleanSpokenText(spokenText);
 
           if (clean) {
-            const ttsData = await fetchEdgeTts(clean, "fr-FR-DeniseNeural");
+            const ttsData = await fetchEdgeTts(clean, tabVoice);
             let audioBuffer: AudioBuffer | null = null;
             if (ttsData.audioBase64) {
               audioBuffer = await decodeAudioBase64(decodeCtx, ttsData.audioBase64);
@@ -613,7 +619,7 @@ export async function recordPlayerVideo(
             if (!audioBuffer) {
               throw new Error("La réponse TTS ne contient pas d'audio décodable.");
             }
-            setCachedTtsAudioBuffer(clean, "fr-FR-DeniseNeural", audioBuffer);
+            setCachedTtsAudioBuffer(clean, tabVoice, audioBuffer);
             audioBuffersBySegmentId[scopedKey] = audioBuffer;
             if (!(segId in audioBuffersBySegmentId)) {
               audioBuffersBySegmentId[segId] = audioBuffer;

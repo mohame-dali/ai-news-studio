@@ -420,6 +420,9 @@ export function buildSceneRenderContext(params: {
   showChannelLogo?: boolean;
   channelLogoUrl?: string;
   channelLogoImage?: HTMLImageElement | null;
+  totalStories?: number;
+  activeStoryIndex?: number;
+  activeStoryProgress?: number;
 }): SceneRenderContext {
   const segmentDuration = Math.max(0.1, params.segmentEnd - params.segmentStart);
   const segmentTime = Math.max(0, params.currentTime - params.segmentStart);
@@ -450,6 +453,9 @@ export function buildSceneRenderContext(params: {
     showChannelLogo: params.showChannelLogo,
     channelLogoUrl: params.channelLogoUrl ?? params.playerConfig?.channelLogoUrl,
     channelLogoImage: params.channelLogoImage,
+    totalStories: params.totalStories,
+    activeStoryIndex: params.activeStoryIndex,
+    activeStoryProgress: params.activeStoryProgress,
   };
 }
 

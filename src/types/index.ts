@@ -139,6 +139,7 @@ export const mediaProviderIdEnum = z.enum([
   "europeana",
   "openverse",
   "wikimedia",
+  "generated",
 ]);
 
 export type MediaProviderId = z.infer<typeof mediaProviderIdEnum>;
@@ -153,6 +154,7 @@ export type MediaAsset = {
   sourceUrl: string;
   mediaType: "image" | "video";
   editorialUseAllowed: boolean;
+  provenance?: "VERIFIED_PRESS" | "PUBLIC_DATA" | "ORIGINAL_GRAPHIC" | "AI_RECONSTRUCTION";
 };
 
 export const imageSchema = z.object({
@@ -172,6 +174,9 @@ export const imageSchema = z.object({
   sourceUrl: z.string().optional(),
   localPath: z.string().optional(),
   editorialUseAllowed: z.boolean().optional(),
+  provenance: z
+    .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
+    .optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -197,6 +202,9 @@ export const videoSchema = z.object({
   sourceUrl: z.string().optional(),
   localPath: z.string().optional(),
   editorialUseAllowed: z.boolean().optional(),
+  provenance: z
+    .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
+    .optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -325,6 +333,13 @@ export const d3ChartDatumSchema = z.object({
   color: z.string().optional(),
 });
 
+export const sceneCalloutSchema = z.object({
+  term: z.string(),
+  definition: z.string(),
+});
+
+export type SceneCallout = z.infer<typeof sceneCalloutSchema>;
+
 export const d3ChartSceneSchema = z.object({
   ...baseSceneFields,
   type: z.literal("d3-chart"),
@@ -332,6 +347,7 @@ export const d3ChartSceneSchema = z.object({
   unit: z.string().optional(),
   data: z.array(d3ChartDatumSchema),
   note: z.string().optional(),
+  callout: sceneCalloutSchema.optional(),
 });
 
 export const whiteboardElementSchema = z.object({
@@ -352,6 +368,7 @@ export const whiteboardSceneSchema = z.object({
   headline: z.string().optional(),
   elements: z.array(whiteboardElementSchema),
   paperStyle: z.enum(["warm", "grid", "blueprint"]).optional(),
+  callout: sceneCalloutSchema.optional(),
 });
 
 export const illustrationLayerSchema = z.object({
@@ -481,6 +498,7 @@ export const segmentSchema = z.object({
   editorialBeats: editorialBeatsSchema.optional(),
   slotType: segmentSlotTypeEnum.optional(),
   slotLabel: z.string().optional(),
+  hookVariants: z.array(z.string()).optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
   rightsAuditHistory: z.array(mediaRightsAuditSchema).optional(),
@@ -498,6 +516,7 @@ export const manuscriptSchema = z.object({
     uniquId: z.string().optional(),
     durationOption: z.enum(["court", "standard", "long"]).optional(),
     editorialFormat: editorialFormatIdEnum.optional(),
+    voice: z.string().optional(),
     isSensitive: z.boolean().optional(),
     sources: z.array(z.object({ name: z.string(), url: z.string().optional() })).optional(),
     prompt: z.array(z.any()).optional(),
@@ -824,7 +843,36 @@ export type Tab = {
   storyOrder?: number;
   editorialBeats?: EditorialBeats;
   extractionWarning?: string;
+  voice?: string;
 };
+
+export interface GdeltContextPoint {
+  date: string;
+  label: string;
+  value: number;
+}
+
+export interface GdeltCoverageContext {
+  success: boolean;
+  degraded?: boolean;
+  query: string;
+  timespan: "24h" | "7d" | "30d";
+  mode: "timelinevol" | "timelinetone";
+  windowLabel: string;
+  subtitle: string;
+  sourceLabel: string;
+  unit: string;
+  fetchedAt: string;
+  isCached: boolean;
+  points: GdeltContextPoint[];
+  summary?: {
+    latestValue: number;
+    peakValue: number;
+    peakLabel: string;
+    averageValue: number;
+  };
+  error?: string;
+}
 
 export type ProjectOption = {
   id: string;

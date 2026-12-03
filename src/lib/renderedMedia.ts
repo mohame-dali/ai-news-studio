@@ -38,6 +38,7 @@ export interface SegmentMediaRightsEvaluation {
   segmentTitle: string;
   status: MediaRightsStatus;
   requiresCertification: boolean;
+  isAiReconstruction?: boolean;
   isBlocked: boolean;
   renderedMedia: MediaAssetType | null;
   mediaType: string;
@@ -161,9 +162,27 @@ export function getMediaUrlValue(media?: MediaAssetType | null): string {
   return "url" in media && typeof media.url === "string" ? media.url.trim() : "";
 }
 
+export function isAiReconstructionMedia(media?: MediaAssetType | null): boolean {
+  if (!media || media.type === "map") return false;
+  if ("provider" in media && media.provider === "generated") return true;
+  if ("provenance" in media && media.provenance === "AI_RECONSTRUCTION") return true;
+  const normLic = normalizeLicenseText(media.license);
+  return normLic.includes("ai reconstruction") || normLic.includes("reconstitution");
+}
+
+export function isDocumentaryPhotoCertificationAllowed(
+  media?: MediaAssetType | null
+): boolean {
+  if (!media) return false;
+  return !isAiReconstructionMedia(media);
+}
+
 export function isExternalMedia(media: MediaAssetType): boolean {
   if (media.type === "map") {
     return false;
+  }
+  if ("provider" in media && media.provider === "generated") {
+    return true;
   }
   const url = getMediaUrlValue(media);
   if (url.startsWith("data:image/svg+xml")) {
@@ -179,7 +198,7 @@ export function isExternalMedia(media: MediaAssetType): boolean {
   if (url.startsWith("data:")) {
     return hasExternalAttribution;
   }
-  return /^https?:\/\//i.test(url) || hasExternalAttribution;
+  return /^https?:\/\//i.test(url) || url.startsWith("/api/media/") || hasExternalAttribution;
 }
 
 export function resolveActiveSegmentMedia(
@@ -214,6 +233,8 @@ function inferMediaSource(media: MediaAssetType): string {
         return "Openverse";
       case "wikimedia":
         return "Wikimedia Commons";
+      case "generated":
+        return "ComfyUI (IA locale)";
     }
   }
   if (url.includes("wikimedia")) return "Wikimedia Commons";
@@ -221,6 +242,7 @@ function inferMediaSource(media: MediaAssetType): string {
   if (url.includes("pixabay.com")) return "Pixabay";
   if (url.includes("unsplash.com")) return "Unsplash";
   if (url.includes("europeana.eu")) return "Europeana";
+  if (url.includes("/api/media/generated/")) return "ComfyUI (IA locale)";
   return "Média externe";
 }
 
@@ -242,6 +264,11 @@ export function formatMediaAttributionText(
     return "";
   }
 
+  if (isAiReconstructionMedia(media)) {
+    const source = media.source?.trim() || "IA locale ComfyUI";
+    return `ⓘ Reconstitution visuelle · ${source}`;
+  }
+
   const author = inferMediaAuthor(media);
   const license = (media.license || "").trim();
   const providerSource =
@@ -254,7 +281,9 @@ export function formatMediaAttributionText(
             ? "Pixabay"
             : media.provider === "unsplash"
               ? "Unsplash"
-              : "Europeana"
+              : media.provider === "europeana"
+                ? "Europeana"
+                : "ComfyUI (IA locale)"
       : "";
   const source =
     media.source?.trim() ||
@@ -420,6 +449,71 @@ export function evaluateSegmentMediaRights(
 
   const editorialDisallowed =
     "editorialUseAllowed" in activeMedia && activeMedia.editorialUseAllowed === false;
+
+  if (isAiReconstructionMedia(activeMedia)) {
+    const hasAiProvenance =
+      "provenance" in activeMedia && activeMedia.provenance === "AI_RECONSTRUCTION";
+    const illegallyCertifiedAsDocPhoto = activeMedia.licenseValidated === true;
+    if (editorialDisallowed || !hasAiProvenance || illegallyCertifiedAsDocPhoto) {
+      return {
+        tabIndex,
+        storyId,
+        storyOrder,
+        storyTitle,
+        segmentIndex,
+        globalSegmentIndex,
+        segmentId,
+        segmentTitle,
+        status: "unlicensed",
+        requiresCertification: false,
+        isAiReconstruction: true,
+        isBlocked: true,
+        renderedMedia: activeMedia,
+        mediaType: activeMedia.type,
+        assetId,
+        mediaUrl,
+        source,
+        author,
+        license: license || "AI Reconstruction (Local ComfyUI)",
+        licenseUrl,
+        expectedHash,
+        audit,
+        reason: illegallyCertifiedAsDocPhoto
+          ? "Une reconstitution visuelle par IA ne peut pas être certifiée comme photo documentaire."
+          : "Une image générée par IA locale doit obligatoirement porter provenance: AI_RECONSTRUCTION.",
+        unusedMedia,
+        blurRegionsCount,
+      };
+    }
+
+    return {
+      tabIndex,
+      storyId,
+      storyOrder,
+      storyTitle,
+      segmentIndex,
+      globalSegmentIndex,
+      segmentId,
+      segmentTitle,
+      status: "licensed",
+      requiresCertification: false,
+      isAiReconstruction: true,
+      isBlocked: false,
+      renderedMedia: activeMedia,
+      mediaType: activeMedia.type,
+      assetId,
+      mediaUrl,
+      source,
+      author,
+      license: license || "AI Reconstruction (Local ComfyUI)",
+      licenseUrl,
+      expectedHash,
+      audit,
+      reason: "Reconstitution visuelle (IA locale) — badge « Reconstitution visuelle » appliqué.",
+      unusedMedia,
+      blurRegionsCount,
+    };
+  }
 
   if (editorialDisallowed || !hasKnownVerifiedLicense(license)) {
     return {
@@ -684,6 +778,29 @@ export function applySegmentLicenseCertification(
   const editorialDisallowed =
     "editorialUseAllowed" in activeMedia && activeMedia.editorialUseAllowed === false;
 
+  if (validated && !isDocumentaryPhotoCertificationAllowed(activeMedia)) {
+    return {
+      ok: false,
+      error:
+        "Certification documentaire interdite : une image générée par IA locale (ComfyUI) est une reconstitution visuelle et ne peut pas être certifiée comme photographie documentaire.",
+      segment: {
+        ...segment,
+        mainMedia: segment.mainMedia
+          ? {
+              ...segment.mainMedia,
+              licenseValidated: false,
+              rightsAudit: undefined,
+              ...("provider" in segment.mainMedia && segment.mainMedia.provider === "generated"
+                ? { provenance: "AI_RECONSTRUCTION" as const }
+                : {}),
+            }
+          : undefined,
+        licenseValidated: false,
+        rightsAudit: undefined,
+      },
+    };
+  }
+
   if (validated && (editorialDisallowed || !hasKnownVerifiedLicense(activeMedia.license))) {
     return {
       ok: false,
@@ -762,6 +879,33 @@ export function replaceSegmentMainMedia(
     return {
       ...segment,
       mainMedia: nextMedia,
+      licenseValidated: false,
+      rightsAudit: undefined,
+    };
+  }
+
+  if (isAiReconstructionMedia(nextMedia)) {
+    const normalizedAiMedia: MediaAssetType = {
+      ...nextMedia,
+      ...(nextMedia.type !== "map"
+        ? {
+            provider: "generated" as const,
+            provenance: "AI_RECONSTRUCTION" as const,
+            license: nextMedia.license?.trim() || "AI Reconstruction (Local ComfyUI)",
+          }
+        : {}),
+      licenseValidated: false,
+      rightsAudit: undefined,
+    };
+    const nextImages = segment.images
+      ? segment.images.map((item) =>
+          isSameMediaAsset(item, normalizedAiMedia) ? normalizedAiMedia : item
+        )
+      : undefined;
+    return {
+      ...segment,
+      mainMedia: normalizedAiMedia,
+      ...(nextImages ? { images: nextImages } : {}),
       licenseValidated: false,
       rightsAudit: undefined,
     };

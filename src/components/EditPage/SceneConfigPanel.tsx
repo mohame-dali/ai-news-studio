@@ -1,5 +1,6 @@
 import React, { FC, useState } from "react";
 import {
+  Alert,
   Button,
   Col,
   Collapse,
@@ -10,9 +11,11 @@ import {
   Select,
   Switch,
   Tag,
+  message,
 } from "antd";
 import {
   DeleteOutlined,
+  GlobalOutlined,
   InfoCircleOutlined,
   PlusOutlined,
 } from "@ant-design/icons";
@@ -22,6 +25,10 @@ import type {
   NewsSceneSpec,
   SceneProvenance,
 } from "@/types";
+import {
+  buildGdeltD3ChartScene,
+  fetchGdeltCoverageContextClient,
+} from "@/services/gdeltService";
 import type {
   BigNumberSceneSpec,
   D3ChartSceneSpec,
@@ -249,6 +256,49 @@ function getSelectedTemplate(value?: NewsSceneSpec): SceneTemplateSelection {
     : "none";
 }
 
+function suggestGdeltQueryFromText(segmentText?: string): string {
+  const clean = (segmentText || "")
+    .replace(/[«»"'(),.!?;:]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "France économie";
+  const stopWords = new Set([
+    "dans",
+    "pour",
+    "avec",
+    "sans",
+    "sous",
+    "sur",
+    "cette",
+    "cest",
+    "sont",
+    "être",
+    "avoir",
+    "mais",
+    "donc",
+    "entre",
+    "plus",
+    "moins",
+    "tout",
+    "tous",
+    "elle",
+    "elles",
+    "nous",
+    "vous",
+    "leur",
+    "leurs",
+    "france",
+    "selon",
+    "alors",
+    "ainsi",
+  ]);
+  const words = clean
+    .split(" ")
+    .filter((w) => w.length >= 4 && !stopWords.has(w.toLowerCase()))
+    .slice(0, 3);
+  return words.join(" ") || clean.split(" ").slice(0, 3).join(" ");
+}
+
 export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
   value,
   onChange,
@@ -259,9 +309,52 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
   const [expandedKeys, setExpandedKeys] = useState<string[]>(
     value ? ["scene-config"] : []
   );
+  const [gdeltQuery, setGdeltQuery] = useState<string>(() =>
+    suggestGdeltQueryFromText(segmentText)
+  );
+  const [gdeltTimespan, setGdeltTimespan] = useState<"24h" | "7d" | "30d">("7d");
+  const [gdeltMode, setGdeltMode] = useState<"timelinevol" | "timelinetone">(
+    "timelinevol"
+  );
+  const [gdeltLoading, setGdeltLoading] = useState(false);
+  const [gdeltWarning, setGdeltWarning] = useState<string | null>(null);
 
   const emit = (next?: NewsSceneSpec) => {
     onChange?.(next);
+  };
+
+  const handleLoadGdeltChart = async () => {
+    const query = (gdeltQuery || suggestGdeltQueryFromText(segmentText)).trim();
+    if (!query) {
+      setGdeltWarning("Saisissez un mot-clé pour interroger GDELT.");
+      return;
+    }
+    setGdeltLoading(true);
+    setGdeltWarning(null);
+    try {
+      const ctx = await fetchGdeltCoverageContextClient({
+        query,
+        timespan: gdeltTimespan,
+        mode: gdeltMode,
+      });
+      if (!ctx.success || ctx.degraded || ctx.points.length === 0) {
+        setGdeltWarning(
+          ctx.error ||
+            "Aucune série GDELT exploitable pour cette requête (mode dégradé sans blocage)."
+        );
+        return;
+      }
+      const chartSpec = buildGdeltD3ChartScene(ctx, {
+        title: `Couverture : ${query}`,
+      });
+      emit(chartSpec);
+      if (!expandedKeys.includes("scene-config")) {
+        setExpandedKeys(["scene-config"]);
+      }
+      message.success("Courbe GDELT importée dans la scène graphique.");
+    } finally {
+      setGdeltLoading(false);
+    }
   };
 
   const handleTemplateChange = (nextType: SceneTemplateSelection) => {
@@ -409,6 +502,48 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
               </Flex>
             ))}
           </div>
+        </div>
+
+        <div className="p-2 rounded bg-slate-100/80 dark:bg-slate-800/60 space-y-1.5">
+          <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+            Encadré micro-contexte (Définition à l&apos;écran)
+          </div>
+          <Row gutter={[8, 6]}>
+            <Col xs={24} sm={8}>
+              <Input
+                size="small"
+                value={spec.callout?.term ?? ""}
+                placeholder="Terme clé (ex. BCE, OQTF)"
+                onChange={(e) => {
+                  const term = e.target.value;
+                  const definition = spec.callout?.definition ?? "";
+                  updateChart({
+                    callout:
+                      term.trim() || definition.trim()
+                        ? { term, definition }
+                        : undefined,
+                  });
+                }}
+              />
+            </Col>
+            <Col xs={24} sm={16}>
+              <Input
+                size="small"
+                value={spec.callout?.definition ?? ""}
+                placeholder="Définition courte affichée dans la zone sécurisée"
+                onChange={(e) => {
+                  const definition = e.target.value;
+                  const term = spec.callout?.term ?? "";
+                  updateChart({
+                    callout:
+                      term.trim() || definition.trim()
+                        ? { term, definition }
+                        : undefined,
+                  });
+                }}
+              />
+            </Col>
+          </Row>
         </div>
       </div>
     );
@@ -746,6 +881,48 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
               </Flex>
             ))}
           </div>
+        </div>
+
+        <div className="p-2 rounded bg-slate-100/80 dark:bg-slate-800/60 space-y-1.5">
+          <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+            Encadré micro-contexte (Définition à l&apos;écran)
+          </div>
+          <Row gutter={[8, 6]}>
+            <Col xs={24} sm={8}>
+              <Input
+                size="small"
+                value={spec.callout?.term ?? ""}
+                placeholder="Terme clé (ex. PIB, Déficit)"
+                onChange={(e) => {
+                  const term = e.target.value;
+                  const definition = spec.callout?.definition ?? "";
+                  updateWb({
+                    callout:
+                      term.trim() || definition.trim()
+                        ? { term, definition }
+                        : undefined,
+                  });
+                }}
+              />
+            </Col>
+            <Col xs={24} sm={16}>
+              <Input
+                size="small"
+                value={spec.callout?.definition ?? ""}
+                placeholder="Définition courte affichée dans la zone sécurisée"
+                onChange={(e) => {
+                  const definition = e.target.value;
+                  const term = spec.callout?.term ?? "";
+                  updateWb({
+                    callout:
+                      term.trim() || definition.trim()
+                        ? { term, definition }
+                        : undefined,
+                  });
+                }}
+              />
+            </Col>
+          </Row>
         </div>
       </div>
     );
@@ -1103,6 +1280,67 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
                     La mention « Reconstitution visuelle » sera incrustée
                     automatiquement dans la zone sécurisée.
                   </span>
+                </div>
+              )}
+
+              {(selectedType === "none" || selectedType === "d3-chart") && (
+                <div className="p-2 rounded bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 space-y-1.5">
+                  <Flex justify="space-between" align="center" wrap="wrap" gap={6}>
+                    <span className="text-[11px] font-semibold text-sky-900 dark:text-sky-200 flex items-center gap-1">
+                      <GlobalOutlined /> Contexte médiatique mondial (GDELT DOC 2.0)
+                    </span>
+                    <Tag color="cyan" className="text-[10px] m-0">
+                      Données publiques
+                    </Tag>
+                  </Flex>
+                  <Flex gap={6} wrap="wrap" align="center">
+                    <Input
+                      size="small"
+                      className="flex-1 min-w-[140px]"
+                      value={gdeltQuery}
+                      placeholder="Sujet ou mot-clé GDELT"
+                      onChange={(e) => setGdeltQuery(e.target.value)}
+                    />
+                    <Select
+                      size="small"
+                      className="w-20"
+                      value={gdeltTimespan}
+                      onChange={setGdeltTimespan}
+                      options={[
+                        { value: "24h", label: "24h" },
+                        { value: "7d", label: "7 j" },
+                        { value: "30d", label: "30 j" },
+                      ]}
+                    />
+                    <Select
+                      size="small"
+                      className="w-32"
+                      value={gdeltMode}
+                      onChange={setGdeltMode}
+                      options={[
+                        { value: "timelinevol", label: "Volume média" },
+                        { value: "timelinetone", label: "Tonalité média" },
+                      ]}
+                    />
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      icon={<GlobalOutlined />}
+                      loading={gdeltLoading}
+                      onClick={() => void handleLoadGdeltChart()}
+                    >
+                      Graphique GDELT
+                    </Button>
+                  </Flex>
+                  {gdeltWarning && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      title={<span className="text-[11px]">{gdeltWarning}</span>}
+                      className="py-1 px-2"
+                    />
+                  )}
                 </div>
               )}
 

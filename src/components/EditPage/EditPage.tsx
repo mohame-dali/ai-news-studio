@@ -11,7 +11,7 @@ import {
   UploadOutlined,
 } from "@ant-design/icons";
 import { Tab, useGlobalState } from "@/state/globalState";
-import { CustomAudioType, EditorialBeats, EditorialStatus } from "@/types";
+import { CustomAudioType, EditorialBeats, EditorialStatus, NewsSceneSpec } from "@/types";
 import PreviewOutput from "./Preview/PreviewOutput";
 import SortableTabs from "../SortableTabs";
 import SegmentList from "./SegmentList";
@@ -437,6 +437,132 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     setTabs(nextTabs);
   };
 
+  const handleSelectHookVariant = (targetStoryId: string, variantText: string) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const nextTabs = currentTabs.map((tabItem, idx) => {
+      if (idx !== targetIdx) return tabItem;
+      const segs = tabItem.manuscript?.segments || [];
+      if (segs.length === 0) return tabItem;
+      const updatedSegs = segs.map((seg, sIdx) => {
+        if (sIdx !== 0) return seg;
+        const nextTexts =
+          Array.isArray(seg.texts) && seg.texts.length > 0
+            ? seg.texts.map((t, tIdx) =>
+                tIdx === 0
+                  ? { ...t, text: variantText, displayText: variantText }
+                  : t
+              )
+            : seg.texts;
+        const nextScene =
+          seg.scene?.type === "kinetic-type"
+            ? { ...seg.scene, headline: variantText }
+            : seg.scene;
+        return {
+          ...seg,
+          text: variantText,
+          texts: nextTexts,
+          scene: nextScene,
+          audioDuration: seg.customAudio ? seg.audioDuration : undefined,
+        };
+      });
+
+      return {
+        ...tabItem,
+        manuscript: {
+          ...tabItem.manuscript,
+          segments: updatedSegs,
+        },
+      };
+    });
+
+    if (generationId) {
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+    message.success("Accroche d'ouverture mise à jour.");
+  };
+
+  const handleChangeTabVoice = (targetStoryId: string, nextVoice: string | undefined) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const normalizedVoice = nextVoice?.trim() || undefined;
+    const nextTabs = currentTabs.map((tabItem, idx) => {
+      if (idx !== targetIdx) return tabItem;
+      const updatedSegs = (tabItem.manuscript?.segments || []).map((seg) =>
+        seg.customAudio ? seg : { ...seg, audioDuration: undefined }
+      );
+      return {
+        ...tabItem,
+        voice: normalizedVoice,
+        manuscript: {
+          ...tabItem.manuscript,
+          meta: {
+            ...tabItem.manuscript.meta,
+            voice: normalizedVoice,
+          },
+          segments: updatedSegs,
+        },
+      };
+    });
+
+    if (generationId) {
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+    message.info(
+      normalizedVoice
+        ? `Voix TTS du sujet définie sur « ${normalizedVoice} ».`
+        : "Voix TTS réinitialisée sur le défaut global."
+    );
+  };
+
+  const handleInsertGdeltChart = (targetStoryId: string, chartSpec: NewsSceneSpec) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const nextTabs = currentTabs.map((tabItem, idx) => {
+      if (idx !== targetIdx) return tabItem;
+      const segs = tabItem.manuscript?.segments || [];
+      if (segs.length === 0) return tabItem;
+      let targetSegIdx = segs.findIndex(
+        (s) => s.slotType === "POURQUOI" || s.slotType === "FLASH"
+      );
+      if (targetSegIdx < 0) {
+        targetSegIdx = segs.length > 1 ? 1 : 0;
+      }
+      const updatedSegs = segs.map((seg, sIdx) =>
+        sIdx === targetSegIdx ? { ...seg, scene: chartSpec } : seg
+      );
+      return {
+        ...tabItem,
+        manuscript: {
+          ...tabItem.manuscript,
+          segments: updatedSegs,
+        },
+      };
+    });
+
+    if (generationId) {
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+  };
+
   const handleExportBackup = () => {
     if (!generationId) return;
     try {
@@ -716,6 +842,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 tab={tab}
                                 storyOrder={isMultiStoryWorkspace ? idx + 1 : undefined}
                                 totalStories={isMultiStoryWorkspace ? tabItems.length : undefined}
+                                defaultVoice={config?.config?.people?.default?.voice}
                                 onUpdateStatus={(newStatus, note, scriptSnapshot) =>
                                   handleUpdateEditorialStatus(
                                     uniqueId,
@@ -729,6 +856,15 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 }
                                 onUpdateTabCustomAudio={(nextCustomAudio) =>
                                   handleUpdateTabCustomAudio(uniqueId, nextCustomAudio)
+                                }
+                                onSelectHookVariant={(variantText) =>
+                                  handleSelectHookVariant(uniqueId, variantText)
+                                }
+                                onChangeTabVoice={(nextVoice) =>
+                                  handleChangeTabVoice(uniqueId, nextVoice)
+                                }
+                                onInsertGdeltChart={(chartSpec) =>
+                                  handleInsertGdeltChart(uniqueId, chartSpec)
                                 }
                                 isSplitView={isSplitView}
                                 onToggleSplitView={() => setIsSplitView(!isSplitView)}

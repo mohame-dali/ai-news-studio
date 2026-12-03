@@ -454,6 +454,179 @@ export function getCachedChannelLogo(
   return null;
 }
 
+export interface StoryProgressSegmentRect {
+  storyNumber: number;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  state: "completed" | "active" | "upcoming";
+  progress: number;
+}
+
+export interface StoryProgressIndicatorLayout {
+  container: { x: number; y: number; width: number; height: number };
+  segments: StoryProgressSegmentRect[];
+  fontSize: number;
+}
+
+export function computeStoryProgressIndicatorLayout(params: {
+  safeZone: SafeZoneRect;
+  canvasWidth: number;
+  isVertical: boolean;
+  totalStories: number;
+  activeStoryIndex: number;
+  storyProgress?: number;
+  leftOccupiedRightX?: number;
+  rowY?: number;
+  rowHeight?: number;
+}): StoryProgressIndicatorLayout | null {
+  const count = Math.min(8, Math.max(0, Math.floor(params.totalStories)));
+  if (count < 2) return null;
+
+  const {
+    safeZone,
+    canvasWidth,
+    isVertical,
+    activeStoryIndex,
+    storyProgress = 0,
+    leftOccupiedRightX,
+    rowY,
+    rowHeight,
+  } = params;
+
+  const baseFont = Math.max(10, Math.round(canvasWidth * (isVertical ? 0.0155 : 0.0105)));
+  const pillH = Math.max(22, Math.round((rowHeight ?? baseFont * 2.1) * 0.84));
+  const minGapFromLeftChrome = Math.round(baseFont * 0.8);
+  const minLeftX =
+    typeof leftOccupiedRightX === "number"
+      ? leftOccupiedRightX + minGapFromLeftChrome
+      : safeZone.left;
+
+  const availableW = Math.floor(safeZone.right - minLeftX);
+  if (availableW < count * 20) {
+    return null;
+  }
+
+  const outerPadX = Math.max(4, Math.round(baseFont * 0.45));
+  const outerPadY = Math.max(3, Math.round(pillH * 0.14));
+  const segGap = Math.max(3, Math.round(baseFont * 0.3));
+  const desiredSegW = Math.round(baseFont * (isVertical ? 2.5 : 2.7));
+  const maxContainerW = Math.min(availableW, Math.round(safeZone.width * 0.46));
+  const segW = Math.max(
+    18,
+    Math.min(
+      desiredSegW,
+      Math.floor((maxContainerW - outerPadX * 2 - segGap * (count - 1)) / count)
+    )
+  );
+  const containerW = outerPadX * 2 + segW * count + segGap * (count - 1);
+  const containerH = pillH;
+  const containerX = Math.max(minLeftX, safeZone.right - containerW);
+  const baseRowY = typeof rowY === "number" ? rowY : safeZone.top + Math.round(baseFont * 0.2);
+  const containerY =
+    typeof rowHeight === "number"
+      ? Math.max(safeZone.top, baseRowY + (rowHeight - containerH) / 2)
+      : Math.max(safeZone.top, baseRowY);
+
+  const clampedActive = Math.max(0, Math.min(count - 1, Math.floor(activeStoryIndex)));
+  const clampedProgress = Math.max(0, Math.min(1, storyProgress));
+  const segH = Math.max(14, containerH - outerPadY * 2);
+  const segY = containerY + outerPadY;
+
+  const segments: StoryProgressSegmentRect[] = [];
+  for (let i = 0; i < count; i++) {
+    const state: StoryProgressSegmentRect["state"] =
+      i < clampedActive ? "completed" : i === clampedActive ? "active" : "upcoming";
+    segments.push({
+      storyNumber: i + 1,
+      label: String(i + 1).padStart(2, "0"),
+      x: containerX + outerPadX + i * (segW + segGap),
+      y: segY,
+      width: segW,
+      height: segH,
+      state,
+      progress: state === "completed" ? 1 : state === "active" ? clampedProgress : 0,
+    });
+  }
+
+  return {
+    container: {
+      x: containerX,
+      y: containerY,
+      width: containerW,
+      height: containerH,
+    },
+    segments,
+    fontSize: Math.max(9, Math.min(baseFont, Math.round(segH * 0.56))),
+  };
+}
+
+export function drawStoryProgressIndicator(
+  ctx: CanvasRenderingContext2D,
+  layout: StoryProgressIndicatorLayout
+): void {
+  const { container, segments, fontSize } = layout;
+  const accentBlue = motionConfig.editorialTheme.accent.brightBlue;
+
+  ctx.save();
+  ctx.fillStyle = "rgba(10, 18, 36, 0.86)";
+  ctx.beginPath();
+  ctx.roundRect(container.x, container.y, container.width, container.height, 8);
+  ctx.fill();
+  ctx.lineWidth = 1.25;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+  ctx.stroke();
+
+  ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  for (const seg of segments) {
+    ctx.fillStyle =
+      seg.state === "active"
+        ? "rgba(56, 189, 248, 0.22)"
+        : seg.state === "completed"
+        ? "rgba(37, 99, 235, 0.55)"
+        : "rgba(255, 255, 255, 0.08)";
+    ctx.beginPath();
+    ctx.roundRect(seg.x, seg.y, seg.width, seg.height, 4);
+    ctx.fill();
+
+    if (seg.progress > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(seg.x, seg.y, seg.width, seg.height, 4);
+      ctx.clip();
+      ctx.fillStyle =
+        seg.state === "completed"
+          ? "rgba(37, 99, 235, 0.85)"
+          : "rgba(237, 28, 36, 0.78)";
+      ctx.fillRect(seg.x, seg.y, seg.width * seg.progress, seg.height);
+      ctx.restore();
+    }
+
+    if (seg.state === "active") {
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = accentBlue;
+      ctx.beginPath();
+      ctx.roundRect(seg.x, seg.y, seg.width, seg.height, 4);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle =
+      seg.state === "active"
+        ? "#ffffff"
+        : seg.state === "completed"
+        ? "#e2e8f0"
+        : "rgba(226, 232, 240, 0.58)";
+    ctx.fillText(seg.label, seg.x + seg.width / 2, seg.y + seg.height / 2 + 0.5);
+  }
+
+  ctx.restore();
+}
+
 /**
  * Renders the custom channel logo + "LE JOUR EN CLAIR" broadcast badge and the
  * story header pill (e.g. `01 • FRANCE`) + optional source/date tag inside the
@@ -474,6 +647,10 @@ export function drawBroadcastTvChrome(
     | "showChannelLogo"
     | "channelLogoUrl"
     | "channelLogoImage"
+    | "totalStories"
+    | "activeStoryIndex"
+    | "activeStoryProgress"
+    | "progress"
   >
 ): number {
   const {
@@ -486,6 +663,10 @@ export function drawBroadcastTvChrome(
     showChannelLogo,
     channelLogoUrl,
     channelLogoImage,
+    totalStories,
+    activeStoryIndex,
+    activeStoryProgress,
+    progress,
   } = context;
   const catInfo = formatBroadcastCategoryLabel(category);
   const hasStoryNum = typeof storyNumber === "number" && Number.isFinite(storyNumber) && storyNumber > 0;
@@ -532,6 +713,7 @@ export function drawBroadcastTvChrome(
     row1CursorX += logoW + Math.round(brandFontSize * 0.6);
   }
 
+  let row1RightOccupiedX = row1CursorX;
   const broadcastTitle = branding.broadcastLabel;
   if (broadcastTitle) {
     ctx.font = `900 ${brandFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
@@ -574,6 +756,29 @@ export function drawBroadcastTvChrome(
       row1Y + brandPillH / 2 + 0.5
     );
     ctx.restore();
+
+    row1RightOccupiedX = row1CursorX + badgeW;
+  }
+
+  // Row 1 Right (inside Safe Zone): 5-story segmented broadcast progress indicator
+  if (typeof totalStories === "number" && totalStories > 1) {
+    const storyLayout = computeStoryProgressIndicatorLayout({
+      safeZone,
+      canvasWidth: width,
+      isVertical,
+      totalStories,
+      activeStoryIndex:
+        typeof activeStoryIndex === "number"
+          ? activeStoryIndex
+          : Math.max(0, (storyNumber ?? 1) - 1),
+      storyProgress: activeStoryProgress ?? progress ?? 0,
+      leftOccupiedRightX: row1RightOccupiedX,
+      rowY: row1Y,
+      rowHeight: brandPillH,
+    });
+    if (storyLayout) {
+      drawStoryProgressIndicator(ctx, storyLayout);
+    }
   }
 
   maxRowBottom = row1Y + brandPillH;

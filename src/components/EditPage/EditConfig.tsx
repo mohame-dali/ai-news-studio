@@ -1,9 +1,14 @@
 import React, { FC, useEffect, useState } from "react";
-import { Alert, Button, Card, Flex, Input, List, Tabs, Typography, Upload, message } from "antd";
-import { CheckCircleOutlined, UploadOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Flex, Input, List, Select, Tabs, Tag, Typography, Upload, message } from "antd";
+import { CheckCircleOutlined, SoundOutlined, UploadOutlined } from "@ant-design/icons";
 import { appConfigSchema, Config } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
+import {
+  DEFAULT_FRENCH_TTS_VOICE,
+  fetchAvailableTtsVoices,
+  type TtsVoiceOption,
+} from "@/services/ttsService";
 
 const { TextArea } = Input;
 
@@ -12,6 +17,20 @@ export const EditConfig: FC = () => {
   const [configJsonString, setConfigJsonString] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [voiceOptions, setVoiceOptions] = useState<TtsVoiceOption[]>([]);
+  const [kokoroAvailable, setKokoroAvailable] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void fetchAvailableTtsVoices().then((res) => {
+      if (!active) return;
+      setVoiceOptions(res.allVoices.length > 0 ? res.allVoices : res.voices);
+      setKokoroAvailable(res.kokoroAvailable);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (config?.config) {
@@ -53,6 +72,31 @@ export const EditConfig: FC = () => {
     { name: "voice-sample.wav", type: "Clip Audio Voix Off", path: "/assets/voice-sample.wav" },
   ];
 
+  const currentGlobalVoice =
+    config?.config?.people?.default?.voice || DEFAULT_FRENCH_TTS_VOICE;
+
+  const handleGlobalVoiceChange = (nextVoice: string) => {
+    if (!config?.config) return;
+    const nextConfig: Config = {
+      ...config.config,
+      people: {
+        ...config.config.people,
+        default: {
+          ...(config.config.people?.default || {}),
+          voice: nextVoice,
+        },
+      },
+    };
+    setConfig({
+      projectId: config.projectId,
+      config: nextConfig,
+    });
+    setConfigJsonString(JSON.stringify(nextConfig, null, 2));
+    setSaveSuccess(true);
+    setValidationError(null);
+    message.success(`Voix TTS globale définie sur « ${nextVoice} ».`);
+  };
+
   return (
     <Card title={fr.config.panelTitle} className="w-full">
       <Tabs
@@ -63,6 +107,41 @@ export const EditConfig: FC = () => {
             label: fr.config.jsonTab,
             children: (
               <Flex vertical gap="middle">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+                    <span className="text-xs font-semibold flex items-center gap-1.5">
+                      <SoundOutlined className="text-blue-600" /> Voix TTS globale par défaut (config.people.default.voice)
+                    </span>
+                    <Tag color={kokoroAvailable ? "purple" : "default"} className="text-[11px] m-0">
+                      {kokoroAvailable ? "Kokoro-82M (ff_siwis) disponible" : "Edge-TTS actif"}
+                    </Tag>
+                  </Flex>
+                  <Select
+                    className="w-full"
+                    value={currentGlobalVoice}
+                    onChange={handleGlobalVoiceChange}
+                    options={(voiceOptions.length > 0
+                      ? voiceOptions
+                      : [
+                          {
+                            id: DEFAULT_FRENCH_TTS_VOICE,
+                            name: "Denise (Française - Naturelle)",
+                            gender: "Female" as const,
+                            provider: "msedge-tts" as const,
+                            available: true,
+                          },
+                        ]
+                    ).map((v) => ({
+                      value: v.id,
+                      disabled: v.provider === "kokoro" && !v.available,
+                      label:
+                        v.provider === "kokoro"
+                          ? `${v.name} — Kokoro local${v.available ? "" : " (indisponible)"}`
+                          : v.name,
+                    }))}
+                  />
+                </div>
+
                 <Typography.Paragraph type="secondary" className="text-xs">
                   {fr.config.description}
                 </Typography.Paragraph>

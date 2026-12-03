@@ -3,6 +3,7 @@ import { parsePronunciationText } from "@/lib/manuscriptProcessor";
 import {
   formatMediaAttributionText,
   getRenderedMedia,
+  isAiReconstructionMedia,
   isVectorOrDataScene,
 } from "@/lib/renderedMedia";
 import type { SafeTextBox } from "@/lib/wordHighlight";
@@ -338,6 +339,38 @@ export function renderFrameAtTime(
     sourceDate: slot.sourceDate,
   };
 
+  const distinctTabIndices = Array.from(new Set(slots.map((s) => s.tabIndex)));
+  const distinctStoryNumbers = Array.from(
+    new Set(
+      slots
+        .map((s) => s.storyNumber)
+        .filter((n): n is number => typeof n === "number" && Number.isFinite(n))
+    )
+  );
+  const useTabGrouping = distinctTabIndices.length > 1;
+  const totalStories = useTabGrouping
+    ? distinctTabIndices.length
+    : distinctStoryNumbers.length > 1
+    ? distinctStoryNumbers.length
+    : 1;
+  const activeStoryIndex = useTabGrouping
+    ? Math.max(0, distinctTabIndices.indexOf(slot.tabIndex))
+    : typeof slot.storyNumber === "number" && distinctStoryNumbers.length > 1
+    ? Math.max(0, distinctStoryNumbers.indexOf(slot.storyNumber))
+    : 0;
+  const currentStorySlots = useTabGrouping
+    ? slots.filter((s) => s.tabIndex === slot.tabIndex)
+    : typeof slot.storyNumber === "number" && distinctStoryNumbers.length > 1
+    ? slots.filter((s) => s.storyNumber === slot.storyNumber)
+    : [slot];
+  const storyStart = currentStorySlots[0]?.globalStart ?? slot.globalStart;
+  const storyEnd =
+    currentStorySlots[currentStorySlots.length - 1]?.globalEnd ?? slot.globalEnd;
+  const activeStoryProgress = Math.max(
+    0,
+    Math.min(1, (clampedTime - storyStart) / Math.max(0.1, storyEnd - storyStart))
+  );
+
   const sceneContext = buildSceneRenderContext({
     segmentId: slot.segmentId,
     segment: enrichedSegment,
@@ -358,7 +391,18 @@ export function renderFrameAtTime(
     showChannelLogo: showLogo,
     channelLogoUrl: resolvedChannelLogoUrl,
     channelLogoImage: effectiveChannelLogo,
+    totalStories,
+    activeStoryIndex,
+    activeStoryProgress,
   });
+
+  const isActiveAiMedia = isAiReconstructionMedia(activeMedia);
+  const overlayDisclosureSpec: NewsSceneSpec | null = isActiveAiMedia
+    ? {
+        type: "actu-direct",
+        provenance: "AI_RECONSTRUCTION",
+      }
+    : null;
 
   const hasActiveMediaRender = !resolvedScene && hasRealExternalMedia;
   const isCutTransition = transitionState.active && transitionState.kind === "cut";
@@ -462,7 +506,7 @@ export function renderFrameAtTime(
     }
 
     ctx.restore();
-    renderBroadcastOverlayChrome(ctx, sceneContext, null);
+    renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
   } else if (hasActiveMediaRender && imgElem && imgElem.naturalWidth > 0) {
     ctx.save();
 
@@ -546,11 +590,14 @@ export function renderFrameAtTime(
     );
 
     ctx.restore();
-    renderBroadcastOverlayChrome(ctx, sceneContext, null);
+    renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
   } else {
     renderVisualSceneFrame(
       ctx,
-      resolvedScene || { type: "actu-direct", provenance: "ORIGINAL_GRAPHIC" },
+      resolvedScene || {
+        type: "actu-direct",
+        provenance: isActiveAiMedia ? "AI_RECONSTRUCTION" : "ORIGINAL_GRAPHIC",
+      },
       sceneContext
     );
   }

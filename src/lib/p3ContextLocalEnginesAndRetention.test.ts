@@ -1,0 +1,717 @@
+import { afterEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+import { getSafeZoneRect } from "@/config/motionConfig";
+import { buildDeterministicHookVariants } from "@/lib/articleGenerator";
+import {
+  applySegmentLicenseCertification,
+  evaluateSegmentMediaRights,
+  formatMediaAttributionText,
+  isAiReconstructionMedia,
+  isDocumentaryPhotoCertificationAllowed,
+} from "@/lib/renderedMedia";
+import { computeStoryProgressIndicatorLayout } from "@/scenes/kineticTypography";
+import { createSceneGeometryCache } from "@/scenes/registry";
+import { renderFrameAtTime } from "@/scenes/renderFrameAtTime";
+import { buildTimelineSpecFromManuscripts } from "@/scenes/renderSpec";
+import { d3ChartRenderer } from "@/scenes/templates/D3ChartScene";
+import { whiteboardRenderer } from "@/scenes/templates/WhiteboardScene";
+import { buildGdeltD3ChartScene } from "@/services/gdeltService";
+import {
+  buildSynchronizedAudioOnlyExport,
+  clearClientTtsCaches,
+  resolveEffectiveVoice,
+  setCachedTtsAudioBuffer,
+  type AudioBufferLike,
+} from "@/services/ttsService";
+import type { ProcessedManuscript, SegmentType, Tab } from "@/types";
+import { createAppServer } from "../../server.ts";
+import {
+  resetGdeltCacheForTesting,
+  resetNewsDiscoveryCachesForTesting,
+} from "../../server/handlers/scrapingHandler.ts";
+import {
+  resetMediaProviderCachesForTesting,
+  validateLocalComfyUiUrl,
+} from "../../server/handlers/mediaHandler.ts";
+import {
+  parseWavDurationSeconds,
+  probeKokoroAvailability,
+  resetTtsCacheForTesting,
+  synthesizeSpeechServer,
+} from "../../server/handlers/ttsHandler.ts";
+
+const originalFetch = globalThis.fetch;
+const ENV_KEYS = [
+  "KOKORO_TTS_URL",
+  "KOKORO_PYTHON_PATH",
+  "COMFYUI_BASE_URL",
+  "COMFYUI_MEDIA_DIR",
+  "COMFYUI_OUTPUT_DIR",
+] as const;
+
+const savedEnv: Record<string, string | undefined> = {};
+for (const k of ENV_KEYS) {
+  savedEnv[k] = process.env[k];
+}
+
+function makeServer(cwd: string): Promise<{ server: http.Server; baseUrl: string }> {
+  const server = createAppServer({ distDir: path.join(cwd, "dist"), cwd });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function closeServer(server: http.Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function buildTestWavBuffer(durationSec = 1.25, sampleRate = 24000): Buffer {
+  const numSamples = Math.round(durationSec * sampleRate);
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+function makeRecordingCanvasContext() {
+  const texts: Array<{ text: string; x: number; y: number }> = [];
+  const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const noop = () => {};
+  const grad = { addColorStop: noop };
+
+  const canvasStub = {
+    width: 1080,
+    height: 1920,
+    getContext: () => ctx,
+  };
+
+  const ctx = {
+    canvas: canvasStub,
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    lineCap: "butt",
+    lineJoin: "miter",
+    font: "16px sans-serif",
+    textAlign: "left",
+    textBaseline: "top",
+    globalAlpha: 1,
+    shadowColor: "",
+    shadowBlur: 0,
+    shadowOffsetY: 0,
+    filter: "none",
+    save: noop,
+    restore: noop,
+    translate: noop,
+    scale: noop,
+    rotate: noop,
+    clip: noop,
+    clearRect: noop,
+    setLineDash: noop,
+    getLineDash: () => [],
+    beginPath: noop,
+    closePath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    arc: noop,
+    arcTo: noop,
+    ellipse: noop,
+    bezierCurveTo: noop,
+    quadraticCurveTo: noop,
+    fill: noop,
+    stroke: noop,
+    drawImage: noop,
+    createLinearGradient: () => grad,
+    createRadialGradient: () => grad,
+    measureText: (txt: string) => ({ width: txt.length * 8 }),
+    fillRect: (x: number, y: number, w: number, h: number) => {
+      rects.push({ x, y, w, h });
+    },
+    rect: (x: number, y: number, w: number, h: number) => {
+      rects.push({ x, y, w, h });
+    },
+    roundRect: (x: number, y: number, w: number, h: number) => {
+      rects.push({ x, y, w, h });
+    },
+    fillText: (text: string, x: number, y: number) => {
+      texts.push({ text: String(text), x, y });
+    },
+    strokeText: (text: string, x: number, y: number) => {
+      texts.push({ text: String(text), x, y });
+    },
+  } as unknown as CanvasRenderingContext2D;
+
+  return { ctx, texts, rects };
+}
+
+function makeSegment(overrides: Partial<SegmentType> = {}): SegmentType {
+  return {
+    id: overrides.id ?? "seg-p3",
+    type: "segment",
+    mood: "neutral",
+    style: "bottom",
+    cameraMovement: "zoom-in",
+    text: "Séquence de test éditorial P3.",
+    texts: [
+      {
+        type: "text",
+        line_id: 1,
+        text: "Séquence de test éditorial P3.",
+        displayText: "Séquence de test éditorial P3.",
+        who: "default",
+        start: 0,
+        end: 4,
+      },
+    ],
+    start: 0,
+    end: 4,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  clearClientTtsCaches();
+  resetGdeltCacheForTesting();
+  resetNewsDiscoveryCachesForTesting();
+  resetMediaProviderCachesForTesting();
+  resetTtsCacheForTesting();
+  for (const k of ENV_KEYS) {
+    if (savedEnv[k] === undefined) {
+      delete process.env[k];
+    } else {
+      process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", () => {
+  it("1. Serves GDELT DOC 2.0 context with 60m cache, >=5.2s rate spacing, graceful degradation, and D3 chart mapping", async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p3-gdelt-"));
+    await fs.promises.mkdir(path.join(tmpDir, "dist"), { recursive: true });
+
+    const gdeltCalls: Array<{ url: string; at: number }> = [];
+    let shouldDegrade = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith("http://127.0.0.1:")) {
+        return originalFetch(input, init);
+      }
+      if (urlStr.startsWith("https://api.gdeltproject.org/api/v2/doc/doc")) {
+        gdeltCalls.push({ url: urlStr, at: Date.now() });
+        if (shouldDegrade) {
+          return new Response("Please limit requests to one every 5 seconds.", { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            timeline: [
+              {
+                series: "Volume Intensity",
+                data: [
+                  { date: "20261201T000000Z", value: 1.24 },
+                  { date: "20261202T000000Z", value: 3.85 },
+                  { date: "20261203T000000Z", value: 2.1 },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { server, baseUrl } = await makeServer(tmpDir);
+    try {
+      // 1a. Initial query hits GDELT DOC 2.0
+      const res1 = await originalFetch(
+        `${baseUrl}/api/news/gdelt-context?query=inflation&timespan=7d&mode=timelinevol`
+      );
+      assert.equal(res1.status, 200);
+      const data1 = await res1.json();
+      assert.equal(data1.success, true);
+      assert.equal(data1.degraded, false);
+      assert.equal(data1.subtitle, "Couverture médiatique mondiale — GDELT");
+      assert.equal(data1.points.length, 3);
+      assert.equal(gdeltCalls.length, 1);
+
+      // 1b. Second identical request hits 60-min server cache
+      const res2 = await originalFetch(
+        `${baseUrl}/api/news/gdelt-context?query=inflation&timespan=7d&mode=timelinevol`
+      );
+      const data2 = await res2.json();
+      assert.equal(data2.isCached, true);
+      assert.equal(gdeltCalls.length, 1);
+
+      // 1c. Build D3 chart scene helper sets explicit GDELT source label & query window
+      const chartSpec = buildGdeltD3ChartScene(data1, { title: "Attention : Inflation" });
+      assert.equal(chartSpec.type, "d3-chart");
+      assert.equal(chartSpec.provenance, "PUBLIC_DATA");
+      assert.equal(chartSpec.subtitle, "Couverture médiatique mondiale — GDELT");
+      assert.equal(chartSpec.sourceLabel, "Couverture médiatique mondiale — GDELT");
+      assert.match(chartSpec.note || "", /7 jours/);
+      assert.match(chartSpec.note || "", /inflation/);
+
+      // 1d. Refresh / second uncached call enforces >= 5.2s interval and degrades gracefully on 429
+      shouldDegrade = true;
+      const res3 = await originalFetch(
+        `${baseUrl}/api/news/gdelt-context?query=climat&timespan=30d&mode=timelinetone`
+      );
+      assert.equal(res3.status, 200);
+      const data3 = await res3.json();
+      assert.equal(data3.success, false);
+      assert.equal(data3.degraded, true);
+      assert.equal(gdeltCalls.length, 2);
+      assert.ok(
+        gdeltCalls[1].at - gdeltCalls[0].at >= 5000,
+        `Expected >=5s spacing, got ${gdeltCalls[1].at - gdeltCalls[0].at}ms`
+      );
+    } finally {
+      await closeServer(server);
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("2. Supports local Kokoro-82M (ff_siwis) WAV TTS, Edge-TTS fallback, secret redaction, and voice propagation in audio-only export", async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p3-kokoro-"));
+    await fs.promises.mkdir(path.join(tmpDir, "dist"), { recursive: true });
+
+    const wavBuf = buildTestWavBuffer(1.5, 24000);
+    assert.equal(parseWavDurationSeconds(wavBuf), 1.5);
+
+    const kokoroServer = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if ((req.url === "/v1/audio/speech" || req.url === "/tts") && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+          assert.equal(body.voice, "ff_siwis");
+          assert.equal(body.lang_code, "f");
+          res.writeHead(200, { "Content-Type": "audio/wav" });
+          res.end(wavBuf);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => kokoroServer.listen(0, "127.0.0.1", () => resolve()));
+    const kAddr = kokoroServer.address();
+    assert.ok(kAddr && typeof kAddr === "object");
+    const secretKokoroUrl = `http://127.0.0.1:${kAddr.port}`;
+    process.env.KOKORO_TTS_URL = secretKokoroUrl;
+    process.env.KOKORO_PYTHON_PATH = "/private/internal/venv/bin/python3";
+
+    const { server, baseUrl } = await makeServer(tmpDir);
+    try {
+      const avail = await probeKokoroAvailability();
+      assert.equal(avail.available, true);
+      assert.equal(avail.mode, "http");
+
+      // /api/tts/health and /api/tts/voices must NEVER leak local paths or URLs
+      const healthText = await (await originalFetch(`${baseUrl}/api/tts/health`)).text();
+      assert.equal(healthText.includes(secretKokoroUrl), false);
+      assert.equal(healthText.includes("/private/internal/venv"), false);
+
+      const voicesJson = await (await originalFetch(`${baseUrl}/api/tts/voices`)).json();
+      assert.equal(voicesJson.kokoroAvailable, true);
+      assert.ok(voicesJson.voices.some((v: { id: string }) => v.id === "ff_siwis"));
+
+      // Direct Kokoro synthesis produces WAV and exact duration
+      const kokoroRes = await synthesizeSpeechServer({
+        text: "Bonjour la France.",
+        voice: "ff_siwis",
+      });
+      assert.equal(kokoroRes.providerUsed, "kokoro");
+      assert.equal(kokoroRes.mimeType, "audio/wav");
+      assert.equal(kokoroRes.durationSec, 1.5);
+      assert.ok(kokoroRes.words.length === 3);
+
+      // Voice resolution honors tab override -> config.people.default.voice -> Denise fallback
+      assert.equal(
+        resolveEffectiveVoice({ tabVoice: "ff_siwis", configVoice: "fr-FR-HenriNeural" }),
+        "ff_siwis"
+      );
+      assert.equal(
+        resolveEffectiveVoice({ configVoice: "fr-FR-HenriNeural" }),
+        "fr-FR-HenriNeural"
+      );
+
+      // Synchronized audio export queries per-tab / global voice rather than hardcoded Denise
+      const requestedVoices: string[] = [];
+      const tab1: Tab = {
+        storyId: "story-1",
+        voice: "ff_siwis",
+        manuscript: {
+          meta: { title: "Sujet 1", pubdate: "2026-12-03", byline: "Rédaction" },
+          segments: [makeSegment({ id: "s1", text: "Texte un avec Kokoro." })],
+        },
+      };
+      const tab2: Tab = {
+        storyId: "story-2",
+        manuscript: {
+          meta: { title: "Sujet 2", pubdate: "2026-12-03", byline: "Rédaction" },
+          segments: [makeSegment({ id: "s2", text: "Texte deux voix globale." })],
+        },
+      };
+      const fakeBuf = (dur: number): AudioBufferLike => ({
+        duration: dur,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        length: Math.round(dur * 24000),
+        getChannelData: () => new Float32Array(Math.round(dur * 24000)),
+      });
+      setCachedTtsAudioBuffer("Texte un avec Kokoro.", "ff_siwis", fakeBuf(2.0) as AudioBuffer);
+      setCachedTtsAudioBuffer("Texte deux voix globale.", "fr-FR-HenriNeural", fakeBuf(3.0) as AudioBuffer);
+
+      const audioExport = await buildSynchronizedAudioOnlyExport([tab1, tab2], {
+        voice: "fr-FR-HenriNeural",
+        fetcher: async (_text, voice) => {
+          requestedVoices.push(voice);
+          return {
+            audioBase64: "",
+            durationSec: voice === "ff_siwis" ? 2.0 : 3.0,
+            words: [],
+            voice,
+          };
+        },
+      });
+      assert.deepEqual(requestedVoices, ["ff_siwis", "fr-FR-HenriNeural"]);
+      assert.equal(audioExport.synced.cues.length, 2);
+      assert.equal(audioExport.synced.totalDuration, 5.0);
+      assert.equal(audioExport.wav.blob.type, "audio/wav");
+    } finally {
+      await closeServer(server);
+      await closeServer(kokoroServer);
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // Fallback when KOKORO_TTS_URL is offline (must redact secret URL if any error occurs)
+    delete process.env.KOKORO_PYTHON_PATH;
+    process.env.KOKORO_TTS_URL = "http://127.0.0.1:19999";
+    resetTtsCacheForTesting();
+    let fallbackReason = "";
+    const fbRes = await synthesizeSpeechServer({
+      text: "Test de repli.",
+      voice: "ff_siwis",
+      edgeSynthesizer: async (_text, voice) => ({
+        audioBase64: Buffer.from("ID3").toString("base64"),
+        durationSec: 1.1,
+        words: [{ text: "Test", offsetSec: 0, durationSec: 0.4 }],
+        mimeType: "audio/mpeg",
+        voice,
+        providerUsed: "msedge-tts",
+      }),
+    });
+    fallbackReason = fbRes.fallbackReason || "";
+    assert.equal(fbRes.providerUsed, "msedge-tts");
+    assert.equal(fbRes.fallbackUsed, true);
+    assert.equal(fbRes.voice, "fr-FR-DeniseNeural");
+    assert.equal(fallbackReason.includes("127.0.0.1:19999"), false);
+  });
+
+  it("3. Enforces localhost-only ComfyUI generation, path confinement, documentary certification ban, and Canvas Reconstitution visuelle badge", async () => {
+    // 3a. SSRF host validation
+    assert.equal(validateLocalComfyUiUrl("http://127.0.0.1:8188").hostname, "127.0.0.1");
+    assert.equal(validateLocalComfyUiUrl("http://localhost:8188").hostname, "localhost");
+    assert.throws(() => validateLocalComfyUiUrl("https://evil.example.com:8188"));
+    assert.throws(() => validateLocalComfyUiUrl("http://192.168.1.50:8188"));
+    assert.throws(() => validateLocalComfyUiUrl("http://169.254.169.254/latest"));
+
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p3-comfy-"));
+    const genDir = path.join(tmpDir, "generated-media");
+    await fs.promises.mkdir(path.join(tmpDir, "dist"), { recursive: true });
+    process.env.COMFYUI_MEDIA_DIR = genDir;
+
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN9cAAAAASUVORK5CYII=",
+      "base64"
+    );
+
+    const comfyServer = http.createServer((req, res) => {
+      if (req.url === "/system_stats") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ system: { os: "linux" } }));
+        return;
+      }
+      if (req.url === "/prompt" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: "prompt-p3-1" }));
+        return;
+      }
+      if (req.url === "/history/prompt-p3-1") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            "prompt-p3-1": {
+              outputs: {
+                "9": {
+                  images: [{ filename: "reconst_00001.png", subfolder: "", type: "output" }],
+                },
+              },
+            },
+          })
+        );
+        return;
+      }
+      if (req.url?.startsWith("/view?")) {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(tinyPng);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => comfyServer.listen(0, "127.0.0.1", () => resolve()));
+    const cAddr = comfyServer.address();
+    assert.ok(cAddr && typeof cAddr === "object");
+    process.env.COMFYUI_BASE_URL = `http://127.0.0.1:${cAddr.port}`;
+
+    const { server, baseUrl } = await makeServer(tmpDir);
+    try {
+      const health = await (await originalFetch(`${baseUrl}/api/media/comfyui/health`)).json();
+      assert.equal(health.available, true);
+      assert.equal(JSON.stringify(health).includes(genDir), false);
+
+      const genRes = await originalFetch(`${baseUrl}/api/media/comfyui/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Hémicycle parlementaire de nuit" }),
+      });
+      assert.equal(genRes.status, 200);
+      const genJson = await genRes.json();
+      assert.equal(genJson.success, true);
+      assert.equal(genJson.item.provider, "generated");
+      assert.equal(genJson.item.provenance, "AI_RECONSTRUCTION");
+      assert.equal(genJson.item.license, "AI Reconstruction (Local ComfyUI)");
+      assert.match(genJson.item.attribution, /^ⓘ Reconstitution visuelle/);
+      assert.equal(JSON.stringify(genJson).includes(genDir), false);
+
+      // Generated file is served cleanly with nosniff and traversal is rejected
+      const servedRes = await originalFetch(`${baseUrl}${genJson.item.url}`);
+      assert.equal(servedRes.status, 200);
+      assert.equal(servedRes.headers.get("x-content-type-options"), "nosniff");
+
+      const traversalRes = await originalFetch(`${baseUrl}/api/media/generated/..%2Fpackage.json`);
+      assert.ok(traversalRes.status === 400 || traversalRes.status === 404);
+
+      // Documentary certification is strictly refused
+      const aiSegment = makeSegment({
+        id: "seg-ai",
+        mainMedia: {
+          type: "image",
+          provider: "generated",
+          provenance: "AI_RECONSTRUCTION",
+          url: genJson.item.url,
+          license: "AI Reconstruction (Local ComfyUI)",
+          licenseValidated: false,
+          author: "ComfyUI Local",
+          source: "ComfyUI IA",
+          imageAsset: { id: "gen-1", size: { width: 1024, height: 1024 } },
+        },
+      });
+      assert.equal(isAiReconstructionMedia(aiSegment.mainMedia), true);
+      assert.equal(isDocumentaryPhotoCertificationAllowed(aiSegment.mainMedia), false);
+      const certAttempt = applySegmentLicenseCertification(aiSegment, true);
+      assert.equal(certAttempt.ok, false);
+
+      const rightsEval = evaluateSegmentMediaRights(aiSegment);
+      assert.equal(rightsEval.isAiReconstruction, true);
+      assert.equal(rightsEval.isBlocked, false);
+      assert.equal(rightsEval.requiresCertification, false);
+      assert.match(formatMediaAttributionText(aiSegment.mainMedia), /^ⓘ Reconstitution visuelle/);
+
+      // Stripping provenance on a generated image triggers hard block
+      const spoofedSeg = makeSegment({
+        id: "seg-ai-spoof",
+        mainMedia: {
+          type: "image",
+          provider: "generated",
+          url: genJson.item.url,
+          license: "CC-BY 4.0",
+          licenseValidated: true,
+          imageAsset: { id: "gen-2", size: { width: 1024, height: 1024 } },
+        },
+      });
+      assert.equal(evaluateSegmentMediaRights(spoofedSeg).isBlocked, true);
+
+      // Canvas frame renderer ALWAYS draws "Reconstitution visuelle" disclosure badge on ComfyUI image
+      const manuscript: ProcessedManuscript = {
+        meta: { title: "Reconstitution", pubdate: "2026-12-03", byline: "Rédaction" },
+        segments: [aiSegment],
+      };
+      const { timelineSpec } = buildTimelineSpecFromManuscripts([manuscript]);
+      const { ctx, texts } = makeRecordingCanvasContext();
+      const loadedImages = new Map<string, HTMLImageElement | null>([
+        [genJson.item.url, { naturalWidth: 1024, naturalHeight: 1024 } as HTMLImageElement],
+      ]);
+      renderFrameAtTime(ctx, {
+        timeSec: 1.0,
+        manuscripts: [manuscript],
+        timelineSpec,
+        width: 1080,
+        height: 1920,
+        loadedImages,
+        sceneCache: createSceneGeometryCache(),
+        showLogo: false,
+      });
+      assert.ok(
+        texts.some((t) => t.text.includes("Reconstitution visuelle")),
+        "Canvas frame must render 'Reconstitution visuelle' disclosure badge for ComfyUI image"
+      );
+    } finally {
+      await closeServer(server);
+      await closeServer(comfyServer);
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("4. Generates 3 A/B hook variants, renders safeZone callouts on D3Chart & Whiteboard, and keeps 5-story progress indicator clear of chrome", () => {
+    // 4a. Deterministic 3 A/B hook variants
+    const variants = buildDeterministicHookVariants({
+      primaryHook: "42 milliards d'euros bloqués au budget européen cette semaine.",
+      title: "Budget européen : bras de fer à Bruxelles",
+      facts: [
+        { fact: "42 milliards d'euros sont concernés par le gel budgétaire.", number: "42 milliards €" },
+        { fact: "La France pourrait voir 4 milliards d'euros suspendus en 2027." },
+        { fact: "Le vote décisif aura lieu jeudi au Parlement européen." },
+      ],
+      beats: {
+        quoi: "Gel de 42 milliards d'euros de crédits européens.",
+        pourquoi: "Désaccord sur les règles de déficit.",
+        pourLaFrance: "4 milliards d'euros d'aides régionales menacés.",
+      },
+    });
+    assert.equal(variants.length, 3);
+    assert.equal(new Set(variants).size, 3);
+
+    // 4b. Micro-context callout on D3Chart & Whiteboard renders inside safeZone & invalidates cache
+    const safeZone = getSafeZoneRect(1080, 1920);
+    const cache = createSceneGeometryCache();
+    const { ctx: d3Ctx, texts: d3Texts } = makeRecordingCanvasContext();
+    const d3Spec = {
+      type: "d3-chart" as const,
+      provenance: "PUBLIC_DATA" as const,
+      chartKind: "bar" as const,
+      title: "Déficit public",
+      unit: "%",
+      data: [
+        { label: "2024", value: 5.5 },
+        { label: "2025", value: 6.1, highlight: true },
+      ],
+      callout: {
+        term: "PIB",
+        definition: "Produit intérieur brut mesurant la richesse produite.",
+      },
+    };
+    const baseCtx = {
+      segmentId: "seg-callout",
+      segment: makeSegment(),
+      width: 1080,
+      height: 1920,
+      isVertical: true,
+      currentTime: 2.0,
+      segmentTime: 2.0,
+      segmentDuration: 4.0,
+      progress: 0.5,
+      cleanCaption: "Test",
+      words: [],
+      motionPreset: "Actu" as const,
+      safeZone,
+      isDramatic: false,
+      cache,
+    };
+    d3ChartRenderer.render(d3Ctx, d3Spec, baseCtx);
+    const d3CalloutTexts = d3Texts.filter((t) => t.text.includes("PIB") || t.text.includes("Produit intérieur"));
+    assert.ok(d3CalloutTexts.length > 0);
+    d3CalloutTexts.forEach((t) => {
+      assert.ok(t.x >= safeZone.left && t.x <= safeZone.right);
+      assert.ok(t.y >= safeZone.top && t.y <= safeZone.bottom);
+    });
+
+    // Mutating callout definition invalidates cache and reflects updated text
+    const { ctx: d3Ctx2, texts: d3Texts2 } = makeRecordingCanvasContext();
+    d3ChartRenderer.render(
+      d3Ctx2,
+      { ...d3Spec, callout: { term: "BCE", definition: "Banque centrale européenne." } },
+      baseCtx
+    );
+    assert.ok(d3Texts2.some((t) => t.text.includes("BCE")));
+
+    const { ctx: wbCtx, texts: wbTexts } = makeRecordingCanvasContext();
+    whiteboardRenderer.render(
+      wbCtx,
+      {
+        type: "whiteboard",
+        provenance: "ORIGINAL_GRAPHIC",
+        headline: "Mécanisme budgétaire",
+        paperStyle: "grid",
+        elements: [{ kind: "box", label: "Étape 1", xNorm: 0.1, yNorm: 0.1, wNorm: 0.8, hNorm: 0.2 }],
+        callout: { term: "OQTF", definition: "Obligation de quitter le territoire français." },
+      },
+      baseCtx
+    );
+    const wbCallout = wbTexts.filter((t) => t.text.includes("OQTF") || t.text.includes("Obligation"));
+    assert.ok(wbCallout.length > 0);
+    wbCallout.forEach((t) => {
+      assert.ok(t.x >= safeZone.left && t.x <= safeZone.right);
+      assert.ok(t.y >= safeZone.top && t.y <= safeZone.bottom);
+    });
+
+    // 4c. 5-story segmented progress indicator geometry stays strictly inside safeZone & clear of chrome/logo/subtitles
+    const leftChromeRightX = safeZone.left + 260;
+    const layout = computeStoryProgressIndicatorLayout({
+      safeZone,
+      canvasWidth: 1080,
+      isVertical: true,
+      totalStories: 5,
+      activeStoryIndex: 2,
+      storyProgress: 0.5,
+      leftOccupiedRightX: leftChromeRightX,
+      rowY: safeZone.top + 4,
+      rowHeight: 40,
+    });
+    assert.ok(layout !== null);
+    assert.equal(layout!.segments.length, 5);
+    assert.deepEqual(
+      layout!.segments.map((s) => s.label),
+      ["01", "02", "03", "04", "05"]
+    );
+    assert.equal(layout!.segments[0].state, "completed");
+    assert.equal(layout!.segments[2].state, "active");
+    assert.equal(layout!.segments[4].state, "upcoming");
+    assert.ok(layout!.container.x > leftChromeRightX);
+    assert.ok(layout!.container.x + layout!.container.width <= safeZone.right);
+    assert.ok(layout!.container.y >= safeZone.top);
+    assert.ok(layout!.container.y + layout!.container.height < safeZone.bottom);
+  });
+});
