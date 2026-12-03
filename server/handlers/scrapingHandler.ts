@@ -9,6 +9,8 @@ import path from 'node:path';
 import { loadEnvFiles } from '../env.ts';
 import {
   SafeFetchError,
+  type DnsLookupFn,
+  type SafeFetchResponse,
   fetchWithValidatedRedirects,
   isUrlForbidden,
   validateOutboundUrl,
@@ -1239,6 +1241,9 @@ export async function fetchMediastackNews(options: {
 const GDELT_DOC_BASE_URL = 'https://api.gdeltproject.org/api/v2/doc/doc';
 const GDELT_CACHE_TTL_MS = 60 * 60 * 1000;
 const GDELT_MIN_INTERVAL_MS = 5200;
+export const GDELT_REQUEST_TIMEOUT_MS = 22_000;
+export const GDELT_RETRY_DELAY_MS = 1_000;
+export const GDELT_DEFAULT_MAX_RECORDS = 10;
 
 export type GdeltTimespan = '24h' | '7d' | '30d';
 export type GdeltMode = 'timelinevol' | 'timelinetone';
@@ -1349,13 +1354,67 @@ function enqueueGdeltCall<T>(task: () => Promise<T>, minIntervalMs = GDELT_MIN_I
   return run;
 }
 
+export function buildGdeltDocUrl(options: {
+  query: string;
+  timespan?: string | null;
+  mode?: string | null;
+  maxRecords?: number | string | null;
+}): URL {
+  const endpoint = new URL(GDELT_DOC_BASE_URL);
+  const timespan = normalizeGdeltTimespan(options.timespan);
+  const mode = normalizeGdeltMode(options.mode);
+  const parsedMax =
+    options.maxRecords !== undefined && options.maxRecords !== null && String(options.maxRecords).trim() !== ''
+      ? Number(options.maxRecords)
+      : GDELT_DEFAULT_MAX_RECORDS;
+  const boundedMax =
+    Number.isFinite(parsedMax) && parsedMax > 0
+      ? Math.min(250, Math.max(1, Math.floor(parsedMax)))
+      : GDELT_DEFAULT_MAX_RECORDS;
+
+  endpoint.searchParams.set('query', options.query);
+  endpoint.searchParams.set('mode', mode);
+  if (!endpoint.searchParams.has('timespan')) {
+    endpoint.searchParams.set('timespan', timespan);
+  }
+  if (!endpoint.searchParams.has('maxrecords')) {
+    endpoint.searchParams.set('maxrecords', String(boundedMax));
+  }
+  endpoint.searchParams.set('format', 'json');
+  return endpoint;
+}
+
+function isGdeltRetryableTimeoutError(err: unknown): boolean {
+  if (err instanceof SafeFetchError && err.code === 'TIMEOUT') {
+    return true;
+  }
+  if (err && typeof err === 'object') {
+    const name = (err as { name?: unknown }).name;
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      return true;
+    }
+    const message = (err as { message?: unknown }).message;
+    if (
+      typeof message === 'string' &&
+      /timeout|timed out|aborted due to timeout|délai dépassé/i.test(message)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function fetchGdeltCoverageContext(options: {
   query: string;
   timespan?: string;
   mode?: string;
+  maxRecords?: number | string;
   forceRefresh?: boolean;
   fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupFn;
   minIntervalMs?: number;
+  timeoutMs?: number;
+  retryDelayMs?: number;
 }): Promise<GdeltCoverageResult> {
   const cleanQuery = (options.query || '').replace(/\s+/g, ' ').trim();
   const timespan = normalizeGdeltTimespan(options.timespan);
@@ -1383,7 +1442,14 @@ export async function fetchGdeltCoverageContext(options: {
     };
   }
 
-  const cacheKey = `${mode}::${timespan}::${cleanQuery.toLowerCase()}`;
+  const endpoint = buildGdeltDocUrl({
+    query: cleanQuery,
+    timespan,
+    mode,
+    maxRecords: options.maxRecords,
+  });
+  const effectiveMaxRecords = endpoint.searchParams.get('maxrecords') || String(GDELT_DEFAULT_MAX_RECORDS);
+  const cacheKey = `${mode}::${timespan}::${effectiveMaxRecords}::${cleanQuery.toLowerCase()}`;
   const cached = gdeltContextCache.get(cacheKey);
   if (!options.forceRefresh && cached && Date.now() - cached.timestamp < GDELT_CACHE_TTL_MS) {
     return {
@@ -1392,22 +1458,78 @@ export async function fetchGdeltCoverageContext(options: {
     };
   }
 
-  const fetchFn = options.fetchImpl || fetch;
-  const endpoint = new URL(GDELT_DOC_BASE_URL);
-  endpoint.searchParams.set('query', cleanQuery);
-  endpoint.searchParams.set('mode', mode);
-  endpoint.searchParams.set('timespan', timespan);
-  endpoint.searchParams.set('format', 'json');
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : GDELT_REQUEST_TIMEOUT_MS;
+  const retryDelayMs =
+    typeof options.retryDelayMs === 'number' &&
+    Number.isFinite(options.retryDelayMs) &&
+    options.retryDelayMs >= 0
+      ? Math.floor(options.retryDelayMs)
+      : GDELT_RETRY_DELAY_MS;
 
   try {
     const result = await enqueueGdeltCall(async () => {
-      const response = await fetchFn(endpoint.toString(), {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'AINewsStudio/1.0',
-        },
-        signal: AbortSignal.timeout(9000),
-      });
+      let response: SafeFetchResponse | null = null;
+      const maxAttempts = 2;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
+          if (retryDelayMs > 0) {
+            await sleepMs(retryDelayMs);
+          }
+          gdeltLastRequestAt = Date.now();
+        }
+
+        try {
+          const candidate = await fetchWithValidatedRedirects(endpoint.toString(), {
+            timeoutMs: effectiveTimeoutMs,
+            perHopTimeoutMs: effectiveTimeoutMs,
+            maxBytes: 2 * 1024 * 1024,
+            maxRedirects: 5,
+            allowedPorts: [443],
+            allowedHosts: ['api.gdeltproject.org'],
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'AINewsStudio/1.0',
+            },
+            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+          });
+
+          if (candidate.status === 429 && attempt === 0) {
+            continue;
+          }
+          response = candidate;
+          break;
+        } catch (err) {
+          if (attempt === 0 && isGdeltRetryableTimeoutError(err)) {
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!response) {
+        return {
+          success: false,
+          degraded: true,
+          query: cleanQuery,
+          timespan,
+          mode,
+          windowLabel,
+          subtitle,
+          sourceLabel: subtitle,
+          unit,
+          fetchedAt: new Date().toISOString(),
+          isCached: false,
+          points: [],
+          error: 'GDELT indisponible après nouvelle tentative.',
+        } satisfies GdeltCoverageResult;
+      }
 
       if (!response.ok) {
         return {
@@ -1430,7 +1552,7 @@ export async function fetchGdeltCoverageContext(options: {
         } satisfies GdeltCoverageResult;
       }
 
-      const rawText = await response.text();
+      const rawText = response.text();
       let payload: {
         timeline?: Array<{
           series?: string;
@@ -2465,6 +2587,13 @@ export async function handleScrapingRequest(
     }
     const timespan = fullUrl.searchParams.get('timespan') || '7d';
     const mode = fullUrl.searchParams.get('mode') || 'timelinevol';
+    const maxRecords = fullUrl.searchParams.get('maxrecords') || undefined;
+    const rawTimeout = fullUrl.searchParams.get('timeoutMs');
+    const parsedTimeout = rawTimeout ? Number(rawTimeout) : NaN;
+    const gdeltTimeoutMs =
+      Number.isFinite(parsedTimeout) && parsedTimeout >= 1000 && parsedTimeout <= 30_000
+        ? Math.floor(parsedTimeout)
+        : GDELT_REQUEST_TIMEOUT_MS;
     const forceRefresh =
       fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
 
@@ -2472,6 +2601,8 @@ export async function handleScrapingRequest(
       query,
       timespan,
       mode,
+      ...(maxRecords ? { maxRecords } : {}),
+      timeoutMs: gdeltTimeoutMs,
       forceRefresh,
     });
     res.statusCode = 200;

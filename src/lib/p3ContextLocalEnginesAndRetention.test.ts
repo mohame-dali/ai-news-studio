@@ -294,10 +294,14 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       const data3 = await res3.json();
       assert.equal(data3.success, false);
       assert.equal(data3.degraded, true);
-      assert.equal(gdeltCalls.length, 2);
+      assert.equal(gdeltCalls.length, 3);
       assert.ok(
         gdeltCalls[1].at - gdeltCalls[0].at >= 5000,
         `Expected >=5s spacing, got ${gdeltCalls[1].at - gdeltCalls[0].at}ms`
+      );
+      assert.ok(
+        gdeltCalls[2].at - gdeltCalls[1].at >= 950,
+        `Expected >=1000ms retry delay, got ${gdeltCalls[2].at - gdeltCalls[1].at}ms`
       );
     } finally {
       await closeServer(server);

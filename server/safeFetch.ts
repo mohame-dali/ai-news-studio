@@ -620,8 +620,18 @@ export async function safeFetchUrl(
   options: SafeFetchOptions = {}
 ): Promise<SafeFetchResponse> {
   const maxBytes = options.maxBytes ?? 5 * 1024 * 1024;
-  const timeoutMs = options.timeoutMs ?? 15_000;
-  const perHopTimeoutMs = options.perHopTimeoutMs ?? timeoutMs;
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 15_000;
+  const perHopTimeoutMs =
+    typeof options.perHopTimeoutMs === 'number' &&
+    Number.isFinite(options.perHopTimeoutMs) &&
+    options.perHopTimeoutMs > 0
+      ? Math.floor(options.perHopTimeoutMs)
+      : timeoutMs;
   const maxRedirects = options.maxRedirects ?? 5;
   const deadlineMs = Date.now() + timeoutMs;
 
