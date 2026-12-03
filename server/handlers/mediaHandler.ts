@@ -2120,10 +2120,7 @@ export async function getAiProvidersStatusServer(options: {
   };
 }
 
-function detectSafeRasterExtension(
-  bytes: Buffer,
-  contentType?: string | null
-): '.png' | '.jpg' | '.webp' | null {
+function detectMagicRasterExtension(bytes: Buffer): '.png' | '.jpg' | '.webp' | null {
   if (bytes.length < 8) return null;
   if (
     bytes[0] === 0x89 &&
@@ -2143,6 +2140,16 @@ function detectSafeRasterExtension(
   ) {
     return '.webp';
   }
+  return null;
+}
+
+function detectSafeRasterExtension(
+  bytes: Buffer,
+  contentType?: string | null
+): '.png' | '.jpg' | '.webp' | null {
+  const magicExt = detectMagicRasterExtension(bytes);
+  if (magicExt) return magicExt;
+  if (bytes.length < 8) return null;
   const ct = (contentType || '').toLowerCase();
   if (ct.includes('image/png')) return '.png';
   if (ct.includes('image/jpeg') || ct.includes('image/jpg')) return '.jpg';
@@ -2207,8 +2214,209 @@ function saveCachedAiImageBuffer(params: {
   };
 }
 
+export const DEFAULT_CLOUDFLARE_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const SAFE_CLOUDFLARE_MODEL_RE = /^@[a-z0-9-]+\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*$/i;
+const CLOUDFLARE_MODELS_WITHOUT_DIMENSIONS = new Set([
+  '@cf/black-forest-labs/flux-1-schnell',
+]);
+const CLOUDFLARE_OPTIONAL_ROOT_FIELDS = ['width', 'height', 'seed'] as const;
+
+export function resolveCloudflareImageModel(explicitModel?: string): string {
+  loadEnvFiles();
+  const candidate =
+    explicitModel?.trim() ||
+    process.env.CLOUDFLARE_AI_IMAGE_MODEL?.trim() ||
+    DEFAULT_CLOUDFLARE_IMAGE_MODEL;
+  if (!SAFE_CLOUDFLARE_MODEL_RE.test(candidate) || candidate.includes('..')) {
+    return DEFAULT_CLOUDFLARE_IMAGE_MODEL;
+  }
+  return candidate;
+}
+
+export function cloudflareModelSupportsDimensions(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  if (
+    CLOUDFLARE_MODELS_WITHOUT_DIMENSIONS.has(normalized) ||
+    normalized.endsWith('/flux-1-schnell')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function cloudflareModelSupportsSeed(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  if (
+    CLOUDFLARE_MODELS_WITHOUT_DIMENSIONS.has(normalized) ||
+    normalized.endsWith('/flux-1-schnell')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function buildCloudflareImagePayload(options: {
+  prompt: string;
+  model?: string;
+  width?: number;
+  height?: number;
+  seed?: number;
+}): Record<string, unknown> {
+  const model = resolveCloudflareImageModel(options.model);
+  const prompt = options.prompt.replace(/\s+/g, ' ').trim();
+  const payload: Record<string, unknown> = { prompt };
+
+  if (cloudflareModelSupportsDimensions(model)) {
+    const width =
+      typeof options.width === 'number' && Number.isFinite(options.width)
+        ? Math.min(1344, Math.max(256, Math.round(options.width)))
+        : 1080;
+    const height =
+      typeof options.height === 'number' && Number.isFinite(options.height)
+        ? Math.min(1920, Math.max(256, Math.round(options.height)))
+        : 1920;
+    payload.width = width;
+    payload.height = height;
+  }
+
+  if (
+    cloudflareModelSupportsSeed(model) &&
+    typeof options.seed === 'number' &&
+    Number.isFinite(options.seed)
+  ) {
+    payload.seed = Math.max(0, Math.floor(options.seed));
+  }
+
+  return payload;
+}
+
+export function isCloudflareAdditionalPropertiesError(
+  status: number,
+  errBody: string
+): boolean {
+  return (
+    status === 400 &&
+    /additional\s+or\s+unevaluated\s+properties/i.test(errBody)
+  );
+}
+
+export function stripUnsupportedCloudflarePayloadFields(
+  payload: Record<string, unknown>,
+  errBody: string
+): Record<string, unknown> | null {
+  const nextPayload: Record<string, unknown> = { ...payload };
+  let stripped = false;
+
+  for (const field of CLOUDFLARE_OPTIONAL_ROOT_FIELDS) {
+    if (!(field in nextPayload)) continue;
+    const fieldPattern = new RegExp(`(?:/|\\b)${field}\\b`, 'i');
+    if (fieldPattern.test(errBody)) {
+      delete nextPayload[field];
+      stripped = true;
+    }
+  }
+
+  if (!stripped) {
+    for (const field of CLOUDFLARE_OPTIONAL_ROOT_FIELDS) {
+      if (field in nextPayload) {
+        delete nextPayload[field];
+        stripped = true;
+      }
+    }
+  }
+
+  return stripped ? nextPayload : null;
+}
+
+export async function decodeCloudflareImageResponse(
+  res: Response,
+  secrets: Array<string | undefined> = []
+): Promise<
+  | { ok: true; bytes: Buffer; ext: '.png' | '.jpg' | '.webp' }
+  | { ok: false; error: string }
+> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawBuffer = Buffer.from(await res.arrayBuffer());
+  if (rawBuffer.length === 0) {
+    return {
+      ok: false,
+      error: 'Flux image retourné par Cloudflare Workers AI invalide ou vide.',
+    };
+  }
+
+  const looksLikeJson =
+    contentType.includes('application/json') ||
+    contentType.includes('+json') ||
+    (!contentType.startsWith('image/') &&
+      rawBuffer.subarray(0, 16).toString('utf8').trimStart().startsWith('{'));
+
+  if (looksLikeJson) {
+    let json: {
+      success?: boolean;
+      result?: { image?: string } | string;
+      errors?: Array<{ message?: string }>;
+    };
+    try {
+      json = JSON.parse(rawBuffer.toString('utf8')) as {
+        success?: boolean;
+        result?: { image?: string } | string;
+        errors?: Array<{ message?: string }>;
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'Réponse JSON Cloudflare Workers AI invalide.',
+      };
+    }
+
+    if (json.success === false) {
+      const msg = json.errors?.[0]?.message || 'Échec Cloudflare Workers AI.';
+      return {
+        ok: false,
+        error: sanitizeMediaError(msg, secrets),
+      };
+    }
+
+    const rawImage =
+      typeof json.result === 'string'
+        ? json.result
+        : typeof json.result?.image === 'string'
+          ? json.result.image
+          : '';
+    const cleanB64 = rawImage
+      .replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '')
+      .replace(/\s+/g, '');
+    if (!cleanB64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64)) {
+      return {
+        ok: false,
+        error: 'Réponse JSON Cloudflare Workers AI sans image.',
+      };
+    }
+
+    const bytes = Buffer.from(cleanB64, 'base64');
+    const ext = detectMagicRasterExtension(bytes);
+    if (!ext || bytes.length === 0) {
+      return {
+        ok: false,
+        error: 'Flux image retourné par Cloudflare Workers AI invalide ou vide.',
+      };
+    }
+    return { ok: true, bytes, ext };
+  }
+
+  const ext = detectMagicRasterExtension(rawBuffer);
+  if (!ext) {
+    return {
+      ok: false,
+      error: 'Flux image retourné par Cloudflare Workers AI invalide ou vide.',
+    };
+  }
+  return { ok: true, bytes: rawBuffer, ext };
+}
+
 export async function generateCloudflareAiImageServer(options: {
   prompt: string;
+  model?: string;
   width?: number;
   height?: number;
   seed?: number;
@@ -2237,33 +2445,51 @@ export async function generateCloudflareAiImageServer(options: {
     return { ok: false, configured: true, error: 'Prompt vide.' };
   }
 
-  const width =
-    typeof options.width === 'number' && Number.isFinite(options.width)
-      ? Math.min(1344, Math.max(256, Math.round(options.width)))
-      : 1080;
-  const height =
-    typeof options.height === 'number' && Number.isFinite(options.height)
-      ? Math.min(1920, Math.max(256, Math.round(options.height)))
-      : 1920;
-
+  const model = resolveCloudflareImageModel(options.model);
   const fetchFn = options.fetchImpl || fetch;
-  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${cloudflareAccountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${cloudflareAccountId}/ai/run/${model}`;
 
-  try {
-    const res = await fetchFn(endpoint, {
+  const postCloudflare = (requestPayload: Record<string, unknown>) =>
+    fetchFn(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${cloudflareApiToken}`,
         'Content-Type': 'application/json',
         Accept: 'image/png, image/jpeg, image/webp, application/json',
       },
-      body: JSON.stringify({ prompt, width, height }),
+      body: JSON.stringify(requestPayload),
       signal: AbortSignal.timeout(45_000),
     });
 
-    const contentType = res.headers.get('content-type') || '';
+  try {
+    let payload = buildCloudflareImagePayload({
+      prompt,
+      model,
+      width: options.width,
+      height: options.height,
+      seed: options.seed,
+    });
+
+    let res = await postCloudflare(payload);
+    let errBody = '';
+    for (let retry = 0; retry < 2 && !res.ok; retry++) {
+      errBody = await res.text().catch(() => '');
+      if (!isCloudflareAdditionalPropertiesError(res.status, errBody)) {
+        break;
+      }
+      const strippedPayload = stripUnsupportedCloudflarePayloadFields(payload, errBody);
+      if (!strippedPayload) {
+        break;
+      }
+      payload = strippedPayload;
+      res = await postCloudflare(payload);
+      errBody = '';
+    }
+
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
+      if (!errBody) {
+        errBody = await res.text().catch(() => '');
+      }
       return {
         ok: false,
         configured: true,
@@ -2274,63 +2500,33 @@ export async function generateCloudflareAiImageServer(options: {
       };
     }
 
-    let bytes: Buffer;
-    let ext: '.png' | '.jpg' | '.webp' | null = null;
-
-    if (contentType.toLowerCase().includes('application/json')) {
-      const json = (await res.json()) as {
-        success?: boolean;
-        result?: { image?: string } | string;
-        errors?: Array<{ message?: string }>;
-      };
-      if (json.success === false) {
-        const msg = json.errors?.[0]?.message || 'Échec Cloudflare Workers AI.';
-        return {
-          ok: false,
-          configured: true,
-          error: sanitizeMediaError(msg, [cloudflareAccountId, cloudflareApiToken]),
-        };
-      }
-      const rawImage =
-        typeof json.result === 'string'
-          ? json.result
-          : typeof json.result?.image === 'string'
-            ? json.result.image
-            : '';
-      const cleanB64 = rawImage.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '').trim();
-      if (!cleanB64) {
-        return {
-          ok: false,
-          configured: true,
-          error: 'Réponse JSON Cloudflare Workers AI sans image.',
-        };
-      }
-      bytes = Buffer.from(cleanB64, 'base64');
-      ext = detectSafeRasterExtension(bytes, 'image/png');
-    } else {
-      bytes = Buffer.from(await res.arrayBuffer());
-      ext = detectSafeRasterExtension(bytes, contentType);
-    }
-
-    if (!ext || bytes.length === 0) {
+    const decoded = await decodeCloudflareImageResponse(res, [
+      cloudflareAccountId,
+      cloudflareApiToken,
+    ]);
+    if (!decoded.ok) {
       return {
         ok: false,
         configured: true,
-        error: 'Flux image retourné par Cloudflare Workers AI invalide ou vide.',
+        error: decoded.error,
       };
     }
 
+    const effectiveWidth = typeof payload.width === 'number' ? payload.width : undefined;
+    const effectiveHeight = typeof payload.height === 'number' ? payload.height : undefined;
+    const effectiveSeed = typeof payload.seed === 'number' ? payload.seed : undefined;
+
     const mediaId = `ai-cf-${crypto.randomUUID()}`;
     const saved = saveCachedAiImageBuffer({
-      bytes,
+      bytes: decoded.bytes,
       mediaId,
-      ext,
+      ext: decoded.ext,
       mediaDir: options.mediaDir,
       promptSummary: prompt,
       generatorProvider: 'cloudflare-ai',
-      width,
-      height,
-      seed: options.seed,
+      width: effectiveWidth,
+      height: effectiveHeight,
+      seed: effectiveSeed,
     });
 
     const item: NormalizedMediaItem = {
@@ -2345,8 +2541,8 @@ export async function generateCloudflareAiImageServer(options: {
       url: saved.publicUrl,
       thumbnail: saved.publicUrl,
       author: 'Cloudflare Workers AI (FLUX)',
-      width,
-      height,
+      ...(typeof effectiveWidth === 'number' ? { width: effectiveWidth } : {}),
+      ...(typeof effectiveHeight === 'number' ? { height: effectiveHeight } : {}),
       license: 'AI Reconstruction (Cloudflare Workers AI · FLUX)',
       licenseUrl: '',
       source: 'Cloudflare Workers AI (FLUX)',
@@ -2360,9 +2556,7 @@ export async function generateCloudflareAiImageServer(options: {
       sidecarImageSha256: saved.imageSha256,
       promptSummary: prompt.slice(0, 500),
       aiGeneratorProvider: 'cloudflare-ai',
-      ...(typeof options.seed === 'number' && Number.isFinite(options.seed)
-        ? { seed: Math.floor(options.seed) }
-        : {}),
+      ...(typeof effectiveSeed === 'number' ? { seed: effectiveSeed } : {}),
     };
 
     return { ok: true, configured: true, item };

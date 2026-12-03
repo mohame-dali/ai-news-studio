@@ -1075,8 +1075,6 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       assert.equal(cfOutbound.authHeader, `Bearer ${cfToken}`);
       assert.deepEqual(JSON.parse(cfOutbound.bodyText), {
         prompt: "Réseau électrique européen",
-        width: 1080,
-        height: 1920,
       });
 
       // Verify Cloudflare JSON base64 envelope decoding too
