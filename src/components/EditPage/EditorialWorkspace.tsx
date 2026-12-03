@@ -22,6 +22,7 @@ import {
 } from "antd";
 import {
   AuditOutlined,
+  BgColorsOutlined,
   CheckCircleOutlined,
   ExclamationCircleOutlined,
   EyeOutlined,
@@ -42,6 +43,11 @@ import {
   SegmentType,
   Tab,
 } from "@/types";
+import {
+  DEFAULT_EDITORIAL_STYLE_PRESET,
+  editorialStylePresets,
+  type EditorialStylePresetId,
+} from "@/config/motionConfig";
 import { fr } from "@/lib/i18n";
 import { verifyScriptAgainstSource } from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
@@ -66,6 +72,8 @@ interface Props {
   storyOrder?: number;
   totalStories?: number;
   defaultVoice?: string;
+  stylePreset?: EditorialStylePresetId;
+  onChangeStylePreset?: (preset: EditorialStylePresetId) => void;
   onUpdateStatus: (newStatus: EditorialStatus, note?: string, scriptSnapshot?: string[]) => void;
   onUpdateEditorialBeats?: (beats: EditorialBeats) => void;
   onUpdateTabCustomAudio?: (customAudio: CustomAudioType | undefined) => void;
@@ -92,6 +100,8 @@ export const EditorialWorkspace: FC<Props> = ({
   storyOrder,
   totalStories,
   defaultVoice,
+  stylePreset = DEFAULT_EDITORIAL_STYLE_PRESET,
+  onChangeStylePreset,
   onUpdateStatus,
   onUpdateEditorialBeats,
   onUpdateTabCustomAudio,
@@ -578,6 +588,26 @@ export const EditorialWorkspace: FC<Props> = ({
               <Tag color="purple" className="!mr-0 text-[10px]">
                 Kokoro-82M prêt
               </Tag>
+            )}
+            {onChangeStylePreset && (
+              <Flex align="center" gap={6}>
+                <BgColorsOutlined className="text-indigo-600" />
+                <Text strong className="text-[11px] uppercase tracking-wider text-gray-500">
+                  Style visuel :
+                </Text>
+                <Select
+                  size="small"
+                  className="min-w-[165px]"
+                  value={stylePreset}
+                  onChange={(val) => onChangeStylePreset(val as EditorialStylePresetId)}
+                  options={(Object.values(editorialStylePresets) as (typeof editorialStylePresets)[EditorialStylePresetId][]).map(
+                    (preset) => ({
+                      value: preset.id,
+                      label: preset.shortLabel,
+                    })
+                  )}
+                />
+              </Flex>
             )}
             {onInsertGdeltChart && (
               <Tooltip title="Ajouter un graphique GDELT DOC 2.0 (Données publiques) sur ce sujet">

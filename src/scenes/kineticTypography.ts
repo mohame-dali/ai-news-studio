@@ -1,6 +1,9 @@
 import {
+  getEditorialStyleTokens,
   getSafeZoneRect,
   motionConfig,
+  resolveEditorialStylePresetId,
+  type EditorialStylePresetId,
   type MotionPreset,
   type SafeZoneRect,
 } from "@/config/motionConfig";
@@ -23,6 +26,7 @@ export interface SubtitleRenderOptions {
   canvasHeight: number;
   placement?: "top" | "middle" | "bottom";
   motionPreset?: MotionPreset;
+  stylePreset?: EditorialStylePresetId;
   backgroundColor?: string;
   textColor?: string;
   highlightColor?: string;
@@ -77,27 +81,170 @@ export function drawKineticSubtitles(
     canvasHeight,
     placement = "bottom",
     motionPreset = "Actu",
-    backgroundColor = motionConfig.editorialTheme.accent.primary,
-    textColor = motionConfig.editorialTheme.text.primary,
-    highlightColor = motionConfig.highlightColor,
+    stylePreset,
   } = options;
 
   const trimmed = text.trim();
   if (!trimmed) return null;
 
+  const tokens = getEditorialStyleTokens(stylePreset);
+  const sub = tokens.subtitle;
+  const backgroundColor = options.backgroundColor ?? sub.backgroundColor;
+  const textColor = options.textColor ?? sub.textColor;
+  const highlightColor = options.highlightColor ?? sub.highlightColor;
+
   const isVertical = canvasHeight >= canvasWidth;
   const fontSize = Math.round(
-    canvasWidth *
-      (isVertical
-        ? motionConfig.verticalSubtitleFontRatio
-        : motionConfig.horizontalSubtitleFontRatio)
+    canvasWidth * (isVertical ? sub.verticalFontRatio : sub.horizontalFontRatio)
   );
-  const lineHeight = fontSize * motionConfig.subtitleLineHeightRatio;
-  const padY = fontSize * motionConfig.subtitlePaddingVerticalRatio;
-  const padX = fontSize * motionConfig.subtitlePaddingHorizontalRatio;
+
+  const timedWords = getWordTimings(trimmed, words, Math.max(0.5, segmentDuration));
+  const highlightState = getWordHighlightState(
+    timedWords,
+    Math.max(0, segmentTime),
+    motionPreset,
+    sub.popScale
+  );
+
+  if (sub.layoutMode === "per-line-pills") {
+    const safeZone = getSafeZoneRect(canvasWidth, canvasHeight);
+    const padX = Math.round(fontSize * sub.pillPadXRatio);
+    const padY = Math.round(fontSize * sub.pillPadYRatio);
+    const pillH = Math.round(fontSize * 1.15 + padY * 2);
+    const lineGap = Math.max(4, Math.round(fontSize * sub.lineGapRatio));
+
+    ctx.save();
+    ctx.font = `${sub.fontWeight} ${fontSize}px ${sub.fontFamily}`;
+    ctx.textBaseline = "middle";
+
+    const maxCandidateWidth = Math.min(safeZone.width * 0.94, canvasWidth * 0.78);
+    const allLines = wrapCanvasLines(
+      ctx,
+      sub.uppercase ? trimmed.toUpperCase() : trimmed,
+      Math.max(120, maxCandidateWidth - padX * 2),
+      sub.maxCharsPerLine
+    );
+
+    const maxLines = sub.maxLines;
+    let visibleLines = allLines;
+    let wordOffsetBeforeWindow = 0;
+
+    if (allLines.length > maxLines) {
+      let activeLineIdx = 0;
+      if (highlightState.wordIndex >= 0) {
+        let runningWords = 0;
+        for (let i = 0; i < allLines.length; i++) {
+          const count = allLines[i].split(/\s+/u).filter(Boolean).length;
+          if (highlightState.wordIndex < runningWords + count) {
+            activeLineIdx = i;
+            break;
+          }
+          runningWords += count;
+        }
+      }
+      const windowStart = Math.min(
+        Math.max(0, activeLineIdx - (maxLines - 1)),
+        allLines.length - maxLines
+      );
+      for (let i = 0; i < windowStart; i++) {
+        wordOffsetBeforeWindow += allLines[i].split(/\s+/u).filter(Boolean).length;
+      }
+      visibleLines = allLines.slice(windowStart, windowStart + maxLines);
+    }
+
+    const pillWidths = visibleLines.map((line) =>
+      Math.min(safeZone.width, Math.ceil(ctx.measureText(line).width) + padX * 2)
+    );
+    const widestPill = pillWidths.reduce((acc, w) => Math.max(acc, w), 0);
+    const desiredBoxHeight =
+      visibleLines.length * pillH + Math.max(0, visibleLines.length - 1) * lineGap;
+
+    const rawX = safeZone.left;
+    let rawY = canvasHeight * sub.bottomAnchorRatio - desiredBoxHeight;
+    if (placement === "top") {
+      rawY = safeZone.top + Math.round(canvasHeight * 0.04);
+    } else if (placement === "middle") {
+      rawY = (canvasHeight - desiredBoxHeight) / 2;
+    }
+
+    const safeBox = fitTextBoxToSafeArea(
+      {
+        x: rawX,
+        y: rawY,
+        width: widestPill,
+        height: desiredBoxHeight,
+      },
+      canvasWidth,
+      canvasHeight
+    );
+
+    const rowStep =
+      visibleLines.length > 1
+        ? (safeBox.height - pillH) / (visibleLines.length - 1)
+        : pillH;
+
+    let globalWordCursor = wordOffsetBeforeWindow;
+
+    visibleLines.forEach((lineText, lineIdx) => {
+      const pillW = Math.min(safeZone.right - safeBox.x, pillWidths[lineIdx]);
+      const pillX = safeBox.x;
+      const pillY = safeBox.y + lineIdx * rowStep;
+
+      // Per-line crisp newsroom paper pill (#FDFAF3)
+      ctx.save();
+      ctx.shadowColor = sub.shadowColor;
+      ctx.shadowBlur = sub.shadowBlur;
+      ctx.shadowOffsetY = 2;
+      ctx.fillStyle = backgroundColor;
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, sub.boxRadius);
+      ctx.fill();
+      ctx.restore();
+
+      const lineTokens = lineText.split(/\s+/u).filter(Boolean);
+      const lineY = pillY + pillH / 2 + 0.5;
+      let cursorX = pillX + padX;
+      const spaceWidth = ctx.measureText(" ").width;
+
+      lineTokens.forEach((token, tokenIdx) => {
+        const tokenWidth = ctx.measureText(token).width;
+        const tokenCenterX = cursorX + tokenWidth / 2;
+        const isActiveWord = globalWordCursor === highlightState.wordIndex;
+        const wordScale = isActiveWord ? highlightState.scale : 1;
+
+        ctx.save();
+        ctx.translate(tokenCenterX, lineY);
+        if (wordScale !== 1) {
+          ctx.scale(wordScale, wordScale);
+        }
+
+        ctx.textAlign = "center";
+        if (isActiveWord && highlightState.highlighted) {
+          ctx.fillStyle = highlightColor;
+          ctx.shadowColor = sub.highlightGlowColor;
+          ctx.shadowBlur = 4;
+        } else {
+          ctx.fillStyle = textColor;
+        }
+        ctx.fillText(token, 0, 0);
+        ctx.restore();
+
+        cursorX += tokenWidth + (tokenIdx < lineTokens.length - 1 ? spaceWidth : 0);
+        globalWordCursor += 1;
+      });
+    });
+
+    ctx.restore();
+    return safeBox;
+  }
+
+  // Default "cartouche" layout ("Le Jour en Clair")
+  const lineHeight = fontSize * sub.lineHeightRatio;
+  const padY = fontSize * sub.pillPadYRatio;
+  const padX = fontSize * sub.pillPadXRatio;
 
   ctx.save();
-  ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
+  ctx.font = `${sub.fontWeight} ${fontSize}px ${sub.fontFamily}`;
   ctx.textBaseline = "middle";
 
   const maxCandidateWidth = canvasWidth * 0.85;
@@ -105,17 +252,11 @@ export function drawKineticSubtitles(
     ctx,
     trimmed,
     maxCandidateWidth,
-    motionConfig.maxSubtitleCharactersPerLine * 2
-  );
-  const timedWords = getWordTimings(trimmed, words, Math.max(0.5, segmentDuration));
-  const highlightState = getWordHighlightState(
-    timedWords,
-    Math.max(0, segmentTime),
-    motionPreset
+    sub.maxCharsPerLine
   );
 
-  // If a sentence exceeds maxSubtitleLines, window around the currently active line
-  const maxLines = motionConfig.maxSubtitleLines;
+  // If a sentence exceeds maxLines, window around the currently active line
+  const maxLines = sub.maxLines;
   let visibleLines = allLines;
   let wordOffsetBeforeWindow = 0;
 
@@ -150,7 +291,7 @@ export function drawKineticSubtitles(
   const desiredBoxWidth = Math.min(canvasWidth * 0.9, widestLine + padX * 2);
   const desiredBoxHeight = visibleLines.length * lineHeight + padY * 2;
   const rawX = (canvasWidth - desiredBoxWidth) / 2;
-  let rawY = canvasHeight * 0.82 - desiredBoxHeight;
+  let rawY = canvasHeight * sub.bottomAnchorRatio - desiredBoxHeight;
   if (placement === "top") {
     rawY = canvasHeight * 0.14;
   } else if (placement === "middle") {
@@ -170,18 +311,18 @@ export function drawKineticSubtitles(
 
   // Rounded cartouche container
   ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.48)";
-  ctx.shadowBlur = 16;
+  ctx.shadowColor = sub.shadowColor;
+  ctx.shadowBlur = sub.shadowBlur;
   ctx.shadowOffsetY = 4;
   ctx.fillStyle = backgroundColor;
   ctx.beginPath();
-  ctx.roundRect(safeBox.x, safeBox.y, safeBox.width, safeBox.height, 14);
+  ctx.roundRect(safeBox.x, safeBox.y, safeBox.width, safeBox.height, sub.boxRadius);
   ctx.fill();
   ctx.restore();
 
   const outlineWidth = Math.max(
-    motionConfig.subtitleOutlineWidthPx,
-    fontSize * motionConfig.subtitleOutlineWidthRatio
+    sub.outlineWidthPx,
+    fontSize * sub.outlineWidthRatio
   );
 
   let globalWordCursor = wordOffsetBeforeWindow;
@@ -207,14 +348,16 @@ export function drawKineticSubtitles(
       }
 
       ctx.textAlign = "center";
-      ctx.lineJoin = "round";
-      ctx.lineWidth = outlineWidth;
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
-      ctx.strokeText(token, 0, 0);
+      if (outlineWidth > 0) {
+        ctx.lineJoin = "round";
+        ctx.lineWidth = outlineWidth;
+        ctx.strokeStyle = sub.outlineColor;
+        ctx.strokeText(token, 0, 0);
+      }
 
       if (isActiveWord && highlightState.highlighted) {
         ctx.fillStyle = highlightColor;
-        ctx.shadowColor = "rgba(250, 204, 21, 0.65)";
+        ctx.shadowColor = sub.highlightGlowColor;
         ctx.shadowBlur = 8;
       } else {
         ctx.fillStyle = textColor;
@@ -350,13 +493,14 @@ export function drawMediaAttributionBadge(
 }
 
 export function formatBroadcastCategoryLabel(
-  category?: string
+  category?: string,
+  stylePreset?: EditorialStylePresetId
 ): { label: string; accent: string } | null {
   if (!category) return null;
   const trimmed = category.trim();
   if (!trimmed) return null;
 
-  const accents = motionConfig.editorialTheme.tvChrome.categoryAccents;
+  const accents = getEditorialStyleTokens(stylePreset).theme.tvChrome.categoryAccents;
   const normalized = trimmed.toLowerCase();
 
   if (normalized === "france") {
@@ -565,61 +709,100 @@ export function computeStoryProgressIndicatorLayout(params: {
 
 export function drawStoryProgressIndicator(
   ctx: CanvasRenderingContext2D,
-  layout: StoryProgressIndicatorLayout
+  layout: StoryProgressIndicatorLayout,
+  stylePreset?: EditorialStylePresetId
 ): void {
   const { container, segments, fontSize } = layout;
-  const accentBlue = motionConfig.editorialTheme.accent.brightBlue;
+  const resolvedPreset = resolveEditorialStylePresetId(stylePreset);
+  const styleTokens = getEditorialStyleTokens(resolvedPreset);
+  const isE24 = resolvedPreset === "e24-modern";
+  const accentBlue = styleTokens.theme.accent.brightBlue;
 
   ctx.save();
-  ctx.fillStyle = "rgba(10, 18, 36, 0.86)";
+  ctx.fillStyle = isE24 ? styleTokens.theme.tvChrome.pillBg : "rgba(10, 18, 36, 0.86)";
   ctx.beginPath();
-  ctx.roundRect(container.x, container.y, container.width, container.height, 8);
+  ctx.roundRect(
+    container.x,
+    container.y,
+    container.width,
+    container.height,
+    isE24 ? styleTokens.cards.smallRadius : 8
+  );
   ctx.fill();
   ctx.lineWidth = 1.25;
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+  ctx.strokeStyle = styleTokens.theme.tvChrome.pillBorder;
   ctx.stroke();
 
-  ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.font = `800 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
   for (const seg of segments) {
-    ctx.fillStyle =
-      seg.state === "active"
-        ? "rgba(56, 189, 248, 0.22)"
-        : seg.state === "completed"
-        ? "rgba(37, 99, 235, 0.55)"
-        : "rgba(255, 255, 255, 0.08)";
+    const segRadius = isE24 ? 4 : 4;
+    if (isE24) {
+      ctx.fillStyle =
+        seg.state === "active"
+          ? "#FDFAF3"
+          : seg.state === "completed"
+          ? "rgba(51, 35, 196, 0.65)"
+          : "rgba(255, 255, 255, 0.12)";
+    } else {
+      ctx.fillStyle =
+        seg.state === "active"
+          ? "rgba(56, 189, 248, 0.22)"
+          : seg.state === "completed"
+          ? "rgba(37, 99, 235, 0.55)"
+          : "rgba(255, 255, 255, 0.08)";
+    }
     ctx.beginPath();
-    ctx.roundRect(seg.x, seg.y, seg.width, seg.height, 4);
+    ctx.roundRect(seg.x, seg.y, seg.width, seg.height, segRadius);
     ctx.fill();
 
     if (seg.progress > 0) {
       ctx.save();
       ctx.beginPath();
-      ctx.roundRect(seg.x, seg.y, seg.width, seg.height, 4);
+      ctx.roundRect(seg.x, seg.y, seg.width, seg.height, segRadius);
       ctx.clip();
-      ctx.fillStyle =
-        seg.state === "completed"
-          ? "rgba(37, 99, 235, 0.85)"
-          : "rgba(237, 28, 36, 0.78)";
-      ctx.fillRect(seg.x, seg.y, seg.width * seg.progress, seg.height);
+      if (isE24) {
+        if (seg.state === "completed") {
+          ctx.fillStyle = styleTokens.theme.accent.primary;
+          ctx.fillRect(seg.x, seg.y, seg.width * seg.progress, seg.height);
+        } else {
+          ctx.fillStyle = styleTokens.theme.accent.alertRed;
+          ctx.fillRect(
+            seg.x,
+            seg.y + Math.max(0, seg.height - 3),
+            seg.width * seg.progress,
+            3
+          );
+        }
+      } else {
+        ctx.fillStyle =
+          seg.state === "completed"
+            ? "rgba(37, 99, 235, 0.85)"
+            : "rgba(237, 28, 36, 0.78)";
+        ctx.fillRect(seg.x, seg.y, seg.width * seg.progress, seg.height);
+      }
       ctx.restore();
     }
 
     if (seg.state === "active") {
       ctx.lineWidth = 1.2;
-      ctx.strokeStyle = accentBlue;
+      ctx.strokeStyle = isE24 ? styleTokens.theme.accent.alertRed : accentBlue;
       ctx.beginPath();
-      ctx.roundRect(seg.x, seg.y, seg.width, seg.height, 4);
+      ctx.roundRect(seg.x, seg.y, seg.width, seg.height, segRadius);
       ctx.stroke();
     }
 
     ctx.fillStyle =
       seg.state === "active"
-        ? "#ffffff"
+        ? isE24
+          ? "#0D0D09"
+          : "#ffffff"
         : seg.state === "completed"
         ? "#e2e8f0"
+        : isE24
+        ? "rgba(253, 250, 243, 0.72)"
         : "rgba(226, 232, 240, 0.58)";
     ctx.fillText(seg.label, seg.x + seg.width / 2, seg.y + seg.height / 2 + 0.5);
   }
@@ -651,7 +834,7 @@ export function drawBroadcastTvChrome(
     | "activeStoryIndex"
     | "activeStoryProgress"
     | "progress"
-  >
+  > & { stylePreset?: EditorialStylePresetId }
 ): number {
   const {
     safeZone,
@@ -667,11 +850,15 @@ export function drawBroadcastTvChrome(
     activeStoryIndex,
     activeStoryProgress,
     progress,
+    stylePreset,
   } = context;
-  const catInfo = formatBroadcastCategoryLabel(category);
+  const resolvedPreset = resolveEditorialStylePresetId(stylePreset);
+  const styleTokens = getEditorialStyleTokens(resolvedPreset);
+  const isE24 = resolvedPreset === "e24-modern";
+  const catInfo = formatBroadcastCategoryLabel(category, resolvedPreset);
   const hasStoryNum = typeof storyNumber === "number" && Number.isFinite(storyNumber) && storyNumber > 0;
   const cleanDate = sourceDate?.trim();
-  const branding = motionConfig.editorialTheme.channelBranding;
+  const branding = styleTokens.theme.channelBranding;
   const resolvedLogoUrl = channelLogoUrl?.trim() || branding.logoUrl;
   const logoImg =
     showChannelLogo === false
@@ -716,7 +903,7 @@ export function drawBroadcastTvChrome(
   let row1RightOccupiedX = row1CursorX;
   const broadcastTitle = branding.broadcastLabel;
   if (broadcastTitle) {
-    ctx.font = `900 ${brandFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.font = `900 ${brandFontSize}px ${styleTokens.subtitle.fontFamily}`;
     const accentW = Math.max(3, Math.round(brandFontSize * 0.28));
     const accentH = Math.round(brandPillH * 0.54);
     const accentGap = Math.round(brandFontSize * 0.52);
@@ -726,14 +913,14 @@ export function drawBroadcastTvChrome(
 
     ctx.fillStyle = branding.badgeBg;
     ctx.beginPath();
-    ctx.roundRect(row1CursorX, row1Y, badgeW, brandPillH, 6);
+    ctx.roundRect(row1CursorX, row1Y, badgeW, brandPillH, styleTokens.cards.smallRadius);
     ctx.fill();
 
     ctx.lineWidth = 1.25;
     ctx.strokeStyle = branding.badgeBorder;
     ctx.stroke();
 
-    // Red broadcast bar
+    // Accent broadcast bar
     ctx.fillStyle = branding.badgeAccent;
     ctx.beginPath();
     ctx.roundRect(
@@ -741,7 +928,7 @@ export function drawBroadcastTvChrome(
       row1Y + (brandPillH - accentH) / 2,
       accentW,
       accentH,
-      accentW / 2
+      isE24 ? 1 : accentW / 2
     );
     ctx.fill();
 
@@ -777,7 +964,7 @@ export function drawBroadcastTvChrome(
       rowHeight: brandPillH,
     });
     if (storyLayout) {
-      drawStoryProgressIndicator(ctx, storyLayout);
+      drawStoryProgressIndicator(ctx, storyLayout, resolvedPreset);
     }
   }
 
@@ -788,8 +975,9 @@ export function drawBroadcastTvChrome(
     return Math.max(0, maxRowBottom - safeZone.top + Math.round(fontSize * 0.4));
   }
 
-  const tv = motionConfig.editorialTheme.tvChrome;
+  const tv = styleTokens.theme.tvChrome;
   const pillH = Math.round(fontSize * 1.9);
+  const pillRadius = isE24 ? tv.radius : pillH / 2;
   const padX = Math.round(fontSize * 0.85);
   const baseY = maxRowBottom + Math.round(fontSize * 0.36);
   let cursorX = safeZone.left;
@@ -804,7 +992,7 @@ export function drawBroadcastTvChrome(
         ? `SUJET ${numPart}`
         : catInfo!.label;
 
-    ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.font = `800 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
     const dotSize = Math.round(fontSize * 0.45);
     const dotGap = Math.round(fontSize * 0.55);
     const textW = ctx.measureText(textPart).width;
@@ -812,17 +1000,21 @@ export function drawBroadcastTvChrome(
 
     ctx.fillStyle = tv.pillBg;
     ctx.beginPath();
-    ctx.roundRect(cursorX, baseY, pillW, pillH, pillH / 2);
+    ctx.roundRect(cursorX, baseY, pillW, pillH, pillRadius);
     ctx.fill();
 
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = tv.pillBorder;
     ctx.stroke();
 
-    // Accent indicator dot
+    // Accent indicator dot/square
     ctx.fillStyle = catInfo?.accent || tv.storyNumberBg;
     ctx.beginPath();
-    ctx.arc(cursorX + padX + dotSize / 2, baseY + pillH / 2, dotSize / 2, 0, Math.PI * 2);
+    if (isE24) {
+      ctx.roundRect(cursorX + padX, baseY + (pillH - dotSize) / 2, dotSize, dotSize, 2);
+    } else {
+      ctx.arc(cursorX + padX + dotSize / 2, baseY + pillH / 2, dotSize / 2, 0, Math.PI * 2);
+    }
     ctx.fill();
 
     ctx.save();
@@ -841,7 +1033,8 @@ export function drawBroadcastTvChrome(
     const dateFontSize = Math.max(11, Math.round(fontSize * 0.82));
     const datePadX = Math.round(dateFontSize * 0.75);
     const datePillH = Math.round(dateFontSize * 1.85);
-    ctx.font = `600 ${dateFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const dateRadius = isE24 ? tv.radius : datePillH / 2;
+    ctx.font = `600 ${dateFontSize}px ${styleTokens.subtitle.fontFamily}`;
     const dateW = Math.min(safeZone.width * 0.65, ctx.measureText(cleanDate).width + datePadX * 2);
 
     const fitsSameRow = cursorX + dateW <= safeZone.right;
@@ -852,11 +1045,11 @@ export function drawBroadcastTvChrome(
 
     ctx.fillStyle = tv.sourceDateBg;
     ctx.beginPath();
-    ctx.roundRect(dateX, dateY, dateW, datePillH, datePillH / 2);
+    ctx.roundRect(dateX, dateY, dateW, datePillH, dateRadius);
     ctx.fill();
 
     ctx.lineWidth = 1;
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.32)";
+    ctx.strokeStyle = isE24 ? tv.pillBorder : "rgba(148, 163, 184, 0.32)";
     ctx.stroke();
 
     ctx.save();
@@ -884,12 +1077,14 @@ export function drawProvenanceDisclosureBadge(
   safeZone: SafeZoneRect,
   canvasWidth: number,
   sourceLabel?: string,
-  topOffsetPx = 0
+  topOffsetPx = 0,
+  stylePreset?: EditorialStylePresetId
 ): void {
+  const styleTokens = getEditorialStyleTokens(stylePreset);
+  const resolvedPreset = resolveEditorialStylePresetId(stylePreset);
+  const disclosure = styleTokens.theme.disclosureBadge;
   const isAi = provenance === "AI_RECONSTRUCTION";
-  const label = isAi
-    ? motionConfig.editorialTheme.disclosureBadge.text
-    : sourceLabel?.trim();
+  const label = isAi ? disclosure.text : sourceLabel?.trim();
 
   if (!label) return;
 
@@ -899,7 +1094,7 @@ export function drawProvenanceDisclosureBadge(
   const padY = fontSize * 0.45;
 
   ctx.save();
-  ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.font = `700 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
 
@@ -909,27 +1104,24 @@ export function drawProvenanceDisclosureBadge(
   const badgeH = fontSize + padY * 2;
   const badgeX = safeZone.left;
   const badgeY = safeZone.top + Math.max(Math.round(fontSize * 0.4), topOffsetPx);
+  const radius = resolvedPreset === "e24-modern" ? styleTokens.cards.badgeRadius : badgeH / 2;
 
-  ctx.fillStyle = isAi
-    ? motionConfig.editorialTheme.disclosureBadge.background
-    : "rgba(15, 23, 42, 0.8)";
+  ctx.fillStyle = isAi ? disclosure.background : styleTokens.theme.tvChrome.sourceDateBg;
   ctx.beginPath();
-  ctx.roundRect(badgeX, badgeY, badgeW, badgeH, badgeH / 2);
+  ctx.roundRect(badgeX, badgeY, badgeW, badgeH, radius);
   ctx.fill();
 
   ctx.lineWidth = 1.5;
   ctx.strokeStyle = isAi
-    ? motionConfig.editorialTheme.disclosureBadge.border
-    : "rgba(148, 163, 184, 0.45)";
+    ? disclosure.border
+    : styleTokens.theme.tvChrome.pillBorder;
   ctx.stroke();
 
   ctx.beginPath();
   ctx.rect(badgeX, badgeY, badgeW - padX * 0.5, badgeH);
   ctx.clip();
 
-  ctx.fillStyle = isAi
-    ? motionConfig.editorialTheme.disclosureBadge.foreground
-    : "#e2e8f0";
+  ctx.fillStyle = isAi ? disclosure.foreground : styleTokens.theme.text.secondary;
   ctx.fillText(displayLabel, badgeX + padX, badgeY + badgeH / 2);
   ctx.restore();
 }
@@ -942,8 +1134,9 @@ export function drawKineticHeadlineStage(
   spec: KineticTypeSceneSpec,
   context: SceneRenderContext
 ): void {
-  const { width, height, safeZone, progress, isDramatic, cache, segmentId } = context;
-  const theme = motionConfig.editorialTheme;
+  const { width, height, safeZone, progress, isDramatic, cache, segmentId, stylePreset } = context;
+  const styleTokens = getEditorialStyleTokens(stylePreset);
+  const theme = styleTokens.theme;
 
   const stops = isDramatic ? theme.backdrop.dramaticStops : theme.backdrop.neutralStops;
   const bg = ctx.createLinearGradient(0, 0, width, height);
@@ -959,11 +1152,11 @@ export function drawKineticHeadlineStage(
   const kickerSize = Math.round(fontSize * 0.34);
 
   ctx.save();
-  ctx.font = `900 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.font = `900 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
 
   const cachedLines = cache.get(
     segmentId,
-    `kinetic-type:${spec.headline}:${width}x${height}`,
+    `kinetic-type:${stylePreset}:${spec.headline}:${width}x${height}`,
     () => wrapCanvasLines(ctx, spec.headline, safeZone.width * 0.94)
   );
 
@@ -977,7 +1170,7 @@ export function drawKineticHeadlineStage(
   const align = spec.alignment ?? "center";
 
   if (spec.kicker) {
-    ctx.font = `800 ${kickerSize}px sans-serif`;
+    ctx.font = `800 ${kickerSize}px ${styleTokens.subtitle.fontFamily}`;
     ctx.fillStyle = spec.accentColor || theme.accent.brightBlue;
     ctx.textAlign = align === "left" ? "left" : "center";
     ctx.textBaseline = "bottom";
@@ -985,7 +1178,7 @@ export function drawKineticHeadlineStage(
     ctx.fillText(spec.kicker.toUpperCase(), kx, startY - kickerSize * 0.6);
   }
 
-  ctx.font = `900 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.font = `900 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
   ctx.textBaseline = "middle";
 
   cachedLines.forEach((line, idx) => {
@@ -1147,10 +1340,11 @@ export interface StoryWipeTransitionOptions {
   toStoryNumber?: number;
   toCategory?: string;
   outgoingCanvas?: HTMLCanvasElement | null;
+  stylePreset?: EditorialStylePresetId;
 }
 
 /**
- * Renders the 10-frame (0.33s) branded directional wipe + rolling story number
+ * Renders the 10-frame (0.33s / 0.28s) branded directional wipe + rolling story number
  * bump (`01` -> `05`) when transitioning to a new story.
  */
 export function drawStoryWipeTransition(
@@ -1166,12 +1360,17 @@ export function drawStoryWipeTransition(
     toStoryNumber,
     toCategory,
     outgoingCanvas,
+    stylePreset,
   } = options;
 
+  const resolvedPreset = resolveEditorialStylePresetId(stylePreset);
+  const styleTokens = getEditorialStyleTokens(resolvedPreset);
+  const wipeTokens = styleTokens.wipe;
+  const isE24 = resolvedPreset === "e24-modern";
   const p = clamp01(progress);
-  const skew = Math.round(width * 0.09);
-  const catInfo = formatBroadcastCategoryLabel(toCategory);
-  const accentColor = catInfo?.accent || motionConfig.editorialTheme.accent.alertRed;
+  const skew = Math.round(width * wipeTokens.skewRatio);
+  const catInfo = formatBroadcastCategoryLabel(toCategory, resolvedPreset);
+  const accentColor = catInfo?.accent || styleTokens.theme.accent.alertRed;
 
   // Phase 1 [0..0.46]: Directional wipe sweeps left -> right over outgoing frame
   // Phase 2 [0.46..1.0]: Trailing edge sweeps off right, revealing incoming story
@@ -1201,7 +1400,7 @@ export function drawStoryWipeTransition(
     curtainRight = width + skew * 2;
   }
 
-  // Branded diagonal wipe ribbon
+  // Branded wipe ribbon (flat E24 two-tone split or skewed broadcast ribbon)
   if (curtainRight > curtainLeft) {
     ctx.save();
     ctx.beginPath();
@@ -1211,32 +1410,53 @@ export function drawStoryWipeTransition(
     ctx.lineTo(curtainLeft - skew, height);
     ctx.closePath();
 
-    const grad = ctx.createLinearGradient(curtainLeft, 0, curtainRight, height);
-    grad.addColorStop(0, "#081329");
-    grad.addColorStop(0.55, "#002664");
-    grad.addColorStop(1, "#1e3a8a");
-    ctx.fillStyle = grad;
-    ctx.fill();
+    if (isE24) {
+      ctx.clip();
+      const midX = curtainLeft + (curtainRight - curtainLeft) * 0.46;
+      ctx.fillStyle = wipeTokens.primaryStops[0];
+      ctx.fillRect(curtainLeft, 0, Math.max(0, midX - curtainLeft), height);
 
-    // Cobalt trailing edge stripe
-    const stripeW = Math.max(10, Math.round(width * 0.018));
-    ctx.fillStyle = accentColor;
-    ctx.beginPath();
-    ctx.moveTo(curtainRight - stripeW, 0);
-    ctx.lineTo(curtainRight, 0);
-    ctx.lineTo(curtainRight - skew, height);
-    ctx.lineTo(curtainRight - skew - stripeW, height);
-    ctx.closePath();
-    ctx.fill();
+      const indigoGrad = ctx.createLinearGradient(midX, 0, curtainRight, height);
+      indigoGrad.addColorStop(0, wipeTokens.primaryStops[1]);
+      indigoGrad.addColorStop(1, wipeTokens.primaryStops[2]);
+      ctx.fillStyle = indigoGrad;
+      ctx.fillRect(midX, 0, Math.max(0, curtainRight - midX), height);
 
-    ctx.fillStyle = "#ED1C24";
-    ctx.beginPath();
-    ctx.moveTo(curtainLeft, 0);
-    ctx.lineTo(curtainLeft + stripeW, 0);
-    ctx.lineTo(curtainLeft + stripeW - skew, height);
-    ctx.lineTo(curtainLeft - skew, height);
-    ctx.closePath();
-    ctx.fill();
+      const stripeW = Math.max(6, Math.round(width * 0.01));
+      if (wipeTokens.trailingAccent) {
+        ctx.fillStyle = wipeTokens.trailingAccent;
+        ctx.fillRect(curtainRight - stripeW, 0, stripeW, height);
+      }
+      ctx.fillStyle = wipeTokens.leadingAccent;
+      ctx.fillRect(curtainLeft, 0, stripeW, height);
+    } else {
+      const grad = ctx.createLinearGradient(curtainLeft, 0, curtainRight, height);
+      grad.addColorStop(0, wipeTokens.primaryStops[0]);
+      grad.addColorStop(0.55, wipeTokens.primaryStops[1]);
+      grad.addColorStop(1, wipeTokens.primaryStops[2]);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Trailing edge stripe
+      const stripeW = Math.max(10, Math.round(width * 0.018));
+      ctx.fillStyle = accentColor;
+      ctx.beginPath();
+      ctx.moveTo(curtainRight - stripeW, 0);
+      ctx.lineTo(curtainRight, 0);
+      ctx.lineTo(curtainRight - skew, height);
+      ctx.lineTo(curtainRight - skew - stripeW, height);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = wipeTokens.leadingAccent;
+      ctx.beginPath();
+      ctx.moveTo(curtainLeft, 0);
+      ctx.lineTo(curtainLeft + stripeW, 0);
+      ctx.lineTo(curtainLeft + stripeW - skew, height);
+      ctx.lineTo(curtainLeft - skew, height);
+      ctx.closePath();
+      ctx.fill();
+    }
     ctx.restore();
   }
 
@@ -1257,8 +1477,9 @@ export function drawStoryWipeTransition(
       const cardW = Math.min(safeZone.width * 0.72, numSize * 2.9);
       const cardH = Math.round(numSize * 1.95);
       const bumpT = clamp01((p - 0.16) / 0.56);
-      const popScale = 1 + Math.sin(bumpT * Math.PI) * 0.14;
+      const popScale = 1 + Math.sin(bumpT * Math.PI) * (isE24 ? 0.08 : 0.14);
       const rollEase = easeOutBack(bumpT);
+      const shieldRadius = wipeTokens.shieldRadius;
 
       ctx.save();
       ctx.globalAlpha = badgeAlpha;
@@ -1266,21 +1487,21 @@ export function drawStoryWipeTransition(
       ctx.scale(popScale, popScale);
 
       // Broadcast shield container
-      ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
-      ctx.shadowBlur = 24;
-      ctx.fillStyle = "rgba(8, 19, 41, 0.94)";
+      ctx.shadowColor = styleTokens.cards.shadowColor;
+      ctx.shadowBlur = styleTokens.cards.shadowBlur;
+      ctx.fillStyle = wipeTokens.shieldBg;
       ctx.beginPath();
-      ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 18);
+      ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, shieldRadius);
       ctx.fill();
 
       ctx.lineWidth = 3;
-      ctx.strokeStyle = accentColor;
+      ctx.strokeStyle = isE24 ? "#FDFAF3" : accentColor;
       ctx.stroke();
 
       // Clip interior for vertical number roll
       ctx.save();
       ctx.beginPath();
-      ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 18);
+      ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, shieldRadius);
       ctx.clip();
 
       const nextStr = String(toStoryNumber).padStart(2, "0");
@@ -1291,7 +1512,7 @@ export function drawStoryWipeTransition(
 
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.font = `900 ${numSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.font = `900 ${numSize}px ${styleTokens.subtitle.fontFamily}`;
 
       const numCenterY = catInfo ? -numSize * 0.14 : 0;
       const travelY = numSize * 1.15;
@@ -1299,18 +1520,18 @@ export function drawStoryWipeTransition(
       if (prevStr && prevStr !== nextStr && bumpT < 0.7) {
         ctx.save();
         ctx.globalAlpha = badgeAlpha * clamp01(1 - bumpT * 1.6);
-        ctx.fillStyle = "#94a3b8";
+        ctx.fillStyle = isE24 ? "#C5B9FF" : "#94a3b8";
         ctx.fillText(prevStr, 0, numCenterY - rollEase * travelY);
         ctx.restore();
       }
 
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = isE24 ? "#FDFAF3" : "#ffffff";
       ctx.fillText(nextStr, 0, numCenterY + (1 - rollEase) * travelY);
 
       if (catInfo) {
         const catSize = Math.max(14, Math.round(numSize * 0.2));
-        ctx.font = `800 ${catSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-        ctx.fillStyle = accentColor;
+        ctx.font = `800 ${catSize}px ${styleTokens.subtitle.fontFamily}`;
+        ctx.fillStyle = isE24 ? "#C5B9FF" : accentColor;
         ctx.fillText(catInfo.label, 0, cardH * 0.31);
       }
 

@@ -1,6 +1,9 @@
 import rough from "roughjs";
 import type { Drawable, Options as RoughOptions } from "roughjs/bin/core";
-import { motionConfig } from "@/config/motionConfig";
+import {
+  getEditorialStyleTokens,
+  type EditorialStylePresetId,
+} from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
 import type {
   SceneRenderContext,
@@ -61,31 +64,35 @@ function easeOutBack(t: number): number {
   return 1 - Math.pow(1 - c, 3);
 }
 
-function getPaperPalette(paperStyle: "warm" | "grid" | "blueprint") {
-  const wb = motionConfig.editorialTheme.whiteboard;
+function getPaperPalette(
+  paperStyle: "warm" | "grid" | "blueprint",
+  stylePreset?: EditorialStylePresetId
+) {
+  const wb = getEditorialStyleTokens(stylePreset).theme.whiteboard;
+  const isE24 = stylePreset === "e24-modern";
   if (paperStyle === "blueprint") {
     return {
-      bg: "#0b1f3b",
-      bgSecondary: "#102b52",
-      grid: "rgba(125, 211, 252, 0.14)",
-      inkPrimary: "#f8fafc",
-      inkSecondary: "#bae6fd",
-      inkAccent: "#38bdf8",
-      inkHighlight: "#facc15",
-      cardFill: "rgba(30, 58, 138, 0.34)",
-      calloutFill: "rgba(250, 204, 21, 0.16)",
+      bg: isE24 ? "#151158" : "#0b1f3b",
+      bgSecondary: isE24 ? "#2B1FA8" : "#102b52",
+      grid: isE24 ? "rgba(197, 185, 255, 0.16)" : "rgba(125, 211, 252, 0.14)",
+      inkPrimary: "#FDFAF3",
+      inkSecondary: "#C5B9FF",
+      inkAccent: isE24 ? "#C5B9FF" : "#38bdf8",
+      inkHighlight: isE24 ? "#FF2944" : "#facc15",
+      cardFill: isE24 ? "rgba(51, 35, 196, 0.34)" : "rgba(30, 58, 138, 0.34)",
+      calloutFill: isE24 ? "rgba(255, 41, 68, 0.18)" : "rgba(250, 204, 21, 0.16)",
     };
   }
   return {
     bg: wb.paperBg,
-    bgSecondary: "#f3eee2",
+    bgSecondary: wb.paperSecondary,
     grid: wb.gridLine,
     inkPrimary: wb.inkPrimary,
     inkSecondary: wb.inkSecondary,
     inkAccent: wb.inkAccent,
     inkHighlight: wb.inkHighlight,
-    cardFill: "rgba(29, 78, 216, 0.08)",
-    calloutFill: "rgba(217, 119, 6, 0.14)",
+    cardFill: isE24 ? "rgba(51, 35, 196, 0.08)" : "rgba(29, 78, 216, 0.08)",
+    calloutFill: isE24 ? "rgba(255, 41, 68, 0.12)" : "rgba(217, 119, 6, 0.14)",
   };
 }
 
@@ -94,9 +101,9 @@ function buildWhiteboardScene(
   spec: WhiteboardSceneSpec,
   context: SceneRenderContext
 ): CachedWhiteboardScene {
-  const { safeZone, isVertical, segmentId, cleanCaption } = context;
+  const { safeZone, isVertical, segmentId, cleanCaption, stylePreset } = context;
   const paperStyle = spec.paperStyle ?? "grid";
-  const palette = getPaperPalette(paperStyle);
+  const palette = getPaperPalette(paperStyle, stylePreset);
   const baseSeed = hashSegmentSeed(segmentId, spec.seed);
   const gen = rough.generator();
 
@@ -399,9 +406,10 @@ function drawPaperBackdrop(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  paperStyle: "warm" | "grid" | "blueprint"
+  paperStyle: "warm" | "grid" | "blueprint",
+  stylePreset?: EditorialStylePresetId
 ): void {
-  const palette = getPaperPalette(paperStyle);
+  const palette = getPaperPalette(paperStyle, stylePreset);
 
   const grad = ctx.createLinearGradient(0, 0, width, height);
   grad.addColorStop(0, palette.bg);
@@ -444,14 +452,15 @@ export const whiteboardRenderer: SceneTemplateRenderer<WhiteboardSceneSpec> = {
   type: "whiteboard",
   label: "Tableau Blanc (Whiteboard)",
   render(ctx, spec, context) {
-    const { width, height, progress, cache, segmentId, cleanCaption } = context;
+    const { width, height, progress, cache, segmentId, cleanCaption, stylePreset } = context;
     const paperStyle = spec.paperStyle ?? "grid";
-    const palette = getPaperPalette(paperStyle);
+    const palette = getPaperPalette(paperStyle, stylePreset);
 
-    drawPaperBackdrop(ctx, width, height, paperStyle);
+    drawPaperBackdrop(ctx, width, height, paperStyle, stylePreset);
 
     const cacheKey = [
       "whiteboard-v3",
+      stylePreset,
       width,
       height,
       segmentId,

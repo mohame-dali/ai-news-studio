@@ -1,5 +1,9 @@
 import { BrandOption, CameraMovement, Config, FetcherOption, Mood, TextPlacement } from "@/types";
-import { motionConfig } from "@/config/motionConfig";
+import {
+  editorialStylePresets,
+  motionConfig,
+  type EditorialStylePresetId,
+} from "@/config/motionConfig";
 import { fr } from "./i18n";
 
 export const moods: { id: Mood; name: string; color: string }[] = [
@@ -189,6 +193,45 @@ export const defaultBrands: BrandOption[] = [
           },
         },
         backgroundMusicVolume: 0.35,
+        backgroundMusic: "https://actions.google.com/sounds/v1/weather/rain_heavy.ogg",
+      },
+    },
+  },
+  {
+    id: "e24-modern",
+    brandName: "E24 Modern (Éditorial & Éco)",
+    scriptPrompt: frenchScriptPrompt,
+    placementPrompt: frenchPlacementPrompt,
+    describeImagesPrompt: frenchDescribeImagesPrompt,
+    config: {
+      player: {
+        stylePreset: "e24-modern",
+        logo: "/brand_assets/vs-logo.svg",
+        logoStyle: "position: absolute; top: 60px; right: 40px; width: 100px; height: auto;",
+        colors: {
+          text: {
+            background: "#FDFAF3",
+            text: "#0D0D09",
+          },
+          progress: {
+            active: {
+              background: "#FF2944",
+              text: "#FFFFFF",
+            },
+            inactive: {
+              background: "#020206",
+              text: "#FDFAF3",
+            },
+          },
+          map: {
+            marker: "#3323C4",
+          },
+          fotoCredits: {
+            text: "#FDFAF3",
+            icon: "#FDFAF3",
+          },
+        },
+        backgroundMusicVolume: 0.3,
         backgroundMusic: "https://actions.google.com/sounds/v1/weather/rain_heavy.ogg",
       },
     },
@@ -478,6 +521,41 @@ export function buildDefaultConfig(projectId: string = "projet-actualites-france
       audio: true,
       voice: true,
       music: true,
+    },
+  };
+}
+
+export function applyEditorialStylePresetToConfig(
+  currentConfig: Config,
+  nextPreset: EditorialStylePresetId
+): Config {
+  const tokens = editorialStylePresets[nextPreset];
+  const fallbackPlayer = buildDefaultConfig(currentConfig.id).player!;
+  const prevPlayer = currentConfig.player ?? fallbackPlayer;
+  const prevColors = prevPlayer.colors ?? fallbackPlayer.colors!;
+
+  return {
+    ...currentConfig,
+    player: {
+      ...prevPlayer,
+      stylePreset: nextPreset,
+      colors: {
+        text: {
+          background: tokens.subtitle.backgroundColor,
+          text: tokens.subtitle.textColor,
+        },
+        progress: {
+          active: {
+            background: tokens.theme.accent.alertRed,
+            text: "#FFFFFF",
+          },
+          inactive: prevColors.progress?.inactive ?? fallbackPlayer.colors!.progress.inactive,
+        },
+        map: {
+          marker: tokens.theme.accent.primary,
+        },
+        fotoCredits: prevColors.fotoCredits ?? fallbackPlayer.colors!.fotoCredits,
+      },
     },
   };
 }

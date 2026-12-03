@@ -45,11 +45,16 @@ export function getWordHighlightState(
   words: TimedWord[],
   timeSeconds: number,
   preset: MotionPreset,
+  popScaleOverride?: number,
 ): WordHighlightState {
   const index = words.findIndex(
     (word) => timeSeconds >= word.offsetSec && timeSeconds < word.offsetSec + word.durationSec,
   );
   const settings = motionConfig.presets[preset];
+  const targetPopScale =
+    typeof popScaleOverride === "number" && Number.isFinite(popScaleOverride)
+      ? popScaleOverride
+      : motionConfig.popScale;
   if (index < 0 || !settings.pop) {
     return { wordIndex: index, scale: 1, highlighted: index >= 0 && settings.colourHighlight };
   }
@@ -58,7 +63,7 @@ export function getWordHighlightState(
   const pop = Math.sin(progress * Math.PI);
   return {
     wordIndex: index,
-    scale: 1 + (motionConfig.popScale - 1) * pop,
+    scale: 1 + (targetPopScale - 1) * pop,
     highlighted: settings.colourHighlight,
   };
 }

@@ -32,6 +32,12 @@ import {
 } from "@/lib/storage";
 import { ensureUniqueTabStoryIds, getTabStoryId } from "@/lib/scriptFingerprint";
 import { evaluateEditionGate, evaluateStoryReadiness } from "@/lib/editorialGate";
+import {
+  editorialStylePresets,
+  resolveEditorialStylePresetId,
+  type EditorialStylePresetId,
+} from "@/config/motionConfig";
+import { applyEditorialStylePresetToConfig } from "@/lib/constants";
 import { fr } from "@/lib/i18n";
 
 interface Props {
@@ -563,6 +569,27 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     setTabs(nextTabs);
   };
 
+  const handleChangeStylePreset = (nextPreset: EditorialStylePresetId) => {
+    if (!config?.config) return;
+    const tokens = editorialStylePresets[nextPreset];
+    const nextConfig = applyEditorialStylePresetToConfig(config.config, nextPreset);
+    setConfig({
+      projectId: config.projectId,
+      config: nextConfig,
+    });
+    form.setFieldValue("config", nextConfig);
+    if (generationId) {
+      const existing = getGeneration(generationId);
+      if (existing) {
+        saveGeneration({
+          ...existing,
+          config: nextConfig,
+        });
+      }
+    }
+    message.success(`Style visuel défini sur « ${tokens.shortLabel} ».`);
+  };
+
   const handleExportBackup = () => {
     if (!generationId) return;
     try {
@@ -843,6 +870,11 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 storyOrder={isMultiStoryWorkspace ? idx + 1 : undefined}
                                 totalStories={isMultiStoryWorkspace ? tabItems.length : undefined}
                                 defaultVoice={config?.config?.people?.default?.voice}
+                                stylePreset={resolveEditorialStylePresetId(
+                                  undefined,
+                                  config?.config?.player
+                                )}
+                                onChangeStylePreset={handleChangeStylePreset}
                                 onUpdateStatus={(newStatus, note, scriptSnapshot) =>
                                   handleUpdateEditorialStatus(
                                     uniqueId,

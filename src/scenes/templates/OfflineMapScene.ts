@@ -2,7 +2,11 @@ import * as d3 from "d3";
 import * as topojson from "topojson-client";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 import worldTopology from "@/assets/maps/world-europe-france.topo.json";
-import { formatFrenchNumber, motionConfig } from "@/config/motionConfig";
+import {
+  formatFrenchNumber,
+  getEditorialStyleTokens,
+  type EditorialStylePresetId,
+} from "@/config/motionConfig";
 import type { OfflineMapSceneSpec, SceneRenderContext, SceneTemplateRenderer } from "../types";
 
 interface CountryProps {
@@ -203,15 +207,18 @@ function drawCalloutPill(
   sublabel: string | undefined,
   accentColor: string,
   safeZone: SceneRenderContext["safeZone"],
-  isVertical: boolean
+  isVertical: boolean,
+  stylePreset?: EditorialStylePresetId
 ): void {
+  const styleTokens = getEditorialStyleTokens(stylePreset);
+  const isE24 = stylePreset === "e24-modern";
   const fontSize = Math.max(15, Math.round(safeZone.width * (isVertical ? 0.036 : 0.022)));
   const subFontSize = Math.max(12, Math.round(fontSize * 0.72));
   ctx.save();
 
-  ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.font = `800 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
   const titleW = ctx.measureText(label).width;
-  ctx.font = `600 ${subFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.font = `600 ${subFontSize}px ${styleTokens.subtitle.fontFamily}`;
   const subW = sublabel ? ctx.measureText(sublabel).width : 0;
 
   const padX = fontSize * 0.85;
@@ -230,13 +237,14 @@ function drawCalloutPill(
     preferredY >= safeZone.top + fontSize * 2.2
       ? preferredY
       : Math.min(safeZone.bottom - boxH - 12, y + fontSize * 1.2);
+  const boxRadius = isE24 ? styleTokens.cards.smallRadius : 10;
 
-  ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
-  ctx.shadowBlur = 14;
+  ctx.shadowColor = styleTokens.cards.shadowColor;
+  ctx.shadowBlur = styleTokens.cards.shadowBlur;
   ctx.shadowOffsetY = 4;
-  ctx.fillStyle = "rgba(8, 19, 41, 0.92)";
+  ctx.fillStyle = isE24 ? styleTokens.theme.tvChrome.pillBg : "rgba(8, 19, 41, 0.92)";
   ctx.beginPath();
-  ctx.roundRect(boxX, boxY, boxW, boxH, 10);
+  ctx.roundRect(boxX, boxY, boxW, boxH, boxRadius);
   ctx.fill();
   ctx.restore();
 
@@ -244,18 +252,18 @@ function drawCalloutPill(
   ctx.lineWidth = 1.8;
   ctx.strokeStyle = accentColor;
   ctx.beginPath();
-  ctx.roundRect(boxX, boxY, boxW, boxH, 10);
+  ctx.roundRect(boxX, boxY, boxW, boxH, boxRadius);
   ctx.stroke();
 
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
-  ctx.fillStyle = "#ffffff";
-  ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.fillStyle = styleTokens.theme.text.primary;
+  ctx.font = `800 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
   ctx.fillText(label, boxX + padX, boxY + padY * 0.85, boxW - padX * 2);
 
   if (sublabel) {
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = `600 ${subFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.fillStyle = styleTokens.theme.text.secondary;
+    ctx.font = `600 ${subFontSize}px ${styleTokens.subtitle.fontFamily}`;
     ctx.fillText(
       sublabel,
       boxX + padX,
@@ -278,11 +286,15 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       safeZone,
       cache,
       segmentId,
+      stylePreset,
     } = context;
-    const theme = motionConfig.editorialTheme;
+    const styleTokens = getEditorialStyleTokens(stylePreset);
+    const theme = styleTokens.theme;
+    const isE24 = stylePreset === "e24-modern";
 
     const cacheKey = [
       "offline-map-v1",
+      stylePreset,
       width,
       height,
       spec.location.lat.toFixed(4),
@@ -308,9 +320,9 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       height * 0.46,
       Math.max(width, height) * 0.72
     );
-    oceanGrad.addColorStop(0, "#0f274a");
-    oceanGrad.addColorStop(0.55, "#08152b");
-    oceanGrad.addColorStop(1, "#030812");
+    oceanGrad.addColorStop(0, isE24 ? "#1E1968" : "#0f274a");
+    oceanGrad.addColorStop(0.55, isE24 ? "#120F3F" : "#08152b");
+    oceanGrad.addColorStop(1, isE24 ? "#070617" : "#030812");
     ctx.fillStyle = oceanGrad;
     ctx.fillRect(0, 0, width, height);
 
@@ -357,7 +369,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     }
 
     if (cached.highlightedCountryPath) {
-      ctx.fillStyle = "rgba(44, 79, 227, 0.42)";
+      ctx.fillStyle = isE24 ? "rgba(51, 35, 196, 0.48)" : "rgba(44, 79, 227, 0.42)";
       ctx.fill(cached.highlightedCountryPath);
       ctx.strokeStyle = theme.accent.brightBlue;
       ctx.lineWidth = 2.2 / relZoom;
@@ -365,9 +377,9 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     }
 
     if (cached.highlightedRegionPath) {
-      ctx.fillStyle = "rgba(250, 204, 21, 0.25)";
+      ctx.fillStyle = isE24 ? "rgba(255, 41, 68, 0.25)" : "rgba(250, 204, 21, 0.25)";
       ctx.fill(cached.highlightedRegionPath);
-      ctx.strokeStyle = theme.accent.highlightYellow;
+      ctx.strokeStyle = isE24 ? theme.accent.alertRed : theme.accent.highlightYellow;
       ctx.lineWidth = 2.2 / relZoom;
       ctx.stroke(cached.highlightedRegionPath);
     }
@@ -384,7 +396,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       for (let i = 1; i < revealCount; i++) {
         ctx.lineTo(cached.routePts[i][0], cached.routePts[i][1]);
       }
-      ctx.strokeStyle = spec.accentColor || theme.accent.highlightYellow;
+      ctx.strokeStyle = spec.accentColor || (isE24 ? theme.accent.alertRed : theme.accent.highlightYellow);
       ctx.lineWidth = 3.2 / relZoom;
       ctx.setLineDash([8 / relZoom, 6 / relZoom]);
       ctx.stroke();
@@ -400,18 +412,20 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     ];
 
     const [sx, sy] = toScreen(cached.primaryPt);
-    const pinAccent = spec.accentColor || theme.accent.highlightYellow;
+    const pinAccent = spec.accentColor || (isE24 ? theme.accent.alertRed : theme.accent.highlightYellow);
 
     // 4. Pulsing location marker
     const pulse = (progress * 2) % 1;
     ctx.save();
-    ctx.strokeStyle = `rgba(250, 204, 21, ${(1 - pulse) * 0.85})`;
+    ctx.strokeStyle = isE24
+      ? `rgba(255, 41, 68, ${(1 - pulse) * 0.85})`
+      : `rgba(250, 204, 21, ${(1 - pulse) * 0.85})`;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
     ctx.arc(sx, sy, 12 + pulse * 38, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.fillStyle = "rgba(250, 204, 21, 0.25)";
+    ctx.fillStyle = isE24 ? "rgba(255, 41, 68, 0.25)" : "rgba(250, 204, 21, 0.25)";
     ctx.beginPath();
     ctx.arc(sx, sy, 18, 0, Math.PI * 2);
     ctx.fill();
@@ -421,7 +435,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     ctx.arc(sx, sy, 8, 0, Math.PI * 2);
     ctx.fill();
     ctx.lineWidth = 3;
-    ctx.strokeStyle = "#081329";
+    ctx.strokeStyle = theme.backdrop.neutralStops[0];
     ctx.stroke();
 
     // Optional secondary endpoint pin
@@ -438,7 +452,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       if (spec.secondaryLabel) {
         const sFont = Math.max(12, Math.round(safeZone.width * 0.028));
         ctx.font = `700 ${sFont}px sans-serif`;
-        ctx.fillStyle = "#e2e8f0";
+        ctx.fillStyle = theme.text.secondary;
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
         ctx.fillText(spec.secondaryLabel, dx, dy + 12);
@@ -470,7 +484,8 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       coordSub,
       pinAccent,
       safeZone,
-      isVertical
+      isVertical,
+      stylePreset
     );
   },
 };

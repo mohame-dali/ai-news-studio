@@ -260,6 +260,12 @@ export const editorialFormatIdEnum = z.enum([
 ]);
 export type EditorialFormatId = z.infer<typeof editorialFormatIdEnum>;
 
+export const editorialStylePresetIdEnum = z.enum([
+  "le-jour-en-clair",
+  "e24-modern",
+]);
+export type EditorialStylePresetId = z.infer<typeof editorialStylePresetIdEnum>;
+
 export const newsCategoryEnum = z.enum([
   "France",
   "Europe",
@@ -433,6 +439,7 @@ export const renderSpecSchema = z.object({
   width: z.number().positive(),
   height: z.number().positive(),
   transitionDuration: z.number().nonnegative(),
+  stylePreset: editorialStylePresetIdEnum.optional(),
 });
 
 export type RenderSpec = z.infer<typeof renderSpecSchema>;
@@ -579,6 +586,7 @@ export const colorsSchema = z.object({
 });
 
 export const playerSchema = z.object({
+  stylePreset: editorialStylePresetIdEnum.optional(),
   assetBaseUrl: z.string().optional(),
   logo: z.string().optional(),
   channelLogoUrl: z.string().optional(),

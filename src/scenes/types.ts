@@ -2,6 +2,7 @@ import type {
   BroadcastNewsCategory,
   EditorialBeats,
   EditorialFormatId,
+  EditorialStylePresetId,
   NewsCategory,
   NewsSceneSpec,
   PlayerConfig,
@@ -15,6 +16,7 @@ export type {
   BroadcastNewsCategory,
   EditorialBeats,
   EditorialFormatId,
+  EditorialStylePresetId,
   NewsCategory,
   NewsSceneSpec,
   SceneProvenance,
@@ -62,6 +64,7 @@ export interface SceneRenderContext {
   cleanCaption: string;
   words: TimedWord[];
   motionPreset: MotionPreset;
+  stylePreset: EditorialStylePresetId;
   safeZone: SafeZoneRect;
   isDramatic: boolean;
   cache: SceneGeometryCache;

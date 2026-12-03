@@ -147,6 +147,367 @@ export const motionConfig = {
 export type MotionPreset = keyof typeof motionConfig.presets;
 export type EditorialFormatPresetId = keyof typeof motionConfig.editorialFormatPresets;
 export type EditorialFormatPreset = (typeof motionConfig.editorialFormatPresets)[EditorialFormatPresetId];
+export type EditorialStylePresetId = "le-jour-en-clair" | "e24-modern";
+
+export const DEFAULT_EDITORIAL_STYLE_PRESET: EditorialStylePresetId = "le-jour-en-clair";
+
+export interface EditorialStyleTokens {
+  id: EditorialStylePresetId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  transitionDurationSeconds: number;
+  kenBurns: {
+    baseScale: number;
+    zoomDelta: number;
+    videoZoomDelta: number;
+    panRatio: number;
+    videoPanRatio: number;
+    rotateDeg: number;
+  };
+  subtitle: {
+    layoutMode: "cartouche" | "per-line-pills";
+    fontFamily: string;
+    fontWeight: number;
+    verticalFontRatio: number;
+    horizontalFontRatio: number;
+    lineHeightRatio: number;
+    uppercase: boolean;
+    boxRadius: number;
+    backgroundColor: string;
+    textColor: string;
+    highlightColor: string;
+    highlightGlowColor: string;
+    outlineColor: string;
+    outlineWidthPx: number;
+    outlineWidthRatio: number;
+    maxLines: number;
+    maxCharsPerLine: number;
+    alignment: "center" | "left";
+    bottomAnchorRatio: number;
+    pillPadXRatio: number;
+    pillPadYRatio: number;
+    lineGapRatio: number;
+    shadowColor: string;
+    shadowBlur: number;
+    popScale: number;
+  };
+  scrim: {
+    topHeightRatio: number;
+    topStartAlpha: number;
+    bottomStartRatio: number;
+    bottomEndAlpha: number;
+  };
+  cards: {
+    borderRadius: number;
+    smallRadius: number;
+    badgeRadius: number;
+    strokeWidth: number;
+    cardStrokeWidth: number;
+    shadowColor: string;
+    shadowBlur: number;
+    glowBlur: number;
+    cardBg: string;
+    cardBorder: string;
+  };
+  wipe: {
+    primaryStops: [string, string, string];
+    leadingAccent: string;
+    trailingAccent: string | null;
+    shieldBg: string;
+    shieldRadius: number;
+    skewRatio: number;
+  };
+  theme: {
+    backdrop: {
+      neutralStops: readonly [string, string, string];
+      dramaticStops: readonly [string, string, string];
+      neutralGlow: string;
+      dramaticGlow: string;
+    };
+    accent: {
+      primary: string;
+      brightBlue: string;
+      highlightYellow: string;
+      alertRed: string;
+      emerald: string;
+      violet: string;
+    };
+    chartSeriesColors: readonly string[];
+    whiteboard: {
+      paperBg: string;
+      paperSecondary: string;
+      gridLine: string;
+      inkPrimary: string;
+      inkSecondary: string;
+      inkAccent: string;
+      inkHighlight: string;
+    };
+    tvChrome: {
+      pillBg: string;
+      pillBorder: string;
+      pillText: string;
+      storyNumberBg: string;
+      sourceDateBg: string;
+      sourceDateText: string;
+      radius: number;
+      categoryAccents: {
+        France: string;
+        Europe: string;
+        International: string;
+        Économie: string;
+        "À ne pas manquer": string;
+      };
+    };
+    channelBranding: {
+      logoUrl: string;
+      broadcastLabel: string;
+      badgeBg: string;
+      badgeBorder: string;
+      badgeAccent: string;
+      badgeText: string;
+    };
+    disclosureBadge: {
+      text: string;
+      background: string;
+      border: string;
+      foreground: string;
+    };
+    text: {
+      primary: string;
+      secondary: string;
+      muted: string;
+    };
+  };
+}
+
+export const editorialStylePresets: Record<EditorialStylePresetId, EditorialStyleTokens> = {
+  "le-jour-en-clair": {
+    id: "le-jour-en-clair",
+    label: "Le Jour en Clair (Classique)",
+    shortLabel: "Le Jour en Clair",
+    description: "Habillage broadcast bleu nuit, cartouche centré 2 lignes et accent or.",
+    transitionDurationSeconds: motionConfig.transitionDurationSeconds,
+    kenBurns: {
+      baseScale: 1.03,
+      zoomDelta: 0.15,
+      videoZoomDelta: 0.12,
+      panRatio: 0.06,
+      videoPanRatio: 0.05,
+      rotateDeg: 1.5,
+    },
+    subtitle: {
+      layoutMode: "cartouche",
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+      fontWeight: 700,
+      verticalFontRatio: motionConfig.verticalSubtitleFontRatio,
+      horizontalFontRatio: motionConfig.horizontalSubtitleFontRatio,
+      lineHeightRatio: motionConfig.subtitleLineHeightRatio,
+      uppercase: false,
+      boxRadius: 14,
+      backgroundColor: "#002664",
+      textColor: motionConfig.editorialTheme.text.primary,
+      highlightColor: motionConfig.highlightColor,
+      highlightGlowColor: "rgba(250, 204, 21, 0.65)",
+      outlineColor: "rgba(0, 0, 0, 0.72)",
+      outlineWidthPx: motionConfig.subtitleOutlineWidthPx,
+      outlineWidthRatio: motionConfig.subtitleOutlineWidthRatio,
+      maxLines: motionConfig.maxSubtitleLines,
+      maxCharsPerLine: motionConfig.maxSubtitleCharactersPerLine * 2,
+      alignment: "center",
+      bottomAnchorRatio: 0.82,
+      pillPadXRatio: motionConfig.subtitlePaddingHorizontalRatio,
+      pillPadYRatio: motionConfig.subtitlePaddingVerticalRatio,
+      lineGapRatio: 0,
+      shadowColor: "rgba(0, 0, 0, 0.48)",
+      shadowBlur: 16,
+      popScale: motionConfig.popScale,
+    },
+    scrim: {
+      topHeightRatio: 0.22,
+      topStartAlpha: 0.65,
+      bottomStartRatio: 0.7,
+      bottomEndAlpha: 0.85,
+    },
+    cards: {
+      borderRadius: 18,
+      smallRadius: 10,
+      badgeRadius: 999,
+      strokeWidth: 1.5,
+      cardStrokeWidth: 2,
+      shadowColor: "rgba(0, 0, 0, 0.55)",
+      shadowBlur: 24,
+      glowBlur: 16,
+      cardBg: "rgba(15, 23, 42, 0.88)",
+      cardBorder: "rgba(56, 189, 248, 0.45)",
+    },
+    wipe: {
+      primaryStops: ["#081329", "#002664", "#1e3a8a"],
+      leadingAccent: "#ED1C24",
+      trailingAccent: null,
+      shieldBg: "rgba(8, 19, 41, 0.94)",
+      shieldRadius: 18,
+      skewRatio: 0.09,
+    },
+    theme: {
+      ...motionConfig.editorialTheme,
+      whiteboard: {
+        ...motionConfig.editorialTheme.whiteboard,
+        paperSecondary: "#f3eee2",
+      },
+      tvChrome: {
+        ...motionConfig.editorialTheme.tvChrome,
+        radius: 999,
+      },
+    },
+  },
+  "e24-modern": {
+    id: "e24-modern",
+    label: "E24 Modern (Éditorial)",
+    shortLabel: "E24 Modern",
+    description: "Design newsroom épuré : capsules papier #FDFAF3 empilées à gauche, indigo #3323C4 et rouge corail #FF2944.",
+    transitionDurationSeconds: 0.28,
+    kenBurns: {
+      baseScale: 1.02,
+      zoomDelta: 0.07,
+      videoZoomDelta: 0.06,
+      panRatio: 0.035,
+      videoPanRatio: 0.03,
+      rotateDeg: 0.8,
+    },
+    subtitle: {
+      layoutMode: "per-line-pills",
+      fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+      fontWeight: 800,
+      verticalFontRatio: 0.041,
+      horizontalFontRatio: 0.024,
+      lineHeightRatio: 1.24,
+      uppercase: false,
+      boxRadius: 6,
+      backgroundColor: "#FDFAF3",
+      textColor: "#0D0D09",
+      highlightColor: "#3323C4",
+      highlightGlowColor: "rgba(51, 35, 196, 0.14)",
+      outlineColor: "transparent",
+      outlineWidthPx: 0,
+      outlineWidthRatio: 0,
+      maxLines: 5,
+      maxCharsPerLine: 26,
+      alignment: "left",
+      bottomAnchorRatio: 0.745,
+      pillPadXRatio: 0.52,
+      pillPadYRatio: 0.3,
+      lineGapRatio: 0.22,
+      shadowColor: "rgba(0, 0, 0, 0.28)",
+      shadowBlur: 8,
+      popScale: 1.04,
+    },
+    scrim: {
+      topHeightRatio: 0.18,
+      topStartAlpha: 0.48,
+      bottomStartRatio: 0.68,
+      bottomEndAlpha: 0.72,
+    },
+    cards: {
+      borderRadius: 8,
+      smallRadius: 6,
+      badgeRadius: 6,
+      strokeWidth: 1.5,
+      cardStrokeWidth: 2,
+      shadowColor: "rgba(0, 0, 0, 0.32)",
+      shadowBlur: 10,
+      glowBlur: 8,
+      cardBg: "rgba(10, 10, 18, 0.90)",
+      cardBorder: "rgba(255, 255, 255, 0.24)",
+    },
+    wipe: {
+      primaryStops: ["#FF2944", "#3323C4", "#4938CF"],
+      leadingAccent: "#FF2944",
+      trailingAccent: "#C5B9FF",
+      shieldBg: "#3323C4",
+      shieldRadius: 8,
+      skewRatio: 0.0,
+    },
+    theme: {
+      backdrop: {
+        neutralStops: ["#151158", "#2B1FA8", "#0A091E"],
+        dramaticStops: ["#4A0917", "#230610", "#0A0408"],
+        neutralGlow: "rgba(73, 56, 207, 0.28)",
+        dramaticGlow: "rgba(255, 41, 68, 0.28)",
+      },
+      accent: {
+        primary: "#3323C4",
+        brightBlue: "#C5B9FF",
+        highlightYellow: "#C5B9FF",
+        alertRed: "#FF2944",
+        emerald: "#34d399",
+        violet: "#4938CF",
+      },
+      chartSeriesColors: ["#C5B9FF", "#FF2944", "#FDFAF3", "#6366F1", "#34D399"],
+      whiteboard: {
+        paperBg: "#FDFAF3",
+        paperSecondary: "#F3EFE4",
+        gridLine: "rgba(51, 35, 196, 0.12)",
+        inkPrimary: "#0D0D09",
+        inkSecondary: "#26263A",
+        inkAccent: "#3323C4",
+        inkHighlight: "#FF2944",
+      },
+      tvChrome: {
+        pillBg: "rgba(2, 2, 6, 0.90)",
+        pillBorder: "rgba(255, 255, 255, 0.22)",
+        pillText: "#FFFFFF",
+        storyNumberBg: "#FF2944",
+        sourceDateBg: "rgba(2, 2, 6, 0.84)",
+        sourceDateText: "#FDFAF3",
+        radius: 6,
+        categoryAccents: {
+          France: "#3323C4",
+          Europe: "#4938CF",
+          International: "#C5B9FF",
+          Économie: "#FF2944",
+          "À ne pas manquer": "#FF2944",
+        },
+      },
+      channelBranding: {
+        logoUrl: "/brand-logo.svg",
+        broadcastLabel: "LE JOUR EN CLAIR",
+        badgeBg: "rgba(2, 2, 6, 0.90)",
+        badgeBorder: "rgba(255, 255, 255, 0.24)",
+        badgeAccent: "#FF2944",
+        badgeText: "#FFFFFF",
+      },
+      disclosureBadge: {
+        text: "Reconstitution visuelle",
+        background: "rgba(120, 53, 15, 0.90)",
+        border: "rgba(251, 191, 36, 0.85)",
+        foreground: "#fef3c7",
+      },
+      text: {
+        primary: "#FFFFFF",
+        secondary: "#FDFAF3",
+        muted: "#C5B9FF",
+      },
+    },
+  },
+};
+
+export function resolveEditorialStylePresetId(
+  preset?: string | null,
+  playerConfig?: { stylePreset?: string | null } | null
+): EditorialStylePresetId {
+  const candidate = (preset ?? playerConfig?.stylePreset ?? "").trim();
+  if (candidate === "e24-modern") {
+    return "e24-modern";
+  }
+  return DEFAULT_EDITORIAL_STYLE_PRESET;
+}
+
+export function getEditorialStyleTokens(
+  preset?: EditorialStylePresetId | string | null
+): EditorialStyleTokens {
+  return editorialStylePresets[resolveEditorialStylePresetId(preset)];
+}
 
 export function getDefaultTtsVoice(kokoroActive = false): string {
   return kokoroActive

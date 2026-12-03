@@ -1,4 +1,7 @@
-import { motionConfig } from "@/config/motionConfig";
+import {
+  getEditorialStyleTokens,
+  resolveEditorialStylePresetId,
+} from "@/config/motionConfig";
 import {
   type AudioBufferLookup,
   type EditionAudioCue,
@@ -9,6 +12,7 @@ import {
 } from "@/lib/manuscriptProcessor";
 import type {
   AudioCue,
+  EditorialStylePresetId,
   Hotspot,
   MediaAssetType,
   ProcessedManuscript,
@@ -105,10 +109,15 @@ export function buildSegmentRenderSpec(params: {
   fps?: number;
   transitionDuration?: number;
   media?: MediaAssetType | null;
+  stylePreset?: EditorialStylePresetId;
 }): RenderSpec {
   const existing = params.segment?.renderSpec;
   const resolvedMedia =
     params.media ?? params.segment?.mainMedia ?? params.segment?.images?.[0] ?? null;
+  const resolvedPreset = resolveEditorialStylePresetId(
+    params.stylePreset ?? existing?.stylePreset
+  );
+  const styleTokens = getEditorialStyleTokens(resolvedPreset);
 
   const startFrom =
     typeof existing?.startFrom === "number" && Number.isFinite(existing.startFrom)
@@ -138,7 +147,8 @@ export function buildSegmentRenderSpec(params: {
         : typeof existing?.transitionDuration === "number" &&
           existing.transitionDuration >= 0
         ? existing.transitionDuration
-        : motionConfig.transitionDurationSeconds,
+        : styleTokens.transitionDurationSeconds,
+    stylePreset: resolvedPreset,
   };
 }
 

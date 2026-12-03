@@ -1,4 +1,10 @@
-import { motionConfig, type MotionPreset } from "@/config/motionConfig";
+import {
+  getEditorialStyleTokens,
+  motionConfig,
+  resolveEditorialStylePresetId,
+  type EditorialStylePresetId,
+  type MotionPreset,
+} from "@/config/motionConfig";
 import { parsePronunciationText } from "@/lib/manuscriptProcessor";
 import {
   formatMediaAttributionText,
@@ -50,6 +56,7 @@ export interface RenderFrameAtTimeOptions {
   fps?: number;
   transitionDuration?: number;
   motionPreset?: MotionPreset;
+  stylePreset?: EditorialStylePresetId;
   playerConfig?: PlayerConfig;
   showLogo?: boolean;
   ttsWordsBySegment?: Map<string, TtsWord[]> | Record<string, TtsWord[]>;
@@ -233,6 +240,7 @@ export function renderFrameAtTime(
     fps = DEFAULT_RENDER_FPS,
     transitionDuration,
     motionPreset = "Actu",
+    stylePreset,
     playerConfig,
     showLogo = true,
     ttsWordsBySegment,
@@ -244,6 +252,10 @@ export function renderFrameAtTime(
     outgoingCanvas,
     syncVideoElementTime = true,
   } = options;
+
+  const effectiveStylePreset = resolveEditorialStylePresetId(stylePreset, playerConfig);
+  const styleTokens = getEditorialStyleTokens(effectiveStylePreset);
+  const isE24Style = effectiveStylePreset === "e24-modern";
 
   const slots = resolveTimelineSlots(manuscripts, timelineSpec);
   const segIdx = findActiveSlotIndex(slots, timeSec);
@@ -269,6 +281,7 @@ export function renderFrameAtTime(
     height,
     fps,
     transitionDuration,
+    stylePreset: effectiveStylePreset,
     media: activeMedia,
   });
 
@@ -382,6 +395,7 @@ export function renderFrameAtTime(
     cleanCaption,
     words: segWords,
     motionPreset,
+    stylePreset: effectiveStylePreset,
     cache: sceneCache,
     playerConfig,
     category: enrichedSegment.category,
@@ -421,35 +435,37 @@ export function renderFrameAtTime(
   ) {
     ctx.save();
 
-    let scale = 1.04;
+    let scale = styleTokens.kenBurns.baseScale + 0.01;
     let transX = 0;
     let transY = 0;
+    const vZoom = styleTokens.kenBurns.videoZoomDelta;
+    const vPan = styleTokens.kenBurns.videoPanRatio;
 
     switch (seg.cameraMovement) {
       case "zoom-in":
-        scale = 1.0 + progress * 0.12;
+        scale = 1.0 + progress * vZoom;
         break;
       case "zoom-out":
-        scale = 1.12 - progress * 0.12;
+        scale = 1.0 + vZoom - progress * vZoom;
         break;
       case "pan-left":
-        scale = 1.08;
-        transX = (0.5 - progress) * (width * 0.05);
+        scale = 1.0 + vZoom * 0.67;
+        transX = (0.5 - progress) * (width * vPan);
         break;
       case "pan-right":
-        scale = 1.08;
-        transX = -(0.5 - progress) * (width * 0.05);
+        scale = 1.0 + vZoom * 0.67;
+        transX = -(0.5 - progress) * (width * vPan);
         break;
       case "pan-up":
-        scale = 1.08;
-        transY = (0.5 - progress) * (height * 0.05);
+        scale = 1.0 + vZoom * 0.67;
+        transY = (0.5 - progress) * (height * vPan);
         break;
       case "pan-down":
-        scale = 1.08;
-        transY = -(0.5 - progress) * (height * 0.05);
+        scale = 1.0 + vZoom * 0.67;
+        transY = -(0.5 - progress) * (height * vPan);
         break;
       default:
-        scale = 1.03;
+        scale = styleTokens.kenBurns.baseScale;
     }
 
     const totalScale = scale * renderSpec.hotspot.scale;
@@ -510,44 +526,47 @@ export function renderFrameAtTime(
   } else if (hasActiveMediaRender && imgElem && imgElem.naturalWidth > 0) {
     ctx.save();
 
-    let scale = 1.05;
+    let scale = styleTokens.kenBurns.baseScale + 0.02;
     let transX = 0;
     let transY = 0;
     let rotateRad = 0;
+    const iZoom = styleTokens.kenBurns.zoomDelta;
+    const iPan = styleTokens.kenBurns.panRatio;
+    const iRot = styleTokens.kenBurns.rotateDeg;
 
     switch (seg.cameraMovement) {
       case "zoom-in":
-        scale = 1.0 + progress * 0.15;
+        scale = 1.0 + progress * iZoom;
         break;
       case "zoom-out":
-        scale = 1.15 - progress * 0.15;
+        scale = 1.0 + iZoom - progress * iZoom;
         break;
       case "pan-left":
-        scale = 1.1;
-        transX = (0.5 - progress) * (width * 0.06);
+        scale = 1.0 + iZoom * 0.67;
+        transX = (0.5 - progress) * (width * iPan);
         break;
       case "pan-right":
-        scale = 1.1;
-        transX = -(0.5 - progress) * (width * 0.06);
+        scale = 1.0 + iZoom * 0.67;
+        transX = -(0.5 - progress) * (width * iPan);
         break;
       case "pan-up":
-        scale = 1.1;
-        transY = (0.5 - progress) * (height * 0.06);
+        scale = 1.0 + iZoom * 0.67;
+        transY = (0.5 - progress) * (height * iPan);
         break;
       case "pan-down":
-        scale = 1.1;
-        transY = -(0.5 - progress) * (height * 0.06);
+        scale = 1.0 + iZoom * 0.67;
+        transY = -(0.5 - progress) * (height * iPan);
         break;
       case "zoom-rotate-left":
-        scale = 1.0 + progress * 0.12;
-        rotateRad = (-progress * 1.5 * Math.PI) / 180;
+        scale = 1.0 + progress * (iZoom * 0.8);
+        rotateRad = (-progress * iRot * Math.PI) / 180;
         break;
       case "zoom-rotate-right":
-        scale = 1.0 + progress * 0.12;
-        rotateRad = (progress * 1.5 * Math.PI) / 180;
+        scale = 1.0 + progress * (iZoom * 0.8);
+        rotateRad = (progress * iRot * Math.PI) / 180;
         break;
       default:
-        scale = 1.03;
+        scale = styleTokens.kenBurns.baseScale;
     }
 
     const totalScale = scale * renderSpec.hotspot.scale;
@@ -607,21 +626,28 @@ export function renderFrameAtTime(
   }
 
   // 4. Vignette gradients for legibility
-  const topGrad = ctx.createLinearGradient(0, 0, 0, height * 0.22);
-  topGrad.addColorStop(0, "rgba(0,0,0,0.65)");
+  const topScrimH = height * styleTokens.scrim.topHeightRatio;
+  const topGrad = ctx.createLinearGradient(0, 0, 0, topScrimH);
+  topGrad.addColorStop(0, `rgba(0,0,0,${styleTokens.scrim.topStartAlpha})`);
   topGrad.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = topGrad;
-  ctx.fillRect(0, 0, width, height * 0.22);
+  ctx.fillRect(0, 0, width, topScrimH);
 
-  const botGrad = ctx.createLinearGradient(0, height * 0.7, 0, height);
+  const botScrimY = height * styleTokens.scrim.bottomStartRatio;
+  const botScrimH = height - botScrimY;
+  const botGrad = ctx.createLinearGradient(0, botScrimY, 0, height);
   botGrad.addColorStop(0, "rgba(0,0,0,0)");
-  botGrad.addColorStop(1, "rgba(0,0,0,0.85)");
+  botGrad.addColorStop(1, `rgba(0,0,0,${styleTokens.scrim.bottomEndAlpha})`);
   ctx.fillStyle = botGrad;
-  ctx.fillRect(0, height * 0.7, width, height * 0.3);
+  ctx.fillRect(0, botScrimY, width, botScrimH);
 
   // 5. Kinetic Subtitles (identical across preview & export)
-  const textBgColor = playerConfig?.colors?.text?.background || "#002664";
-  const textColor = playerConfig?.colors?.text?.text || "#ffffff";
+  const textBgColor = isE24Style
+    ? styleTokens.subtitle.backgroundColor
+    : playerConfig?.colors?.text?.background || styleTokens.subtitle.backgroundColor;
+  const textColor = isE24Style
+    ? styleTokens.subtitle.textColor
+    : playerConfig?.colors?.text?.text || styleTokens.subtitle.textColor;
   const renderedSubtitleBox = cleanCaption.trim()
     ? drawKineticSubtitles(ctx, {
         text: cleanCaption,
@@ -632,8 +658,10 @@ export function renderFrameAtTime(
         canvasHeight: height,
         placement: seg.style || "bottom",
         motionPreset,
+        stylePreset: effectiveStylePreset,
         backgroundColor: textBgColor,
         textColor,
+        highlightColor: styleTokens.subtitle.highlightColor,
       })
     : null;
 
@@ -657,16 +685,19 @@ export function renderFrameAtTime(
         toStoryNumber: transitionState.toStoryNumber,
         toCategory: transitionState.toCategory,
         outgoingCanvas,
+        stylePreset: effectiveStylePreset,
       });
     }
     drawBroadcastTvChrome(ctx, sceneContext);
   }
 
   // 7. Top segment progress bars
-  const progressActiveBg =
-    playerConfig?.colors?.progress?.active?.background || "#ED1C24";
-  const progressInactiveBg =
-    playerConfig?.colors?.progress?.inactive?.background || "rgba(0,0,0,0.5)";
+  const progressActiveBg = isE24Style
+    ? styleTokens.theme.accent.alertRed
+    : playerConfig?.colors?.progress?.active?.background || styleTokens.theme.accent.alertRed;
+  const progressInactiveBg = isE24Style
+    ? "rgba(2, 2, 6, 0.55)"
+    : playerConfig?.colors?.progress?.inactive?.background || "rgba(0,0,0,0.5)";
 
   const barMargin = width * 0.04;
   const barTop = height * 0.025;

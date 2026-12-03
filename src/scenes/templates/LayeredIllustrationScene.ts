@@ -1,4 +1,7 @@
-import { motionConfig } from "@/config/motionConfig";
+import {
+  getEditorialStyleTokens,
+  type EditorialStylePresetId,
+} from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
 import type {
   LayeredIllustrationSceneSpec,
@@ -47,34 +50,37 @@ function clamp(v: number, min: number, max: number): number {
 
 function getBackdropStops(
   spec: LayeredIllustrationSceneSpec,
-  isDramaticContext: boolean
+  isDramaticContext: boolean,
+  stylePreset?: EditorialStylePresetId
 ): { stops: [string, string, string]; glow: string; accent: string } {
+  const theme = getEditorialStyleTokens(stylePreset).theme;
+  const isE24 = stylePreset === "e24-modern";
   const tone = spec.moodTone;
   if (tone === "dramatic" || tone === "sad" || (!tone && isDramaticContext)) {
     return {
-      stops: ["#240b18", "#16112d", "#070914"],
-      glow: "rgba(239, 68, 68, 0.24)",
-      accent: "#f87171",
+      stops: [...theme.backdrop.dramaticStops],
+      glow: theme.backdrop.dramaticGlow,
+      accent: isE24 ? theme.accent.alertRed : "#f87171",
     };
   }
   if (tone === "hopeful" || tone === "upbeat") {
     return {
-      stops: ["#0b2545", "#134074", "#081c36"],
-      glow: "rgba(56, 189, 248, 0.26)",
-      accent: "#facc15",
+      stops: isE24 ? ["#151158", "#3323C4", "#0A091E"] : ["#0b2545", "#134074", "#081c36"],
+      glow: theme.backdrop.neutralGlow,
+      accent: theme.accent.highlightYellow,
     };
   }
   if (tone === "mellow") {
     return {
-      stops: ["#181f38", "#232e4d", "#0e1322"],
-      glow: "rgba(167, 139, 250, 0.22)",
-      accent: "#a78bfa",
+      stops: isE24 ? ["#1B1663", "#4938CF", "#0D0B24"] : ["#181f38", "#232e4d", "#0e1322"],
+      glow: isE24 ? "rgba(197, 185, 255, 0.24)" : "rgba(167, 139, 250, 0.22)",
+      accent: theme.accent.violet,
     };
   }
   return {
-    stops: [...motionConfig.editorialTheme.backdrop.neutralStops],
-    glow: motionConfig.editorialTheme.backdrop.neutralGlow,
-    accent: motionConfig.editorialTheme.accent.brightBlue,
+    stops: [...theme.backdrop.neutralStops],
+    glow: theme.backdrop.neutralGlow,
+    accent: theme.accent.brightBlue,
   };
 }
 
@@ -124,8 +130,9 @@ function buildCachedLayeredScene(
   spec: LayeredIllustrationSceneSpec,
   context: SceneRenderContext
 ): CachedLayeredScene {
-  const { safeZone, isVertical, isDramatic } = context;
-  const palette = getBackdropStops(spec, isDramatic);
+  const { safeZone, isVertical, isDramatic, stylePreset } = context;
+  const styleTokens = getEditorialStyleTokens(stylePreset);
+  const palette = getBackdropStops(spec, isDramatic, stylePreset);
 
   const chromeHeadroom = Math.round(
     isVertical
@@ -205,14 +212,16 @@ function buildCachedLayeredScene(
         (layer.shape === "sky"
           ? palette.glow
           : layer.shape === "horizon"
-          ? "rgba(15, 23, 42, 0.72)"
+          ? styleTokens.cards.cardBg
           : layer.shape === "silhouette"
-          ? "rgba(30, 58, 138, 0.78)"
+          ? stylePreset === "e24-modern"
+            ? "rgba(51, 35, 196, 0.78)"
+            : "rgba(30, 58, 138, 0.78)"
           : layer.shape === "prop"
           ? palette.accent
           : layer.shape === "badge"
-          ? motionConfig.editorialTheme.accent.primary
-          : "rgba(15, 23, 42, 0.88)");
+          ? styleTokens.theme.accent.primary
+          : styleTokens.cards.cardBg);
 
       const fontSize = Math.round(
         clamp(safeZone.width * (isVertical ? 0.033 : 0.021), 13, 28)
@@ -272,9 +281,12 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
   type: "layered-illustration",
   label: "Illustration 2D Multicouche",
   render(ctx, spec, context) {
-    const { width, height, safeZone, progress, isDramatic, cache, segmentId } =
+    const { width, height, safeZone, progress, isDramatic, cache, segmentId, stylePreset } =
       context;
-    const palette = getBackdropStops(spec, isDramatic);
+    const styleTokens = getEditorialStyleTokens(stylePreset);
+    const theme = styleTokens.theme;
+    const isE24 = stylePreset === "e24-modern";
+    const palette = getBackdropStops(spec, isDramatic, stylePreset);
 
     // 1. Studio atmospheric gradient backdrop
     const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
@@ -286,6 +298,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
 
     const cacheKey = [
       "layered-illustration-v2",
+      stylePreset,
       width,
       height,
       spec.moodTone ?? (isDramatic ? "dramatic" : "neutral"),
@@ -389,19 +402,25 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
           safeZone.bottom - item.badgeHeight
         );
 
-        ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
-        ctx.shadowBlur = 14;
+        ctx.shadowColor = styleTokens.cards.shadowColor;
+        ctx.shadowBlur = styleTokens.cards.shadowBlur;
         ctx.fillStyle = item.resolvedColor;
         ctx.beginPath();
-        ctx.roundRect(bx, by, item.badgeWidth, item.badgeHeight, item.badgeHeight / 2);
+        ctx.roundRect(
+          bx,
+          by,
+          item.badgeWidth,
+          item.badgeHeight,
+          isE24 ? styleTokens.cards.badgeRadius : item.badgeHeight / 2
+        );
         ctx.fill();
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.36)";
+        ctx.strokeStyle = styleTokens.cards.cardBorder;
         ctx.lineWidth = 1.5;
         ctx.stroke();
 
         ctx.shadowBlur = 0;
-        ctx.fillStyle = motionConfig.editorialTheme.text.primary;
-        ctx.font = `800 ${item.fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillStyle = theme.text.primary;
+        ctx.font = `800 ${item.fontSize}px ${styleTokens.subtitle.fontFamily}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         const lineH = item.fontSize * 1.22;
@@ -437,14 +456,20 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
 
         ctx.fillStyle = item.resolvedColor;
         ctx.beginPath();
-        ctx.roundRect(bx, by, item.badgeWidth, item.badgeHeight, 10);
+        ctx.roundRect(
+          bx,
+          by,
+          item.badgeWidth,
+          item.badgeHeight,
+          isE24 ? styleTokens.cards.smallRadius : 10
+        );
         ctx.fill();
         ctx.strokeStyle = palette.accent;
         ctx.lineWidth = 1.6;
         ctx.stroke();
 
-        ctx.fillStyle = motionConfig.editorialTheme.text.primary;
-        ctx.font = `700 ${item.fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillStyle = theme.text.primary;
+        ctx.font = `700 ${item.fontSize}px ${styleTokens.subtitle.fontFamily}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         const lineH = item.fontSize * 1.22;
@@ -465,8 +490,8 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
           safeZone.top + 80,
           safeZone.bottom - item.fontSize * 2.2
         );
-        ctx.fillStyle = motionConfig.editorialTheme.text.secondary;
-        ctx.font = `700 ${item.fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        ctx.fillStyle = theme.text.secondary;
+        ctx.font = `700 ${item.fontSize}px ${styleTokens.subtitle.fontFamily}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
         ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
@@ -486,8 +511,8 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
     // 3. Optional scene title rendered crisply below chrome/disclosure zone
     if (cached.titleLines.length > 0) {
       ctx.save();
-      ctx.fillStyle = motionConfig.editorialTheme.text.primary;
-      ctx.font = `800 ${cached.titleFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+      ctx.fillStyle = theme.text.primary;
+      ctx.font = `800 ${cached.titleFontSize}px ${styleTokens.subtitle.fontFamily}`;
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
       ctx.shadowColor = "rgba(0, 0, 0, 0.7)";

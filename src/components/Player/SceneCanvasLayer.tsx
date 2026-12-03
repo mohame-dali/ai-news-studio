@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { motionConfig, type MotionPreset } from "@/config/motionConfig";
+import {
+  motionConfig,
+  resolveEditorialStylePresetId,
+  type MotionPreset,
+} from "@/config/motionConfig";
 import type { TimedWord } from "@/lib/wordHighlight";
 import {
   drawBroadcastTvChrome,
@@ -120,6 +124,8 @@ export const SceneCanvasLayer: React.FC<SceneCanvasLayerProps> = ({
 
     ctx.clearRect(0, 0, width, height);
 
+    const effectiveStylePreset = resolveEditorialStylePresetId(undefined, playerConfig);
+
     const context = buildSceneRenderContext({
       segmentId,
       segment,
@@ -131,6 +137,7 @@ export const SceneCanvasLayer: React.FC<SceneCanvasLayerProps> = ({
       cleanCaption,
       words,
       motionPreset,
+      stylePreset: effectiveStylePreset,
       cache,
       playerConfig,
       category,
@@ -169,6 +176,7 @@ export const SceneCanvasLayer: React.FC<SceneCanvasLayerProps> = ({
           toStoryNumber: transitionState.toStoryNumber,
           toCategory: transitionState.toCategory,
           outgoingCanvas: outgoing,
+          stylePreset: effectiveStylePreset,
         });
         drawBroadcastTvChrome(ctx, context);
       }

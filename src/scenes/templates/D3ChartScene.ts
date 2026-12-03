@@ -3,7 +3,8 @@ import {
   formatFrenchCurrency,
   formatFrenchNumber,
   formatFrenchPercent,
-  motionConfig,
+  getEditorialStyleTokens,
+  type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
 import type {
@@ -130,9 +131,10 @@ function drawChartBackdrop(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  isDramatic: boolean
+  isDramatic: boolean,
+  stylePreset?: EditorialStylePresetId
 ): void {
-  const theme = motionConfig.editorialTheme;
+  const theme = getEditorialStyleTokens(stylePreset).theme;
   const stops = isDramatic
     ? theme.backdrop.dramaticStops
     : theme.backdrop.neutralStops;
@@ -166,8 +168,8 @@ function buildD3ChartGeometry(
   spec: D3ChartSceneSpec,
   context: SceneRenderContext
 ): CachedD3ChartGeometry {
-  const { safeZone, isVertical } = context;
-  const theme = motionConfig.editorialTheme;
+  const { safeZone, isVertical, stylePreset } = context;
+  const theme = getEditorialStyleTokens(stylePreset).theme;
   const items = spec.data.length > 0 ? spec.data : [{ label: "Donnée", value: 100 }];
 
   const chromeHeadroom = Math.round(
@@ -473,13 +475,17 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
   type: "d3-chart",
   label: "Graphique Animé (D3)",
   render(ctx, spec, context) {
-    const { width, height, progress, isDramatic, cache, segmentId } = context;
-    const theme = motionConfig.editorialTheme;
+    const { width, height, progress, isDramatic, cache, segmentId, stylePreset } = context;
+    const styleTokens = getEditorialStyleTokens(stylePreset);
+    const theme = styleTokens.theme;
+    const isE24 = stylePreset === "e24-modern";
+    const cardRadius = styleTokens.cards.smallRadius;
 
-    drawChartBackdrop(ctx, width, height, isDramatic);
+    drawChartBackdrop(ctx, width, height, isDramatic, stylePreset);
 
     const cacheKey = [
       "d3-chart-v3",
+      stylePreset,
       width,
       height,
       spec.chartKind,
@@ -574,10 +580,16 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
         ctx.fillStyle = bar.color;
         if (bar.highlight) {
           ctx.shadowColor = bar.color;
-          ctx.shadowBlur = 16;
+          ctx.shadowBlur = styleTokens.cards.glowBlur;
         }
         ctx.beginPath();
-        ctx.roundRect(bar.x, animY, bar.width, animH, [8, 8, 2, 2]);
+        ctx.roundRect(
+          bar.x,
+          animY,
+          bar.width,
+          animH,
+          isE24 ? [cardRadius, cardRadius, 2, 2] : [8, 8, 2, 2]
+        );
         ctx.fill();
         ctx.restore();
 
@@ -647,11 +659,11 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
         // Track background
         ctx.fillStyle = "rgba(255, 255, 255, 0.09)";
         ctx.beginPath();
-        ctx.roundRect(bar.x, bar.y, trackMaxW, bar.height, 9);
+        ctx.roundRect(bar.x, bar.y, trackMaxW, bar.height, isE24 ? cardRadius : 9);
         ctx.fill();
 
         if (bar.highlight) {
-          ctx.strokeStyle = "rgba(250, 204, 21, 0.45)";
+          ctx.strokeStyle = isE24 ? theme.accent.alertRed : "rgba(250, 204, 21, 0.45)";
           ctx.lineWidth = 1.5;
           ctx.stroke();
         }
@@ -661,10 +673,10 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
         ctx.fillStyle = bar.color;
         if (bar.highlight) {
           ctx.shadowColor = bar.color;
-          ctx.shadowBlur = 14;
+          ctx.shadowBlur = styleTokens.cards.glowBlur;
         }
         ctx.beginPath();
-        ctx.roundRect(bar.x, bar.y, Math.min(trackMaxW, animW), bar.height, 9);
+        ctx.roundRect(bar.x, bar.y, Math.min(trackMaxW, animW), bar.height, isE24 ? cardRadius : 9);
         ctx.fill();
         ctx.restore();
       });
@@ -697,9 +709,9 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
           second.y + second.height + 16
         );
 
-        ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+        ctx.fillStyle = styleTokens.cards.cardBg;
         ctx.beginPath();
-        ctx.roundRect(pillX, pillY, pillW, pillH, pillH / 2);
+        ctx.roundRect(pillX, pillY, pillW, pillH, isE24 ? styleTokens.cards.badgeRadius : pillH / 2);
         ctx.fill();
         ctx.strokeStyle = spec.accentColor || theme.accent.brightBlue;
         ctx.lineWidth = 1.5;
@@ -756,8 +768,8 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
           .context(ctx);
 
         const areaFill = ctx.createLinearGradient(0, geom.plotY, 0, geom.baselineY);
-        areaFill.addColorStop(0, "rgba(56, 189, 248, 0.34)");
-        areaFill.addColorStop(1, "rgba(56, 189, 248, 0.02)");
+        areaFill.addColorStop(0, isE24 ? "rgba(197, 185, 255, 0.34)" : "rgba(56, 189, 248, 0.34)");
+        areaFill.addColorStop(1, isE24 ? "rgba(197, 185, 255, 0.02)" : "rgba(56, 189, 248, 0.02)");
 
         ctx.beginPath();
         areaGen(geom.linePoints);
@@ -799,7 +811,7 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
           ctx.arc(pt.x, pt.y, pt.highlight ? 7.5 : 5.5, 0, Math.PI * 2);
           ctx.fill();
           ctx.lineWidth = 2.5;
-          ctx.strokeStyle = "#081329";
+          ctx.strokeStyle = theme.backdrop.neutralStops[0];
           ctx.stroke();
 
           const isKeyPoint =
@@ -881,21 +893,23 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
         ctx.arc(node.x, node.y, node.highlight ? 10 : 8, 0, Math.PI * 2);
         ctx.fill();
         ctx.lineWidth = 3;
-        ctx.strokeStyle = "#081329";
+        ctx.strokeStyle = theme.backdrop.neutralStops[0];
         ctx.stroke();
 
         // Milestone card
         const slideOffset = (1 - nodeEase) * 18;
         const cardY = node.y - cardH / 2;
         ctx.fillStyle = node.highlight
-          ? "rgba(30, 58, 138, 0.68)"
-          : "rgba(15, 23, 42, 0.72)";
+          ? isE24
+            ? "rgba(51, 35, 196, 0.65)"
+            : "rgba(30, 58, 138, 0.68)"
+          : styleTokens.cards.cardBg;
         ctx.beginPath();
-        ctx.roundRect(cardLeft + slideOffset, cardY, cardW, cardH, 10);
+        ctx.roundRect(cardLeft + slideOffset, cardY, cardW, cardH, cardRadius);
         ctx.fill();
         ctx.strokeStyle = node.highlight
           ? theme.accent.highlightYellow
-          : "rgba(148, 163, 184, 0.28)";
+          : styleTokens.cards.cardBorder;
         ctx.lineWidth = node.highlight ? 2 : 1;
         ctx.stroke();
 
@@ -935,16 +949,16 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
       const calloutAlpha = clamp((progress - 0.1) / 0.25, 0, 1);
       ctx.save();
       ctx.globalAlpha = calloutAlpha;
-      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+      ctx.fillStyle = styleTokens.cards.cardBg;
       ctx.beginPath();
-      ctx.roundRect(geom.plotX, geom.calloutY, geom.plotW, geom.calloutH, 10);
+      ctx.roundRect(geom.plotX, geom.calloutY, geom.plotW, geom.calloutH, cardRadius);
       ctx.fill();
       ctx.lineWidth = 1.25;
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+      ctx.strokeStyle = styleTokens.cards.cardBorder;
       ctx.stroke();
 
       // Left accent strip
-      ctx.fillStyle = spec.accentColor || theme.accent.highlightYellow;
+      ctx.fillStyle = spec.accentColor || (isE24 ? theme.accent.alertRed : theme.accent.highlightYellow);
       ctx.beginPath();
       ctx.roundRect(geom.plotX + 8, geom.calloutY + 8, 4, geom.calloutH - 16, 2);
       ctx.fill();

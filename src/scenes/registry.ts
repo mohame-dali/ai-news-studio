@@ -1,7 +1,9 @@
 import {
   formatFrenchNumber,
+  getEditorialStyleTokens,
   getSafeZoneRect,
-  motionConfig,
+  resolveEditorialStylePresetId,
+  type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import type { NewsSceneSpec, SegmentType } from "@/types";
 import {
@@ -69,9 +71,10 @@ function drawEditorialBackdrop(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  isDramatic: boolean
+  isDramatic: boolean,
+  stylePreset?: EditorialStylePresetId
 ): void {
-  const theme = motionConfig.editorialTheme;
+  const theme = getEditorialStyleTokens(stylePreset).theme;
   const stops = isDramatic
     ? theme.backdrop.dramaticStops
     : theme.backdrop.neutralStops;
@@ -114,10 +117,13 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
       safeZone,
       cache,
       segmentId,
+      stylePreset,
     } = context;
-    const theme = motionConfig.editorialTheme;
+    const styleTokens = getEditorialStyleTokens(stylePreset);
+    const theme = styleTokens.theme;
+    const isE24 = stylePreset === "e24-modern";
 
-    drawEditorialBackdrop(ctx, width, height, isDramatic);
+    drawEditorialBackdrop(ctx, width, height, isDramatic, stylePreset);
 
     const formattedNumber =
       spec.formattedValue ||
@@ -125,7 +131,7 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
         ? `${formatFrenchNumber(spec.value)}${spec.unit ? ` ${spec.unit}` : ""}`
         : cleanCaption.match(NUMBER_UNIT_REGEX)?.[1] || "100 %");
 
-    const pulse = 1.0 + Math.sin(progress * Math.PI) * 0.04;
+    const pulse = 1.0 + Math.sin(progress * Math.PI) * (isE24 ? 0.025 : 0.04);
     const centerX = safeZone.left + safeZone.width / 2;
     const centerY = safeZone.top + safeZone.height * 0.42;
 
@@ -136,17 +142,26 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
     const tagFontSize = Math.round(isVertical ? width * 0.03 : width * 0.02);
     const tagText =
       spec.badgeLabel || (isDramatic ? "⚠️ CHIFFRE MARQUANT" : "📊 LE CHIFFRE CLÉ");
-    ctx.font = `800 ${tagFontSize}px sans-serif`;
+    ctx.font = `800 ${tagFontSize}px ${styleTokens.subtitle.fontFamily}`;
     const tagW = Math.min(safeZone.width * 0.9, ctx.measureText(tagText).width + tagFontSize * 2);
     const tagH = tagFontSize * 1.8;
     const tagY = -(isVertical ? width * 0.16 : width * 0.1);
+    const tagRadius = isE24 ? styleTokens.cards.badgeRadius : tagH / 2;
 
-    ctx.fillStyle = isDramatic ? "rgba(185, 28, 28, 0.6)" : "rgba(30, 58, 138, 0.6)";
+    ctx.fillStyle = isE24
+      ? isDramatic
+        ? theme.accent.alertRed
+        : theme.tvChrome.pillBg
+      : isDramatic
+      ? "rgba(185, 28, 28, 0.6)"
+      : "rgba(30, 58, 138, 0.6)";
     ctx.beginPath();
-    ctx.roundRect(-tagW / 2, tagY, tagW, tagH, tagH / 2);
+    ctx.roundRect(-tagW / 2, tagY, tagW, tagH, tagRadius);
     ctx.fill();
     ctx.lineWidth = 2;
-    ctx.strokeStyle = isDramatic
+    ctx.strokeStyle = isE24
+      ? theme.tvChrome.pillBorder
+      : isDramatic
       ? "rgba(252, 165, 165, 0.4)"
       : "rgba(147, 197, 253, 0.4)";
     ctx.stroke();
@@ -157,12 +172,12 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
     ctx.fillText(tagText, 0, tagY + tagH / 2);
 
     const numFontSize = Math.round(isVertical ? width * 0.19 : width * 0.13);
-    ctx.font = `900 ${numFontSize}px -apple-system, BlinkMacSystemFont, "Impact", "Arial Black", sans-serif`;
+    ctx.font = `900 ${numFontSize}px ${styleTokens.subtitle.fontFamily}`;
     ctx.lineJoin = "round";
     ctx.lineWidth = Math.round(width * 0.024);
     ctx.strokeStyle = "#000000";
     ctx.strokeText(formattedNumber, 0, 0);
-    ctx.fillStyle = spec.accentColor || theme.accent.highlightYellow;
+    ctx.fillStyle = spec.accentColor || (isE24 ? "#FDFAF3" : theme.accent.highlightYellow);
     ctx.fillText(formattedNumber, 0, 0);
     ctx.restore();
 
@@ -170,7 +185,7 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
     if (contextBody) {
       ctx.save();
       const ctxFontSize = Math.round(isVertical ? width * 0.04 : width * 0.024);
-      ctx.font = `700 ${ctxFontSize}px sans-serif`;
+      ctx.font = `700 ${ctxFontSize}px ${styleTokens.subtitle.fontFamily}`;
       ctx.fillStyle = theme.text.secondary;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
@@ -179,7 +194,7 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
 
       const contextLines = cache.get(
         segmentId,
-        `big-number-lines:${contextBody}:${width}x${height}`,
+        `big-number-lines:${stylePreset}:${contextBody}:${width}x${height}`,
         () => wrapCanvasLines(ctx, contextBody, safeZone.width * 0.94).slice(0, 2)
       );
       const lineH = ctxFontSize * 1.35;
@@ -204,10 +219,13 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
       safeZone,
       cache,
       segmentId,
+      stylePreset,
     } = context;
-    const theme = motionConfig.editorialTheme;
+    const styleTokens = getEditorialStyleTokens(stylePreset);
+    const theme = styleTokens.theme;
+    const isE24 = stylePreset === "e24-modern";
 
-    drawEditorialBackdrop(ctx, width, height, isDramatic);
+    drawEditorialBackdrop(ctx, width, height, isDramatic, stylePreset);
 
     const centerX = safeZone.left + safeZone.width / 2;
     const topAnchor = safeZone.top + safeZone.height * 0.18;
@@ -223,31 +241,32 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
 
     const tagFontSize = Math.round(isVertical ? width * 0.03 : width * 0.02);
     const tagText = spec.badgeLabel || "💬 DÉCLARATION";
-    ctx.font = `800 ${tagFontSize}px sans-serif`;
+    ctx.font = `800 ${tagFontSize}px ${styleTokens.subtitle.fontFamily}`;
     const tagW = Math.min(safeZone.width * 0.9, ctx.measureText(tagText).width + tagFontSize * 2);
     const tagH = tagFontSize * 1.8;
     const tagY = topAnchor;
+    const tagRadius = isE24 ? styleTokens.cards.badgeRadius : tagH / 2;
 
-    ctx.fillStyle = "rgba(15, 23, 42, 0.8)";
+    ctx.fillStyle = isE24 ? theme.tvChrome.pillBg : "rgba(15, 23, 42, 0.8)";
     ctx.beginPath();
-    ctx.roundRect(centerX - tagW / 2, tagY, tagW, tagH, tagH / 2);
+    ctx.roundRect(centerX - tagW / 2, tagY, tagW, tagH, tagRadius);
     ctx.fill();
     ctx.lineWidth = 1.5;
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.5)";
+    ctx.strokeStyle = isE24 ? theme.tvChrome.pillBorder : "rgba(56, 189, 248, 0.5)";
     ctx.stroke();
 
     ctx.fillStyle = spec.accentColor || theme.accent.brightBlue;
     ctx.fillText(tagText, centerX, tagY + tagH / 2);
 
     const qFontSize = Math.round(isVertical ? width * 0.046 : width * 0.028);
-    ctx.font = `italic 700 ${qFontSize}px Georgia, -apple-system, sans-serif`;
+    ctx.font = `italic 700 ${qFontSize}px ${isE24 ? styleTokens.subtitle.fontFamily : "Georgia, -apple-system, sans-serif"}`;
     ctx.fillStyle = theme.text.primary;
     ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
     ctx.shadowBlur = 12;
 
     const qLines = cache.get(
       segmentId,
-      `quote-lines:${spec.quote}:${width}x${height}`,
+      `quote-lines:${stylePreset}:${spec.quote}:${width}x${height}`,
       () => wrapCanvasLines(ctx, `« ${spec.quote} »`, safeZone.width * 0.94).slice(0, 4)
     );
     const qLineH = qFontSize * 1.4;
@@ -258,7 +277,7 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
 
     if (spec.speaker) {
       const attrFontSize = Math.round(qFontSize * 0.65);
-      ctx.font = `700 ${attrFontSize}px sans-serif`;
+      ctx.font = `700 ${attrFontSize}px ${styleTokens.subtitle.fontFamily}`;
       ctx.fillStyle = theme.text.muted;
       const attrText = spec.role ? `${spec.speaker} · ${spec.role}` : spec.speaker;
       ctx.fillText(attrText, centerX, qStartY + qLines.length * qLineH + attrFontSize);
@@ -281,12 +300,13 @@ const actuDirectRenderer: SceneTemplateRenderer<ActuDirectSceneSpec> = {
   type: "actu-direct",
   label: "Carte Éditoriale Actu Direct",
   render(ctx, spec, context) {
-    const { width, height, isDramatic, safeZone } = context;
-    drawEditorialBackdrop(ctx, width, height, isDramatic);
+    const { width, height, isDramatic, safeZone, stylePreset } = context;
+    const styleTokens = getEditorialStyleTokens(stylePreset);
+    drawEditorialBackdrop(ctx, width, height, isDramatic, stylePreset);
 
     ctx.save();
     ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
-    ctx.font = `900 ${Math.round(width * 0.11)}px sans-serif`;
+    ctx.font = `900 ${Math.round(width * 0.11)}px ${styleTokens.subtitle.fontFamily}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(
@@ -423,10 +443,15 @@ export function buildSceneRenderContext(params: {
   totalStories?: number;
   activeStoryIndex?: number;
   activeStoryProgress?: number;
+  stylePreset?: EditorialStylePresetId;
 }): SceneRenderContext {
   const segmentDuration = Math.max(0.1, params.segmentEnd - params.segmentStart);
   const segmentTime = Math.max(0, params.currentTime - params.segmentStart);
   const progress = Math.max(0, Math.min(1, segmentTime / segmentDuration));
+  const stylePreset = resolveEditorialStylePresetId(
+    params.stylePreset,
+    params.playerConfig
+  );
 
   return {
     segmentId: params.segmentId,
@@ -441,6 +466,7 @@ export function buildSceneRenderContext(params: {
     cleanCaption: params.cleanCaption,
     words: params.words || [],
     motionPreset: params.motionPreset || "Actu",
+    stylePreset,
     safeZone: getSafeZoneRect(params.width, params.height),
     isDramatic:
       params.segment.mood === "dramatic" || DRAMATIC_REGEX.test(params.cleanCaption),
@@ -476,7 +502,8 @@ export function renderBroadcastOverlayChrome(
       context.safeZone,
       context.width,
       spec.sourceLabel,
-      chromeOffset
+      chromeOffset,
+      context.stylePreset
     );
   }
 }
@@ -516,6 +543,7 @@ export function renderVisualSceneFrame(
     context.safeZone,
     context.width,
     spec.sourceLabel,
-    chromeOffset
+    chromeOffset,
+    context.stylePreset
   );
 }

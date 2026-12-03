@@ -1,6 +1,6 @@
 import React, { FC, useEffect, useState } from "react";
 import { Alert, Button, Card, Flex, Input, List, Select, Tabs, Tag, Typography, Upload, message } from "antd";
-import { CheckCircleOutlined, SoundOutlined, UploadOutlined } from "@ant-design/icons";
+import { BgColorsOutlined, CheckCircleOutlined, SoundOutlined, UploadOutlined } from "@ant-design/icons";
 import { appConfigSchema, Config } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
@@ -10,11 +10,18 @@ import {
   resolveEffectiveVoice,
   type TtsVoiceOption,
 } from "@/services/ttsService";
+import {
+  editorialStylePresets,
+  resolveEditorialStylePresetId,
+  type EditorialStylePresetId,
+} from "@/config/motionConfig";
+import { applyEditorialStylePresetToConfig } from "@/lib/constants";
+import { getGeneration, saveGeneration } from "@/lib/storage";
 
 const { TextArea } = Input;
 
 export const EditConfig: FC = () => {
-  const { config, setConfig, selectedProject } = useGlobalState();
+  const { config, setConfig, generationId } = useGlobalState();
   const [configJsonString, setConfigJsonString] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -39,6 +46,25 @@ export const EditConfig: FC = () => {
     }
   }, [config]);
 
+  const persistUpdatedConfig = (nextConfig: Config) => {
+    setConfig({
+      projectId: config.projectId,
+      config: nextConfig,
+    });
+    if (generationId) {
+      const existing = getGeneration(generationId);
+      if (existing) {
+        saveGeneration({
+          ...existing,
+          config: nextConfig,
+        });
+      }
+    }
+    setConfigJsonString(JSON.stringify(nextConfig, null, 2));
+    setSaveSuccess(true);
+    setValidationError(null);
+  };
+
   const handleSaveConfig = () => {
     setValidationError(null);
     setSaveSuccess(false);
@@ -53,11 +79,7 @@ export const EditConfig: FC = () => {
         return;
       }
 
-      setConfig({
-        projectId: config.projectId,
-        config: parsed as Config,
-      });
-      setSaveSuccess(true);
+      persistUpdatedConfig(parsed as Config);
       message.success(fr.config.saveSuccess);
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : "JSON invalide");
@@ -78,6 +100,19 @@ export const EditConfig: FC = () => {
     kokoroActive: kokoroAvailable,
   });
 
+  const currentStylePreset: EditorialStylePresetId = resolveEditorialStylePresetId(
+    undefined,
+    config?.config?.player
+  );
+
+  const handleStylePresetChange = (nextPreset: EditorialStylePresetId) => {
+    if (!config?.config) return;
+    const tokens = editorialStylePresets[nextPreset];
+    const nextConfig = applyEditorialStylePresetToConfig(config.config, nextPreset);
+    persistUpdatedConfig(nextConfig);
+    message.success(`Style visuel défini sur « ${tokens.shortLabel} ».`);
+  };
+
   const handleGlobalVoiceChange = (nextVoice: string) => {
     if (!config?.config) return;
     const nextConfig: Config = {
@@ -90,13 +125,7 @@ export const EditConfig: FC = () => {
         },
       },
     };
-    setConfig({
-      projectId: config.projectId,
-      config: nextConfig,
-    });
-    setConfigJsonString(JSON.stringify(nextConfig, null, 2));
-    setSaveSuccess(true);
-    setValidationError(null);
+    persistUpdatedConfig(nextConfig);
     message.success(`Voix TTS globale définie sur « ${nextVoice} ».`);
   };
 
@@ -110,6 +139,65 @@ export const EditConfig: FC = () => {
             label: fr.config.jsonTab,
             children: (
               <Flex vertical gap="middle">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+                    <span className="text-xs font-semibold flex items-center gap-1.5">
+                      <BgColorsOutlined className="text-indigo-600" /> Style visuel éditorial (player.stylePreset)
+                    </span>
+                    <Tag color={currentStylePreset === "e24-modern" ? "magenta" : "geekblue"} className="text-[11px] m-0">
+                      {editorialStylePresets[currentStylePreset].shortLabel}
+                    </Tag>
+                  </Flex>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {(Object.values(editorialStylePresets) as (typeof editorialStylePresets)[EditorialStylePresetId][]).map(
+                      (preset) => {
+                        const isSelected = currentStylePreset === preset.id;
+                        const swatches =
+                          preset.id === "e24-modern"
+                            ? ["#FF2944", "#3323C4", "#FDFAF3", "#0D0D09"]
+                            : ["#002664", "#ED1C24", "#FFE500", "#FFFFFF"];
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleStylePresetChange(preset.id)}
+                            className={`text-left p-2.5 rounded-lg border transition-all cursor-pointer ${
+                              isSelected
+                                ? "border-indigo-600 bg-indigo-50/70 dark:bg-indigo-950/40 ring-1 ring-indigo-500"
+                                : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/60 hover:border-slate-400"
+                            }`}
+                          >
+                            <Flex justify="space-between" align="center" gap="small">
+                              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                                {preset.shortLabel}
+                              </span>
+                              <span className="flex items-center gap-1">
+                                {swatches.map((hex) => (
+                                  <span
+                                    key={hex}
+                                    className="inline-block w-3 h-3 rounded-xs border border-black/15"
+                                    style={{ backgroundColor: hex }}
+                                    title={hex}
+                                  />
+                                ))}
+                              </span>
+                            </Flex>
+                            <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-snug">
+                              {preset.description}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 mt-1">
+                              Transition {preset.transitionDurationSeconds.toFixed(2)}s ·{" "}
+                              {preset.subtitle.layoutMode === "per-line-pills"
+                                ? "Pills papier gauche"
+                                : "Cartouche centré"}
+                            </div>
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                </div>
+
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2">
                   <Flex justify="space-between" align="center" wrap="wrap" gap="small">
                     <span className="text-xs font-semibold flex items-center gap-1.5">
