@@ -49,7 +49,10 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { fr } from "@/lib/i18n";
-import { verifyScriptAgainstSource } from "@/lib/editorialVerifier";
+import {
+  evaluateScriptQuality,
+  verifyScriptAgainstSource,
+} from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import { hasValidStoryScript } from "@/lib/editorialGate";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
@@ -162,6 +165,20 @@ export const EditorialWorkspace: FC<Props> = ({
   const verificationReport = useMemo(() => {
     return verifyScriptAgainstSource(segments, source, tab.sourceMetadata?.facts);
   }, [segments, source, tab.sourceMetadata?.facts]);
+
+  const scriptQuality = useMemo(() => {
+    return evaluateScriptQuality(segments, source, tab.sourceMetadata?.facts, {
+      isSensitive: Boolean(tab.isSensitive || tab.manuscript?.meta?.isSensitive),
+    });
+  }, [segments, source, tab.sourceMetadata?.facts, tab.isSensitive, tab.manuscript?.meta?.isSensitive]);
+
+  const scriptQualityOverall = Math.round(
+    (scriptQuality.hookStrength +
+      scriptQuality.factualDensity +
+      scriptQuality.readability +
+      scriptQuality.contextCoverage) /
+      4
+  );
 
   const statusMenuItems: MenuProps["items"] = [
     {
@@ -335,18 +352,49 @@ export const EditorialWorkspace: FC<Props> = ({
           {/* Factual & Ethical Verification Warning Tool */}
           <Button
             size="small"
-            danger={verificationReport.totalAlerts > 0}
-            icon={verificationReport.totalAlerts > 0 ? <WarningOutlined /> : <CheckCircleOutlined />}
+            danger={verificationReport.totalAlerts > 0 || scriptQuality.unsupportedClaims > 0}
+            icon={
+              verificationReport.totalAlerts > 0 || scriptQuality.unsupportedClaims > 0 ? (
+                <WarningOutlined />
+              ) : (
+                <CheckCircleOutlined />
+              )
+            }
             onClick={() => setShowVerificationModal(true)}
-            className={verificationReport.totalAlerts > 0 ? "border-amber-500 text-amber-600 dark:text-amber-400" : ""}
+            className={
+              verificationReport.totalAlerts > 0 || scriptQuality.unsupportedClaims > 0
+                ? "border-amber-500 text-amber-600 dark:text-amber-400"
+                : ""
+            }
           >
             {fr.editorial.verificationButton}
-            {verificationReport.totalAlerts > 0 && (
+            {(verificationReport.totalAlerts > 0 || scriptQuality.warnings.length > 0) && (
               <span className="ml-1 px-1.5 py-0.2 bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 font-bold text-[11px] rounded-full">
-                {verificationReport.totalAlerts}
+                {verificationReport.totalAlerts + scriptQuality.warnings.length}
               </span>
             )}
           </Button>
+
+          <Tooltip
+            title={`Accroche ${scriptQuality.hookStrength}% · Densité factuelle ${scriptQuality.factualDensity}% · Lisibilité ${scriptQuality.readability}% · Contexte ${scriptQuality.contextCoverage}%`}
+          >
+            <Tag
+              color={
+                scriptQuality.unsupportedClaims > 0 || scriptQualityOverall < 55
+                  ? "error"
+                  : scriptQualityOverall >= 75 && scriptQuality.vagueLanguage === 0
+                    ? "success"
+                    : "warning"
+              }
+              className="!mr-0 text-xs font-semibold cursor-pointer"
+              onClick={() => setShowVerificationModal(true)}
+            >
+              Qualité script : {scriptQualityOverall}%
+              {scriptQuality.unsupportedClaims > 0
+                ? ` · ${scriptQuality.unsupportedClaims} non sourcé(s)`
+                : ""}
+            </Tag>
+          </Tooltip>
 
           {/* Revision History */}
           <Tooltip title="Consulter l'historique des modifications">
@@ -774,6 +822,34 @@ export const EditorialWorkspace: FC<Props> = ({
               {verificationReport.totalAlerts === 0 ? "Conforme" : "À vérifier"}
             </Tag>
           </Flex>
+
+          {/* P1-B Script Quality Breakdown */}
+          <div className="p-3 bg-slate-50 dark:bg-gray-800/70 border border-gray-200 dark:border-gray-700 rounded-lg space-y-2 text-xs">
+            <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+              <Text strong className="text-xs uppercase tracking-wider text-gray-600 dark:text-gray-300">
+                Qualité éditoriale du script (P1-B)
+              </Text>
+              <Flex gap={6} wrap="wrap">
+                <Tag color="blue" className="!mr-0 text-[11px]">Accroche : {scriptQuality.hookStrength}%</Tag>
+                <Tag color="geekblue" className="!mr-0 text-[11px]">Faits : {scriptQuality.factualDensity}%</Tag>
+                <Tag color="cyan" className="!mr-0 text-[11px]">Lisibilité : {scriptQuality.readability}%</Tag>
+                <Tag color="purple" className="!mr-0 text-[11px]">Contexte : {scriptQuality.contextCoverage}%</Tag>
+                <Tag color={scriptQuality.vagueLanguage > 0 ? "warning" : "success"} className="!mr-0 text-[11px]">
+                  Vague : {scriptQuality.vagueLanguage}
+                </Tag>
+                <Tag color={scriptQuality.unsupportedClaims > 0 ? "error" : "success"} className="!mr-0 text-[11px]">
+                  Non sourcé : {scriptQuality.unsupportedClaims}
+                </Tag>
+              </Flex>
+            </Flex>
+            {scriptQuality.warnings.length > 0 && (
+              <ul className="list-disc list-inside text-amber-700 dark:text-amber-300 space-y-0.5 mb-0">
+                {scriptQuality.warnings.map((w, idx) => (
+                  <li key={`sq-warn-${idx}`}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           <div className="space-y-2.5 max-h-[360px] overflow-y-auto">
             {verificationReport.alerts.length === 0 ? (

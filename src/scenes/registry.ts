@@ -6,6 +6,7 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import type { NewsSceneSpec, SegmentType } from "@/types";
+import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
 import {
   drawBroadcastTvChrome,
   drawKineticHeadlineStage,
@@ -411,6 +412,18 @@ export function resolveSceneFromSegment(
   }
 
   if (!hasRealExternalMedia) {
+    if (explicitMode !== "none" && cleanCaption.trim().length > 0) {
+      const semanticScene = routeSemanticSceneForSegment({
+        caption: cleanCaption,
+        category: segment.category as any,
+        slotType: segment.slotType,
+        hasFittedExternalMedia: false,
+        explicitGraphicMode: segment.graphicMode,
+      });
+      if (semanticScene) {
+        return semanticScene;
+      }
+    }
     return {
       type: "actu-direct",
       provenance: "ORIGINAL_GRAPHIC",

@@ -145,6 +145,61 @@ export const sourceTierEnum = z.enum([
 
 export type SourceTier = z.infer<typeof sourceTierEnum>;
 
+export const scriptQualityCheckSchema = z.object({
+  hookStrength: z.number().min(0).max(100),
+  factualDensity: z.number().min(0).max(100),
+  unsupportedClaims: z.number().int().nonnegative(),
+  vagueLanguage: z.number().int().nonnegative(),
+  readability: z.number().min(0).max(100),
+  contextCoverage: z.number().min(0).max(100),
+  warnings: z.array(z.string()),
+});
+
+export type ScriptQualityCheck = {
+  hookStrength: number;
+  factualDensity: number;
+  unsupportedClaims: number;
+  vagueLanguage: number;
+  readability: number;
+  contextCoverage: number;
+  warnings: string[];
+};
+
+export const aiVisualStatusEnum = z.enum(["pending_review", "approved", "rejected"]);
+export type AiVisualStatus = z.infer<typeof aiVisualStatusEnum>;
+
+export const aiProvenanceSidecarSchema = z.object({
+  schemaVersion: z.literal("1.0"),
+  mediaId: z.string(),
+  provider: z.literal("generated"),
+  generatorProvider: z.string(),
+  provenance: z.literal("AI_RECONSTRUCTION"),
+  visualStatus: aiVisualStatusEnum,
+  disclosureLabel: z.literal("Reconstitution visuelle"),
+  promptSummary: z.string(),
+  createdAt: z.string(),
+  assetUrl: z.string(),
+  sidecarUrl: z.string().optional(),
+  width: z.number().positive().optional(),
+  height: z.number().positive().optional(),
+  editorialUseAllowed: z.boolean(),
+  documentaryCertificationAllowed: z.literal(false),
+});
+
+export type AiProvenanceSidecar = z.infer<typeof aiProvenanceSidecarSchema>;
+
+export const mediaFitScoreSchema = z.object({
+  score: z.number().min(0).max(100),
+  accepted: z.boolean(),
+  keywordScore: z.number().min(0).max(100),
+  aspectScore: z.number().min(0).max(100),
+  resolutionScore: z.number().min(0).max(100),
+  editorialEligible: z.boolean(),
+  reasons: z.array(z.string()),
+});
+
+export type MediaFitScore = z.infer<typeof mediaFitScoreSchema>;
+
 export const tabSourceMetadataSchema = z.object({
   facts: z.array(extractedFactSchema).optional(),
   extractedAt: z.string().optional(),
@@ -153,6 +208,7 @@ export const tabSourceMetadataSchema = z.object({
   accessStatus: sourceAccessStatusEnum.optional(),
   canonicalPublisher: z.string().optional(),
   independentSourceCount: z.number().int().positive().optional(),
+  scriptQuality: scriptQualityCheckSchema.optional(),
 });
 
 export type TabSourceMetadata = z.infer<typeof tabSourceMetadataSchema>;
@@ -179,6 +235,11 @@ export type MediaAsset = {
   mediaType: "image" | "video";
   editorialUseAllowed: boolean;
   provenance?: "VERIFIED_PRESS" | "PUBLIC_DATA" | "ORIGINAL_GRAPHIC" | "AI_RECONSTRUCTION";
+  visualStatus?: AiVisualStatus;
+  provenanceSidecarUrl?: string;
+  promptSummary?: string;
+  aiGeneratorProvider?: string;
+  fitScore?: number;
 };
 
 export const imageSchema = z.object({
@@ -201,6 +262,11 @@ export const imageSchema = z.object({
   provenance: z
     .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
     .optional(),
+  visualStatus: aiVisualStatusEnum.optional(),
+  provenanceSidecarUrl: z.string().optional(),
+  promptSummary: z.string().optional(),
+  aiGeneratorProvider: z.string().optional(),
+  fitScore: z.number().min(0).max(100).optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -229,6 +295,11 @@ export const videoSchema = z.object({
   provenance: z
     .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
     .optional(),
+  visualStatus: aiVisualStatusEnum.optional(),
+  provenanceSidecarUrl: z.string().optional(),
+  promptSummary: z.string().optional(),
+  aiGeneratorProvider: z.string().optional(),
+  fitScore: z.number().min(0).max(100).optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -584,6 +655,7 @@ export const manuscriptSchema = z.object({
     editorialFormat: editorialFormatIdEnum.optional(),
     voice: z.string().optional(),
     isSensitive: z.boolean().optional(),
+    scriptQuality: scriptQualityCheckSchema.optional(),
     sources: z.array(z.object({ name: z.string(), url: z.string().optional() })).optional(),
     prompt: z.array(z.any()).optional(),
     generatedSegments: z.array(segmentSchema).optional(),
@@ -930,6 +1002,7 @@ export type Tab = {
   extractionWarning?: string;
   voice?: string;
   accessStatus?: SourceAccessStatus;
+  scriptQuality?: ScriptQualityCheck;
 };
 
 export interface GdeltContextPoint {

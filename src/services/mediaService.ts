@@ -8,7 +8,8 @@ import {
   getCachedMediaSearch,
   setCachedMediaSearch,
 } from "@/lib/indexedDbStorage";
-import type { MediaAsset, MediaProviderId } from "@/types";
+import { rankAndFilterMediaCandidates } from "@/lib/mediaFit";
+import type { AiVisualStatus, MediaAsset, MediaProviderId } from "@/types";
 
 export type { MediaAsset, MediaProviderId };
 
@@ -69,6 +70,11 @@ export interface MediaResult {
   description?: string;
   title?: string;
   downloadLocation?: string;
+  visualStatus?: AiVisualStatus;
+  provenanceSidecarUrl?: string;
+  promptSummary?: string;
+  aiGeneratorProvider?: string;
+  fitScore?: number;
 }
 
 const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
@@ -124,10 +130,17 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
     mediaType,
     editorialUseAllowed: item.editorialUseAllowed ?? true,
     ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION"
-      ? { provenance: "AI_RECONSTRUCTION" as const }
+      ? {
+          provenance: "AI_RECONSTRUCTION" as const,
+          visualStatus: item.visualStatus || "pending_review",
+        }
       : item.provenance
         ? { provenance: item.provenance }
         : {}),
+    ...(item.provenanceSidecarUrl ? { provenanceSidecarUrl: item.provenanceSidecarUrl } : {}),
+    ...(item.promptSummary ? { promptSummary: item.promptSummary } : {}),
+    ...(item.aiGeneratorProvider ? { aiGeneratorProvider: item.aiGeneratorProvider } : {}),
+    ...(typeof item.fitScore === "number" ? { fitScore: item.fitScore } : {}),
   };
 }
 
@@ -147,7 +160,10 @@ function mapApiItemToMediaResult(
     id: item.id || mediaId,
     provider,
     ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION"
-      ? { provenance: "AI_RECONSTRUCTION" as const }
+      ? {
+          provenance: "AI_RECONSTRUCTION" as const,
+          visualStatus: item.visualStatus || "pending_review",
+        }
       : item.provenance
         ? { provenance: item.provenance }
         : {}),
@@ -173,6 +189,10 @@ function mapApiItemToMediaResult(
     title: item.title,
     description: item.description,
     ...(item.downloadLocation ? { downloadLocation: item.downloadLocation } : {}),
+    ...(item.provenanceSidecarUrl ? { provenanceSidecarUrl: item.provenanceSidecarUrl } : {}),
+    ...(item.promptSummary ? { promptSummary: item.promptSummary } : {}),
+    ...(item.aiGeneratorProvider ? { aiGeneratorProvider: item.aiGeneratorProvider } : {}),
+    ...(typeof item.fitScore === "number" ? { fitScore: item.fitScore } : {}),
   };
 }
 
@@ -648,12 +668,22 @@ export async function fetchMediaForArticle(
     results = await fetchMediaFromOpenverse(keywords[0]);
   }
 
-  return results[0] || null;
+  const ranked = rankAndFilterMediaCandidates(results, {
+    queryTokens: keywords,
+    articleTitle: title,
+    segmentText: text.slice(0, 300),
+    orientation: "portrait",
+  });
+  if (ranked.length === 0) return null;
+  return {
+    ...ranked[0].item,
+    fitScore: ranked[0].fit.score,
+  };
 }
 
 /**
- * Fetches one Openverse image per script segment. Missing results stay null so
- * the caller can render its existing graphic fallback instead of unrelated media.
+ * Fetches one Openverse image per script segment. Missing or low-fit results
+ * stay null so the caller can render its semantic graphic scene instead of unrelated media.
  */
 export async function fetchMediaCollectionForSegments(
   title: string,
@@ -671,7 +701,20 @@ export async function fetchMediaCollectionForSegments(
       : articleKeywords.join(" ");
 
     const mediaList = await fetchMediaFromOpenverse(query);
-    results.push(mediaList[0] || null);
+    const ranked = rankAndFilterMediaCandidates(mediaList, {
+      queryTokens: [...sentenceKeywords, ...articleKeywords],
+      segmentText: sentence,
+      articleTitle: title,
+      orientation: "portrait",
+    });
+    if (ranked.length === 0) {
+      results.push(null);
+    } else {
+      results.push({
+        ...ranked[0].item,
+        fitScore: ranked[0].fit.score,
+      });
+    }
   }
 
   return results;

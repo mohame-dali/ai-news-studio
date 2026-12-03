@@ -1,4 +1,9 @@
-import { ArticleSourceData, PersistedExtractedFact, SegmentType } from "@/types";
+import {
+  ArticleSourceData,
+  PersistedExtractedFact,
+  ScriptQualityCheck,
+  SegmentType,
+} from "@/types";
 import { fr } from "./i18n";
 
 export interface VerificationAlert {
@@ -313,3 +318,457 @@ export function verifyScriptAgainstSource(
     disclaimer: fr.editorial.disclaimer,
   };
 }
+
+// ============================================================================
+// P1-B: Script Quality Engine & Fact-Grounded Fallback
+// ============================================================================
+
+const QUALITY_STOP_WORDS = new Set([
+  "avec", "pour", "dans", "sans", "sous", "entre", "vers", "chez", "selon", "apres", "avant",
+  "pendant", "depuis", "contre", "mais", "donc", "alors", "ainsi", "comme", "cette", "ceux",
+  "celles", "leur", "leurs", "nous", "vous", "elles", "plus", "moins", "tres", "bien", "fait",
+  "sont", "etait", "seront", "etre", "avoir", "peut", "doit", "faut", "reste", "sujet", "dossier",
+  "point", "quelles", "quels", "quelle", "quel", "touche", "directement", "decisif", "journal",
+  "autorites", "poursuivent", "suivi", "situation", "prochaines", "etapes", "connues", "encore",
+  "france", "aujourd", "aujourdhui", "direct", "impact", "consequence", "information", "retenir",
+]);
+
+const VAGUE_EVALUATIVE_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
+  { pattern: /\bincroyable(?:ment)?\b/i, label: "incroyable" },
+  { pattern: /\benorme(?:s|ment)?\b/i, label: "énorme" },
+  { pattern: /\bcatastrophique(?:s|ment)?\b/i, label: "catastrophique" },
+  { pattern: /\brevolutionnaire(?:s)?\b/i, label: "révolutionnaire" },
+  { pattern: /\bspectaculaire(?:s|ment)?\b/i, label: "spectaculaire" },
+  { pattern: /\bhistorique(?:s|ment)?\b/i, label: "historique" },
+  { pattern: /\bmassif(?:s|ve|ves|vement)?\b/i, label: "massif" },
+  { pattern: /\bdramatique(?:s|ment)?\b/i, label: "dramatique" },
+  { pattern: /\bchoquant(?:e|es|s)?\b/i, label: "choquant" },
+  { pattern: /\bbouleversant(?:e|es|s)?\b/i, label: "bouleversant" },
+  { pattern: /\bsans\s+precedent\b/i, label: "sans précédent" },
+  { pattern: /\btres\s+important(?:e|es|s)?\b/i, label: "très important" },
+  { pattern: /\bbeaucoup\s+de\s+gens\b/i, label: "beaucoup de gens" },
+  { pattern: /\btout\s+le\s+monde\s+sait\b/i, label: "tout le monde sait" },
+  { pattern: /\bde\s+nombreux\s+observateurs\b/i, label: "de nombreux observateurs" },
+  { pattern: /\bcertains\s+experts\b/i, label: "certains experts" },
+  { pattern: /\bfou\b|\bdingue\b/i, label: "familier/sensationnaliste" },
+  { pattern: /\bprobablement\b|\bsans\s+doute\b|\bevidemment\b/i, label: "spéculation" },
+];
+
+const ROBOTIC_INTRO_REGEX =
+  /^(?:bonjour(?:\s+a\s+tous)?|bienvenue|dans\s+cette\s+video|voici\s+(?:les\s+\d+\s+informations?|l['’]actualite|notre\s+sujet)|aujourd['’]hui,?\s+nous\s+allons)\b/i;
+
+const CLICKBAIT_REGEX =
+  /(?:vous\s+n['’]allez\s+pas\s+croire|ce\s+que\s+personne\s+ne\s+vous\s+dit|scandale\s+cache|la\s+verite\s+choquante)/i;
+
+const FILLER_TRANSITION_REGEX =
+  /\b(?:en\s+effet|par\s+ailleurs|il\s+est\s+a\s+noter\s+que|il\s+convient\s+de\s+noter\s+que|a\s+cet\s+egard|de\s+surcroit|force\s+est\s+de\s+constater\s+que)\b/i;
+
+function extractSignificantTokens(text: string): string[] {
+  return cleanText(text)
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 4 && !QUALITY_STOP_WORDS.has(t));
+}
+
+function clampScore(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function cleanSpokenLine(raw: string, maxWords = 14): string {
+  const cleaned = (raw || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(?:voici\s+les\s+\d+\s+informations?[^:]*[:\-]\s*|bonjour(?:\s+à\s+tous)?[.,!\s-]*|bienvenue[.,!\s-]*|dans\s+cette\s+vidéo[.,!\s-]*)/i, "")
+    .replace(/\b(?:en effet|par ailleurs|il est à noter que|à cet égard|de surcroît)\b[,:\s]*/gi, " ")
+    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  const capped = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  const words = capped.split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) {
+    return /[.?!…]$/.test(capped) ? capped : `${capped}.`;
+  }
+  const truncated = words.slice(0, maxWords).join(" ").replace(/[,;:\-]+$/, "").trim();
+  return /[.?!…]$/.test(truncated) ? truncated : `${truncated}.`;
+}
+
+export interface EvaluateScriptQualityOptions {
+  isSensitive?: boolean;
+  maxWordsPerSentence?: number;
+}
+
+export function evaluateScriptQuality(
+  segments: SegmentType[],
+  sourceArticle?: ArticleSourceData,
+  sourceFacts?: PersistedExtractedFact[],
+  options: EvaluateScriptQualityOptions = {}
+): ScriptQualityCheck {
+  const segmentTexts = (segments || [])
+    .map((s) => (s.text || s.texts?.[0]?.displayText || s.texts?.[0]?.text || "").trim())
+    .filter(Boolean);
+
+  if (segmentTexts.length === 0) {
+    return {
+      hookStrength: 0,
+      factualDensity: 0,
+      unsupportedClaims: 0,
+      vagueLanguage: 0,
+      readability: 0,
+      contextCoverage: 0,
+      warnings: ["Le script ne contient aucune séquence de narration exploitable."],
+    };
+  }
+
+  const maxWords = options.maxWordsPerSentence ?? 15;
+  const factsText = (sourceFacts || [])
+    .map((f) =>
+      [f.fact, f.who, f.where, f.when, f.date, f.number, ...(f.numbers || []), f.quote]
+        .filter(Boolean)
+        .join(" ")
+    )
+    .join(" ");
+  const sourceCombined = `${sourceArticle?.title || ""} ${sourceArticle?.content || ""} ${sourceArticle?.publisher || ""} ${sourceArticle?.pubdate || ""} ${factsText}`.trim();
+  const sourceClean = cleanText(sourceCombined);
+  const sourceTokenSet = new Set(extractSignificantTokens(sourceCombined));
+  const hasSourceGround = sourceClean.length > 0;
+
+  // 1. Hook strength (segment 0)
+  const hookRaw = segmentTexts[0];
+  const hookClean = cleanText(hookRaw);
+  const hookWords = hookRaw.split(/\s+/).filter(Boolean);
+  let hookScore = 55;
+  if (hookWords.length >= 4 && hookWords.length <= 15) {
+    hookScore += 18;
+  } else {
+    hookScore -= hookWords.length > 15 ? 25 : 20;
+  }
+  if (/\d/.test(hookRaw)) {
+    hookScore += 15;
+  } else if (/\b[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}\b/.test(hookRaw.slice(1))) {
+    hookScore += 10;
+  }
+  if (
+    sourceTokenSet.size > 0 &&
+    extractSignificantTokens(hookRaw).some((tok) => sourceTokenSet.has(tok))
+  ) {
+    hookScore += 12;
+  }
+  if (ROBOTIC_INTRO_REGEX.test(hookClean)) {
+    hookScore -= 45;
+  }
+  if (CLICKBAIT_REGEX.test(hookClean)) {
+    hookScore -= 45;
+  }
+  const hookVagueHit = VAGUE_EVALUATIVE_PATTERNS.some(
+    ({ pattern }) => pattern.test(hookClean) && !pattern.test(sourceClean)
+  );
+  if (hookVagueHit) {
+    hookScore -= 20;
+  }
+  const hookStrength = clampScore(hookScore);
+
+  // 2. Unsupported claims (cross-checked via verifyScriptAgainstSource + lexical fact grounding)
+  let unsupportedClaims = 0;
+  if (hasSourceGround) {
+    const report = verifyScriptAgainstSource(segments, sourceArticle, sourceFacts);
+    unsupportedClaims += report.alerts.filter((a) => a.severity === "warning").length;
+
+    segmentTexts.forEach((segText, idx) => {
+      const segClean = cleanText(segText);
+      const isNonSensitiveClosingQuestion =
+        idx === segmentTexts.length - 1 && !options.isSensitive && /\?\s*$/.test(segText);
+      const isEmptyFutureDisclaimer = /prochaines etapes ne sont pas encore connues/i.test(segClean);
+      if (isNonSensitiveClosingQuestion || isEmptyFutureDisclaimer) {
+        return;
+      }
+      const sigTokens = extractSignificantTokens(segText);
+      if (sigTokens.length >= 3) {
+        const overlapCount = sigTokens.filter((t) => sourceTokenSet.has(t)).length;
+        if (overlapCount === 0) {
+          unsupportedClaims += 1;
+        }
+      }
+    });
+  }
+
+  // 3. Vague / unattributed evaluative language
+  let vagueLanguage = 0;
+  const matchedVagueLabels: string[] = [];
+  for (const segText of segmentTexts) {
+    const segClean = cleanText(segText);
+    for (const { pattern, label } of VAGUE_EVALUATIVE_PATTERNS) {
+      if (pattern.test(segClean) && (!hasSourceGround || !pattern.test(sourceClean))) {
+        vagueLanguage += 1;
+        if (!matchedVagueLabels.includes(label)) {
+          matchedVagueLabels.push(label);
+        }
+      }
+    }
+  }
+
+  // 4. Factual density
+  let denseSegmentCount = 0;
+  for (const segText of segmentTexts) {
+    const hasNumberOrDate = /\b\d+(?:[.,]\d+)?\b/.test(segText);
+    const hasAcronymOrProperEntity =
+      /\b[A-Z]{2,8}\b/.test(segText) ||
+      /\b[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}\b/.test(segText.slice(1));
+    const sigTokens = extractSignificantTokens(segText);
+    const groundedMatches = hasSourceGround
+      ? sigTokens.filter((t) => sourceTokenSet.has(t)).length
+      : sigTokens.length >= 2
+        ? 2
+        : 0;
+    if (hasNumberOrDate || (hasAcronymOrProperEntity && sigTokens.length >= 2) || groundedMatches >= 2) {
+      denseSegmentCount += 1;
+    }
+  }
+  const baseDensity = (denseSegmentCount / segmentTexts.length) * 100;
+  const factualDensity = clampScore(baseDensity - unsupportedClaims * 18 - vagueLanguage * 6);
+
+  // 5. Readability (short spoken French sentences, 1 idea/sentence, zero filler transitions)
+  let readabilityScore = 100;
+  let longSentenceCount = 0;
+  let fillerCount = 0;
+  for (const segText of segmentTexts) {
+    const segClean = cleanText(segText);
+    const words = segText.split(/\s+/).filter(Boolean);
+    if (words.length > maxWords + 2) {
+      longSentenceCount += 1;
+      readabilityScore -= words.length > 22 ? 25 : 14;
+    }
+    const subSentences = segText
+      .split(/[.!?;]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.split(/\s+/).length >= 3);
+    if (subSentences.length >= 3 || (segText.match(/,/g) || []).length >= 3) {
+      readabilityScore -= 12;
+    }
+    if (FILLER_TRANSITION_REGEX.test(segClean)) {
+      fillerCount += 1;
+      readabilityScore -= 15;
+    }
+    if (ROBOTIC_INTRO_REGEX.test(segClean)) {
+      readabilityScore -= 20;
+    }
+  }
+  const readability = clampScore(readabilityScore);
+
+  // 6. Context coverage (early source/timeframe + concrete ending/viewer impact)
+  const openingWindow = cleanText(segmentTexts.slice(0, 2).join(" "));
+  const closingWindow = cleanText(segmentTexts.slice(-2).join(" "));
+  const hasEarlySourceOrActor =
+    /\b(?:selon|d['’]apres|annonce|publie|confirme|indique|adopte|insee|bce|etat|gouvernement|parlement|commission|ministere|cour|tribunal|agence)\b/i.test(
+      openingWindow
+    ) ||
+    (sourceFacts || []).some(
+      (f) => Boolean(f.who && openingWindow.includes(cleanText(f.who)))
+    ) ||
+    Boolean(
+      sourceArticle?.publisher &&
+        openingWindow.includes(cleanText(sourceArticle.publisher.split(/\s+/)[0] || ""))
+    );
+  const hasEarlyTimeframe =
+    /\b(?:19\d\d|20\d\d|aujourd['’]hui|hier|cette semaine|ce mois|ce matin|desormais|janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)\b/i.test(
+      openingWindow
+    ) ||
+    (sourceFacts || []).some(
+      (f) =>
+        Boolean(f.when && openingWindow.includes(cleanText(f.when))) ||
+        Boolean(f.date && openingWindow.includes(cleanText(f.date)))
+    );
+
+  const hasConcreteEnding =
+    /\b(?:menage|menages|facture|pouvoir d['’]achat|citoyen|usager|francais|france|budget|tarif|salarie|impot|prix|logement|emploi|sante|ecole|transport|impact|consequence|suivi|autorites|mesure|entree en vigueur|calendrier|etapes)\b/i.test(
+      closingWindow
+    ) ||
+    (segmentTexts.length >= 2 &&
+      !options.isSensitive &&
+      /\?\s*$/.test(segmentTexts[segmentTexts.length - 1]) &&
+      extractSignificantTokens(segmentTexts[segmentTexts.length - 1]).some((t) =>
+        sourceTokenSet.has(t)
+      ));
+
+  const earlyPts =
+    hasEarlySourceOrActor && hasEarlyTimeframe
+      ? 50
+      : hasEarlySourceOrActor || hasEarlyTimeframe
+        ? 30
+        : 10;
+  const endingPts = hasConcreteEnding ? 50 : 20;
+  const contextCoverage = clampScore(earlyPts + endingPts);
+
+  // 7. Actionable French editorial warnings
+  const warnings: string[] = [];
+  if (unsupportedClaims > 0) {
+    warnings.push(
+      `${unsupportedClaims} affirmation(s), chiffre(s) ou entité(s) non corroboré(s) par les faits sources.`
+    );
+  }
+  if (vagueLanguage > 0) {
+    warnings.push(
+      `Langage vague ou évaluatif non sourcé (${vagueLanguage} occurrence(s) : ${matchedVagueLabels.slice(0, 3).join(", ")}).`
+    );
+  }
+  if (hookStrength < 60) {
+    warnings.push(
+      "Accroche d'ouverture à renforcer : formulez un fait concret en 15 mots max, sans formule générique ni sensationnalisme."
+    );
+  }
+  if (factualDensity < 50) {
+    warnings.push(
+      "Densité factuelle faible : ancrez chaque séquence sur un chiffre, un acteur ou un lieu tiré des faits vérifiés."
+    );
+  }
+  if (readability < 65) {
+    warnings.push(
+      `Lisibilité orale perfectible (${longSentenceCount} phrase(s) longue(s), ${fillerCount} transition(s) creuse(s)) : visez 1 idée et 14 mots max par phrase.`
+    );
+  }
+  if (contextCoverage < 60) {
+    warnings.push(
+      "Couverture de contexte insuffisante : précisez la source ou la période dès l'ouverture et la portée concrète en clôture."
+    );
+  }
+
+  return {
+    hookStrength,
+    factualDensity,
+    unsupportedClaims,
+    vagueLanguage,
+    readability,
+    contextCoverage,
+    warnings,
+  };
+}
+
+export interface FactGroundedFallbackScript {
+  hook: string;
+  quoi: string;
+  pourquoi: string;
+  pourLaFrance: string;
+  flashLines: [string, string];
+  closing: string;
+  sectionLines: [string, string, string, string];
+  quality: ScriptQualityCheck;
+}
+
+export function buildFactGroundedFallbackScript(params: {
+  title: string;
+  facts: PersistedExtractedFact[];
+  sourceArticle?: ArticleSourceData;
+  isSensitive?: boolean;
+  teaseStoryTitle?: string;
+}): FactGroundedFallbackScript {
+  const { title, facts, sourceArticle, isSensitive = false, teaseStoryTitle } = params;
+  const safeFacts = (facts || []).filter((f) => Boolean(f?.fact && f.fact.trim()));
+
+  const formatGroundedSentence = (
+    factItem: PersistedExtractedFact | undefined,
+    fallbackText: string,
+    maxWords = 14
+  ): string => {
+    if (!factItem) {
+      return cleanSpokenLine(fallbackText, maxWords) || "Information vérifiée par la rédaction.";
+    }
+    const baseFact = factItem.fact.trim();
+    const baseClean = cleanText(baseFact);
+    let enriched = baseFact;
+    if (factItem.who && !baseClean.includes(cleanText(factItem.who))) {
+      enriched = `Selon ${factItem.who}, ${baseFact.charAt(0).toLowerCase()}${baseFact.slice(1)}`;
+    }
+    if (factItem.when && !cleanText(enriched).includes(cleanText(factItem.when))) {
+      const candidate = `${enriched.replace(/[.?!]+$/, "")} (${factItem.when}).`;
+      if (candidate.split(/\s+/).length <= maxWords) {
+        enriched = candidate;
+      }
+    }
+    return cleanSpokenLine(enriched, maxWords) || cleanSpokenLine(baseFact, maxWords);
+  };
+
+  const primaryFact = safeFacts.find((f) => Boolean(f.number)) || safeFacts[0];
+  let hook = formatGroundedSentence(primaryFact, title, 15);
+  if (teaseStoryTitle) {
+    const hookWords = hook.split(/\s+/).filter(Boolean);
+    const shortTopic = teaseStoryTitle
+      .replace(/[:\-–|].*$/, "")
+      .split(/\s+/)
+      .slice(0, 4)
+      .join(" ");
+    if (hookWords.length <= 9 && shortTopic) {
+      const candidate = cleanSpokenLine(
+        `${hook.replace(/[.?!]+$/, "")} — et à suivre : ${shortTopic}.`,
+        15
+      );
+      if (candidate) hook = candidate;
+    }
+  }
+
+  const quoi = formatGroundedSentence(safeFacts[0], title, 14);
+  const pourquoi = formatGroundedSentence(safeFacts[1] || safeFacts[0], title, 14);
+  const pourLaFrance = formatGroundedSentence(
+    safeFacts[2] || safeFacts[safeFacts.length - 1] || safeFacts[0],
+    quoi,
+    14
+  );
+
+  const storyTopicSnippet = title
+    .replace(/[:\-–|].*$/, "")
+    .split(/\s+/)
+    .slice(0, 5)
+    .join(" ");
+
+  const closing = isSensitive
+    ? formatGroundedSentence(
+        safeFacts[safeFacts.length - 1],
+        "Les autorités maintiennent leur suivi sur ce dossier.",
+        14
+      )
+    : cleanSpokenLine(
+        storyTopicSnippet
+          ? `Sur ${storyTopicSnippet}, quel impact vous concerne le plus ?`
+          : "Quel impact concret retenez-vous de cette décision ?",
+        14
+      );
+
+  const sectionLines: [string, string, string, string] = [
+    cleanSpokenLine(hook, 12) || hook,
+    cleanSpokenLine(safeFacts[1]?.fact || quoi, 14) || quoi,
+    cleanSpokenLine(safeFacts[2]?.fact || pourLaFrance, 14) || pourLaFrance,
+    closing,
+  ];
+
+  const syntheticSegments: SegmentType[] = [quoi, pourquoi, pourLaFrance, closing].map(
+    (txt, idx) => ({
+      id: `grounded-${idx + 1}`,
+      type: "segment",
+      mood: "neutral",
+      style: "bottom",
+      cameraMovement: "zoom-in",
+      text: txt,
+      texts: [{ type: "text", line_id: idx + 1, text: txt }],
+    })
+  );
+
+  const quality = evaluateScriptQuality(
+    syntheticSegments,
+    sourceArticle,
+    safeFacts,
+    { isSensitive }
+  );
+
+  return {
+    hook,
+    quoi,
+    pourquoi,
+    pourLaFrance,
+    flashLines: [quoi, pourLaFrance],
+    closing,
+    sectionLines,
+    quality,
+  };
+}
+

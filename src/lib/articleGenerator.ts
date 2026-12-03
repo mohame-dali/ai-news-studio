@@ -26,6 +26,11 @@ import {
 import { DURATION_PRESETS, EDITORIAL_RULES_PROMPT, isSensitiveTopic } from "./constants";
 import { fetchMediaCollectionForSegments, MediaResult } from "@/services/mediaService";
 import { validateHookCandidate } from "@/lib/editorialRules";
+import {
+  buildFactGroundedFallbackScript,
+  evaluateScriptQuality,
+} from "@/lib/editorialVerifier";
+import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
 
 export const PAYWALL_PARTIAL_WARNING =
   "Contenu partiel (source protégée / extrait RSS) — vérification manuelle requise";
@@ -504,11 +509,12 @@ export function buildDeterministicHookVariants(params: {
 async function synthesizeTikTokStoryBeats(params: {
   title: string;
   facts: ExtractedFact[];
+  sourceArticle?: ArticleSourceData;
   isSensitive: boolean;
   broadcastCategory?: BroadcastNewsCategory;
   teaseStoryTitle?: string;
 }): Promise<SynthesizedTikTokBeats> {
-  const { title, facts, isSensitive, broadcastCategory, teaseStoryTitle } = params;
+  const { title, facts, sourceArticle, isSensitive, broadcastCategory, teaseStoryTitle } = params;
 
   const factsSummary = facts
     .map(
@@ -593,38 +599,67 @@ Réponds UNIQUEMENT en JSON strict :
           const closing = sanitizeSpokenFrenchSentence(parsed.closing || "", 14);
 
           if (hook && quoi && pourquoi && pourLaFrance) {
-            const rawVariants = Array.isArray(parsed.hookVariants)
-              ? parsed.hookVariants.filter((v): v is string => typeof v === "string")
-              : [];
-            const fallbackVariants = buildDeterministicHookVariants({
-              primaryHook: hook,
-              title,
-              facts,
-              beats: { quoi, pourquoi, pourLaFrance },
-              teaseStoryTitle,
-            });
-            const mergedVariants: string[] = [];
-            const seenKeys = new Set<string>();
-            for (const candidate of [hook, ...rawVariants, ...fallbackVariants]) {
-              const cleanVar = sanitizeSpokenFrenchSentence(candidate, 15);
-              const k = normalizeHookKey(cleanVar);
-              if (cleanVar && k && !seenKeys.has(k)) {
-                seenKeys.add(k);
-                mergedVariants.push(cleanVar);
-              }
-              if (mergedVariants.length >= 3) break;
-            }
-            return {
+            const finalClosing =
+              closing ||
+              (isSensitive
+                ? "Les autorités poursuivent le suivi de cette situation."
+                : "Quel point vous semble le plus décisif aujourd'hui ?");
+            const candidateSegments: SegmentType[] = [
               hook,
-              hookVariants: mergedVariants,
-              beats: { quoi, pourquoi, pourLaFrance },
-              flashLines: [flash1 || quoi, flash2 || pourLaFrance],
-              closing:
-                closing ||
-                (isSensitive
-                  ? "Les autorités poursuivent le suivi de cette situation."
-                  : "Quel point vous semble le plus décisif aujourd'hui ?"),
-            };
+              quoi,
+              pourquoi,
+              pourLaFrance,
+              finalClosing,
+            ].map((txt, idx) => ({
+              id: `cand-${idx}`,
+              type: "segment",
+              mood: "neutral",
+              style: "bottom",
+              cameraMovement: "zoom-in",
+              text: txt,
+              texts: [{ type: "text", line_id: idx + 1, text: txt }],
+            }));
+            const qualityCheck = evaluateScriptQuality(
+              candidateSegments,
+              sourceArticle,
+              facts,
+              { isSensitive }
+            );
+            const isLowQuality =
+              qualityCheck.unsupportedClaims > 0 ||
+              qualityCheck.hookStrength < 45 ||
+              qualityCheck.factualDensity < 35;
+
+            if (!isLowQuality) {
+              const rawVariants = Array.isArray(parsed.hookVariants)
+                ? parsed.hookVariants.filter((v): v is string => typeof v === "string")
+                : [];
+              const fallbackVariants = buildDeterministicHookVariants({
+                primaryHook: hook,
+                title,
+                facts,
+                beats: { quoi, pourquoi, pourLaFrance },
+                teaseStoryTitle,
+              });
+              const mergedVariants: string[] = [];
+              const seenKeys = new Set<string>();
+              for (const candidate of [hook, ...rawVariants, ...fallbackVariants]) {
+                const cleanVar = sanitizeSpokenFrenchSentence(candidate, 15);
+                const k = normalizeHookKey(cleanVar);
+                if (cleanVar && k && !seenKeys.has(k)) {
+                  seenKeys.add(k);
+                  mergedVariants.push(cleanVar);
+                }
+                if (mergedVariants.length >= 3) break;
+              }
+              return {
+                hook,
+                hookVariants: mergedVariants,
+                beats: { quoi, pourquoi, pourLaFrance },
+                flashLines: [flash1 || quoi, flash2 || pourLaFrance],
+                closing: finalClosing,
+              };
+            }
           }
         }
       }
@@ -633,68 +668,33 @@ Réponds UNIQUEMENT en JSON strict :
     console.warn("[TikTok Scriptwriter] Repli déterministe :", err);
   }
 
-  // Deterministic high-retention offline fallback grounded strictly in extracted facts
-  const fact1 = sanitizeSpokenFrenchSentence(facts[0]?.fact || title, 14);
-  const fact2 = sanitizeSpokenFrenchSentence(facts[1]?.fact || facts[0]?.fact || title, 14);
-  const fact3 = sanitizeSpokenFrenchSentence(
-    facts[2]?.fact || facts[facts.length - 1]?.fact || facts[0]?.fact || title,
-    14
-  );
-
-  // Build sharp cold-open hook <= 15 words
-  const numberFact = facts.find((f) => f.number) || facts[0];
-  let rawHook = sanitizeSpokenFrenchSentence(numberFact?.fact || fact1, 15);
-  if (teaseStoryTitle) {
-    const hookWords = rawHook.split(/\s+/).filter(Boolean);
-    const shortTopic = teaseStoryTitle
-      .replace(/[:\-–|].*$/, "")
-      .split(/\s+/)
-      .slice(0, 4)
-      .join(" ");
-    if (hookWords.length <= 9 && shortTopic) {
-      rawHook = sanitizeSpokenFrenchSentence(
-        `${rawHook.replace(/[.?!]+$/, "")} — et en fin de journal : ${shortTopic}.`,
-        15
-      );
-    }
-  }
-
-  // Build punchy closing tied directly to Story #5 when possible
-  const storyTopicSnippet = title
-    .replace(/[:\-–|].*$/, "")
-    .split(/\s+/)
-    .slice(0, 6)
-    .join(" ");
-  const closing = isSensitive
-    ? sanitizeSpokenFrenchSentence(
-        facts[facts.length - 1]?.fact || "Les autorités maintiennent leur suivi sur ce dossier.",
-        14
-      )
-    : sanitizeSpokenFrenchSentence(
-        storyTopicSnippet
-          ? `Sur « ${storyTopicSnippet} », quelle conséquence vous marque le plus ?`
-          : "Quelle information de ce journal vous touche le plus directement ?",
-        14
-      );
+  // Deterministic high-retention offline fallback grounded strictly in extracted facts (P1-B)
+  const grounded = buildFactGroundedFallbackScript({
+    title,
+    facts,
+    sourceArticle,
+    isSensitive,
+    teaseStoryTitle,
+  });
 
   const fallbackBeats: EditorialBeats = {
-    quoi: fact1,
-    pourquoi: fact2,
-    pourLaFrance: fact3,
+    quoi: grounded.quoi,
+    pourquoi: grounded.pourquoi,
+    pourLaFrance: grounded.pourLaFrance,
   };
 
   return {
-    hook: rawHook,
+    hook: grounded.hook,
     hookVariants: buildDeterministicHookVariants({
-      primaryHook: rawHook,
+      primaryHook: grounded.hook,
       title,
       facts,
       beats: fallbackBeats,
       teaseStoryTitle,
     }),
     beats: fallbackBeats,
-    flashLines: [fact1, fact3],
-    closing,
+    flashLines: grounded.flashLines,
+    closing: grounded.closing,
   };
 }
 
@@ -719,6 +719,9 @@ function buildMainMediaFromOpenverse(
       ...(typeof openverseItem.editorialUseAllowed === "boolean"
         ? { editorialUseAllowed: openverseItem.editorialUseAllowed }
         : { editorialUseAllowed: true }),
+      ...(typeof openverseItem.fitScore === "number"
+        ? { fitScore: openverseItem.fitScore }
+        : {}),
       description: openverseItem.description || openverseItem.title || fallbackTitle,
       imageAsset: {
         id: `img-openverse-${index}-${Date.now()}`,
@@ -1050,6 +1053,7 @@ export async function generateManuscriptFromInput(
     const synthesized = await synthesizeTikTokStoryBeats({
       title,
       facts,
+      sourceArticle,
       isSensitive,
       broadcastCategory,
       teaseStoryTitle: options.includeColdOpenHook ? options.teaseStoryTitle : undefined,
@@ -1111,7 +1115,14 @@ export async function generateManuscriptFromInput(
         sceneFactory: (hasArchival) =>
           hasArchival
             ? undefined
-            : {
+            : routeSemanticSceneForSegment({
+                caption: synthesized.beats.quoi,
+                facts,
+                category: broadcastCategory,
+                slotType: "QUOI",
+                hasFittedExternalMedia: false,
+                title,
+              }) || {
                 type: "kinetic-type",
                 provenance: "ORIGINAL_GRAPHIC",
                 kicker: "QUOI ?",
@@ -1247,6 +1258,17 @@ export async function generateManuscriptFromInput(
         preferArchivalMedia: true,
         sceneFactory: (hasArchival) => {
           if (hasArchival) return undefined;
+          const semanticFlash = routeSemanticSceneForSegment({
+            caption: flashText,
+            facts,
+            category: broadcastCategory,
+            slotType: "FLASH",
+            hasFittedExternalMedia: false,
+            title,
+          });
+          if (semanticFlash && semanticFlash.type !== "kinetic-type") {
+            return semanticFlash;
+          }
           if (flashNum) {
             return {
               type: "big-number",
@@ -1361,6 +1383,10 @@ export async function generateManuscriptFromInput(
       };
     });
 
+    const scriptQuality = evaluateScriptQuality(segments, sourceArticle, facts, {
+      isSensitive,
+    });
+
     const manuscript: ManuscriptType = {
       meta: {
         title,
@@ -1371,6 +1397,7 @@ export async function generateManuscriptFromInput(
         durationOption,
         editorialFormat: "LE_JOUR_EN_CLAIR",
         isSensitive,
+        scriptQuality,
         sources: sourceUrl ? [{ name: publisher || "Source originale", url: sourceUrl }] : [],
         audio: {
           src: "/assets/voice-sample.wav",
@@ -1384,6 +1411,7 @@ export async function generateManuscriptFromInput(
       facts,
       extractedAt: new Date().toISOString(),
       sourceTitle: title,
+      scriptQuality,
       ...(sourceUrl ? { sourceUrl } : {}),
       ...(accessStatus ? { accessStatus } : {}),
       ...(canonicalPublisher ? { canonicalPublisher } : {}),
@@ -1451,7 +1479,32 @@ export async function generateManuscriptFromInput(
     }
     sectionLines.push(...lines);
   }
-  const sentences = sectionLines;
+  const candidateStandardSegments: SegmentType[] = sectionLines.map((txt, idx) => ({
+    id: idx + 1,
+    type: "segment",
+    mood: "neutral",
+    style: "bottom",
+    cameraMovement: "zoom-in",
+    text: txt,
+    texts: [{ type: "text", line_id: idx + 1, text: txt }],
+  }));
+  const preliminaryStandardQuality = evaluateScriptQuality(
+    candidateStandardSegments,
+    sourceArticle,
+    facts,
+    { isSensitive }
+  );
+  const sentences =
+    preliminaryStandardQuality.unsupportedClaims > 0 ||
+    preliminaryStandardQuality.hookStrength < 45 ||
+    preliminaryStandardQuality.factualDensity < 35
+      ? buildFactGroundedFallbackScript({
+          title,
+          facts,
+          sourceArticle,
+          isSensitive,
+        }).sectionLines
+      : sectionLines;
 
   let openverseMediaList: (MediaResult | null)[] = [];
   try {
@@ -1486,7 +1539,18 @@ export async function generateManuscriptFromInput(
     currentTime = end;
 
     const openverseItem = openverseMediaList[index];
+    const hasArchival = Boolean(openverseItem?.url);
     const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title);
+    const semanticScene = !hasArchival
+      ? routeSemanticSceneForSegment({
+          caption: sentence,
+          facts,
+          category: broadcastCategory,
+          slotType: standardSlotTypes[index],
+          hasFittedExternalMedia: false,
+          title,
+        })
+      : null;
 
     return {
       id: index + 1,
@@ -1508,6 +1572,7 @@ export async function generateManuscriptFromInput(
       ],
       mainMedia,
       images: [mainMedia],
+      ...(semanticScene ? { scene: semanticScene } : {}),
       category: broadcastCategory,
       storyNumber,
       sourceDate: formattedSourceDate,
@@ -1529,6 +1594,10 @@ export async function generateManuscriptFromInput(
     };
   });
 
+  const scriptQuality = evaluateScriptQuality(segments, sourceArticle, facts, {
+    isSensitive,
+  });
+
   const manuscript: ManuscriptType = {
     meta: {
       title,
@@ -1539,6 +1608,7 @@ export async function generateManuscriptFromInput(
       durationOption,
       editorialFormat: options.editorialFormat,
       isSensitive,
+      scriptQuality,
       sources: sourceUrl ? [{ name: publisher || "Source originale", url: sourceUrl }] : [],
       audio: {
         src: "/assets/voice-sample.wav",
@@ -1552,6 +1622,7 @@ export async function generateManuscriptFromInput(
     facts,
     extractedAt: new Date().toISOString(),
     sourceTitle: title,
+    scriptQuality,
     ...(sourceUrl ? { sourceUrl } : {}),
     ...(accessStatus ? { accessStatus } : {}),
     ...(canonicalPublisher ? { canonicalPublisher } : {}),
