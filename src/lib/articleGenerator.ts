@@ -551,7 +551,13 @@ function buildMainMediaFromOpenverse(
       license: openverseItem.license,
       licenseUrl: openverseItem.licenseUrl,
       licenseValidated: false,
-      source: "Openverse",
+      source: openverseItem.source || "Openverse",
+      provider: openverseItem.provider || "openverse",
+      ...(openverseItem.mediaId ? { mediaId: openverseItem.mediaId } : {}),
+      ...(openverseItem.sourceUrl ? { sourceUrl: openverseItem.sourceUrl } : {}),
+      ...(typeof openverseItem.editorialUseAllowed === "boolean"
+        ? { editorialUseAllowed: openverseItem.editorialUseAllowed }
+        : { editorialUseAllowed: true }),
       description: openverseItem.description || openverseItem.title || fallbackTitle,
       imageAsset: {
         id: `img-openverse-${index}-${Date.now()}`,

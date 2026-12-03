@@ -33,6 +33,11 @@ export const EditVideo: FC<Props> = ({
     license?: string;
     licenseUrl?: string;
     licenseValidated?: boolean;
+    provider?: VideoType["provider"];
+    mediaId?: string;
+    sourceUrl?: string;
+    localPath?: string;
+    editorialUseAllowed?: boolean;
     rightsAudit?: VideoType["rightsAudit"];
     blurRegions?: VideoType["blurRegions"];
     originalUrl?: string;
@@ -46,6 +51,11 @@ export const EditVideo: FC<Props> = ({
     license: video?.license,
     licenseUrl: video?.licenseUrl,
     licenseValidated: video?.licenseValidated,
+    provider: video?.provider,
+    mediaId: video?.mediaId,
+    sourceUrl: video?.sourceUrl,
+    localPath: video?.localPath,
+    editorialUseAllowed: video?.editorialUseAllowed,
     rightsAudit: video?.rightsAudit,
     blurRegions: video?.blurRegions,
     originalUrl: video?.url,
@@ -101,6 +111,13 @@ export const EditVideo: FC<Props> = ({
       license: finalLicense,
       licenseUrl: finalLicenseUrl,
       licenseValidated: identityOrRightsChanged ? false : Boolean(assetMeta.licenseValidated),
+      ...(assetMeta.provider && !identityOrRightsChanged ? { provider: assetMeta.provider } : {}),
+      ...(assetMeta.mediaId && !identityOrRightsChanged ? { mediaId: assetMeta.mediaId } : {}),
+      ...(assetMeta.sourceUrl && !identityOrRightsChanged ? { sourceUrl: assetMeta.sourceUrl } : {}),
+      ...(assetMeta.localPath && !identityOrRightsChanged ? { localPath: assetMeta.localPath } : {}),
+      ...(typeof assetMeta.editorialUseAllowed === "boolean" && !identityOrRightsChanged
+        ? { editorialUseAllowed: assetMeta.editorialUseAllowed }
+        : {}),
       rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: assetMeta.blurRegions,
       description: values.description,
@@ -211,6 +228,11 @@ export const EditVideo: FC<Props> = ({
             license: assetMeta.license,
             licenseUrl: assetMeta.licenseUrl,
             licenseValidated: assetMeta.licenseValidated,
+            provider: assetMeta.provider,
+            mediaId: assetMeta.mediaId,
+            sourceUrl: assetMeta.sourceUrl,
+            localPath: assetMeta.localPath,
+            editorialUseAllowed: assetMeta.editorialUseAllowed,
             rightsAudit: assetMeta.rightsAudit,
             videoAsset: {
               id: assetMeta.id || "video-current",
@@ -232,6 +254,11 @@ export const EditVideo: FC<Props> = ({
                 license: selected.license,
                 licenseUrl: selected.licenseUrl,
                 licenseValidated: Boolean(selected.licenseValidated),
+                provider: selected.provider,
+                mediaId: selected.mediaId,
+                sourceUrl: selected.sourceUrl,
+                localPath: selected.localPath,
+                editorialUseAllowed: selected.editorialUseAllowed,
                 rightsAudit: selected.rightsAudit,
                 blurRegions: selected.blurRegions,
                 originalUrl: selected.url,

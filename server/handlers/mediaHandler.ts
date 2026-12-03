@@ -295,7 +295,7 @@ export async function searchOpenverseServer(
 
   const items: NormalizedMediaItem[] = (data.results || [])
     .filter((item) => typeof item.url === 'string' && /^https?:\/\//i.test(item.url))
-    .map((item) => {
+    .map((item): NormalizedMediaItem => {
       const author = item.creator?.trim() || 'Créateur non indiqué';
       const license = item.license?.trim().toUpperCase() || 'CC BY';
       const licenseUrl = item.license_url || 'https://creativecommons.org/licenses/';

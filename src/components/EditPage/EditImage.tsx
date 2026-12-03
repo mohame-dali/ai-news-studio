@@ -55,6 +55,11 @@ export const EditImage: React.FC<Props> = ({
     license?: string;
     licenseUrl?: string;
     licenseValidated?: boolean;
+    provider?: ImageType["provider"];
+    mediaId?: string;
+    sourceUrl?: string;
+    localPath?: string;
+    editorialUseAllowed?: boolean;
     rightsAudit?: ImageType["rightsAudit"];
     originalUrl?: string;
     originalSource?: string;
@@ -67,6 +72,11 @@ export const EditImage: React.FC<Props> = ({
     license: image?.license,
     licenseUrl: image?.licenseUrl,
     licenseValidated: image?.licenseValidated,
+    provider: image?.provider,
+    mediaId: image?.mediaId,
+    sourceUrl: image?.sourceUrl,
+    localPath: image?.localPath,
+    editorialUseAllowed: image?.editorialUseAllowed,
     rightsAudit: image?.rightsAudit,
     originalUrl: image?.url,
     originalSource: image?.source,
@@ -164,6 +174,13 @@ export const EditImage: React.FC<Props> = ({
       licenseUrl: finalLicenseUrl,
       licenseValidated: identityOrRightsChanged ? false : Boolean(assetMeta.licenseValidated),
       source: finalSource,
+      ...(assetMeta.provider && !identityOrRightsChanged ? { provider: assetMeta.provider } : {}),
+      ...(assetMeta.mediaId && !identityOrRightsChanged ? { mediaId: assetMeta.mediaId } : {}),
+      ...(assetMeta.sourceUrl && !identityOrRightsChanged ? { sourceUrl: assetMeta.sourceUrl } : {}),
+      ...(assetMeta.localPath && !identityOrRightsChanged ? { localPath: assetMeta.localPath } : {}),
+      ...(typeof assetMeta.editorialUseAllowed === "boolean" && !identityOrRightsChanged
+        ? { editorialUseAllowed: assetMeta.editorialUseAllowed }
+        : {}),
       rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: blurRegions.length > 0 ? blurRegions : undefined,
       imageAsset: {
@@ -200,6 +217,11 @@ export const EditImage: React.FC<Props> = ({
         source: "Import local",
         license: undefined,
         licenseValidated: false,
+        provider: undefined,
+        mediaId: undefined,
+        sourceUrl: undefined,
+        localPath: undefined,
+        editorialUseAllowed: undefined,
         rightsAudit: undefined,
         originalUrl: result,
         originalSource: "Import local",
@@ -395,6 +417,11 @@ export const EditImage: React.FC<Props> = ({
             license: assetMeta.license,
             licenseUrl: assetMeta.licenseUrl,
             licenseValidated: assetMeta.licenseValidated,
+            provider: assetMeta.provider,
+            mediaId: assetMeta.mediaId,
+            sourceUrl: assetMeta.sourceUrl,
+            localPath: assetMeta.localPath,
+            editorialUseAllowed: assetMeta.editorialUseAllowed,
             rightsAudit: assetMeta.rightsAudit,
             imageAsset: {
               id: assetMeta.id || "img-current",
@@ -413,6 +440,11 @@ export const EditImage: React.FC<Props> = ({
                 license: selected.license,
                 licenseUrl: selected.licenseUrl,
                 licenseValidated: Boolean(selected.licenseValidated),
+                provider: selected.provider,
+                mediaId: selected.mediaId,
+                sourceUrl: selected.sourceUrl,
+                localPath: selected.localPath,
+                editorialUseAllowed: selected.editorialUseAllowed,
                 rightsAudit: selected.rightsAudit,
                 originalUrl: selected.url,
                 originalSource: selected.source,

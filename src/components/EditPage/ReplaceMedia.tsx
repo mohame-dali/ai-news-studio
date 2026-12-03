@@ -1,13 +1,54 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { MediaAssetType } from "@/types";
-import { Alert, Button, Empty, Flex, Input, Spin, Tag, Typography, message } from "antd";
-import { SearchOutlined, CheckCircleOutlined, WarningOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
-import { searchWikimediaMedia, MediaResult } from "@/services/mediaService";
+import {
+  Alert,
+  Button,
+  Empty,
+  Flex,
+  Input,
+  Segmented,
+  Spin,
+  Tag,
+  Typography,
+  message,
+} from "antd";
+import {
+  SearchOutlined,
+  CheckCircleOutlined,
+  WarningOutlined,
+  SafetyCertificateOutlined,
+  LinkOutlined,
+} from "@ant-design/icons";
+import {
+  fetchMediaFromOpenverse,
+  getMediaProvidersStatus,
+  MediaProviderId,
+  MediaProviderStatus,
+  MediaResult,
+  searchEuropeanaMedia,
+  searchPixabayMedia,
+  searchUnifiedMedia,
+  searchUnsplashMedia,
+  searchWikimediaMedia,
+  trackUnsplashDownload,
+} from "@/services/mediaService";
 import {
   buildMediaRightsAuditEntry,
   hasKnownVerifiedLicense,
-  isOpenCommonsLicense,
+  isFreeEditorialProviderLicense,
 } from "@/lib/renderedMedia";
+import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
+
+type ProviderFilter = "all" | MediaProviderId;
+type MediaTypeFilter = "all" | "image" | "video";
+
+const PROVIDER_LABELS: Record<MediaProviderId, { label: string; color: string }> = {
+  pixabay: { label: "Pixabay", color: "green" },
+  unsplash: { label: "Unsplash", color: "geekblue" },
+  europeana: { label: "Europeana", color: "purple" },
+  openverse: { label: "Openverse", color: "cyan" },
+  wikimedia: { label: "Wikimedia", color: "blue" },
+};
 
 interface Props {
   alternativeMedia?: MediaAssetType[];
@@ -23,32 +64,98 @@ export const ReplaceMedia: React.FC<Props> = ({
   onValidateLicense,
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
+  const [providerFilter, setProviderFilter] = useState<ProviderFilter>("all");
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<MediaTypeFilter>("all");
+  const [providerStatus, setProviderStatus] = useState<MediaProviderStatus>({
+    openverse: true,
+    wikimedia: true,
+    pixabay: false,
+    unsplash: false,
+    europeana: false,
+  });
   const [isSearching, setIsSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<MediaResult[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
 
+  useEffect(() => {
+    let active = true;
+    void getMediaProvidersStatus().then((status) => {
+      if (active) setProviderStatus(status);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleSearch = async () => {
-    if (!searchQuery.trim()) {
-      message.warning("Entrez un terme de recherche (ex: Paris, Macron, économie...)");
+    const cleanQuery = searchQuery.trim();
+    if (!cleanQuery) {
+      message.warning("Entrez un terme de recherche (ex: Paris, économie, Parlement européen...)");
       return;
     }
 
     setIsSearching(true);
     setHasSearched(true);
     try {
-      const results = await searchWikimediaMedia(searchQuery.trim(), 12);
+      let results: MediaResult[] = [];
+
+      if (providerFilter === "all") {
+        const res = await searchUnifiedMedia(cleanQuery, {
+          type: mediaTypeFilter,
+          limit: 6,
+        });
+        results = res.items;
+        if (res.providers) {
+          setProviderStatus(res.providers);
+        }
+      } else if (providerFilter === "pixabay") {
+        results = await searchPixabayMedia(cleanQuery, {
+          type: mediaTypeFilter,
+          limit: 12,
+        });
+      } else if (providerFilter === "unsplash") {
+        if (mediaTypeFilter !== "video") {
+          results = await searchUnsplashMedia(cleanQuery, 12);
+        }
+      } else if (providerFilter === "europeana") {
+        const raw = await searchEuropeanaMedia(cleanQuery, {
+          limit: 12,
+          reusability: "open",
+        });
+        results =
+          mediaTypeFilter === "all"
+            ? raw
+            : raw.filter((item) => item.type === mediaTypeFilter);
+      } else if (providerFilter === "openverse") {
+        if (mediaTypeFilter !== "video") {
+          results = await fetchMediaFromOpenverse(cleanQuery);
+        }
+      } else if (providerFilter === "wikimedia") {
+        const raw = await searchWikimediaMedia(cleanQuery, 12);
+        results =
+          mediaTypeFilter === "all"
+            ? raw
+            : raw.filter((item) => item.type === mediaTypeFilter);
+      }
+
       setSearchResults(results);
     } catch {
-      message.error("Échec de la recherche sur Wikimedia Commons.");
+      message.error("Échec de la recherche sur les bibliothèques média.");
     } finally {
       setIsSearching(false);
     }
   };
 
-  const handleSelectWikimedia = (item: MediaResult) => {
-    const verifiedOpenLicense =
+  const handleSelectMediaResult = (item: MediaResult) => {
+    const provider: MediaProviderId = item.provider || "wikimedia";
+    const providerDisplay = PROVIDER_LABELS[provider]?.label || item.source || "Média libre";
+    const mediaId = String(item.mediaId || item.id || item.url);
+    const sourceUrl = item.sourceUrl || item.url;
+    const editorialUseAllowed = item.editorialUseAllowed !== false;
+    const verifiedEditorialLicense =
+      editorialUseAllowed &&
       hasKnownVerifiedLicense(item.license) &&
-      isOpenCommonsLicense(item.license) &&
+      isFreeEditorialProviderLicense(item.license) &&
       Boolean(item.licenseUrl?.trim());
 
     let asset: MediaAssetType;
@@ -61,11 +168,16 @@ export const ReplaceMedia: React.FC<Props> = ({
         description: item.title || item.description,
         license: item.license || "",
         licenseUrl: item.licenseUrl || "",
-        licenseValidated: verifiedOpenLicense,
-        source: "Wikimedia Commons",
+        licenseValidated: verifiedEditorialLicense,
+        source: item.source || providerDisplay,
+        provider,
+        mediaId,
+        sourceUrl,
+        ...(item.localPath ? { localPath: item.localPath } : {}),
+        editorialUseAllowed,
         videoAsset: {
-          id: `vid-wiki-${Date.now()}`,
-          title: item.title || "Vidéo Wikimedia",
+          id: `vid-${provider}-${Date.now()}`,
+          title: item.title || `Vidéo ${providerDisplay}`,
           duration: item.duration || 10,
           streamUrls: { mp4: item.url },
         },
@@ -79,35 +191,59 @@ export const ReplaceMedia: React.FC<Props> = ({
         description: item.title || item.description,
         license: item.license || "",
         licenseUrl: item.licenseUrl || "",
-        licenseValidated: verifiedOpenLicense,
-        source: "Wikimedia Commons",
+        licenseValidated: verifiedEditorialLicense,
+        source: item.source || providerDisplay,
+        provider,
+        mediaId,
+        sourceUrl,
+        ...(item.localPath ? { localPath: item.localPath } : {}),
+        editorialUseAllowed,
         imageAsset: {
-          id: `img-wiki-${Date.now()}`,
+          id: `img-${provider}-${Date.now()}`,
           size: { width: item.width || 1200, height: item.height || 800 },
         },
       };
     }
 
-    if (verifiedOpenLicense) {
+    if (verifiedEditorialLicense) {
+      const audit = buildMediaRightsAuditEntry(asset, `${providerDisplay} (Licence vérifiée)`);
       asset = {
         ...asset,
-        rightsAudit: buildMediaRightsAuditEntry(asset, "Wikimedia Commons (Licence libre vérifiée)"),
+        rightsAudit: audit,
       };
+      void saveRightsAuditRecord(audit);
+    }
+
+    if (provider === "unsplash" && item.downloadLocation) {
+      void trackUnsplashDownload(item.downloadLocation);
     }
 
     onSelectMedia(asset);
-    onValidateLicense?.(verifiedOpenLicense);
-    if (verifiedOpenLicense) {
-      message.success(`Média sélectionné avec licence conforme : ${item.license}`);
+    onValidateLicense?.(verifiedEditorialLicense);
+
+    if (!editorialUseAllowed) {
+      message.warning(
+        `Ce média (${providerDisplay}) comporte une restriction éditoriale (${item.license || "droits réservés"}) : export bloqué.`
+      );
+    } else if (verifiedEditorialLicense) {
+      message.success(`Média ${providerDisplay} sélectionné (${item.license})`);
     } else {
       message.warning(
-        "Média sélectionné, mais sa licence est absente ou non vérifiée : validation manuelle bloquée tant que la licence n'est pas confirmée."
+        "Média sélectionné, mais sa licence est absente ou non vérifiée : validation manuelle requise."
       );
     }
   };
 
+  const currentEditorialDisallowed =
+    Boolean(
+      currentMedia &&
+        "editorialUseAllowed" in currentMedia &&
+        currentMedia.editorialUseAllowed === false
+    );
   const currentLicenseKnown = hasKnownVerifiedLicense(currentMedia?.license);
-  const isCurrentCertified = Boolean(currentMedia?.licenseValidated && currentLicenseKnown);
+  const isCurrentCertified = Boolean(
+    currentMedia?.licenseValidated && currentLicenseKnown && !currentEditorialDisallowed
+  );
 
   return (
     <div className="mt-4 pt-4 border-t border-gray-200 dark:border-gray-700">
@@ -125,15 +261,25 @@ export const ReplaceMedia: React.FC<Props> = ({
       {currentMedia && (
         <div className="mb-4 p-3 bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg">
           <Flex justify="space-between" align="center" className="mb-1">
-            <Typography.Text strong className="text-xs uppercase tracking-wider text-blue-900 dark:text-blue-300 flex items-center gap-1">
-              <SafetyCertificateOutlined /> Carte de Droits d'Auteur
+            <Typography.Text
+              strong
+              className="text-xs uppercase tracking-wider text-blue-900 dark:text-blue-300 flex items-center gap-1"
+            >
+              <SafetyCertificateOutlined /> Carte de Droits d&apos;Auteur
             </Typography.Text>
             {isCurrentCertified ? (
               <Tag color="success" className="text-[11px] font-semibold">
                 <CheckCircleOutlined /> Licence Validée
               </Tag>
+            ) : currentEditorialDisallowed ? (
+              <Tag color="error" className="text-[11px] font-semibold">
+                ⛔ Usage éditorial restreint
+              </Tag>
             ) : (
-              <Tag color={currentLicenseKnown ? "warning" : "error"} className="text-[11px] font-semibold">
+              <Tag
+                color={currentLicenseKnown ? "warning" : "error"}
+                className="text-[11px] font-semibold"
+              >
                 {currentLicenseKnown ? "⚠️ Validation Requise" : "⛔ Licence Inconnue"}
               </Tag>
             )}
@@ -151,7 +297,7 @@ export const ReplaceMedia: React.FC<Props> = ({
               </span>
             </div>
             <div className="col-span-2">
-              <span className="text-gray-500 block">Licence d'exploitation :</span>
+              <span className="text-gray-500 block">Licence d&apos;exploitation :</span>
               {currentLicenseKnown && currentMedia.licenseUrl ? (
                 <a
                   href={currentMedia.licenseUrl}
@@ -162,8 +308,14 @@ export const ReplaceMedia: React.FC<Props> = ({
                   {currentMedia.license}
                 </a>
               ) : (
-                <span className={`font-semibold ${currentLicenseKnown ? "" : "text-red-600 dark:text-red-400"}`}>
-                  {currentLicenseKnown ? currentMedia.license : "Licence inconnue / non vérifiée"}
+                <span
+                  className={`font-semibold ${
+                    currentLicenseKnown && !currentEditorialDisallowed
+                      ? ""
+                      : "text-red-600 dark:text-red-400"
+                  }`}
+                >
+                  {currentMedia.license || "Licence inconnue / non vérifiée"}
                 </span>
               )}
             </div>
@@ -171,14 +323,66 @@ export const ReplaceMedia: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Search Wikimedia Commons */}
-      <div className="mb-4">
-        <Typography.Text strong className="block mb-1.5 text-xs text-gray-700 dark:text-gray-300">
-          Rechercher des médias légaux libres de droits (Wikimedia Commons) :
-        </Typography.Text>
+      {/* Multi-Provider Stock & Archive Search */}
+      <div className="mb-4 space-y-2.5">
+        <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+          <Typography.Text strong className="text-xs text-gray-700 dark:text-gray-300">
+            Rechercher des médias libres et archives éditoriales :
+          </Typography.Text>
+          <Flex gap={4} wrap="wrap">
+            {(["pixabay", "unsplash", "europeana", "openverse", "wikimedia"] as MediaProviderId[]).map(
+              (prov) => (
+                <Tag
+                  key={prov}
+                  color={providerStatus[prov] ? PROVIDER_LABELS[prov].color : "default"}
+                  className="text-[10px] !mr-0"
+                >
+                  {PROVIDER_LABELS[prov].label}
+                  {!providerStatus[prov] ? " (clé requise)" : ""}
+                </Tag>
+              )
+            )}
+          </Flex>
+        </Flex>
+
+        <Flex gap="small" wrap="wrap" align="center">
+          <Segmented
+            size="small"
+            value={providerFilter}
+            onChange={(val) => setProviderFilter(val as ProviderFilter)}
+            options={[
+              { label: "Tous", value: "all" },
+              { label: "Pixabay", value: "pixabay" },
+              { label: "Unsplash", value: "unsplash" },
+              { label: "Europeana", value: "europeana" },
+              { label: "Openverse", value: "openverse" },
+              { label: "Wikimedia", value: "wikimedia" },
+            ]}
+          />
+          <Segmented
+            size="small"
+            value={mediaTypeFilter}
+            onChange={(val) => setMediaTypeFilter(val as MediaTypeFilter)}
+            options={[
+              { label: "Tous", value: "all" },
+              { label: "Images", value: "image" },
+              { label: "Vidéos", value: "video" },
+            ]}
+          />
+        </Flex>
+
+        {providerFilter !== "all" && !providerStatus[providerFilter] && (
+          <Alert
+            type="info"
+            showIcon
+            className="text-xs"
+            title={`Clé serveur non configurée pour ${PROVIDER_LABELS[providerFilter].label}. Openverse et Wikimedia Commons restent immédiatement disponibles.`}
+          />
+        )}
+
         <Flex gap="small">
           <Input
-            placeholder="Ex : Tour Eiffel, Parlement européen, manifestation..."
+            placeholder="Ex : Tour Eiffel, Parlement européen, transition énergétique..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             onPressEnter={handleSearch}
@@ -194,46 +398,102 @@ export const ReplaceMedia: React.FC<Props> = ({
       {/* Search Results */}
       {isSearching && (
         <div className="py-6 text-center">
-          <Spin tip="Interrogation de Wikimedia Commons..." />
+          <Spin tip="Interrogation des bibliothèques média..." />
         </div>
       )}
 
       {!isSearching && hasSearched && searchResults.length === 0 && (
         <Empty
           image={Empty.PRESENTED_IMAGE_SIMPLE}
-          description="Aucun média libre trouvé sur Wikimedia pour cette recherche."
+          description="Aucun média trouvé pour cette recherche ou ce fournisseur."
           className="my-3"
         />
       )}
 
       {!isSearching && searchResults.length > 0 && (
         <div className="mb-4">
-          <Typography.Text strong className="block mb-2 text-xs text-gray-500 uppercase tracking-wider">
-            Résultats Wikimedia Commons ({searchResults.length}) :
+          <Typography.Text
+            strong
+            className="block mb-2 text-xs text-gray-500 uppercase tracking-wider"
+          >
+            Résultats ({searchResults.length}) :
           </Typography.Text>
-          <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-56 overflow-y-auto p-1 bg-gray-50 dark:bg-gray-800/50 rounded-lg">
-            {searchResults.map((item) => (
-              <div
-                key={item.id}
-                onClick={() => handleSelectWikimedia(item)}
-                className="group relative cursor-pointer rounded overflow-hidden border border-gray-200 dark:border-gray-700 hover:border-blue-500 bg-white dark:bg-gray-900 transition-all shadow-2xs hover:shadow-sm"
-              >
-                <img
-                  src={item.thumbnail}
-                  alt={item.title}
-                  className="w-full h-20 object-cover group-hover:scale-105 transition-transform duration-150"
-                  loading="lazy"
-                />
-                <div className="p-1">
-                  <div className="text-[10px] font-semibold truncate text-gray-800 dark:text-gray-200" title={item.title}>
-                    {item.title}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-64 overflow-y-auto p-1 bg-gray-50 dark:bg-gray-800/50 rounded-lg">
+            {searchResults.map((item, index) => {
+              const prov = item.provider || "wikimedia";
+              const provMeta = PROVIDER_LABELS[prov] || PROVIDER_LABELS.wikimedia;
+              const editorialOk = item.editorialUseAllowed !== false;
+              const linkUrl = item.sourceUrl || item.url;
+
+              return (
+                <div
+                  key={`${prov}-${item.mediaId || item.id || index}`}
+                  onClick={() => handleSelectMediaResult(item)}
+                  className={`group relative cursor-pointer rounded overflow-hidden border transition-all shadow-2xs hover:shadow-sm bg-white dark:bg-gray-900 ${
+                    editorialOk
+                      ? "border-gray-200 dark:border-gray-700 hover:border-blue-500"
+                      : "border-red-300 dark:border-red-800 hover:border-red-500"
+                  }`}
+                >
+                  <div className="relative">
+                    <img
+                      src={item.thumbnail}
+                      alt={item.title || item.description || "Média"}
+                      className="w-full h-24 object-cover group-hover:scale-105 transition-transform duration-150"
+                      loading="lazy"
+                    />
+                    <Tag
+                      color={provMeta.color}
+                      className="absolute top-1 left-1 text-[9px] px-1 py-0 leading-tight m-0"
+                    >
+                      {provMeta.label}
+                    </Tag>
+                    {item.type === "video" && (
+                      <Tag
+                        color="magenta"
+                        className="absolute top-1 right-1 text-[9px] px-1 py-0 leading-tight m-0"
+                      >
+                        ▶ Vidéo
+                      </Tag>
+                    )}
                   </div>
-                  <Tag color="blue" className="text-[9px] px-1 py-0 leading-tight m-0 mt-0.5 max-w-full truncate">
-                    {item.license || "CC"}
-                  </Tag>
+                  <div className="p-1.5 space-y-1">
+                    <div
+                      className="text-[10px] font-semibold truncate text-gray-800 dark:text-gray-200"
+                      title={item.title || item.description}
+                    >
+                      {item.title || item.description || "Média"}
+                    </div>
+                    <div
+                      className="text-[9px] text-gray-500 truncate"
+                      title={item.attribution}
+                    >
+                      {item.attribution}
+                    </div>
+                    <Flex justify="space-between" align="center" gap={4}>
+                      <Tag
+                        color={editorialOk ? "blue" : "error"}
+                        className="text-[9px] px-1 py-0 leading-tight m-0 max-w-[115px] truncate"
+                      >
+                        {editorialOk ? item.license || "Libre" : `⚠️ ${item.license || "Restreint"}`}
+                      </Tag>
+                      {linkUrl && (
+                        <a
+                          href={linkUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          title="Voir la source d'origine"
+                          className="text-[10px] text-blue-600 hover:underline inline-flex items-center"
+                        >
+                          <LinkOutlined />
+                        </a>
+                      )}
+                    </Flex>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -241,8 +501,11 @@ export const ReplaceMedia: React.FC<Props> = ({
       {/* Media from original article */}
       {alternativeMedia.length > 0 && (
         <div>
-          <Typography.Text strong className="block mb-2 text-xs text-gray-500 uppercase tracking-wider">
-            Médias de l'article source :
+          <Typography.Text
+            strong
+            className="block mb-2 text-xs text-gray-500 uppercase tracking-wider"
+          >
+            Médias de l&apos;article source :
           </Typography.Text>
           <Flex gap="small" wrap="wrap">
             {alternativeMedia.map((asset, idx) => {

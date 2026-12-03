@@ -30,6 +30,7 @@ import {
 } from "@ant-design/icons";
 import {
   ClusterArticle,
+  MediastackQuotaStatus,
   NEWS_CATEGORIES,
   NewsCategory,
   RankedNewsItem,
@@ -37,7 +38,7 @@ import {
   normalizeNewsCategory,
 } from "@/types";
 
-export type SourceProviderFilter = "all" | "rss" | "worldnews";
+export type SourceProviderFilter = "all" | "rss" | "worldnews" | "mediastack";
 
 export interface SourceStatus {
   id: string;
@@ -71,9 +72,13 @@ interface Props {
   worldNewsQuota?: WorldNewsQuotaStatus | null;
   worldNewsLoading?: boolean;
   worldNewsNotice?: string | null;
+  mediastackQuota?: MediastackQuotaStatus | null;
+  mediastackLoading?: boolean;
+  mediastackNotice?: string | null;
   disabled?: boolean;
   onRefresh: () => void;
   onRefreshWorldNews?: () => void;
+  onLoadMediastack?: () => void;
   onToggleSelect: (item: RankedNewsItem) => void;
   onSelectSuggested: () => void;
   onStartSingleStory: (item: RankedNewsItem) => void;
@@ -106,9 +111,13 @@ export const NewsroomQueue: FC<Props> = ({
   worldNewsQuota,
   worldNewsLoading = false,
   worldNewsNotice = null,
+  mediastackQuota,
+  mediastackLoading = false,
+  mediastackNotice = null,
   disabled = false,
   onRefresh,
   onRefreshWorldNews,
+  onLoadMediastack,
   onToggleSelect,
   onSelectSuggested,
   onStartSingleStory,
@@ -127,18 +136,25 @@ export const NewsroomQueue: FC<Props> = ({
     item.sourceProvider === "worldnews" ||
     (item.clusterArticles || []).some((c) => c.sourceProvider === "worldnews");
 
+  const hasMediastackProvider = (item: RankedNewsItem): boolean =>
+    item.sourceProvider === "mediastack" ||
+    (item.clusterArticles || []).some((c) => c.sourceProvider === "mediastack");
+
   const hasRssProvider = (item: RankedNewsItem): boolean =>
-    item.sourceProvider !== "worldnews" ||
-    (item.clusterArticles || []).some((c) => c.sourceProvider !== "worldnews");
+    !item.sourceProvider ||
+    item.sourceProvider === "rss" ||
+    (item.clusterArticles || []).some((c) => !c.sourceProvider || c.sourceProvider === "rss");
 
   const sourceCounts = useMemo(() => {
     let rss = 0;
     let worldnews = 0;
+    let mediastack = 0;
     for (const item of items) {
       if (hasRssProvider(item)) rss += 1;
       if (hasWorldNewsProvider(item)) worldnews += 1;
+      if (hasMediastackProvider(item)) mediastack += 1;
     }
-    return { all: items.length, rss, worldnews };
+    return { all: items.length, rss, worldnews, mediastack };
   }, [items]);
 
   const categoryCounts = useMemo(() => {
@@ -153,6 +169,7 @@ export const NewsroomQueue: FC<Props> = ({
     for (const item of items) {
       if (activeSourceFilter === "rss" && !hasRssProvider(item)) continue;
       if (activeSourceFilter === "worldnews" && !hasWorldNewsProvider(item)) continue;
+      if (activeSourceFilter === "mediastack" && !hasMediastackProvider(item)) continue;
       const cat = normalizeNewsCategory(item.category || item.region);
       counts[cat] += 1;
     }
@@ -164,6 +181,7 @@ export const NewsroomQueue: FC<Props> = ({
     return items.filter((item) => {
       if (activeSourceFilter === "rss" && !hasRssProvider(item)) return false;
       if (activeSourceFilter === "worldnews" && !hasWorldNewsProvider(item)) return false;
+      if (activeSourceFilter === "mediastack" && !hasMediastackProvider(item)) return false;
 
       const cat = normalizeNewsCategory(item.category || item.region);
       if (activeCategory !== "all" && cat !== activeCategory) {
@@ -186,18 +204,41 @@ export const NewsroomQueue: FC<Props> = ({
 
   const quotaBadge = useMemo(() => {
     if (!worldNewsQuota || !worldNewsQuota.configured) {
-      return { color: "default", text: "World News API : non configurée" };
+      return { color: "default", text: "World News : non configurée" };
     }
     if (worldNewsQuota.exhausted) {
-      return { color: "error", text: "World News API : 0/50 pts (épuisé)" };
+      return { color: "error", text: "World News : 0/50 pts (épuisé)" };
     }
     if (worldNewsQuota.quotaLeft !== null && worldNewsQuota.quotaLeft !== undefined) {
       const left = Math.round(worldNewsQuota.quotaLeft);
       const color = left > 15 ? "green" : left >= 5 ? "orange" : "red";
-      return { color, text: `World News API : ${left}/50 pts` };
+      return { color, text: `World News : ${left}/50 pts` };
     }
-    return { color: "cyan", text: "World News API : prête (50 pts/j)" };
+    return { color: "cyan", text: "World News : prête (50 pts/j)" };
   }, [worldNewsQuota]);
+
+  const mediastackBadge = useMemo(() => {
+    const delayed = mediastackQuota?.delayedNotice || "données différées • non commercial";
+    if (!mediastackQuota || !mediastackQuota.configured) {
+      return {
+        color: "default",
+        text: `Mediastack : non configurée (${delayed})`,
+      };
+    }
+    const used = mediastackQuota.requestsUsed ?? 0;
+    const limit = mediastackQuota.monthlyLimit ?? 100;
+    if (mediastackQuota.exhausted) {
+      return {
+        color: "error",
+        text: `Mediastack : ${used}/${limit} req/mois (épuisé) — ${delayed}`,
+      };
+    }
+    const color = used >= 85 ? "orange" : "purple";
+    return {
+      color,
+      text: `Mediastack : ${used}/${limit} req/mois — ${delayed}`,
+    };
+  }, [mediastackQuota]);
 
   const handleAddRssSource = async (values: { name: string; url: string; category: NewsCategory }) => {
     setAddingRss(true);
@@ -275,6 +316,17 @@ export const NewsroomQueue: FC<Props> = ({
               {quotaBadge.text}
             </Tag>
           </Tooltip>
+          <Tooltip
+            title={
+              mediastackQuota?.updatedAt
+                ? `Dernier appel Mediastack (${mediastackQuota.month}) : ${formatDateFr(mediastackQuota.updatedAt)}`
+                : "Quota mensuel gratuit Mediastack (100 req/mois, déclenchement manuel uniquement, cache 4h)"
+            }
+          >
+            <Tag color={mediastackBadge.color} className="!mr-0">
+              {mediastackBadge.text}
+            </Tag>
+          </Tooltip>
           {cachedAt && (
             <Typography.Text type="secondary" className="text-xs">
               Cache : {Math.max(0, Math.floor((Date.now() - new Date(cachedAt).getTime()) / 60000))} min
@@ -321,6 +373,32 @@ export const NewsroomQueue: FC<Props> = ({
               </Button>
             </Tooltip>
           )}
+          {onLoadMediastack && (
+            <Tooltip
+              title={
+                !mediastackQuota?.configured
+                  ? "Ajoutez MEDIASTACK_API_KEY dans .env.local pour activer Mediastack"
+                  : mediastackQuota?.exhausted
+                    ? "Quota mensuel Mediastack épuisé (100/100 req)"
+                    : "Charger manuellement Mediastack FR (consomme 1 req/mois sur 100, cache 4h)"
+              }
+            >
+              <Button
+                size="small"
+                icon={<GlobalOutlined />}
+                onClick={onLoadMediastack}
+                loading={mediastackLoading}
+                disabled={
+                  disabled ||
+                  loading ||
+                  !mediastackQuota?.configured ||
+                  Boolean(mediastackQuota?.exhausted)
+                }
+              >
+                Charger Mediastack (1 req)
+              </Button>
+            </Tooltip>
+          )}
           <Button
             icon={<ReloadOutlined />}
             onClick={onRefresh}
@@ -360,6 +438,13 @@ export const NewsroomQueue: FC<Props> = ({
                 onClick={() => setActiveSourceFilter("worldnews")}
               >
                 World News API ({sourceCounts.worldnews})
+              </Button>
+              <Button
+                size="small"
+                type={activeSourceFilter === "mediastack" ? "primary" : "default"}
+                onClick={() => setActiveSourceFilter("mediastack")}
+              >
+                Mediastack ({sourceCounts.mediastack})
               </Button>
             </Flex>
           </Flex>
@@ -408,6 +493,7 @@ export const NewsroomQueue: FC<Props> = ({
 
       {rankingNotice && <Alert className="mb-3" type="info" showIcon title={rankingNotice} />}
       {worldNewsNotice && <Alert className="mb-3" type="warning" showIcon title={worldNewsNotice} />}
+      {mediastackNotice && <Alert className="mb-3" type="warning" showIcon title={mediastackNotice} />}
       {error && (
         <Alert
           className="mb-3"
@@ -462,6 +548,11 @@ export const NewsroomQueue: FC<Props> = ({
                         {hasWorldNewsProvider(item) && (
                           <Tag color="cyan" className="!mr-0">
                             World News API
+                          </Tag>
+                        )}
+                        {hasMediastackProvider(item) && (
+                          <Tag color="purple" className="!mr-0">
+                            Mediastack
                           </Tag>
                         )}
                         {(item.text || "").trim().length >= 250 && (

@@ -17,12 +17,14 @@ import { defaultBrands, defaultFetchers, buildDefaultConfig } from "@/lib/consta
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
 import { assembleDailyEdition, FailedEditionStory } from "@/lib/editionBuilder";
 import {
+  fallbackRanking,
   rankNewsWithOllama,
   resetOllamaFallbackStatus,
   wasOllamaFallbackUsed,
 } from "@/services/ollamaClient";
 import {
   DurationOption,
+  MediastackQuotaStatus,
   NewsGroupItem,
   ProjectOption,
   RankedNewsItem,
@@ -82,6 +84,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [worldNewsQuota, setWorldNewsQuota] = useState<WorldNewsQuotaStatus | null>(null);
   const [worldNewsLoading, setWorldNewsLoading] = useState(false);
   const [worldNewsNotice, setWorldNewsNotice] = useState<string | null>(null);
+  const [mediastackQuota, setMediastackQuota] = useState<MediastackQuotaStatus | null>(null);
+  const [mediastackLoading, setMediastackLoading] = useState(false);
+  const [mediastackNotice, setMediastackNotice] = useState<string | null>(null);
+  const loadedMediastackRef = useRef<RankedNewsItem[]>([]);
 
   const {
     setConfig,
@@ -153,6 +159,30 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     }
   };
 
+  const fetchMediastackQuota = async () => {
+    try {
+      const response = await fetch("/api/news/mediastack-quota");
+      if (!response.ok) return;
+      const quota = (await response.json()) as MediastackQuotaStatus;
+      setMediastackQuota(quota);
+    } catch {
+      // ignore quota fetch failure
+    }
+  };
+
+  const mergeWithLoadedMediastack = (baseItems: RankedNewsItem[], msItems: RankedNewsItem[]): RankedNewsItem[] => {
+    if (msItems.length === 0) return baseItems;
+    const seenLinks = new Set(baseItems.map((item) => item.link).filter(Boolean));
+    const seenIds = new Set(baseItems.map((item) => item.id));
+    const additions = msItems.filter(
+      (item) => (!item.link || !seenLinks.has(item.link)) && !seenIds.has(item.id)
+    );
+    return [...baseItems, ...additions].sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return (new Date(b.pubDate).getTime() || 0) - (new Date(a.pubDate).getTime() || 0);
+    });
+  };
+
   const loadNewsroom = async (refresh = false) => {
     setNewsLoading(true);
     setNewsError(null);
@@ -163,7 +193,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         throw new Error(data.error || "Impossible de charger les sources d'actualité.");
       }
       const ranking = await rankNewsWithOllama((data.items || []) as NewsGroupItem[], refresh);
-      setNewsItems(ranking.items);
+      setNewsItems(mergeWithLoadedMediastack(ranking.items, loadedMediastackRef.current));
       setSuggestedIds(ranking.suggestedIds || ranking.items.slice(0, MAX_EDITION_STORIES).map((i) => i.id));
       setSourceStatuses(data.sources || []);
       setNewsCachedAt(data.cachedAt || ranking.cachedAt);
@@ -222,9 +252,65 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     }
   };
 
+  const handleLoadMediastack = async () => {
+    setMediastackLoading(true);
+    setMediastackNotice(null);
+    try {
+      const response = await fetch("/api/news/mediastack");
+      const data = await response.json();
+      if (data.quota) {
+        setMediastackQuota(data.quota as MediastackQuotaStatus);
+      } else {
+        void fetchMediastackQuota();
+      }
+
+      if (!data.configured) {
+        message.warning("Clé MEDIASTACK_API_KEY non configurée côté serveur.");
+        return;
+      }
+
+      if (!data.success) {
+        const errMsg = data.error || "Impossible de charger Mediastack.";
+        setMediastackNotice(errMsg);
+        message.warning(errMsg);
+        return;
+      }
+
+      const grouped = Array.isArray(data.groupedItems)
+        ? (data.groupedItems as NewsGroupItem[])
+        : [];
+      const rankedMediastack = fallbackRanking(grouped).items.map((item) => ({
+        ...item,
+        sourceProvider: "mediastack" as const,
+        reason: "Chargé manuellement depuis Mediastack FR (données différées).",
+      }));
+      loadedMediastackRef.current = rankedMediastack;
+
+      setNewsItems((prev) => {
+        const withoutOldMs = prev.filter((item) => item.sourceProvider !== "mediastack");
+        return mergeWithLoadedMediastack(withoutOldMs, rankedMediastack);
+      });
+
+      const used = data.quota?.requestsUsed;
+      const limit = data.quota?.monthlyLimit ?? 100;
+      message.success(
+        typeof used === "number"
+          ? `Mediastack chargé (${rankedMediastack.length} sujets, quota ${used}/${limit} req/mois).`
+          : `Mediastack chargé (${rankedMediastack.length} sujets).`
+      );
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : "Erreur lors du chargement Mediastack.";
+      setMediastackNotice(errMsg);
+      message.error(errMsg);
+    } finally {
+      setMediastackLoading(false);
+    }
+  };
+
   useEffect(() => {
     void loadNewsroom();
     void fetchWorldNewsQuota();
+    void fetchMediastackQuota();
   }, []);
 
   const handleToggleSelectStory = (item: RankedNewsItem) => {
@@ -592,9 +678,13 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             worldNewsQuota={worldNewsQuota}
             worldNewsLoading={worldNewsLoading}
             worldNewsNotice={worldNewsNotice}
+            mediastackQuota={mediastackQuota}
+            mediastackLoading={mediastackLoading}
+            mediastackNotice={mediastackNotice}
             disabled={anyBusy}
             onRefresh={() => void loadNewsroom(true)}
             onRefreshWorldNews={() => void handleRefreshWorldNews()}
+            onLoadMediastack={() => void handleLoadMediastack()}
             onToggleSelect={handleToggleSelectStory}
             onSelectSuggested={handleSelectSuggested}
             onStartSingleStory={startFromNewsCard}

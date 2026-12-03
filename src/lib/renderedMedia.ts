@@ -121,7 +121,7 @@ export function hasKnownVerifiedLicense(license?: string | null): boolean {
     return false;
   }
   if (
-    /\b(unknown|inconnue?|unverified|non verifiee?|non specifiee?|unspecified)\b/i.test(
+    /\b(unknown|inconnue?|unverified|non verifiee?|non specifiee?|unspecified|in copyright|copyright not evaluated|all rights reserved|tous droits reserves|rights reserved|restricted)\b/i.test(
       normalized
     )
   ) {
@@ -133,9 +133,16 @@ export function hasKnownVerifiedLicense(license?: string | null): boolean {
 export function isOpenCommonsLicense(license?: string | null): boolean {
   if (!hasKnownVerifiedLicense(license)) return false;
   const normalized = normalizeLicenseText(license);
-  return /^(cc[\s-]?0|cc[\s-]?by|public domain|domaine public|pdm|etalab|licence ouverte)/i.test(
+  return /^(cc[\s-]?0|cc[\s-]?by(?!-nc|-nd)|public domain|domaine public|pdm|etalab|licence ouverte)/i.test(
     normalized
   );
+}
+
+export function isFreeEditorialProviderLicense(license?: string | null): boolean {
+  if (isOpenCommonsLicense(license)) return true;
+  if (!hasKnownVerifiedLicense(license)) return false;
+  const normalized = normalizeLicenseText(license);
+  return /^(pixabay content license|unsplash license)/i.test(normalized);
 }
 
 export function isVectorOrDataScene(segment: SegmentType): boolean {
@@ -195,8 +202,25 @@ export function getRenderedMedia(segment: SegmentType): MediaAssetType[] {
 function inferMediaSource(media: MediaAssetType): string {
   const url = getMediaUrlValue(media);
   if (media.source?.trim()) return media.source.trim();
+  if ("provider" in media && media.provider) {
+    switch (media.provider) {
+      case "pixabay":
+        return "Pixabay";
+      case "unsplash":
+        return "Unsplash";
+      case "europeana":
+        return "Europeana";
+      case "openverse":
+        return "Openverse";
+      case "wikimedia":
+        return "Wikimedia Commons";
+    }
+  }
   if (url.includes("wikimedia")) return "Wikimedia Commons";
   if (url.includes("openverse")) return "Openverse";
+  if (url.includes("pixabay.com")) return "Pixabay";
+  if (url.includes("unsplash.com")) return "Unsplash";
+  if (url.includes("europeana.eu")) return "Europeana";
   return "Média externe";
 }
 
@@ -220,12 +244,31 @@ export function formatMediaAttributionText(
 
   const author = inferMediaAuthor(media);
   const license = (media.license || "").trim();
+  const providerSource =
+    "provider" in media && media.provider
+      ? media.provider === "wikimedia"
+        ? "Wikimedia Commons"
+        : media.provider === "openverse"
+          ? "Openverse"
+          : media.provider === "pixabay"
+            ? "Pixabay"
+            : media.provider === "unsplash"
+              ? "Unsplash"
+              : "Europeana"
+      : "";
   const source =
     media.source?.trim() ||
+    providerSource ||
     (url.includes("wikimedia")
       ? "Wikimedia Commons"
       : url.includes("openverse")
       ? "Openverse"
+      : url.includes("pixabay.com")
+      ? "Pixabay"
+      : url.includes("unsplash.com")
+      ? "Unsplash"
+      : url.includes("europeana.eu")
+      ? "Europeana"
       : "");
 
   const prefix = media.type === "video" ? "🎥 Vidéo" : "📷 Photo";
@@ -375,7 +418,10 @@ export function evaluateSegmentMediaRights(
   const expectedHash = computeMediaRightsHash(activeMedia);
   const audit = activeMedia.rightsAudit || segment.rightsAudit || null;
 
-  if (!hasKnownVerifiedLicense(license)) {
+  const editorialDisallowed =
+    "editorialUseAllowed" in activeMedia && activeMedia.editorialUseAllowed === false;
+
+  if (editorialDisallowed || !hasKnownVerifiedLicense(license)) {
     return {
       tabIndex,
       storyId,
@@ -398,7 +444,9 @@ export function evaluateSegmentMediaRights(
       licenseUrl,
       expectedHash,
       audit,
-      reason: "Licence absente, inconnue ou non vérifiée.",
+      reason: editorialDisallowed
+        ? "Utilisation éditoriale restreinte ou droits réservés sur ce média."
+        : "Licence absente, inconnue ou non vérifiée.",
       unusedMedia,
       blurRegionsCount,
     };
@@ -633,11 +681,15 @@ export function applySegmentLicenseCertification(
     };
   }
 
-  if (validated && !hasKnownVerifiedLicense(activeMedia.license)) {
+  const editorialDisallowed =
+    "editorialUseAllowed" in activeMedia && activeMedia.editorialUseAllowed === false;
+
+  if (validated && (editorialDisallowed || !hasKnownVerifiedLicense(activeMedia.license))) {
     return {
       ok: false,
-      error:
-        "Certification impossible : la licence de ce média est absente ou inconnue. Renseignez une licence vérifiée ou remplacez le média.",
+      error: editorialDisallowed
+        ? "Certification impossible : ce média comporte une restriction de droits interdisant la diffusion éditoriale."
+        : "Certification impossible : la licence de ce média est absente ou inconnue. Renseignez une licence vérifiée ou remplacez le média.",
       segment: {
         ...segment,
         mainMedia: segment.mainMedia

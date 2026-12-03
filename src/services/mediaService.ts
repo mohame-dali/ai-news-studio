@@ -1,16 +1,33 @@
 /**
- * AI News Studio — Openverse & Wikimedia openly licensed image acquisition service.
+ * AI News Studio — Unified Media Acquisition Service
+ * Supports Pixabay, Unsplash, Europeana, Openverse, and Wikimedia Commons
+ * via backend proxy routes with 24h IndexedDB search caching.
  */
 
 import {
   getCachedMediaSearch,
   setCachedMediaSearch,
 } from "@/lib/indexedDbStorage";
+import type { MediaAsset, MediaProviderId } from "@/types";
+
+export type { MediaAsset, MediaProviderId };
+
+export interface MediaProviderStatus {
+  openverse: boolean;
+  wikimedia: boolean;
+  pixabay: boolean;
+  unsplash: boolean;
+  europeana: boolean;
+}
 
 export interface MediaResult {
   id?: string | number;
+  provider?: MediaProviderId;
+  mediaId?: string;
   url: string;
+  localPath?: string;
   type: "video" | "image";
+  mediaType?: "image" | "video";
   attribution: string;
   author: string;
   thumbnail: string;
@@ -20,8 +37,122 @@ export interface MediaResult {
   license?: string;
   licenseUrl?: string;
   source?: string;
+  sourceUrl?: string;
+  editorialUseAllowed?: boolean;
   description?: string;
   title?: string;
+  downloadLocation?: string;
+}
+
+const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
+  pixabay: "Pixabay",
+  unsplash: "Unsplash",
+  europeana: "Europeana",
+  openverse: "Openverse",
+  wikimedia: "Wikimedia Commons",
+};
+
+function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
+  if (item.provider) return item.provider;
+  const src = (item.source || "").toLowerCase();
+  const url = (item.url || "").toLowerCase();
+  if (src.includes("pixabay") || url.includes("pixabay.com")) return "pixabay";
+  if (src.includes("unsplash") || url.includes("unsplash.com")) return "unsplash";
+  if (src.includes("europeana") || url.includes("europeana.eu")) return "europeana";
+  if (src.includes("openverse") || url.includes("openverse")) return "openverse";
+  return "wikimedia";
+}
+
+export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
+  const provider = inferProviderFromResult(item);
+  const mediaType: "image" | "video" =
+    item.mediaType || (item.type === "video" ? "video" : "image");
+  const license = (item.license || "").trim() || "Non spécifiée";
+  const mediaId = String(item.mediaId || item.id || item.url);
+  const sourceUrl = (item.sourceUrl || item.url).trim();
+  const attribution =
+    (item.attribution || "").trim() ||
+    `${mediaType === "video" ? "Vidéo" : "Photo"} : ${item.author || "Créateur"} / ${license} / ${PROVIDER_DISPLAY_NAMES[provider]}`;
+
+  return {
+    provider,
+    mediaId,
+    url: item.url,
+    ...(item.localPath ? { localPath: item.localPath } : {}),
+    license,
+    attribution,
+    sourceUrl,
+    mediaType,
+    editorialUseAllowed: item.editorialUseAllowed ?? true,
+  };
+}
+
+function mapApiItemToMediaResult(
+  item: any,
+  fallbackProvider?: MediaProviderId
+): MediaResult {
+  const provider: MediaProviderId = item.provider || fallbackProvider || inferProviderFromResult(item);
+  const mediaType: "image" | "video" =
+    item.mediaType === "video" || item.type === "video" ? "video" : "image";
+  const license = item.license || "";
+  const author = item.author || "Créateur non indiqué";
+  const source = item.source || PROVIDER_DISPLAY_NAMES[provider];
+  const mediaId = String(item.mediaId || item.id || item.url);
+
+  return {
+    id: item.id || mediaId,
+    provider,
+    mediaId,
+    url: item.url,
+    ...(item.localPath ? { localPath: item.localPath } : {}),
+    type: mediaType,
+    mediaType,
+    attribution:
+      item.attribution ||
+      `${mediaType === "video" ? "Vidéo" : "Photo"} : ${author}${license ? ` / ${license}` : ""} / ${source}`,
+    author,
+    thumbnail: item.thumbnail || item.url,
+    duration: item.duration,
+    width: item.width,
+    height: item.height,
+    license,
+    licenseUrl: item.licenseUrl || "",
+    source,
+    sourceUrl: item.sourceUrl || item.url,
+    editorialUseAllowed:
+      typeof item.editorialUseAllowed === "boolean" ? item.editorialUseAllowed : true,
+    title: item.title,
+    description: item.description,
+    ...(item.downloadLocation ? { downloadLocation: item.downloadLocation } : {}),
+  };
+}
+
+export async function getMediaProvidersStatus(): Promise<MediaProviderStatus> {
+  try {
+    const res = await fetch("/api/media/providers");
+    if (!res.ok) {
+      return {
+        openverse: true,
+        wikimedia: true,
+        pixabay: false,
+        unsplash: false,
+        europeana: false,
+      };
+    }
+    const data = await res.json();
+    if (data?.providers) {
+      return data.providers as MediaProviderStatus;
+    }
+  } catch {
+    // ignore fetch error
+  }
+  return {
+    openverse: true,
+    wikimedia: true,
+    pixabay: false,
+    unsplash: false,
+    europeana: false,
+  };
 }
 
 /**
@@ -51,24 +182,9 @@ export async function searchWikimediaMedia(query: string, limit = 10): Promise<M
       return [];
     }
 
-    const mapped = (data.items as any[]).map((item): MediaResult => ({
-      id: item.id,
-      url: item.url,
-      type: item.type === "video" ? "video" : "image",
-      attribution:
-        item.attribution ||
-        `Photo : ${item.author || "Contributeur"} / ${item.license || "CC"} / Wikimedia Commons`,
-      author: item.author || "Contributeur Wikimedia",
-      thumbnail: item.thumbnail || item.url,
-      duration: item.duration,
-      width: item.width,
-      height: item.height,
-      license: item.license || "",
-      licenseUrl: item.licenseUrl || "",
-      source: "Wikimedia Commons",
-      title: item.title,
-      description: item.description,
-    }));
+    const mapped = (data.items as any[]).map((item) =>
+      mapApiItemToMediaResult(item, "wikimedia")
+    );
 
     if (mapped.length > 0) {
       await setCachedMediaSearch("wikimedia", cacheKeyQuery, mapped);
@@ -77,6 +193,181 @@ export async function searchWikimediaMedia(query: string, limit = 10): Promise<M
   } catch (err) {
     console.warn("[MediaService] Failed to fetch media from Wikimedia API:", err);
     return [];
+  }
+}
+
+export async function searchPixabayMedia(
+  query: string,
+  options: { type?: "image" | "video" | "all"; limit?: number } = {}
+): Promise<MediaResult[]> {
+  if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
+  const type = options.type || "image";
+  const limit = options.limit || 10;
+  const cacheKeyQuery = `${cleanQuery}::${type}::${limit}`;
+
+  try {
+    const cached = await getCachedMediaSearch<MediaResult>("pixabay", cacheKeyQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/pixabay?query=${encodeURIComponent(cleanQuery)}&type=${type}&limit=${limit}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.items) || data.items.length === 0) {
+      return [];
+    }
+
+    const mapped = (data.items as any[]).map((item) => mapApiItemToMediaResult(item, "pixabay"));
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("pixabay", cacheKeyQuery, mapped);
+    }
+    return mapped;
+  } catch (err) {
+    console.warn("[MediaService] Pixabay search failed:", err);
+    return [];
+  }
+}
+
+export async function searchUnsplashMedia(query: string, limit = 10): Promise<MediaResult[]> {
+  if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
+  const cacheKeyQuery = `${cleanQuery}::${limit}`;
+
+  try {
+    const cached = await getCachedMediaSearch<MediaResult>("unsplash", cacheKeyQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/unsplash?query=${encodeURIComponent(cleanQuery)}&limit=${limit}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.items) || data.items.length === 0) {
+      return [];
+    }
+
+    const mapped = (data.items as any[]).map((item) => mapApiItemToMediaResult(item, "unsplash"));
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("unsplash", cacheKeyQuery, mapped);
+    }
+    return mapped;
+  } catch (err) {
+    console.warn("[MediaService] Unsplash search failed:", err);
+    return [];
+  }
+}
+
+export async function trackUnsplashDownload(downloadLocation?: string): Promise<void> {
+  if (!downloadLocation || !downloadLocation.startsWith("https://api.unsplash.com/")) {
+    return;
+  }
+  try {
+    await fetch("/api/media/unsplash/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ downloadLocation }),
+    });
+  } catch {
+    // non-blocking telemetry compliance ping
+  }
+}
+
+export async function searchEuropeanaMedia(
+  query: string,
+  options: { limit?: number; reusability?: "open" | "all" } = {}
+): Promise<MediaResult[]> {
+  if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
+  const limit = options.limit || 10;
+  const reusability = options.reusability || "open";
+  const cacheKeyQuery = `${cleanQuery}::${reusability}::${limit}`;
+
+  try {
+    const cached = await getCachedMediaSearch<MediaResult>("europeana", cacheKeyQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/europeana?query=${encodeURIComponent(cleanQuery)}&limit=${limit}&reusability=${reusability}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.items) || data.items.length === 0) {
+      return [];
+    }
+
+    const mapped = (data.items as any[]).map((item) => mapApiItemToMediaResult(item, "europeana"));
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("europeana", cacheKeyQuery, mapped);
+    }
+    return mapped;
+  } catch (err) {
+    console.warn("[MediaService] Europeana search failed:", err);
+    return [];
+  }
+}
+
+export async function searchUnifiedMedia(
+  query: string,
+  options: {
+    providers?: MediaProviderId[];
+    type?: "image" | "video" | "all";
+    limit?: number;
+  } = {}
+): Promise<{
+  items: MediaResult[];
+  providers?: MediaProviderStatus;
+  providerStatus?: Record<string, { configured: boolean; ok: boolean; count: number; error?: string }>;
+}> {
+  if (!query || !query.trim()) {
+    return { items: [] };
+  }
+  const cleanQuery = query.trim();
+  const providers =
+    options.providers && options.providers.length > 0
+      ? options.providers
+      : (["pixabay", "unsplash", "europeana", "openverse", "wikimedia"] as MediaProviderId[]);
+  const type = options.type || "all";
+  const limit = options.limit || 6;
+  const cacheKey = `${providers.slice().sort().join(",")}::${type}::${limit}::${cleanQuery}`;
+
+  try {
+    const cached = await getCachedMediaSearch<MediaResult>("unified", cacheKey);
+    if (cached && cached.length > 0) {
+      const status = await getMediaProvidersStatus();
+      return { items: cached, providers: status };
+    }
+
+    const endpoint = `/api/media/search?query=${encodeURIComponent(cleanQuery)}&providers=${encodeURIComponent(providers.join(","))}&type=${type}&limit=${limit}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) {
+      return { items: [] };
+    }
+
+    const data = await res.json();
+    const mapped = Array.isArray(data.items)
+      ? (data.items as any[]).map((item) => mapApiItemToMediaResult(item))
+      : [];
+
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("unified", cacheKey, mapped);
+    }
+
+    return {
+      items: mapped,
+      providers: data.providers as MediaProviderStatus | undefined,
+      providerStatus: data.providerStatus,
+    };
+  } catch (err) {
+    console.warn("[MediaService] Unified search failed:", err);
+    return { items: [] };
   }
 }
 
@@ -97,8 +388,7 @@ const FRENCH_STOP_WORDS = new Set([
  */
 export function extractKeywords(title: string, text: string = ""): string[] {
   const combined = `${title} ${text.slice(0, 300)}`;
-  
-  // Clean punctuation and normalize
+
   const tokens = combined
     .toLowerCase()
     .replace(/[«»"'\(\)\[\],.;:!?\/\\]/g, " ")
@@ -106,13 +396,11 @@ export function extractKeywords(title: string, text: string = ""): string[] {
     .map((w) => w.trim())
     .filter((w) => w.length > 3 && !FRENCH_STOP_WORDS.has(w) && !/^\d+$/.test(w));
 
-  // Count word frequencies
   const freqMap = new Map<string, number>();
   tokens.forEach((t) => {
     freqMap.set(t, (freqMap.get(t) || 0) + 1);
   });
 
-  // Prioritize capitalized tokens from original title
   const titleTokens = title
     .replace(/[«»"'\(\)\[\],.;:!?\/\\]/g, " ")
     .split(/\s+/)
@@ -120,7 +408,6 @@ export function extractKeywords(title: string, text: string = ""): string[] {
 
   const prioritized: string[] = [];
 
-  // Pick first 2 title tokens if available
   for (const t of titleTokens) {
     const clean = t.toLowerCase();
     if (!prioritized.includes(clean)) {
@@ -129,7 +416,6 @@ export function extractKeywords(title: string, text: string = ""): string[] {
     }
   }
 
-  // Complete with most frequent body tokens
   const sortedByFreq = Array.from(freqMap.entries())
     .sort((a, b) => b[1] - a[1])
     .map(([w]) => w);
@@ -170,20 +456,9 @@ export async function fetchMediaFromOpenverse(query: string): Promise<MediaResul
       return [];
     }
 
-    const mapped = data.items.map((item: any): MediaResult => ({
-      id: item.id,
-      url: item.url,
-      type: "image",
-      attribution: item.attribution || `Photo : ${item.author || "Créateur non indiqué"} / ${item.license || "CC BY"} / Openverse`,
-      author: item.author || "Créateur non indiqué",
-      thumbnail: item.thumbnail || item.url,
-      width: item.width,
-      height: item.height,
-      license: item.license || "CC BY",
-      licenseUrl: item.licenseUrl || "https://creativecommons.org/licenses/",
-      source: "Openverse",
-      title: item.title,
-    }));
+    const mapped = data.items.map((item: any): MediaResult =>
+      mapApiItemToMediaResult(item, "openverse")
+    );
 
     if (mapped.length > 0) {
       await setCachedMediaSearch("openverse", cleanQuery, mapped);
@@ -205,10 +480,8 @@ export async function fetchMediaForArticle(
   const keywords = extractKeywords(title, text);
   const primaryQuery = keywords.join(" ");
 
-  // 1. Try with the extracted multi-keyword query
   let results = await fetchMediaFromOpenverse(primaryQuery);
 
-  // 2. If no results, try with the primary keyword alone
   if (results.length === 0 && keywords.length > 1) {
     results = await fetchMediaFromOpenverse(keywords[0]);
   }
@@ -231,7 +504,6 @@ export async function fetchMediaCollectionForSegments(
   for (let i = 0; i < sentences.length; i++) {
     const sentence = sentences[i];
     const sentenceKeywords = extractKeywords(sentence);
-    // Combine segment keyword with article context
     const query = sentenceKeywords.length > 0
       ? `${sentenceKeywords[0]} ${articleKeywords[0] || ""}`.trim()
       : articleKeywords.join(" ");
