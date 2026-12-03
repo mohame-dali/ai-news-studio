@@ -7,6 +7,7 @@ import { fr } from "@/lib/i18n";
 import {
   DEFAULT_FRENCH_TTS_VOICE,
   fetchAvailableTtsVoices,
+  resolveEffectiveVoice,
   type TtsVoiceOption,
 } from "@/services/ttsService";
 
@@ -72,8 +73,10 @@ export const EditConfig: FC = () => {
     { name: "voice-sample.wav", type: "Clip Audio Voix Off", path: "/assets/voice-sample.wav" },
   ];
 
-  const currentGlobalVoice =
-    config?.config?.people?.default?.voice || DEFAULT_FRENCH_TTS_VOICE;
+  const currentGlobalVoice = resolveEffectiveVoice({
+    configVoice: config?.config?.people?.default?.voice,
+    kokoroActive: kokoroAvailable,
+  });
 
   const handleGlobalVoiceChange = (nextVoice: string) => {
     if (!config?.config) return;

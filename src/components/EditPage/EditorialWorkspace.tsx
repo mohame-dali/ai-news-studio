@@ -50,6 +50,7 @@ import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
 import {
   DEFAULT_FRENCH_TTS_VOICE,
   fetchAvailableTtsVoices,
+  resolveEffectiveVoice,
   type TtsVoiceOption,
 } from "@/services/ttsService";
 import {
@@ -130,8 +131,15 @@ export const EditorialWorkspace: FC<Props> = ({
   const extractionWarning = tab.extractionWarning || source?.extractionWarning;
   const firstSegment = segments[0];
   const hookVariants = firstSegment?.hookVariants || [];
-  const selectedVoiceValue = tab.voice ?? tab.manuscript?.meta?.voice ?? undefined;
-  const effectiveDefaultVoice = defaultVoice || DEFAULT_FRENCH_TTS_VOICE;
+  const rawSelectedVoice = (tab.voice ?? tab.manuscript?.meta?.voice ?? "").trim();
+  const selectedVoiceValue =
+    rawSelectedVoice && rawSelectedVoice.toLowerCase() !== "fr-fr-standard"
+      ? rawSelectedVoice
+      : undefined;
+  const effectiveDefaultVoice = resolveEffectiveVoice({
+    configVoice: defaultVoice,
+    kokoroActive: kokoroAvailable,
+  });
   const activeBeats: EditorialBeats = useMemo(() => {
     const segBeats = segments.find((s) => s.editorialBeats)?.editorialBeats;
     return {

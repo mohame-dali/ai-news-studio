@@ -138,11 +138,21 @@ export const motionConfig = {
       muted: "#94a3b8",
     },
   },
+  tts: {
+    defaultVoice: "fr-FR-DeniseNeural" as string,
+    kokoroDefaultVoice: "ff_siwis" as string,
+  },
 } as const;
 
 export type MotionPreset = keyof typeof motionConfig.presets;
 export type EditorialFormatPresetId = keyof typeof motionConfig.editorialFormatPresets;
 export type EditorialFormatPreset = (typeof motionConfig.editorialFormatPresets)[EditorialFormatPresetId];
+
+export function getDefaultTtsVoice(kokoroActive = false): string {
+  return kokoroActive
+    ? motionConfig.tts.kokoroDefaultVoice
+    : motionConfig.tts.defaultVoice;
+}
 
 export interface SafeZoneRect {
   left: number;

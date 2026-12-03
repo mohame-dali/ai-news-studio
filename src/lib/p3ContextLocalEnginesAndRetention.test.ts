@@ -5,8 +5,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-import { getSafeZoneRect } from "@/config/motionConfig";
+import { getDefaultTtsVoice, getSafeZoneRect, motionConfig } from "@/config/motionConfig";
 import { buildDeterministicHookVariants } from "@/lib/articleGenerator";
+import { buildDefaultConfig } from "@/lib/constants";
 import {
   applySegmentLicenseCertification,
   evaluateSegmentMediaRights,
@@ -39,6 +40,8 @@ import {
   validateLocalComfyUiUrl,
 } from "../../server/handlers/mediaHandler.ts";
 import {
+  normalizeEdgeVoiceId,
+  normalizeKokoroVoiceId,
   parseWavDurationSeconds,
   probeKokoroAvailability,
   resetTtsCacheForTesting,
@@ -436,6 +439,96 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     assert.equal(fbRes.fallbackUsed, true);
     assert.equal(fbRes.voice, "fr-FR-DeniseNeural");
     assert.equal(fallbackReason.includes("127.0.0.1:19999"), false);
+
+    // Voice normalization & legacy 'fr-FR-standard' migration checks
+    assert.equal(motionConfig.tts.defaultVoice, "fr-FR-DeniseNeural");
+    assert.equal(getDefaultTtsVoice(false), "fr-FR-DeniseNeural");
+    assert.equal(getDefaultTtsVoice(true), "ff_siwis");
+    assert.equal(buildDefaultConfig().people.default.voice, "fr-FR-DeniseNeural");
+    assert.equal(resolveEffectiveVoice({ configVoice: "fr-FR-standard" }), "fr-FR-DeniseNeural");
+    assert.equal(
+      resolveEffectiveVoice({ configVoice: "fr-FR-standard", kokoroActive: true }),
+      "ff_siwis"
+    );
+
+    assert.equal(normalizeKokoroVoiceId("fr-FR-standard"), "ff_siwis");
+    assert.equal(normalizeKokoroVoiceId(""), "ff_siwis");
+    assert.equal(normalizeKokoroVoiceId("unknown-voice"), "ff_siwis");
+    assert.equal(normalizeKokoroVoiceId("kokoro:ff_siwis"), "ff_siwis");
+
+    assert.equal(normalizeEdgeVoiceId("fr-FR-standard"), "fr-FR-DeniseNeural");
+    assert.equal(normalizeEdgeVoiceId(""), "fr-FR-DeniseNeural");
+    assert.equal(normalizeEdgeVoiceId("unknown-voice"), "fr-FR-DeniseNeural");
+    assert.equal(normalizeEdgeVoiceId("ff_siwis"), "fr-FR-DeniseNeural");
+    assert.equal(normalizeEdgeVoiceId("fr-FR-HenriNeural"), "fr-FR-HenriNeural");
+
+    // Legacy 'fr-FR-standard' sent to synthesizeSpeechServer normalizes to fr-FR-DeniseNeural before Edge-TTS
+    resetTtsCacheForTesting();
+    let seenEdgeVoice = "";
+    const legacyRes = await synthesizeSpeechServer({
+      text: "Voix héritée normalisée.",
+      voice: "fr-FR-standard",
+      edgeSynthesizer: async (_text, voice) => {
+        seenEdgeVoice = voice;
+        return {
+          audioBase64: Buffer.from("ID3").toString("base64"),
+          durationSec: 1.0,
+          words: [],
+          mimeType: "audio/mpeg",
+          voice,
+          providerUsed: "msedge-tts",
+        };
+      },
+    });
+    assert.equal(seenEdgeVoice, "fr-FR-DeniseNeural");
+    assert.equal(legacyRes.voice, "fr-FR-DeniseNeural");
+
+    // Local Python Kokoro non-zero exit / missing espeak-ng logs stderr reason and falls back cleanly to Edge-TTS
+    delete process.env.KOKORO_TTS_URL;
+    const pyTmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p3-py-espeak-"));
+    const fakePyPath = path.join(pyTmpDir, "fake-python.sh");
+    await fs.promises.writeFile(
+      fakePyPath,
+      "#!/bin/sh\necho 'RuntimeError: espeak-ng not installed on system' >&2\nexit 1\n",
+      { mode: 0o755 }
+    );
+    process.env.KOKORO_PYTHON_PATH = fakePyPath;
+    resetTtsCacheForTesting();
+
+    const warnLogs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnLogs.push(args.map(String).join(" "));
+    };
+    try {
+      const espeakFbRes = await synthesizeSpeechServer({
+        text: "Test repli espeak-ng.",
+        voice: "ff_siwis",
+        edgeSynthesizer: async (_text, voice) => ({
+          audioBase64: Buffer.from("ID3").toString("base64"),
+          durationSec: 1.2,
+          words: [{ text: "Test", offsetSec: 0, durationSec: 0.4 }],
+          mimeType: "audio/mpeg",
+          voice,
+          providerUsed: "msedge-tts",
+        }),
+      });
+      assert.equal(espeakFbRes.providerUsed, "msedge-tts");
+      assert.equal(espeakFbRes.fallbackUsed, true);
+      assert.equal(espeakFbRes.voice, "fr-FR-DeniseNeural");
+      assert.ok(
+        warnLogs.some((msg) => msg.includes("espeak-ng")),
+        `Expected stderr warn mentioning espeak-ng, got: ${warnLogs.join(" | ")}`
+      );
+      assert.equal(
+        warnLogs.some((msg) => msg.includes(fakePyPath)),
+        false,
+        "Python path must be redacted from logs"
+      );
+    } finally {
+      console.warn = origWarn;
+      await fs.promises.rm(pyTmpDir, { recursive: true, force: true });
+    }
   });
 
   it("3. Enforces localhost-only ComfyUI generation, path confinement, documentary certification ban, and Canvas Reconstitution visuelle badge", async () => {

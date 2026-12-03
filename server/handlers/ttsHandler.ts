@@ -120,6 +120,13 @@ export function resetTtsCacheForTesting(): void {
   ttsCache.clear();
 }
 
+const DEFAULT_EDGE_VOICE = 'fr-FR-DeniseNeural';
+const DEFAULT_KOKORO_VOICE = 'ff_siwis';
+const KNOWN_KOKORO_VOICES = new Set(['ff_siwis']);
+const KNOWN_EDGE_VOICE_MAP = new Map(
+  EDGE_VOICES.map((v) => [v.id.toLowerCase(), v.id])
+);
+
 export function isKokoroVoiceId(voice?: string | null): boolean {
   const clean = (voice || '').trim().toLowerCase();
   return clean === 'ff_siwis' || clean === 'kokoro' || clean.startsWith('kokoro:');
@@ -127,11 +134,22 @@ export function isKokoroVoiceId(voice?: string | null): boolean {
 
 export function normalizeKokoroVoiceId(voice?: string | null): string {
   const clean = (voice || '').trim();
-  if (!clean || clean.toLowerCase() === 'kokoro') return 'ff_siwis';
-  if (clean.toLowerCase().startsWith('kokoro:')) {
-    return clean.slice('kokoro:'.length).trim() || 'ff_siwis';
+  if (!clean) return DEFAULT_KOKORO_VOICE;
+  const stripped = clean.toLowerCase().startsWith('kokoro:')
+    ? clean.slice('kokoro:'.length).trim()
+    : clean;
+  const normalized = stripped.toLowerCase();
+  if (!normalized || normalized === 'kokoro') {
+    return DEFAULT_KOKORO_VOICE;
   }
-  return clean;
+  return KNOWN_KOKORO_VOICES.has(normalized) ? normalized : DEFAULT_KOKORO_VOICE;
+}
+
+export function normalizeEdgeVoiceId(voice?: string | null): string {
+  const clean = (voice || '').trim();
+  if (!clean) return DEFAULT_EDGE_VOICE;
+  const matched = KNOWN_EDGE_VOICE_MAP.get(clean.toLowerCase());
+  return matched || DEFAULT_EDGE_VOICE;
 }
 
 function cleanTextForTts(raw: string): string {
@@ -283,11 +301,12 @@ export async function probeKokoroAvailability(options: {
   return { available: false, mode: 'none', defaultVoice: 'ff_siwis' };
 }
 
-function runKokoroPythonSubprocess(
+export function runKokoroPythonSubprocess(
   pythonPath: string,
   text: string,
   voice: string
 ): Promise<Buffer> {
+  const normalizedVoice = normalizeKokoroVoiceId(voice);
   return new Promise((resolve, reject) => {
     const child = execFile(
       pythonPath,
@@ -297,13 +316,35 @@ function runKokoroPythonSubprocess(
         timeout: 45000,
         maxBuffer: 25 * 1024 * 1024,
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
+        const stderrText = sanitizeLocalServiceError(
+          (typeof stderr === 'string' ? stderr : String(stderr || '')).trim(),
+          [pythonPath]
+        );
         if (error) {
-          reject(new Error(`Sous-processus Kokoro échoué (${error.message})`));
+          const rawCode = (error as NodeJS.ErrnoException & { code?: number | string }).code;
+          const exitCode = rawCode !== undefined ? String(rawCode) : 'non-zero';
+          const missingEspeak = /espeak(?:-ng)?/i.test(stderrText);
+          if (stderrText) {
+            console.warn(
+              `[Kokoro-TTS] Python stderr (exit=${exitCode}${missingEspeak ? ', espeak-ng unavailable' : ''}): ${stderrText}`
+            );
+          } else {
+            console.warn(`[Kokoro-TTS] Python exited with code=${exitCode}`);
+          }
+          const detail = missingEspeak
+            ? 'espeak-ng introuvable ou indisponible'
+            : stderrText
+              ? stderrText.slice(0, 240)
+              : sanitizeLocalServiceError(error.message, [pythonPath]);
+          reject(new Error(`Sous-processus Kokoro échoué (code=${exitCode}) : ${detail}`));
           return;
         }
         const b64 = (stdout || '').trim();
         if (!b64) {
+          if (stderrText) {
+            console.warn(`[Kokoro-TTS] Python empty stdout; stderr: ${stderrText}`);
+          }
           reject(new Error('Sortie Kokoro Python vide.'));
           return;
         }
@@ -316,7 +357,10 @@ function runKokoroPythonSubprocess(
       }
     );
     if (child.stdin) {
-      child.stdin.write(JSON.stringify({ text, voice, lang_code: 'f' }));
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if Python exits immediately (e.g. missing espeak-ng or module)
+      });
+      child.stdin.write(JSON.stringify({ text, voice: normalizedVoice, lang_code: 'f' }));
       child.stdin.end();
     }
   });
@@ -433,7 +477,7 @@ async function synthesizeWithEdgeTts(
   cleanText: string,
   voice: string
 ): Promise<TtsCacheEntry> {
-  const effectiveEdgeVoice = isKokoroVoiceId(voice) ? 'fr-FR-DeniseNeural' : voice;
+  const effectiveEdgeVoice = normalizeEdgeVoiceId(voice);
   const tts = new MsEdgeTTS();
   await tts.setMetadata(effectiveEdgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3, {
     wordBoundaryEnabled: true,
@@ -517,20 +561,24 @@ export async function synthesizeSpeechServer(options: {
   edgeSynthesizer?: (cleanText: string, voice: string) => Promise<TtsCacheEntry>;
 }): Promise<TtsCacheEntry & { fromCache?: boolean }> {
   const cleanText = cleanTextForTts(options.text || '');
-  const requestedVoice = (options.voice || 'fr-FR-DeniseNeural').trim() || 'fr-FR-DeniseNeural';
+  const rawVoice = (options.voice || '').trim();
+  const useKokoro = isKokoroVoiceId(rawVoice);
+  const canonicalVoice = useKokoro
+    ? normalizeKokoroVoiceId(rawVoice)
+    : normalizeEdgeVoiceId(rawVoice);
 
   if (!cleanText) {
     return {
       audioBase64: '',
       durationSec: 0,
       words: [],
-      mimeType: isKokoroVoiceId(requestedVoice) ? 'audio/wav' : 'audio/mp3',
-      voice: requestedVoice,
-      providerUsed: isKokoroVoiceId(requestedVoice) ? 'kokoro' : 'msedge-tts',
+      mimeType: useKokoro ? 'audio/wav' : 'audio/mp3',
+      voice: canonicalVoice,
+      providerUsed: useKokoro ? 'kokoro' : 'msedge-tts',
     };
   }
 
-  const cacheKey = `${requestedVoice}:${cleanText}`;
+  const cacheKey = `${canonicalVoice}:${cleanText}`;
   const cached = ttsCache.get(cacheKey);
   if (cached) {
     return { ...cached, fromCache: true };
@@ -540,26 +588,28 @@ export async function synthesizeSpeechServer(options: {
   const { ttsUrl, pythonPath } = getKokoroEnvConfig();
 
   let resultPayload: TtsCacheEntry;
-  if (isKokoroVoiceId(requestedVoice)) {
+  if (useKokoro) {
     try {
-      resultPayload = await synthesizeWithKokoro(cleanText, requestedVoice, {
+      resultPayload = await synthesizeWithKokoro(cleanText, canonicalVoice, {
         fetchImpl: options.fetchImpl,
         pythonRunner: options.pythonRunner,
       });
     } catch (kokoroErr) {
       const safeReason = sanitizeLocalServiceError(kokoroErr, [ttsUrl, pythonPath]);
       console.warn(
-        `[Kokoro-TTS] Unavailable (${safeReason}), falling back to Edge-TTS (fr-FR-DeniseNeural).`
+        `[Kokoro-TTS] Unavailable (${safeReason}), falling back to Edge-TTS (${DEFAULT_EDGE_VOICE}).`
       );
-      const fallback = await edgeFn(cleanText, 'fr-FR-DeniseNeural');
+      const fallback = await edgeFn(cleanText, DEFAULT_EDGE_VOICE);
       resultPayload = {
         ...fallback,
+        voice: normalizeEdgeVoiceId(fallback.voice),
+        providerUsed: 'msedge-tts',
         fallbackUsed: true,
         fallbackReason: 'Kokoro-82M indisponible localement, repli Edge-TTS effectué.',
       };
     }
   } else {
-    resultPayload = await edgeFn(cleanText, requestedVoice);
+    resultPayload = await edgeFn(cleanText, canonicalVoice);
   }
 
   if (ttsCache.size > 150) {

@@ -1,4 +1,5 @@
 import { BrandOption, CameraMovement, Config, FetcherOption, Mood, TextPlacement } from "@/types";
+import { motionConfig } from "@/config/motionConfig";
 import { fr } from "./i18n";
 
 export const moods: { id: Mood; name: string; color: string }[] = [
@@ -415,7 +416,7 @@ export function buildDefaultConfig(projectId: string = "projet-actualites-france
     id: projectId,
     people: {
       default: {
-        voice: "fr-FR-standard",
+        voice: motionConfig.tts.defaultVoice,
         stability: 0.6,
         similarity_boost: 0.8,
         style: 0,

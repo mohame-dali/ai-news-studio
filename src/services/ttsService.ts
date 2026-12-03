@@ -4,6 +4,7 @@
  * word-level timestamps, decoded AudioBuffer caching, and unified WAV concatenation.
  */
 
+import { getDefaultTtsVoice, motionConfig } from "@/config/motionConfig";
 import type { CustomAudioType, Tab } from "@/types";
 import { getAudioBlobRecord } from "@/lib/indexedDbStorage";
 import {
@@ -56,22 +57,43 @@ export interface TtsVoiceOption {
   available: boolean;
 }
 
-export const DEFAULT_FRENCH_TTS_VOICE = "fr-FR-DeniseNeural";
+export const DEFAULT_FRENCH_TTS_VOICE: string = motionConfig.tts.defaultVoice;
+
+const LEGACY_OR_UNSPECIFIED_VOICE_IDS = new Set([
+  "fr-fr-standard",
+  "standard",
+  "default",
+  "none",
+]);
+
+function normalizeCandidateVoice(voice?: string | null): string {
+  const trimmed = (voice || "").trim();
+  if (!trimmed) return "";
+  if (LEGACY_OR_UNSPECIFIED_VOICE_IDS.has(trimmed.toLowerCase())) {
+    return "";
+  }
+  return trimmed;
+}
 
 export function resolveEffectiveVoice(options: {
   tabVoice?: string | null;
   manuscriptVoice?: string | null;
   configVoice?: string | null;
   fallbackVoice?: string | null;
+  kokoroActive?: boolean;
 } = {}): string {
-  const candidate =
-    options.tabVoice ||
-    options.manuscriptVoice ||
-    options.configVoice ||
-    options.fallbackVoice ||
-    DEFAULT_FRENCH_TTS_VOICE;
-  const trimmed = candidate.trim();
-  return trimmed || DEFAULT_FRENCH_TTS_VOICE;
+  const defaultVoice = getDefaultTtsVoice(Boolean(options.kokoroActive));
+  const candidates = [
+    options.tabVoice,
+    options.manuscriptVoice,
+    options.configVoice,
+    options.fallbackVoice,
+  ];
+  for (const candidate of candidates) {
+    const clean = normalizeCandidateVoice(candidate);
+    if (clean) return clean;
+  }
+  return defaultVoice;
 }
 
 export async function fetchAvailableTtsVoices(): Promise<{
@@ -189,9 +211,10 @@ export function cleanSpokenText(text: string): string {
  */
 export async function fetchEdgeTts(
   text: string,
-  voice = "fr-FR-DeniseNeural",
+  voice = DEFAULT_FRENCH_TTS_VOICE,
   timeoutMs = 30000
 ): Promise<TtsSpeechData> {
+  const effectiveVoice = resolveEffectiveVoice({ fallbackVoice: voice });
   const clean = cleanSpokenText(text);
   if (!clean) {
     return {
@@ -199,11 +222,11 @@ export async function fetchEdgeTts(
       durationSec: 0,
       words: [],
       mimeType: "audio/mp3",
-      voice,
+      voice: effectiveVoice,
     };
   }
 
-  const cacheKey = `${voice}:::${clean}`;
+  const cacheKey = `${effectiveVoice}:::${clean}`;
   if (clientTtsCache.has(cacheKey)) {
     return clientTtsCache.get(cacheKey)!;
   }
@@ -224,7 +247,7 @@ export async function fetchEdgeTts(
         },
         body: JSON.stringify({
           text: clean,
-          voice,
+          voice: effectiveVoice,
         }),
         signal: controller.signal,
       });
