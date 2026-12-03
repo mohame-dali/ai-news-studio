@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { URL } from 'node:url';
 import {
   PayloadTooLargeError,
   enforcePerIpRateLimit,
@@ -9,12 +8,183 @@ import {
   sendJsonError,
 } from '../security.ts';
 
-const ALLOWED_OLLAMA_ROUTES: Record<string, Set<string>> = {
-  '/api/ollama/tags': new Set(['GET']),
-  '/api/ollama/version': new Set(['GET']),
-  '/api/ollama/generate': new Set(['POST']),
-  '/api/ollama/chat': new Set(['POST']),
+export const MAX_OLLAMA_BODY_BYTES = 1_048_576; // 1 MB
+export const OLLAMA_UPSTREAM_TIMEOUT_MS = 60_000;
+
+const ALLOWED_OLLAMA_SUBPATHS: Record<string, Set<string>> = {
+  '/api/tags': new Set(['GET']),
+  '/api/version': new Set(['GET']),
+  '/api/generate': new Set(['POST']),
+  '/api/chat': new Set(['POST']),
 };
+
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i;
+
+export class OllamaProxyValidationError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(message: string, statusCode = 403, code = 'OLLAMA_ROUTE_FORBIDDEN') {
+    super(message);
+    this.name = 'OllamaProxyValidationError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+/**
+ * Normalizes and validates an incoming Ollama proxy URL/path before allowlist checking.
+ * Rejects malformed URL encoding with HTTP 400 and traversal/query-smuggling with HTTP 403.
+ */
+export function normalizeOllamaSubPath(rawInput: string): string {
+  if (typeof rawInput !== 'string' || !rawInput.trim()) {
+    throw new OllamaProxyValidationError('Chemin Ollama manquant ou invalide.', 400, 'INVALID_PATH');
+  }
+
+  const trimmed = rawInput.trim();
+  const withoutOrigin = trimmed.replace(/^https?:\/\/[^/?#]+/i, '');
+
+  const queryIdx = withoutOrigin.indexOf('?');
+  const hashIdx = withoutOrigin.indexOf('#');
+  let splitIdx = -1;
+  if (queryIdx !== -1 && hashIdx !== -1) {
+    splitIdx = Math.min(queryIdx, hashIdx);
+  } else {
+    splitIdx = Math.max(queryIdx, hashIdx);
+  }
+
+  const rawPath = splitIdx === -1 ? withoutOrigin : withoutOrigin.slice(0, splitIdx);
+  const rawSuffix = splitIdx === -1 ? '' : withoutOrigin.slice(splitIdx);
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    throw new OllamaProxyValidationError(
+      'Encodage URL malformé sur la requête Ollama.',
+      400,
+      'MALFORMED_URL_ENCODING'
+    );
+  }
+
+  if (hashIdx !== -1) {
+    throw new OllamaProxyValidationError(
+      'Fragments URL non autorisés sur le proxy Ollama.',
+      403,
+      'FRAGMENT_NOT_ALLOWED'
+    );
+  }
+
+  if (queryIdx !== -1) {
+    const rawQuery = rawSuffix.slice(1);
+    try {
+      decodeURIComponent(rawQuery);
+    } catch {
+      throw new OllamaProxyValidationError(
+        'Encodage URL malformé dans la chaîne de requête Ollama.',
+        400,
+        'MALFORMED_QUERY_ENCODING'
+      );
+    }
+    throw new OllamaProxyValidationError(
+      'Paramètres de requête non autorisés sur le proxy Ollama.',
+      403,
+      'QUERY_SMUGGLING_BLOCKED'
+    );
+  }
+
+  if (
+    rawPath.includes('\0') ||
+    rawPath.includes('\\') ||
+    rawPath.includes('..') ||
+    ENCODED_TRAVERSAL_RE.test(rawPath) ||
+    decodedPath.includes('\0') ||
+    decodedPath.includes('\\') ||
+    decodedPath.includes('..') ||
+    ENCODED_TRAVERSAL_RE.test(decodedPath)
+  ) {
+    throw new OllamaProxyValidationError(
+      'Séquence de traversée ou caractère interdit dans le chemin Ollama.',
+      403,
+      'PATH_TRAVERSAL_BLOCKED'
+    );
+  }
+
+  let collapsed = decodedPath.replace(/\/{2,}/g, '/');
+  if (!collapsed.startsWith('/')) {
+    collapsed = `/${collapsed}`;
+  }
+
+  if (collapsed === '/api/ollama') {
+    return '/api';
+  }
+  if (collapsed.startsWith('/api/ollama/')) {
+    return `/api/${collapsed.slice('/api/ollama/'.length)}`;
+  }
+
+  return collapsed;
+}
+
+export interface OllamaProxyAllowlistResult {
+  allowed: boolean;
+  statusCode: number;
+  subPath?: string;
+  code?: string;
+  error?: string;
+}
+
+export function isAllowedOllamaProxyRequest(
+  method: string,
+  rawPathOrUrl: string
+): OllamaProxyAllowlistResult {
+  let subPath: string;
+  try {
+    subPath = normalizeOllamaSubPath(rawPathOrUrl);
+  } catch (err) {
+    if (err instanceof OllamaProxyValidationError) {
+      return {
+        allowed: false,
+        statusCode: err.statusCode,
+        code: err.code,
+        error: err.message,
+      };
+    }
+    return {
+      allowed: false,
+      statusCode: 400,
+      code: 'INVALID_PATH',
+      error: 'Chemin Ollama invalide.',
+    };
+  }
+
+  const allowedMethods = ALLOWED_OLLAMA_SUBPATHS[subPath];
+  if (!allowedMethods) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      subPath,
+      code: 'ROUTE_NOT_ALLOWED',
+      error: 'Route Ollama non autorisée.',
+    };
+  }
+
+  const upperMethod = (method || 'GET').toUpperCase();
+  if (!allowedMethods.has(upperMethod)) {
+    return {
+      allowed: false,
+      statusCode: 405,
+      subPath,
+      code: 'METHOD_NOT_ALLOWED',
+      error: 'Méthode HTTP non autorisée pour cette route Ollama.',
+    };
+  }
+
+  return {
+    allowed: true,
+    statusCode: 200,
+    subPath,
+  };
+}
 
 export async function handleOllamaProxyRequest(
   req: IncomingMessage,
@@ -22,8 +192,11 @@ export async function handleOllamaProxyRequest(
 ): Promise<boolean> {
   if (!req.url) return false;
 
-  const reqUrl = new URL(req.url, 'http://127.0.0.1:3000');
-  if (!reqUrl.pathname.startsWith('/api/ollama')) {
+  const roughCollapsedPath = req.url.split(/[?#]/)[0].replace(/\/{2,}/g, '/');
+  if (
+    roughCollapsedPath !== '/api/ollama' &&
+    !roughCollapsedPath.startsWith('/api/ollama/')
+  ) {
     return false;
   }
 
@@ -38,8 +211,23 @@ export async function handleOllamaProxyRequest(
     'http://127.0.0.1:11434'
   ).replace(/\/+$/, '');
 
-  if (reqUrl.pathname === '/api/ollama/health') {
-    if (req.method !== 'GET') {
+  let normalizedSubPath: string;
+  try {
+    normalizedSubPath = normalizeOllamaSubPath(req.url);
+  } catch (err) {
+    if (err instanceof OllamaProxyValidationError) {
+      sendJsonError(res, err.statusCode, err.message);
+      return true;
+    }
+    sendJsonError(res, 400, 'Requête Ollama invalide.');
+    return true;
+  }
+
+  const method = (req.method || 'GET').toUpperCase();
+
+  // Internal Studio pre-flight health check (never proxies arbitrary paths)
+  if (normalizedSubPath === '/api/health') {
+    if (method !== 'GET') {
       sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
       return true;
     }
@@ -99,15 +287,9 @@ export async function handleOllamaProxyRequest(
     return true;
   }
 
-  const allowedMethods = ALLOWED_OLLAMA_ROUTES[reqUrl.pathname];
-  if (!allowedMethods) {
-    sendJsonError(res, 403, 'Route Ollama non autorisée.');
-    return true;
-  }
-
-  const method = (req.method || 'GET').toUpperCase();
-  if (!allowedMethods.has(method)) {
-    sendJsonError(res, 405, 'Méthode non autorisée pour cette route Ollama.');
+  const check = isAllowedOllamaProxyRequest(method, req.url);
+  if (!check.allowed || !check.subPath) {
+    sendJsonError(res, check.statusCode, check.error || 'Route Ollama non autorisée.');
     return true;
   }
 
@@ -122,16 +304,38 @@ export async function handleOllamaProxyRequest(
     ) {
       return true;
     }
+
+    const clHeader = req.headers['content-length'];
+    if (typeof clHeader === 'string' && clHeader.trim()) {
+      const contentLength = Number.parseInt(clHeader, 10);
+      if (Number.isFinite(contentLength) && contentLength > MAX_OLLAMA_BODY_BYTES) {
+        sendJsonError(
+          res,
+          413,
+          'Charge utile Ollama trop volumineuse (maximum autorisé : 1 Mo).'
+        );
+        return true;
+      }
+    }
   }
 
-  const subPath = reqUrl.pathname.replace(/^\/api\/ollama/, '/api');
+  const subPath = check.subPath;
   const targetUrl = `${baseUrl}${subPath}`;
-  const isTagsProbe = reqUrl.pathname === '/api/ollama/tags';
-  const timeoutMs = isTagsProbe ? 2500 : 300_000;
+  const isTagsProbe = subPath === '/api/tags';
+  const timeoutMs = isTagsProbe ? 2500 : OLLAMA_UPSTREAM_TIMEOUT_MS;
 
   try {
     const hasBody = method !== 'GET' && method !== 'HEAD';
-    const bodyBuffer = hasBody ? await readBoundedBuffer(req, 2 * 1024 * 1024) : undefined;
+    const bodyBuffer = hasBody ? await readBoundedBuffer(req, MAX_OLLAMA_BODY_BYTES) : undefined;
+
+    if (hasBody && bodyBuffer && bodyBuffer.length > 0) {
+      try {
+        JSON.parse(bodyBuffer.toString('utf8'));
+      } catch {
+        sendJsonError(res, 400, 'Corps JSON Ollama invalide.');
+        return true;
+      }
+    }
 
     const headers: Record<string, string> = {};
     if (typeof req.headers['content-type'] === 'string') {
@@ -171,8 +375,16 @@ export async function handleOllamaProxyRequest(
       );
       return true;
     }
+    if (
+      err instanceof Error &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError')
+    ) {
+      sendJsonError(res, 504, 'Délai dépassé lors de la requête vers Ollama (60 s).');
+      return true;
+    }
 
     sendJsonError(res, 503, 'Le serveur Ollama local est inaccessible.');
   }
   return true;
 }
+

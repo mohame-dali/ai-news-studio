@@ -23,15 +23,31 @@ import {
 
 export const ANFS_MAGIC = 'ANFS';
 const MAX_HEADER_BYTES = 65536;
-const MAX_FRAME_COUNT = 18000;
-const MAX_AUDIO_BYTES = 250 * 1024 * 1024;
+export const MAX_FRAME_COUNT = 1_800;
+const MAX_AUDIO_BYTES = 150 * 1024 * 1024;
 const MAX_SINGLE_FRAME_BYTES = 20 * 1024 * 1024;
-const MAX_ANFS_BODY_BYTES = 512 * 1024 * 1024;
-const MAX_JSON_TRANSCODE_BYTES = 64 * 1024 * 1024;
+export const MAX_TRANSCODE_BODY_BYTES = 150 * 1024 * 1024;
 const ALLOWED_FRAME_FORMATS = new Set(['jpeg', 'png', 'webp']);
 
-const DEFAULT_FFMPEG_TIMEOUT_MS = 180_000;
+export const DEFAULT_FFMPEG_TIMEOUT_MS = 120_000;
+export const DEFAULT_SIGKILL_DELAY_MS = 2_000;
 const DEFAULT_FFPROBE_TIMEOUT_MS = 20_000;
+
+export class TranscodeValidationError extends Error {
+  statusCode = 400;
+  constructor(message = 'Requête de transcodage vidéo invalide.') {
+    super(message);
+    this.name = 'TranscodeValidationError';
+  }
+}
+
+export class TranscodeTimeoutError extends Error {
+  statusCode = 504;
+  constructor(message = 'Délai dépassé lors de l’encodage FFmpeg.') {
+    super(message);
+    this.name = 'TranscodeTimeoutError';
+  }
+}
 
 export interface FrameSequenceHeader {
   fps: number;
@@ -74,7 +90,12 @@ export interface CommandResult {
 export type CommandRunner = (
   command: string,
   args: string[],
-  options?: { timeoutMs?: number; abortSignal?: AbortSignal }
+  options?: {
+    timeoutMs?: number;
+    sigkillDelayMs?: number;
+    abortSignal?: AbortSignal;
+    spawnImpl?: typeof spawn;
+  }
 ) => Promise<CommandResult>;
 
 function getPositiveEnvInt(name: string, fallback: number): number {
@@ -82,12 +103,19 @@ function getPositiveEnvInt(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
 
-function defaultRunCommand(
+export function runCommandWithEscalatingTimeout(
   command: string,
   args: string[],
-  options: { timeoutMs?: number; abortSignal?: AbortSignal } = {}
+  options: {
+    timeoutMs?: number;
+    sigkillDelayMs?: number;
+    abortSignal?: AbortSignal;
+    spawnImpl?: typeof spawn;
+  } = {}
 ): Promise<CommandResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
+  const sigkillDelayMs = options.sigkillDelayMs ?? DEFAULT_SIGKILL_DELAY_MS;
+  const spawnFn = options.spawnImpl || spawn;
 
   return new Promise((resolve, reject) => {
     if (options.abortSignal?.aborted) {
@@ -95,37 +123,51 @@ function defaultRunCommand(
       return;
     }
 
-    const child = spawn(command, args, {
+    const child = spawnFn(command, args, {
       windowsHide: true,
-      timeout: timeoutMs,
-      killSignal: 'SIGKILL',
     });
 
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const triggerEscalation = () => {
+      if (settled) return;
       try {
-        child.kill('SIGKILL');
+        child.kill('SIGTERM');
       } catch {
         // ignore kill race
       }
-    }, timeoutMs + 250);
+      if (!sigkillTimer) {
+        sigkillTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore kill race
+          }
+        }, sigkillDelayMs);
+      }
+    };
+
+    const sigtermTimer = setTimeout(() => {
+      timedOut = true;
+      triggerEscalation();
+    }, timeoutMs);
 
     const onAbort = () => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore kill race
-      }
+      triggerEscalation();
     };
     options.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
     const cleanupListeners = () => {
-      clearTimeout(timer);
+      clearTimeout(sigtermTimer);
+      if (sigkillTimer) {
+        clearTimeout(sigkillTimer);
+        sigkillTimer = null;
+      }
       options.abortSignal?.removeEventListener('abort', onAbort);
     };
 
@@ -152,6 +194,19 @@ function defaultRunCommand(
       resolve({ code, signal, stdout, stderr, timedOut });
     });
   });
+}
+
+function defaultRunCommand(
+  command: string,
+  args: string[],
+  options: {
+    timeoutMs?: number;
+    sigkillDelayMs?: number;
+    abortSignal?: AbortSignal;
+    spawnImpl?: typeof spawn;
+  } = {}
+): Promise<CommandResult> {
+  return runCommandWithEscalatingTimeout(command, args, options);
 }
 
 let activeCommandRunner: CommandRunner = defaultRunCommand;
@@ -203,8 +258,8 @@ export async function probeMedia(
     ],
     { timeoutMs, abortSignal: options.abortSignal }
   );
-  if (result.timedOut || result.signal === 'SIGKILL') {
-    throw new Error('Délai dépassé lors de la vérification ffprobe.');
+  if (result.timedOut || result.signal === 'SIGTERM' || result.signal === 'SIGKILL') {
+    throw new TranscodeTimeoutError('Délai dépassé lors de la vérification ffprobe.');
   }
   if (result.code !== 0) {
     throw new Error(
@@ -253,29 +308,31 @@ export function validateFrameSequenceHeader(
   const frameFormat = raw.frameFormat || 'jpeg';
 
   if (!Number.isFinite(fps) || fps < 1 || fps > 120) {
-    throw new Error('FPS de séquence invalide.');
+    throw new TranscodeValidationError('FPS de séquence invalide.');
   }
   if (!Number.isInteger(width) || width < 16 || width > 3840) {
-    throw new Error('Largeur vidéo invalide.');
+    throw new TranscodeValidationError('Largeur vidéo invalide.');
   }
   if (!Number.isInteger(height) || height < 16 || height > 3840) {
-    throw new Error('Hauteur vidéo invalide.');
+    throw new TranscodeValidationError('Hauteur vidéo invalide.');
   }
   if (!Number.isInteger(frameCount) || frameCount < 1 || frameCount > MAX_FRAME_COUNT) {
-    throw new Error('Nombre d’images de séquence invalide.');
+    throw new TranscodeValidationError(
+      `Nombre d’images de séquence invalide (1 à ${MAX_FRAME_COUNT} maximum).`
+    );
   }
   if (!Number.isFinite(expectedDuration) || expectedDuration <= 0 || expectedDuration > 600) {
-    throw new Error('Durée attendue invalide.');
+    throw new TranscodeValidationError('Durée attendue invalide.');
   }
   if (!ALLOWED_FRAME_FORMATS.has(frameFormat)) {
-    throw new Error('Format d’image non supporté.');
+    throw new TranscodeValidationError('Format d’image non supporté.');
   }
   if (
     !Number.isInteger(audioByteLength) ||
     audioByteLength <= 44 ||
     audioByteLength > MAX_AUDIO_BYTES
   ) {
-    throw new Error('Flux audio WAV invalide.');
+    throw new TranscodeValidationError('Flux audio WAV invalide.');
   }
 
   return {
@@ -320,7 +377,7 @@ export async function parseFrameSequenceStreamToWorkDir(
   framePattern: string;
   audioPath: string;
 }> {
-  const maxBodyBytes = options.maxBodyBytes ?? MAX_ANFS_BODY_BYTES;
+  const maxBodyBytes = options.maxBodyBytes ?? MAX_TRANSCODE_BODY_BYTES;
   let totalBytesReceived = 0;
   let stage: 'magic' | 'header' | 'audio' | 'frame_len' | 'frame_data' | 'done' = 'magic';
   let stash: Buffer = Buffer.alloc(0);
@@ -469,7 +526,17 @@ export async function writeJsonFrameSequenceToWorkDir(
   framePattern: string;
   audioPath: string;
 }> {
-  const frames = Array.isArray(payload.framesBase64) ? payload.framesBase64 : [];
+  if (!Array.isArray(payload?.framesBase64)) {
+    throw new TranscodeValidationError('Le tableau framesBase64 est requis.');
+  }
+  const frames = payload.framesBase64;
+  // Validate frame count before decoding any base64 audio/image buffers into memory
+  if (frames.length < 1 || frames.length > MAX_FRAME_COUNT) {
+    throw new TranscodeValidationError(
+      `Nombre d’images de séquence invalide (${frames.length}, maximum autorisé : ${MAX_FRAME_COUNT}).`
+    );
+  }
+
   const audioBuffer = decodeBase64Payload(payload.audioWavBase64 || '');
   const header = validateFrameSequenceHeader({
     fps: payload.fps,
@@ -493,7 +560,7 @@ export async function writeJsonFrameSequenceToWorkDir(
   for (let i = 0; i < frames.length; i++) {
     const frameBuf = decodeBase64Payload(frames[i] || '');
     if (frameBuf.length === 0 || frameBuf.length > MAX_SINGLE_FRAME_BYTES) {
-      throw new Error(`Image JSON invalide à l’index ${i}.`);
+      throw new TranscodeValidationError(`Image JSON invalide à l’index ${i}.`);
     }
     const framePath = assertConfinedPath(
       workDir,
@@ -516,6 +583,7 @@ export async function muxFrameSequenceToMp4(params: {
   fps: number;
   expectedDuration: number;
   timeoutMs?: number;
+  sigkillDelayMs?: number;
   abortSignal?: AbortSignal;
 }): Promise<{
   outputPath: string;
@@ -524,6 +592,8 @@ export async function muxFrameSequenceToMp4(params: {
   const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
   const ffmpegTimeoutMs =
     params.timeoutMs ?? getPositiveEnvInt('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS);
+  const sigkillDelayMs =
+    params.sigkillDelayMs ?? getPositiveEnvInt('FFMPEG_SIGKILL_DELAY_MS', DEFAULT_SIGKILL_DELAY_MS);
   const normalizedFramePattern = normalizeFfmpegPath(params.framePattern);
   const normalizedAudioPath = normalizeFfmpegPath(params.audioPath);
   const normalizedOutputPath = normalizeFfmpegPath(params.outputPath);
@@ -567,11 +637,16 @@ export async function muxFrameSequenceToMp4(params: {
   console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} (${params.fps} FPS)`);
   const ffmpegResult = await activeCommandRunner(ffmpegPath, ffmpegArgs, {
     timeoutMs: ffmpegTimeoutMs,
+    sigkillDelayMs,
     abortSignal: params.abortSignal,
   });
 
-  if (ffmpegResult.timedOut || ffmpegResult.signal === 'SIGKILL') {
-    throw new Error('Délai dépassé lors de l’encodage FFmpeg.');
+  if (
+    ffmpegResult.timedOut ||
+    ffmpegResult.signal === 'SIGTERM' ||
+    ffmpegResult.signal === 'SIGKILL'
+  ) {
+    throw new TranscodeTimeoutError('Délai dépassé lors de l’encodage FFmpeg.');
   }
   if (ffmpegResult.code !== 0 || !fs.existsSync(params.outputPath)) {
     throw new Error(
@@ -672,6 +747,29 @@ export async function handleTranscodeRequest(
     return true;
   }
 
+  const maxBodyBytes = isAnfs
+    ? Math.min(
+        MAX_TRANSCODE_BODY_BYTES,
+        getPositiveEnvInt('TRANSCODE_MAX_BODY_BYTES', MAX_TRANSCODE_BODY_BYTES)
+      )
+    : Math.min(
+        MAX_TRANSCODE_BODY_BYTES,
+        getPositiveEnvInt('TRANSCODE_MAX_JSON_BYTES', MAX_TRANSCODE_BODY_BYTES)
+      );
+
+  const contentLengthHeader = req.headers['content-length'];
+  if (typeof contentLengthHeader === 'string' && contentLengthHeader.trim()) {
+    const parsedCl = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(parsedCl) && parsedCl > maxBodyBytes) {
+      sendJsonError(
+        res,
+        413,
+        'Charge utile de transcodage trop volumineuse (maximum autorisé : 150 Mo).'
+      );
+      return true;
+    }
+  }
+
   if (!acquireTranscodeSlot()) {
     sendJsonError(
       res,
@@ -689,6 +787,13 @@ export async function handleTranscodeRequest(
   };
   req.on('close', onReqClose);
 
+  let workDirCleaned = false;
+  const cleanupWorkDir = async () => {
+    if (workDirCleaned) return;
+    workDirCleaned = true;
+    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+  };
+
   try {
     const headerExpectedDuration = Number(req.headers['x-expected-duration']);
     let header: FrameSequenceHeader;
@@ -697,16 +802,13 @@ export async function handleTranscodeRequest(
 
     if (isAnfs) {
       const parsed = await parseFrameSequenceStreamToWorkDir(req, workDir, {
-        maxBodyBytes: getPositiveEnvInt('TRANSCODE_MAX_BODY_BYTES', MAX_ANFS_BODY_BYTES),
+        maxBodyBytes,
       });
       header = parsed.header;
       framePattern = parsed.framePattern;
       audioPath = parsed.audioPath;
     } else {
-      const payload = await readBoundedJsonBody<JsonFrameSequencePayload>(
-        req,
-        getPositiveEnvInt('TRANSCODE_MAX_JSON_BYTES', MAX_JSON_TRANSCODE_BYTES)
-      );
+      const payload = await readBoundedJsonBody<JsonFrameSequencePayload>(req, maxBodyBytes);
       const written = await writeJsonFrameSequenceToWorkDir(payload, workDir);
       header = written.header;
       framePattern = written.framePattern;
@@ -718,6 +820,7 @@ export async function handleTranscodeRequest(
       extractFrameBundleMeta(header)
     );
     if (!authCheck.ok) {
+      await cleanupWorkDir();
       sendJsonError(res, authCheck.statusCode, authCheck.error);
       return true;
     }
@@ -753,7 +856,13 @@ export async function handleTranscodeRequest(
     return true;
   } catch (err) {
     console.error('[FFmpeg Handler Error]:', err);
-    if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+    await cleanupWorkDir();
+    if (
+      err instanceof PayloadTooLargeError ||
+      err instanceof BadJsonBodyError ||
+      err instanceof TranscodeValidationError ||
+      err instanceof TranscodeTimeoutError
+    ) {
       sendJsonError(res, err.statusCode, err.message);
       return true;
     }
@@ -770,6 +879,6 @@ export async function handleTranscodeRequest(
   } finally {
     req.off('close', onReqClose);
     releaseTranscodeSlot();
-    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    await cleanupWorkDir();
   }
 }

@@ -30,10 +30,12 @@ export interface SafeFetchOptions {
   body?: string | Buffer;
   maxBytes?: number;
   timeoutMs?: number;
+  perHopTimeoutMs?: number;
   maxRedirects?: number;
   allowedPorts?: number[];
   allowedHosts?: string[];
   lookupImpl?: DnsLookupFn;
+  fetchImpl?: typeof fetch;
   forcePinnedTransport?: boolean;
 }
 
@@ -48,15 +50,104 @@ export interface SafeFetchResponse {
   json: <T = unknown>() => T;
 }
 
+const FORBIDDEN_HOSTNAMES = new Set([
+  'localhost',
+  'ip6-localhost',
+  'ip6-loopback',
+  'localhost.localdomain',
+  'metadata.google.internal',
+  'metadata',
+]);
 const FORBIDDEN_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.onion', '.arpa'];
 
 function isPublicUnicastRange(range: string): boolean {
   return range === 'unicast';
 }
 
+function isBlockedIpv4Bytes(bytes: number[]): boolean {
+  if (bytes.length !== 4) return true;
+  const [b0, b1, b2] = bytes;
+  if (b0 === 0) return true; // 0.0.0.0/8 ("this network")
+  if (b0 === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (b0 === 127) return true; // 127.0.0.0/8 (loopback)
+  if (b0 === 169 && b1 === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (b0 === 172 && b1 >= 16 && b1 <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (b0 === 192 && b1 === 0 && b2 === 0) return true; // 192.0.0.0/24 (IETF protocol)
+  if (b0 === 192 && b1 === 0 && b2 === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (b0 === 192 && b1 === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (b0 === 198 && (b1 === 18 || b1 === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (b0 === 198 && b1 === 51 && b2 === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (b0 === 203 && b1 === 0 && b2 === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (b0 >= 224) return true; // multicast & reserved (224.0.0.0/4+)
+  return false;
+}
+
+function parseInetAtonPart(part: string): number | null {
+  if (!part) return null;
+  if (/^0x[0-9a-f]+$/i.test(part)) {
+    const val = Number.parseInt(part, 16);
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null;
+  }
+  if (/^0[0-7]+$/.test(part)) {
+    const val = Number.parseInt(part, 8);
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null;
+  }
+  if (/^(?:0|[1-9][0-9]*)$/.test(part)) {
+    const val = Number.parseInt(part, 10);
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null;
+  }
+  return null;
+}
+
+/**
+ * Parses standard, shortened (127.1), decimal (2130706433), hex (0x7f000001),
+ * or octal (0177.0.0.1) IPv4 literals into 4 octets, or returns null for DNS names.
+ */
+export function tryParseNumericOrShortIpv4(rawHost: string): number[] | null {
+  const clean = rawHost.trim().replace(/\.+$/, '');
+  if (!clean) return null;
+  const parts = clean.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+
+  const nums: number[] = [];
+  for (const part of parts) {
+    const val = parseInetAtonPart(part);
+    if (val === null) return null;
+    nums.push(val);
+  }
+
+  if (nums.length === 1) {
+    const a = nums[0];
+    return [(a >>> 24) & 0xff, (a >>> 16) & 0xff, (a >>> 8) & 0xff, a & 0xff];
+  }
+  if (nums.length === 2) {
+    const [a, b] = nums;
+    if (a > 0xff || b > 0xffffff) return null;
+    return [a, (b >>> 16) & 0xff, (b >>> 8) & 0xff, b & 0xff];
+  }
+  if (nums.length === 3) {
+    const [a, b, c] = nums;
+    if (a > 0xff || b > 0xff || c > 0xffff) return null;
+    return [a, b, (c >>> 8) & 0xff, c & 0xff];
+  }
+  const [a, b, c, d] = nums;
+  if (a > 0xff || b > 0xff || c > 0xff || d > 0xff) return null;
+  return [a, b, c, d];
+}
+
 export function isBlockedIpAddress(rawIp: string): boolean {
   const clean = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0];
-  if (!clean || !ipaddr.isValid(clean)) {
+  if (!clean) {
+    return true;
+  }
+
+  const numericV4 = tryParseNumericOrShortIpv4(clean);
+  if (numericV4) {
+    return isBlockedIpv4Bytes(numericV4);
+  }
+
+  if (!ipaddr.isValid(clean)) {
     return true;
   }
 
@@ -66,13 +157,12 @@ export function isBlockedIpAddress(rawIp: string): boolean {
       const v6 = parsed as ipaddr.IPv6;
       if (v6.isIPv4MappedAddress()) {
         const mappedV4 = v6.toIPv4Address();
-        if (!isPublicUnicastRange(mappedV4.range())) {
+        if (isBlockedIpv4Bytes(mappedV4.toByteArray()) || !isPublicUnicastRange(mappedV4.range())) {
           return true;
         }
       }
-      // Explicitly block Teredo / 6to4 / IPv4-compatible / loopback / ULA / link-local / multicast
       const bytes = v6.toByteArray();
-      // ::/96 IPv4-compatible or ::ffff:0:0/96 already checked via process/isIPv4MappedAddress
+      // ::/96 IPv4-compatible / unspecified / loopback
       if (bytes.slice(0, 12).every((b) => b === 0)) {
         return true;
       }
@@ -91,7 +181,129 @@ export function isBlockedIpAddress(rawIp: string): boolean {
     }
 
     const v4 = parsed as ipaddr.IPv4;
-    return !isPublicUnicastRange(v4.range());
+    return isBlockedIpv4Bytes(v4.toByteArray()) || !isPublicUnicastRange(v4.range());
+  } catch {
+    return true;
+  }
+}
+
+function validateUrlSyntaxAndHost(
+  rawUrl: string,
+  options: { allowedPorts?: number[]; allowedHosts?: string[] } = {}
+): {
+  parsed: URL;
+  cleanHost: string;
+  effectivePort: number;
+  literalIp: { resolvedIp: string; resolvedFamily: 4 | 6 } | null;
+} {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new SafeFetchError('URL invalide ou malformée.', 400, 'INVALID_URL');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new SafeFetchError(
+      'Protocole non autorisé : seuls HTTP et HTTPS sont permis.',
+      403,
+      'FORBIDDEN_PROTOCOL'
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new SafeFetchError(
+      'Les identifiants intégrés dans l’URL ne sont pas autorisés.',
+      403,
+      'FORBIDDEN_USERINFO'
+    );
+  }
+
+  const defaultPort = parsed.protocol === 'https:' ? 443 : 80;
+  const effectivePort = parsed.port ? Number(parsed.port) : defaultPort;
+  if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) {
+    throw new SafeFetchError('Port réseau invalide.', 400, 'INVALID_PORT');
+  }
+
+  const allowedPorts = options.allowedPorts
+    ? new Set(options.allowedPorts)
+    : new Set([80, 443]);
+  if (!allowedPorts.has(effectivePort)) {
+    throw new SafeFetchError(
+      `Port réseau non autorisé (${effectivePort}).`,
+      403,
+      'FORBIDDEN_PORT'
+    );
+  }
+
+  const cleanHost = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+
+  if (
+    !cleanHost ||
+    FORBIDDEN_HOSTNAMES.has(cleanHost) ||
+    FORBIDDEN_HOST_SUFFIXES.some((suffix) => cleanHost.endsWith(suffix))
+  ) {
+    throw new SafeFetchError('Hôte local ou interne non autorisé.', 403, 'FORBIDDEN_HOST');
+  }
+
+  if (options.allowedHosts && options.allowedHosts.length > 0) {
+    const allowedSet = new Set(options.allowedHosts.map((h) => h.toLowerCase()));
+    if (!allowedSet.has(cleanHost)) {
+      throw new SafeFetchError('Domaine distant hors liste blanche.', 403, 'HOST_NOT_ALLOWLISTED');
+    }
+  }
+
+  const numericV4 = tryParseNumericOrShortIpv4(cleanHost);
+  if (numericV4) {
+    if (isBlockedIpv4Bytes(numericV4)) {
+      throw new SafeFetchError(
+        'Adresse IP privée, locale ou réservée interdite (SSRF).',
+        403,
+        'FORBIDDEN_IP'
+      );
+    }
+    return {
+      parsed,
+      cleanHost,
+      effectivePort,
+      literalIp: { resolvedIp: numericV4.join('.'), resolvedFamily: 4 },
+    };
+  }
+
+  if (ipaddr.isValid(cleanHost)) {
+    if (isBlockedIpAddress(cleanHost)) {
+      throw new SafeFetchError(
+        'Adresse IP privée, locale ou réservée interdite (SSRF).',
+        403,
+        'FORBIDDEN_IP'
+      );
+    }
+    const parsedIp = ipaddr.process(cleanHost);
+    return {
+      parsed,
+      cleanHost,
+      effectivePort,
+      literalIp: {
+        resolvedIp: parsedIp.toString(),
+        resolvedFamily: parsedIp.kind() === 'ipv6' ? 6 : 4,
+      },
+    };
+  }
+
+  return { parsed, cleanHost, effectivePort, literalIp: null };
+}
+
+/**
+ * Synchronous hostname/protocol/IP pre-check for outbound URLs.
+ * Returns true if the URL is forbidden or malformed.
+ */
+export function isUrlForbidden(rawUrl: string): boolean {
+  try {
+    validateUrlSyntaxAndHost(rawUrl);
+    return false;
   } catch {
     return true;
   }
@@ -112,82 +324,16 @@ export async function validateAndResolveUrl(
   resolvedFamily: 4 | 6;
   allResolvedIps: string[];
 }> {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new SafeFetchError('URL invalide ou malformée.', 400, 'INVALID_URL');
-  }
+  const { parsed, cleanHost, effectivePort, literalIp } = validateUrlSyntaxAndHost(rawUrl, options);
 
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new SafeFetchError(
-      'Protocole non autorisé : seuls HTTP et HTTPS sont permis.',
-      400,
-      'FORBIDDEN_PROTOCOL'
-    );
-  }
-
-  if (parsed.username || parsed.password) {
-    throw new SafeFetchError(
-      'Les identifiants intégrés dans l’URL ne sont pas autorisés.',
-      400,
-      'FORBIDDEN_USERINFO'
-    );
-  }
-
-  const defaultPort = parsed.protocol === 'https:' ? 443 : 80;
-  const effectivePort = parsed.port ? Number(parsed.port) : defaultPort;
-  if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) {
-    throw new SafeFetchError('Port réseau invalide.', 400, 'INVALID_PORT');
-  }
-
-  const allowedPorts = options.allowedPorts
-    ? new Set(options.allowedPorts)
-    : new Set([defaultPort]);
-  if (!allowedPorts.has(effectivePort)) {
-    throw new SafeFetchError(
-      `Port réseau non autorisé (${effectivePort}).`,
-      400,
-      'FORBIDDEN_PORT'
-    );
-  }
-
-  const cleanHost = parsed.hostname
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.+$/, '');
-
-  if (
-    !cleanHost ||
-    cleanHost === 'localhost' ||
-    FORBIDDEN_HOST_SUFFIXES.some((suffix) => cleanHost.endsWith(suffix))
-  ) {
-    throw new SafeFetchError('Hôte local ou interne non autorisé.', 400, 'FORBIDDEN_HOST');
-  }
-
-  if (options.allowedHosts && options.allowedHosts.length > 0) {
-    const allowedSet = new Set(options.allowedHosts.map((h) => h.toLowerCase()));
-    if (!allowedSet.has(cleanHost)) {
-      throw new SafeFetchError('Domaine distant hors liste blanche.', 400, 'HOST_NOT_ALLOWLISTED');
-    }
-  }
-
-  if (ipaddr.isValid(cleanHost)) {
-    if (isBlockedIpAddress(cleanHost)) {
-      throw new SafeFetchError(
-        'Adresse IP privée, locale ou réservée interdite (SSRF).',
-        400,
-        'FORBIDDEN_IP'
-      );
-    }
-    const parsedIp = ipaddr.process(cleanHost);
+  if (literalIp) {
     return {
       parsed,
       hostname: cleanHost,
       port: effectivePort,
-      resolvedIp: parsedIp.toString(),
-      resolvedFamily: parsedIp.kind() === 'ipv6' ? 6 : 4,
-      allResolvedIps: [parsedIp.toString()],
+      resolvedIp: literalIp.resolvedIp,
+      resolvedFamily: literalIp.resolvedFamily,
+      allResolvedIps: [literalIp.resolvedIp],
     };
   }
 
@@ -199,18 +345,18 @@ export async function validateAndResolveUrl(
   try {
     records = await lookupFn(cleanHost, { all: true });
   } catch {
-    throw new SafeFetchError('Résolution DNS impossible pour l’hôte cible.', 400, 'DNS_ERROR');
+    throw new SafeFetchError('Résolution DNS impossible pour l’hôte cible.', 403, 'DNS_ERROR');
   }
 
   if (!Array.isArray(records) || records.length === 0) {
-    throw new SafeFetchError('Aucune adresse DNS retournée pour l’hôte cible.', 400, 'DNS_EMPTY');
+    throw new SafeFetchError('Aucune adresse DNS retournée pour l’hôte cible.', 403, 'DNS_EMPTY');
   }
 
   for (const rec of records) {
     if (!rec?.address || isBlockedIpAddress(rec.address)) {
       throw new SafeFetchError(
         'L’hôte cible résout vers une adresse IP interdite (SSRF / DNS rebinding).',
-        400,
+        403,
         'DNS_REBINDING_BLOCKED'
       );
     }
@@ -227,6 +373,8 @@ export async function validateAndResolveUrl(
     allResolvedIps: records.map((r) => r.address),
   };
 }
+
+export const validateOutboundUrl = validateAndResolveUrl;
 
 function createPinnedLookup(resolvedIp: string, resolvedFamily: 4 | 6) {
   return (
@@ -270,6 +418,17 @@ async function readBoundedWebBody(
   }
 
   if (!response.body) {
+    if (typeof response.arrayBuffer === 'function') {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length > maxBytes) {
+        throw new SafeFetchError(
+          `Réponse distante trop volumineuse (> ${Math.round(maxBytes / 1024)} Ko).`,
+          413,
+          'RESPONSE_TOO_LARGE'
+        );
+      }
+      return buf;
+    }
     return Buffer.alloc(0);
   }
 
@@ -462,6 +621,7 @@ export async function safeFetchUrl(
 ): Promise<SafeFetchResponse> {
   const maxBytes = options.maxBytes ?? 5 * 1024 * 1024;
   const timeoutMs = options.timeoutMs ?? 15_000;
+  const perHopTimeoutMs = options.perHopTimeoutMs ?? timeoutMs;
   const maxRedirects = options.maxRedirects ?? 5;
   const deadlineMs = Date.now() + timeoutMs;
 
@@ -470,6 +630,7 @@ export async function safeFetchUrl(
   let currentBody = options.body;
   let currentHeaders = { ...(options.headers || {}) };
   let redirects = 0;
+  const visitedHopKeys = new Set<string>();
 
   while (true) {
     const resolved = await validateAndResolveUrl(currentUrl, {
@@ -478,13 +639,22 @@ export async function safeFetchUrl(
       lookupImpl: options.lookupImpl,
     });
 
-    const remainingMs = Math.max(100, deadlineMs - Date.now());
-    if (Date.now() >= deadlineMs) {
+    const hopKey = `${currentMethod}:${resolved.parsed.toString()}`;
+    if (visitedHopKeys.has(hopKey)) {
+      throw new SafeFetchError('Boucle de redirection HTTP détectée.', 403, 'REDIRECT_LOOP');
+    }
+    visitedHopKeys.add(hopKey);
+
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
       throw new SafeFetchError('Délai dépassé lors de la requête distante.', 504, 'TIMEOUT');
     }
+    const hopTimeoutMs = Math.max(100, Math.min(perHopTimeoutMs, remainingMs));
 
+    const activeFetch = options.fetchImpl || globalThis.fetch;
     const usePinnedTransport =
-      options.forcePinnedTransport === true || globalThis.fetch === NATIVE_FETCH;
+      options.forcePinnedTransport === true ||
+      (!options.fetchImpl && globalThis.fetch === NATIVE_FETCH);
 
     let status: number;
     let statusText: string;
@@ -501,7 +671,7 @@ export async function safeFetchUrl(
         headers: currentHeaders,
         body: currentBody,
         maxBytes,
-        timeoutMs: remainingMs,
+        timeoutMs: hopTimeoutMs,
       });
       status = res.status;
       statusText = res.statusText;
@@ -514,13 +684,21 @@ export async function safeFetchUrl(
             ? currentBody
             : new Uint8Array(currentBody)
           : undefined;
-      const webRes = await globalThis.fetch(currentUrl, {
-        method: currentMethod,
-        headers: currentHeaders,
-        body: fetchBody,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(remainingMs),
-      });
+      let webRes: Response;
+      try {
+        webRes = await activeFetch(currentUrl, {
+          method: currentMethod,
+          headers: currentHeaders,
+          body: fetchBody,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(hopTimeoutMs),
+        });
+      } catch (err) {
+        if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          throw new SafeFetchError('Délai dépassé lors de la requête distante.', 504, 'TIMEOUT');
+        }
+        throw err;
+      }
       status = webRes.status;
       statusText = webRes.statusText;
       headers = webRes.headers;
@@ -546,13 +724,13 @@ export async function safeFetchUrl(
         };
       }
       if (redirects >= maxRedirects) {
-        throw new SafeFetchError('Trop de redirections HTTP.', 400, 'TOO_MANY_REDIRECTS');
+        throw new SafeFetchError('Trop de redirections HTTP.', 403, 'TOO_MANY_REDIRECTS');
       }
       let nextUrl: URL;
       try {
         nextUrl = new URL(location, currentUrl);
       } catch {
-        throw new SafeFetchError('URL de redirection invalide.', 400, 'INVALID_REDIRECT');
+        throw new SafeFetchError('URL de redirection invalide.', 403, 'INVALID_REDIRECT');
       }
       currentHeaders = buildHopHeaders(currentHeaders, resolved.parsed.origin, nextUrl.origin);
       if (status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST')) {
@@ -575,4 +753,11 @@ export async function safeFetchUrl(
       json: <T = unknown>() => JSON.parse(body.toString('utf8')) as T,
     };
   }
+}
+
+export async function fetchWithValidatedRedirects(
+  initialUrl: string,
+  options: SafeFetchOptions = {}
+): Promise<SafeFetchResponse> {
+  return safeFetchUrl(initialUrl, options);
 }

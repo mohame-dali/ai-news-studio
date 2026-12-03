@@ -7,7 +7,14 @@ import { URL } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadEnvFiles } from '../env.ts';
-import { SafeFetchError, safeFetchUrl } from '../safeFetch.ts';
+import {
+  SafeFetchError,
+  fetchWithValidatedRedirects,
+  isUrlForbidden,
+  validateOutboundUrl,
+} from '../safeFetch.ts';
+
+export { isUrlForbidden, validateOutboundUrl, fetchWithValidatedRedirects };
 import {
   BadJsonBodyError,
   PayloadTooLargeError,
@@ -1626,7 +1633,7 @@ export async function fetchFeedLimited(
   maxBytes = 2 * 1024 * 1024,
   timeoutMs = 8000
 ): Promise<string> {
-  const res = await safeFetchUrl(url, {
+  const res = await fetchWithValidatedRedirects(url, {
     maxBytes,
     timeoutMs,
     maxRedirects: 5,
@@ -1675,10 +1682,10 @@ export async function handleScrapingRequest(
       const parsedTarget = new URL(targetUrl);
       console.log('[Scraper] Fetching:', targetUrl);
 
-      const response = await safeFetchUrl(targetUrl, {
+      const response = await fetchWithValidatedRedirects(targetUrl, {
         maxBytes: 5 * 1024 * 1024,
         timeoutMs: 15000,
-        maxRedirects: 3,
+        maxRedirects: 5,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',

@@ -9,9 +9,11 @@
 > the editor, so keep the branch in a working state.
 <!-- LOVABLE:END -->
 
-- Keep TanStack Start as the application bootstrap; mount the imported standalone studio at `/` and `/$generation` to preserve project URLs without a second router.
-- Lazy-load imported studio screens behind ClientOnly because their browser storage, recording, and media tools are browser-dependent.
-- Preserve imported studio controls, assets and local-first storage during the source migration; do not bundle the repository's Python services or Node/Vite plugins, which require a separately hosted compatible service.
-- Newsroom uses TanStack HTTP routes and server functions, with a shared HTTPS publisher allowlist, redirect checks and streamed response limits; arbitrary hosts stay denied until pinned-address egress is available, preventing DNS-rebinding exposure.
-- Fact extraction and section writing reject invalid AI results and preserve successful sections for retries; never substitute fabricated filler to satisfy duration targets.
-- Script generation uses the built-in AI gateway (server-side) unless a deployment OLLAMA_URL is configured; the route keeps Ollama's { response } shape so client code stays unchanged.
+- Active runtime architecture is a React + TypeScript + Vite SPA (`src/`) paired with a standalone Node HTTP server (`server.ts`, `server/apiRouter.ts`, `server/handlers/*`, `server/safeFetch.ts`, `server/security.ts`). Keep local-first project persistence (`IndexedDB` + `localStorage` + JSON export/import) and `e24-modern` styling intact.
+- Verify changes with `npm run lint` (`tsc --noEmit`), `npm run build` (`tsc && vite build`), and `npx tsx --test src/lib/*.test.ts` (`node:test`).
+- Outbound RSS and article scraping (`server/handlers/scrapingHandler.ts`, `server/safeFetch.ts`) validate URL syntax, literal/numeric/encoded IPs, DNS resolution, and manual redirects (`maxRedirects = 5`, loop detection, per-hop timeouts, bounded response reads).
+- The Ollama proxy (`server/handlers/ollamaProxyHandler.ts`) normalizes sub-paths before checking the strict allowlist (`GET /api/tags`, `GET /api/version`, `POST /api/generate`, `POST /api/chat`, plus internal `GET /api/ollama/health`), enforces a `1 MB` JSON body cap, and applies a `60 s` upstream timeout.
+- Video transcoding (`server/handlers/transcodeHandler.ts`) enforces a `150 MB` request body limit, `<= 1,800` frames before base64 decoding, `SIGTERM` -> `SIGKILL` FFmpeg timeout escalation (`120 s`), Windows forward-slash `concat` path normalization, and guaranteed temp-directory cleanup before sending error responses.
+- Media caching enforces confined paths and `.meta.json` SHA-256 verification; export authorization requires synchronized approval, media-rights, and AI visual review fingerprints (`src/lib/scriptFingerprint.ts`, `src/lib/editorialGate.ts`, `src/lib/renderedMedia.ts`, `server/handlers/exportAuthHandler.ts`).
+- Keep `src/` browser-safe (`node:crypto` must never be imported in `src/`; synchronous fingerprints use FNV-1a 64-bit). Fact extraction and script generation reject unsupported claims rather than inventing filler.
+- Do not delete `api/` (referenced by `tests/test_*.py`) or `plugins/` (referenced by `tsconfig.json` and `src/lib/p0cRenderParity.test.ts`).
