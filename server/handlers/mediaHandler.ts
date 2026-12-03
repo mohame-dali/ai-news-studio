@@ -1499,7 +1499,7 @@ export async function handleMediaRequest(
         checkpoint: typeof parsed.checkpoint === 'string' ? parsed.checkpoint : undefined,
       });
 
-      res.statusCode = result.ok ? 200 : 503;
+      res.statusCode = result.ok ? 200 : (result.statusCode || 503);
       res.setHeader('Content-Type', 'application/json');
       res.end(
         JSON.stringify({
@@ -1541,6 +1541,9 @@ export async function handleMediaRequest(
 }
 
 const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
+export const COMFYUI_DEFAULT_WIDTH = 768;
+export const COMFYUI_DEFAULT_HEIGHT = 1344;
+export const COMFYUI_HISTORY_TIMEOUT_MS = 120_000;
 const ALLOWED_LOCAL_COMFY_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const SAFE_CACHED_MEDIA_NAME_RE =
   /^(?:comfy|ai-cf|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i;
@@ -1695,6 +1698,9 @@ export function validateLocalComfyUiUrl(rawUrl?: string): URL {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Protocole ComfyUI non autorisé.');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Authentification intégrée dans l’URL ComfyUI interdite.');
+  }
   const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!ALLOWED_LOCAL_COMFY_HOSTS.has(cleanHost)) {
     throw new Error(
@@ -1704,9 +1710,17 @@ export function validateLocalComfyUiUrl(rawUrl?: string): URL {
   return parsed;
 }
 
-function getValidatedComfyUiOrigin(): string {
+export function resolveComfyUiUrl(): string {
   loadEnvFiles();
-  const parsed = validateLocalComfyUiUrl(process.env.COMFYUI_BASE_URL);
+  return (
+    process.env.COMFYUI_URL?.trim() ||
+    process.env.COMFYUI_BASE_URL?.trim() ||
+    DEFAULT_COMFYUI_BASE_URL
+  );
+}
+
+function getValidatedComfyUiOrigin(): string {
+  const parsed = validateLocalComfyUiUrl(resolveComfyUiUrl());
   return `${parsed.protocol}//${parsed.host}`;
 }
 
@@ -1736,7 +1750,8 @@ export async function checkComfyUiHealthServer(options: {
   try {
     const res = await fetchFn(`${origin}/system_stats`, {
       method: 'GET',
-      signal: AbortSignal.timeout(1500),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(2500),
     });
     if (!res.ok) {
       return {
@@ -1764,24 +1779,112 @@ export async function checkComfyUiHealthServer(options: {
   }
 }
 
+export interface ResolveComfyUiCheckpointResult {
+  ok: boolean;
+  checkpoint?: string;
+  availableCheckpoints?: string[];
+  statusCode?: number;
+  error?: string;
+}
+
+export async function resolveComfyUiCheckpoint(options: {
+  origin: string;
+  requestedCheckpoint?: string;
+  envCheckpoint?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<ResolveComfyUiCheckpointResult> {
+  loadEnvFiles();
+  const fetchFn = options.fetchImpl || fetch;
+  const requested = options.requestedCheckpoint?.trim() || '';
+  const envCkpt =
+    options.envCheckpoint !== undefined
+      ? options.envCheckpoint.trim()
+      : process.env.COMFYUI_CHECKPOINT?.trim() || '';
+
+  try {
+    const infoRes = await fetchFn(`${options.origin}/object_info/CheckpointLoaderSimple`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (infoRes.status === 404) {
+      return {
+        ok: true,
+        checkpoint: requested || envCkpt || 'v1-5-pruned-emaonly.safetensors',
+      };
+    }
+
+    if (!infoRes.ok) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: `Impossible de lire les checkpoints ComfyUI (HTTP ${infoRes.status}).`,
+      };
+    }
+
+    const info = (await infoRes.json().catch(() => null)) as {
+      CheckpointLoaderSimple?: {
+        input?: { required?: { ckpt_name?: unknown[] } };
+      };
+    } | null;
+
+    const rawList = info?.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0];
+    const availableCheckpoints = Array.isArray(rawList)
+      ? rawList
+          .map((item) => (typeof item === 'string' ? item.trim() : String(item || '').trim()))
+          .filter((name) => Boolean(name) && !name.includes('\0') && !name.includes('..'))
+      : [];
+
+    if (availableCheckpoints.length === 0) {
+      return {
+        ok: false,
+        availableCheckpoints: [],
+        statusCode: 400,
+        error:
+          "Aucun checkpoint installé dans ComfyUI (models/checkpoints est vide). Ajoutez un modèle dans models/checkpoints puis réessayez.",
+      };
+    }
+
+    if (requested && availableCheckpoints.includes(requested)) {
+      return { ok: true, checkpoint: requested, availableCheckpoints };
+    }
+    if (envCkpt && availableCheckpoints.includes(envCkpt)) {
+      return { ok: true, checkpoint: envCkpt, availableCheckpoints };
+    }
+    return { ok: true, checkpoint: availableCheckpoints[0], availableCheckpoints };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: `ComfyUI local indisponible lors de la lecture des checkpoints : ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
+  }
+}
+
 export function buildComfyUiTextToImageWorkflow(params: {
   prompt: string;
   negativePrompt?: string;
-  width: number;
-  height: number;
-  steps: number;
+  width?: number;
+  height?: number;
+  steps?: number;
   seed: number;
   checkpoint: string;
 }): Record<string, unknown> {
   const neg =
     params.negativePrompt?.trim() ||
     'text, watermark, signature, blurry, deformed, low quality, photorealistic news camera timestamp';
+  const width = params.width ?? COMFYUI_DEFAULT_WIDTH;
+  const height = params.height ?? COMFYUI_DEFAULT_HEIGHT;
+  const steps = params.steps ?? 20;
   return {
     '3': {
       class_type: 'KSampler',
       inputs: {
         seed: params.seed,
-        steps: params.steps,
+        steps,
         cfg: 7.0,
         sampler_name: 'euler',
         scheduler: 'normal',
@@ -1801,8 +1904,8 @@ export function buildComfyUiTextToImageWorkflow(params: {
     '5': {
       class_type: 'EmptyLatentImage',
       inputs: {
-        width: params.width,
-        height: params.height,
+        width,
+        height,
         batch_size: 1,
       },
     },
@@ -1849,55 +1952,56 @@ export async function generateComfyUiImageServer(options: {
   mediaDir?: string;
   pollIntervalMs?: number;
   timeoutMs?: number;
-}): Promise<{ ok: boolean; item?: NormalizedMediaItem; error?: string }> {
+}): Promise<{ ok: boolean; statusCode?: number; item?: NormalizedMediaItem; error?: string }> {
   const fetchFn = options.fetchImpl || fetch;
   let origin: string;
   try {
     origin = getValidatedComfyUiOrigin();
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    return {
+      ok: false,
+      statusCode: 400,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   const prompt = options.prompt.replace(/\s+/g, ' ').trim();
   if (!prompt) {
-    return { ok: false, error: 'Prompt vide.' };
+    return { ok: false, statusCode: 400, error: 'Prompt vide.' };
   }
 
   const align8 = (n: number, def: number) =>
     Math.min(1344, Math.max(512, Math.round((Number.isFinite(n) ? n : def) / 8) * 8));
-  const width = align8(options.width ?? 768, 768);
-  const height = align8(options.height ?? 1280, 1280);
+  const useVramSafe916 =
+    (options.width === undefined && options.height === undefined) ||
+    (options.width === 1080 && options.height === 1920);
+  const width = useVramSafe916
+    ? COMFYUI_DEFAULT_WIDTH
+    : align8(options.width ?? COMFYUI_DEFAULT_WIDTH, COMFYUI_DEFAULT_WIDTH);
+  const height = useVramSafe916
+    ? COMFYUI_DEFAULT_HEIGHT
+    : align8(options.height ?? COMFYUI_DEFAULT_HEIGHT, COMFYUI_DEFAULT_HEIGHT);
   const steps = Math.min(40, Math.max(4, Math.round(options.steps ?? 20)));
   const seed =
     typeof options.seed === 'number' && Number.isFinite(options.seed)
       ? Math.max(0, Math.floor(options.seed))
       : Math.floor(Math.random() * 2_000_000_000);
 
-  let checkpoint = options.checkpoint?.trim() || '';
-  if (!checkpoint) {
-    try {
-      const infoRes = await fetchFn(`${origin}/object_info/CheckpointLoaderSimple`, {
-        method: 'GET',
-        signal: AbortSignal.timeout(2000),
-      });
-      if (infoRes.ok) {
-        const info = (await infoRes.json()) as {
-          CheckpointLoaderSimple?: {
-            input?: { required?: { ckpt_name?: [string[]] } };
-          };
-        };
-        const availableCkpts = info?.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0];
-        if (Array.isArray(availableCkpts) && availableCkpts.length > 0) {
-          checkpoint = String(availableCkpts[0]);
-        }
-      }
-    } catch {
-      // Fallback to default checkpoint name
-    }
-    if (!checkpoint) {
-      checkpoint = 'v1-5-pruned-emaonly.safetensors';
-    }
+  const resolvedCkpt = await resolveComfyUiCheckpoint({
+    origin,
+    requestedCheckpoint: options.checkpoint,
+    fetchImpl: fetchFn,
+  });
+  if (!resolvedCkpt.ok || !resolvedCkpt.checkpoint) {
+    return {
+      ok: false,
+      statusCode: resolvedCkpt.statusCode || 400,
+      error:
+        resolvedCkpt.error ||
+        "Aucun checkpoint installé dans ComfyUI (models/checkpoints est vide).",
+    };
   }
+  const checkpoint = resolvedCkpt.checkpoint;
 
   const clientId = crypto.randomUUID();
   const workflow = buildComfyUiTextToImageWorkflow({
@@ -1915,12 +2019,14 @@ export async function generateComfyUiImageServer(options: {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt: workflow, client_id: clientId }),
-      signal: AbortSignal.timeout(5000),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!promptRes.ok) {
       return {
         ok: false,
+        statusCode: promptRes.status === 400 ? 400 : 503,
         error: `ComfyUI local a refusé le workflow (HTTP ${promptRes.status}).`,
       };
     }
@@ -1928,10 +2034,14 @@ export async function generateComfyUiImageServer(options: {
     const queued = (await promptRes.json()) as { prompt_id?: string };
     const promptId = queued?.prompt_id;
     if (!promptId) {
-      return { ok: false, error: 'Identifiant prompt_id manquant dans la réponse ComfyUI.' };
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'Identifiant prompt_id manquant dans la réponse ComfyUI.',
+      };
     }
 
-    const timeoutMs = Math.max(1000, options.timeoutMs ?? 90_000);
+    const timeoutMs = Math.max(1000, options.timeoutMs ?? COMFYUI_HISTORY_TIMEOUT_MS);
     const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 750);
     const deadline = Date.now() + timeoutMs;
 
@@ -1940,7 +2050,8 @@ export async function generateComfyUiImageServer(options: {
     while (Date.now() < deadline) {
       const histRes = await fetchFn(`${origin}/history/${encodeURIComponent(promptId)}`, {
         method: 'GET',
-        signal: AbortSignal.timeout(3000),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
       });
       if (histRes.ok) {
         const histPayload = (await histRes.json()) as Record<
@@ -1955,7 +2066,11 @@ export async function generateComfyUiImageServer(options: {
         >;
         const entry = histPayload?.[promptId];
         if (entry?.status?.status_str === 'error') {
-          return { ok: false, error: 'Erreur d’exécution du workflow ComfyUI local.' };
+          return {
+            ok: false,
+            statusCode: 503,
+            error: 'Erreur d’exécution du workflow ComfyUI local.',
+          };
         }
         if (entry?.outputs) {
           for (const nodeOut of Object.values(entry.outputs)) {
@@ -1971,6 +2086,13 @@ export async function generateComfyUiImageServer(options: {
           }
         }
         if (outputImageMeta) break;
+        if (entry?.status?.completed === true) {
+          return {
+            ok: false,
+            statusCode: 503,
+            error: 'Workflow ComfyUI terminé sans image en sortie.',
+          };
+        }
       }
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
@@ -1978,6 +2100,7 @@ export async function generateComfyUiImageServer(options: {
     if (!outputImageMeta) {
       return {
         ok: false,
+        statusCode: 504,
         error: 'Délai dépassé lors de la génération locale ComfyUI.',
       };
     }
@@ -1989,18 +2112,20 @@ export async function generateComfyUiImageServer(options: {
 
     const imgRes = await fetchFn(viewUrl.toString(), {
       method: 'GET',
-      signal: AbortSignal.timeout(8000),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
     });
     if (!imgRes.ok) {
       return {
         ok: false,
+        statusCode: 503,
         error: `Impossible de récupérer l'image générée (HTTP ${imgRes.status}).`,
       };
     }
 
     const bytes = Buffer.from(await imgRes.arrayBuffer());
     if (bytes.length === 0) {
-      return { ok: false, error: 'Image ComfyUI générée vide.' };
+      return { ok: false, statusCode: 503, error: 'Image ComfyUI générée vide.' };
     }
 
     const rawExt = path.extname(outputImageMeta.filename).toLowerCase();
@@ -2053,6 +2178,7 @@ export async function generateComfyUiImageServer(options: {
   } catch (err) {
     return {
       ok: false,
+      statusCode: 503,
       error: `ComfyUI local indisponible : ${err instanceof Error ? err.message : String(err)}`,
     };
   }
