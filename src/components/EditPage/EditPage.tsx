@@ -67,6 +67,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const [loadingGeneration, setLoadingGeneration] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSplitView, setIsSplitView] = useState(false);
+  const [revocationNotice, setRevocationNotice] = useState<string | null>(null);
 
   const loadedTargetIdRef = useRef<string | null>(null);
   const saveDebounceTimerRef = useRef<number | null>(null);
@@ -124,12 +125,19 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         }
 
         const normalizedTabs = ensureUniqueTabStoryIds(record.data || []);
-        const { tabs: validatedTabs, invalidatedStories } = revalidateApprovedTabs(normalizedTabs);
+        const { tabs: validatedTabs, invalidatedStories } = revalidateApprovedTabs(
+          normalizedTabs,
+          record.config
+        );
 
         if (invalidatedStories.length > 0) {
           record.data = validatedTabs;
-          record.editorialStatus = evaluateEditionGate(validatedTabs).derivedEditorialStatus;
+          record.editorialStatus = evaluateEditionGate(
+            validatedTabs,
+            record.config
+          ).derivedEditorialStatus;
           saveGeneration(record);
+          setRevocationNotice(fr.editorial.approvalInvalidatedOnEdit);
         }
 
         loadedTargetIdRef.current = record.id;
@@ -202,7 +210,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     }
 
     const normalizedTabs = ensureUniqueTabStoryIds(tabs);
-    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(normalizedTabs);
+    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(
+      normalizedTabs,
+      config?.config
+    );
 
     if (invalidatedStories.length > 0) {
       const firstInvalid = invalidatedStories[0];
@@ -211,6 +222,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           ? `Sujet #${firstInvalid.index + 1} (« ${firstInvalid.title} »)`
           : `« ${firstInvalid.title} »`;
       message.warning(`${prefix} : ${fr.editorial.approvalInvalidatedOnEdit}`);
+      setRevocationNotice(`${prefix} : ${fr.editorial.approvalInvalidatedOnEdit}`);
 
       invalidatedStories.forEach((story) => {
         const updatedTab = revalidatedTabs[story.index];
@@ -218,6 +230,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           form.setFieldValue(["tabs", story.index, "editorialStatus"], updatedTab.editorialStatus);
           form.setFieldValue(["tabs", story.index, "approvedFingerprint"], updatedTab.approvedFingerprint);
           form.setFieldValue(["tabs", story.index, "approvedAt"], updatedTab.approvedAt);
+          form.setFieldValue(["tabs", story.index, "approval"], updatedTab.approval);
           form.setFieldValue(["tabs", story.index, "revisions"], updatedTab.revisions);
         }
       });
@@ -235,7 +248,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     saveDebounceTimerRef.current = window.setTimeout(() => {
       flushPendingSave();
     }, 500);
-  }, [tabs, generationId, setTabs, form]);
+  }, [tabs, config?.config, generationId, setTabs, form]);
 
   // Keep AntD Form timing fields in sync when PreviewOutput / DownloadModal persist audioDuration
   useEffect(() => {
@@ -354,14 +367,22 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       targetStoryId,
       newStatus,
       note,
-      scriptSnapshot
+      scriptSnapshot,
+      { productionContext: config?.config }
     );
+
+    if (newStatus === "approved") {
+      setRevocationNotice(null);
+    }
 
     if (generationId) {
       const existing = getGeneration(generationId);
       if (existing) {
         existing.data = nextTabs;
-        existing.editorialStatus = evaluateEditionGate(nextTabs).derivedEditorialStatus;
+        existing.editorialStatus = evaluateEditionGate(
+          nextTabs,
+          config?.config
+        ).derivedEditorialStatus;
         saveGeneration(existing);
       }
     }
@@ -800,6 +821,18 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           </Flex>
         </Flex>
 
+        {revocationNotice && (
+          <Alert
+            type="warning"
+            showIcon
+            closable
+            onClose={() => setRevocationNotice(null)}
+            title={fr.editorial.approvalInvalidatedOnEdit}
+            description={revocationNotice}
+            className="mb-4"
+          />
+        )}
+
         {/* Main Workspace Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left Column: Player & Preview Output */}
@@ -839,7 +872,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                           form.getFieldValue(["tabs", t.name]) || tabs[t.name];
                         const uniqueId = getTabStoryId(tab, idx);
                         const title = tab?.manuscript?.meta?.title || `Article #${idx + 1}`;
-                        const evaluation = tab ? evaluateStoryReadiness(tab, idx) : null;
+                        const evaluation = tab
+                          ? evaluateStoryReadiness(tab, idx, config?.config)
+                          : null;
 
                         return {
                           key: uniqueId,

@@ -4,6 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { URL } from 'node:url';
 import { loadEnvFiles } from '../env.ts';
+import {
+  BadJsonBodyError,
+  PayloadTooLargeError,
+  enforcePerIpRateLimit,
+  getConfiguredHourlyQuota,
+  readBoundedJsonBody,
+  requireStudioAccessAuth,
+  sendJsonError,
+} from '../security.ts';
 
 export type MediaProviderId =
   | 'pixabay'
@@ -30,6 +39,8 @@ export interface MediaAsset {
   mediaType: 'image' | 'video';
   editorialUseAllowed: boolean;
   provenance?: MediaProvenance;
+  generatedByAi?: boolean;
+  visualStatus?: 'pending_review' | 'approved' | 'rejected';
 }
 
 export interface NormalizedMediaItem extends MediaAsset {
@@ -882,26 +893,6 @@ export async function searchEuropeanaServer(
   }
 }
 
-function readJsonBody(req: IncomingMessage): Promise<any> {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 64 * 1024) {
-        reject(new Error('Payload too large'));
-      }
-    });
-    req.on('end', () => {
-      try {
-        resolve(body ? JSON.parse(body) : {});
-      } catch (err) {
-        reject(err);
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
 export async function handleMediaRequest(
   req: IncomingMessage,
   res: ServerResponse
@@ -911,9 +902,10 @@ export async function handleMediaRequest(
 
   if (fullUrl.pathname === '/api/media/providers') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
       return true;
     }
     res.statusCode = 200;
@@ -924,21 +916,30 @@ export async function handleMediaRequest(
 
   if (fullUrl.pathname === '/api/media/unsplash/download') {
     if (req.method !== 'POST') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez POST.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez POST.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
       return true;
     }
     try {
-      const body = await readJsonBody(req);
+      const body = await readBoundedJsonBody<{ downloadLocation?: string }>(req, 64 * 1024);
       const rawLoc = typeof body?.downloadLocation === 'string' ? body.downloadLocation.trim() : '';
       let parsedLoc: URL;
       try {
         parsedLoc = new URL(rawLoc);
       } catch {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ success: false, error: 'downloadLocation invalide.' }));
+        sendJsonError(res, 400, 'downloadLocation invalide.');
         return true;
       }
 
@@ -948,9 +949,7 @@ export async function handleMediaRequest(
         parsedLoc.hostname !== 'api.unsplash.com' ||
         !parsedLoc.pathname.startsWith('/photos/')
       ) {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ success: false, error: 'URL Unsplash non autorisée.' }));
+        sendJsonError(res, 400, 'URL Unsplash non autorisée.');
         return true;
       }
 
@@ -972,37 +971,46 @@ export async function handleMediaRequest(
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ success: dlRes.ok, configured: true }));
-    } catch {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Requête invalide.' }));
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      sendJsonError(res, 400, 'Requête invalide.');
     }
     return true;
   }
 
   if (fullUrl.pathname === '/api/media/openverse') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
       return true;
     }
 
     const query = (fullUrl.searchParams.get('query') || '').trim();
     const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '5', 10)));
     if (!query) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: "Le paramètre 'query' est requis." }));
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
 
     try {
       const result = await searchOpenverseServer(query, limit);
       if (!result.ok) {
-        res.statusCode = result.status || 502;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ success: false, error: result.error }));
+        sendJsonError(res, result.status || 502, result.error || 'Erreur API Openverse.');
         return true;
       }
       const item = result.items[0] || null;
@@ -1011,72 +1019,74 @@ export async function handleMediaRequest(
       res.end(JSON.stringify({ success: true, query, count: result.items.length, item, items: result.items }));
     } catch (err: unknown) {
       console.error('[Openverse Proxy] Erreur de communication avec l’API :', err);
-      res.statusCode = 502;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: `Erreur API Openverse : ${err instanceof Error ? err.message : String(err)}`,
-        })
-      );
+      sendJsonError(res, 502, 'Erreur de communication avec le fournisseur Openverse.');
     }
     return true;
   }
 
   if (fullUrl.pathname === '/api/media/wikimedia') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
       return true;
     }
 
     const query = (fullUrl.searchParams.get('query') || '').trim();
     const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
     if (!query) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: "Le paramètre 'query' est requis." }));
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
 
     try {
       const result = await searchWikimediaServer(query, limit);
       if (!result.ok) {
-        res.statusCode = result.status || 502;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ success: false, error: result.error }));
+        sendJsonError(res, result.status || 502, result.error || 'Erreur API Wikimedia.');
         return true;
       }
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ success: true, query, count: result.items.length, items: result.items }));
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('[Wikimedia Search] Error:', err);
-      res.statusCode = 502;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: `Erreur lors de la recherche Wikimedia : ${err?.message || String(err)}`,
-        })
-      );
+      sendJsonError(res, 502, 'Erreur lors de la recherche Wikimedia.');
     }
     return true;
   }
 
   if (fullUrl.pathname === '/api/media/pixabay') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
       return true;
     }
     const query = (fullUrl.searchParams.get('query') || '').trim();
     if (!query) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: "Le paramètre 'query' est requis." }));
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
     const rawType = fullUrl.searchParams.get('type');
@@ -1102,16 +1112,25 @@ export async function handleMediaRequest(
 
   if (fullUrl.pathname === '/api/media/unsplash') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
       return true;
     }
     const query = (fullUrl.searchParams.get('query') || '').trim();
     if (!query) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: "Le paramètre 'query' est requis." }));
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
     const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
@@ -1134,16 +1153,25 @@ export async function handleMediaRequest(
 
   if (fullUrl.pathname === '/api/media/europeana') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
       return true;
     }
     const query = (fullUrl.searchParams.get('query') || '').trim();
     if (!query) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: "Le paramètre 'query' est requis." }));
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
     const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
@@ -1167,16 +1195,25 @@ export async function handleMediaRequest(
 
   if (fullUrl.pathname === '/api/media/search') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
       return true;
     }
     const query = (fullUrl.searchParams.get('query') || '').trim();
     if (!query) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: "Le paramètre 'query' est requis." }));
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
 
@@ -1322,6 +1359,9 @@ export async function handleMediaRequest(
   }
 
   if (fullUrl.pathname === '/api/media/ai-providers' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     const providers = await getAiProvidersStatusServer();
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -1331,25 +1371,28 @@ export async function handleMediaRequest(
 
   if (fullUrl.pathname === '/api/media/ai/generate') {
     if (req.method !== 'POST') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez POST.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez POST.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'ai-media-gen',
+        getConfiguredHourlyQuota('AI_MEDIA_RATE_LIMIT_PER_HOUR', 10)
+      )
+    ) {
       return true;
     }
 
     try {
-      const bodyStr = await readMediaJsonBody(req);
-      const parsed = bodyStr ? (JSON.parse(bodyStr) as Record<string, unknown>) : {};
+      const parsed = await readBoundedJsonBody<Record<string, unknown>>(req, 256 * 1024);
       const prompt = typeof parsed.prompt === 'string' ? parsed.prompt.trim() : '';
       if (!prompt) {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: 'Un prompt descriptif est requis pour la reconstitution visuelle.',
-          })
-        );
+        sendJsonError(res, 400, 'Un prompt descriptif est requis pour la reconstitution visuelle.');
         return true;
       }
 
@@ -1360,14 +1403,10 @@ export async function handleMediaRequest(
         rawProvider !== 'pollinations' &&
         rawProvider !== 'google-ai-studio'
       ) {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            success: false,
-            error:
-              'Fournisseur IA inconnu. Valeurs autorisées : comfyui, cloudflare-ai, pollinations, google-ai-studio.',
-          })
+        sendJsonError(
+          res,
+          400,
+          'Fournisseur IA inconnu. Valeurs autorisées : comfyui, cloudflare-ai, pollinations, google-ai-studio.'
         );
         return true;
       }
@@ -1395,22 +1434,20 @@ export async function handleMediaRequest(
         })
       );
     } catch (err) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Requête invalide pour la génération visuelle IA.',
-        })
-      );
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      console.error('[Media AI Generate] Error:', err);
+      sendJsonError(res, 400, 'Requête invalide pour la génération visuelle IA.');
     }
     return true;
   }
 
   if (fullUrl.pathname === '/api/media/comfyui/health' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     const health = await checkComfyUiHealthServer();
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -1420,25 +1457,28 @@ export async function handleMediaRequest(
 
   if (fullUrl.pathname === '/api/media/comfyui/generate') {
     if (req.method !== 'POST') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez POST.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez POST.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'ai-media-gen',
+        getConfiguredHourlyQuota('AI_MEDIA_RATE_LIMIT_PER_HOUR', 10)
+      )
+    ) {
       return true;
     }
 
     try {
-      const bodyStr = await readMediaJsonBody(req);
-      const parsed = bodyStr ? (JSON.parse(bodyStr) as Record<string, unknown>) : {};
+      const parsed = await readBoundedJsonBody<Record<string, unknown>>(req, 256 * 1024);
       const prompt = typeof parsed.prompt === 'string' ? parsed.prompt.trim() : '';
       if (!prompt) {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: 'Un prompt descriptif est requis pour la reconstitution visuelle.',
-          })
-        );
+        sendJsonError(res, 400, 'Un prompt descriptif est requis pour la reconstitution visuelle.');
         return true;
       }
 
@@ -1463,28 +1503,29 @@ export async function handleMediaRequest(
         })
       );
     } catch (err) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Requête invalide pour la génération ComfyUI.',
-        })
-      );
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      console.error('[ComfyUI Generate] Error:', err);
+      sendJsonError(res, 400, 'Requête invalide pour la génération ComfyUI.');
     }
     return true;
   }
 
   if (fullUrl.pathname.startsWith('/api/media/cached/') && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     const rawName = fullUrl.pathname.slice('/api/media/cached/'.length);
     serveCachedMediaFile(rawName, res);
     return true;
   }
 
   if (fullUrl.pathname.startsWith('/api/media/generated/') && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     const rawName = fullUrl.pathname.slice('/api/media/generated/'.length);
     serveCachedMediaFile(rawName, res);
     return true;
@@ -1560,20 +1601,6 @@ function getValidatedComfyUiOrigin(): string {
   loadEnvFiles();
   const parsed = validateLocalComfyUiUrl(process.env.COMFYUI_BASE_URL);
   return `${parsed.protocol}//${parsed.host}`;
-}
-
-function readMediaJsonBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk.toString();
-      if (body.length > 256 * 1024) {
-        reject(new Error('Corps de requête trop volumineux.'));
-      }
-    });
-    req.on('end', () => resolve(body));
-    req.on('error', reject);
-  });
 }
 
 export interface ComfyUiHealthResult {
@@ -1885,6 +1912,8 @@ export async function generateComfyUiImageServer(options: {
       mediaId,
       provider: 'generated',
       provenance: 'AI_RECONSTRUCTION',
+      generatedByAi: true,
+      visualStatus: 'pending_review',
       type: 'image',
       mediaType: 'image',
       url: saved.publicUrl,
@@ -2148,6 +2177,8 @@ export async function generateCloudflareAiImageServer(options: {
       mediaId,
       provider: 'generated',
       provenance: 'AI_RECONSTRUCTION',
+      generatedByAi: true,
+      visualStatus: 'pending_review',
       type: 'image',
       mediaType: 'image',
       url: saved.publicUrl,
@@ -2256,6 +2287,8 @@ export async function generatePollinationsImageServer(options: {
       mediaId,
       provider: 'generated',
       provenance: 'AI_RECONSTRUCTION',
+      generatedByAi: true,
+      visualStatus: 'pending_review',
       type: 'image',
       mediaType: 'image',
       url: saved.publicUrl,
@@ -2436,6 +2469,8 @@ export async function generateGoogleAiStudioImageServer(options: {
       mediaId,
       provider: 'generated',
       provenance: 'AI_RECONSTRUCTION',
+      generatedByAi: true,
+      visualStatus: 'pending_review',
       type: 'image',
       mediaType: 'image',
       url: saved.publicUrl,

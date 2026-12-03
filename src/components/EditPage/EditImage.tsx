@@ -42,10 +42,7 @@ export const EditImage: React.FC<Props> = ({
     height: (image?.hotspot?.height_norm ?? 0.8) * 100,
   });
 
-  const [imageUrl, setImageUrl] = useState(
-    image?.url ||
-      "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?auto=format&fit=crop&w=1200&q=80"
-  );
+  const [imageUrl, setImageUrl] = useState(image?.url || "");
 
   const [assetMeta, setAssetMeta] = useState<{
     id?: string;
@@ -60,6 +57,13 @@ export const EditImage: React.FC<Props> = ({
     sourceUrl?: string;
     localPath?: string;
     editorialUseAllowed?: boolean;
+    provenance?: ImageType["provenance"];
+    generatedByAi?: boolean;
+    visualStatus?: ImageType["visualStatus"];
+    aiReviewedAt?: string;
+    aiReviewedBy?: string;
+    aiGeneratorProvider?: string;
+    promptSummary?: string;
     rightsAudit?: ImageType["rightsAudit"];
     originalUrl?: string;
     originalSource?: string;
@@ -77,6 +81,13 @@ export const EditImage: React.FC<Props> = ({
     sourceUrl: image?.sourceUrl,
     localPath: image?.localPath,
     editorialUseAllowed: image?.editorialUseAllowed,
+    provenance: image?.provenance,
+    generatedByAi: image?.generatedByAi,
+    visualStatus: image?.visualStatus,
+    aiReviewedAt: image?.aiReviewedAt,
+    aiReviewedBy: image?.aiReviewedBy,
+    aiGeneratorProvider: image?.aiGeneratorProvider,
+    promptSummary: image?.promptSummary,
     rightsAudit: image?.rightsAudit,
     originalUrl: image?.url,
     originalSource: image?.source,
@@ -181,6 +192,25 @@ export const EditImage: React.FC<Props> = ({
       ...(typeof assetMeta.editorialUseAllowed === "boolean" && !identityOrRightsChanged
         ? { editorialUseAllowed: assetMeta.editorialUseAllowed }
         : {}),
+      ...(assetMeta.provenance && !identityOrRightsChanged ? { provenance: assetMeta.provenance } : {}),
+      ...(typeof assetMeta.generatedByAi === "boolean" && !identityOrRightsChanged
+        ? { generatedByAi: assetMeta.generatedByAi }
+        : {}),
+      ...(assetMeta.visualStatus && !identityOrRightsChanged
+        ? { visualStatus: assetMeta.visualStatus }
+        : {}),
+      ...(assetMeta.aiReviewedAt && !identityOrRightsChanged
+        ? { aiReviewedAt: assetMeta.aiReviewedAt }
+        : {}),
+      ...(assetMeta.aiReviewedBy && !identityOrRightsChanged
+        ? { aiReviewedBy: assetMeta.aiReviewedBy }
+        : {}),
+      ...(assetMeta.aiGeneratorProvider && !identityOrRightsChanged
+        ? { aiGeneratorProvider: assetMeta.aiGeneratorProvider }
+        : {}),
+      ...(assetMeta.promptSummary && !identityOrRightsChanged
+        ? { promptSummary: assetMeta.promptSummary }
+        : {}),
       rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: blurRegions.length > 0 ? blurRegions : undefined,
       imageAsset: {
@@ -222,6 +252,13 @@ export const EditImage: React.FC<Props> = ({
         sourceUrl: undefined,
         localPath: undefined,
         editorialUseAllowed: undefined,
+        provenance: undefined,
+        generatedByAi: undefined,
+        visualStatus: undefined,
+        aiReviewedAt: undefined,
+        aiReviewedBy: undefined,
+        aiGeneratorProvider: undefined,
+        promptSummary: undefined,
         rightsAudit: undefined,
         originalUrl: result,
         originalSource: "Import local",

@@ -40,7 +40,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
   const hasManuscriptsRef = useRef(false);
   hasManuscriptsRef.current = processedManuscripts.length > 0;
 
-  const gate = useMemo(() => evaluateEditionGate(tabs), [tabs]);
+  const gate = useMemo(() => evaluateEditionGate(tabs, config), [tabs, config]);
   const isApproved = gate.canExport;
 
   const fetchData = useCallback(
@@ -110,7 +110,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
   };
 
   const handleDownloadClick = async () => {
-    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(tabs);
+    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(tabs, config);
 
     if (invalidatedStories.length > 0) {
       setTabs(revalidatedTabs);
@@ -118,18 +118,11 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
         updateGenerationData(generationId, revalidatedTabs);
       }
       const first = invalidatedStories[0];
-      message.error(
+      message.warning(
         `${
           revalidatedTabs.length > 1 ? `Sujet #${first.index + 1} : ` : ""
-        }${fr.editorial.scriptChangedSinceApproval}`
+        }${fr.editorial.approvalInvalidatedOnEdit}`
       );
-      return;
-    }
-
-    const freshGate = evaluateEditionGate(revalidatedTabs);
-    if (!freshGate.canExport) {
-      message.warning(freshGate.blockingReasons[0] || fr.editorial.approvalRequiredForDownload);
-      return;
     }
 
     await updatePreview();
@@ -203,7 +196,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
         </Button>
 
         <Button
-          disabled={loading || updating || !!error || !processedManuscripts.length || !isApproved}
+          disabled={loading || updating || !!error || !processedManuscripts.length}
           type="primary"
           icon={<DownloadOutlined />}
           onClick={() => void handleDownloadClick()}

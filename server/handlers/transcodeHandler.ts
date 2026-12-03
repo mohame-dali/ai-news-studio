@@ -3,13 +3,35 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {
+  EXPORT_AUTH_HEADER,
+  type ExportFrameBundleMetadata,
+} from '../../src/lib/exportAuthorization.ts';
+import {
+  BadJsonBodyError,
+  PayloadTooLargeError,
+  acquireTranscodeSlot,
+  enforcePerIpRateLimit,
+  getConfiguredHourlyQuota,
+  parseExportAuthorizationHeader,
+  readBoundedJsonBody,
+  releaseTranscodeSlot,
+  requireStudioAccessAuth,
+  sendJsonError,
+  verifyAndConsumeExportAuthorization,
+} from '../security.ts';
 
 export const ANFS_MAGIC = 'ANFS';
 const MAX_HEADER_BYTES = 65536;
 const MAX_FRAME_COUNT = 18000;
 const MAX_AUDIO_BYTES = 250 * 1024 * 1024;
 const MAX_SINGLE_FRAME_BYTES = 20 * 1024 * 1024;
+const MAX_ANFS_BODY_BYTES = 512 * 1024 * 1024;
+const MAX_JSON_TRANSCODE_BYTES = 64 * 1024 * 1024;
 const ALLOWED_FRAME_FORMATS = new Set(['jpeg', 'png', 'webp']);
+
+const DEFAULT_FFMPEG_TIMEOUT_MS = 180_000;
+const DEFAULT_FFPROBE_TIMEOUT_MS = 20_000;
 
 export interface FrameSequenceHeader {
   fps: number;
@@ -19,6 +41,11 @@ export interface FrameSequenceHeader {
   expectedDuration: number;
   frameFormat: 'jpeg' | 'png' | 'webp';
   audioByteLength: number;
+  generationId?: string;
+  approvalFingerprint?: string;
+  mediaRightsFingerprint?: string;
+  aiReviewFingerprint?: string;
+  nonce?: string;
 }
 
 export interface JsonFrameSequencePayload {
@@ -29,29 +56,108 @@ export interface JsonFrameSequencePayload {
   frameFormat?: 'jpeg' | 'png' | 'webp';
   audioWavBase64: string;
   framesBase64: string[];
+  generationId?: string;
+  approvalFingerprint?: string;
+  mediaRightsFingerprint?: string;
+  aiReviewFingerprint?: string;
+  nonce?: string;
 }
 
-interface CommandResult {
+export interface CommandResult {
   code: number | null;
+  signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
 }
 
-function runCommand(command: string, args: string[]): Promise<CommandResult> {
+export type CommandRunner = (
+  command: string,
+  args: string[],
+  options?: { timeoutMs?: number; abortSignal?: AbortSignal }
+) => Promise<CommandResult>;
+
+function getPositiveEnvInt(name: string, fallback: number): number {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+function defaultRunCommand(
+  command: string,
+  args: string[],
+  options: { timeoutMs?: number; abortSignal?: AbortSignal } = {}
+): Promise<CommandResult> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
+
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { windowsHide: true });
+    if (options.abortSignal?.aborted) {
+      reject(new Error('Opération vidéo annulée suite à la déconnexion du client.'));
+      return;
+    }
+
+    const child = spawn(command, args, {
+      windowsHide: true,
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    });
+
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore kill race
+      }
+    }, timeoutMs + 250);
+
+    const onAbort = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore kill race
+      }
+    };
+    options.abortSignal?.addEventListener('abort', onAbort, { once: true });
+
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      options.abortSignal?.removeEventListener('abort', onAbort);
+    };
 
     child.stdout?.on('data', (data) => {
-      stdout += data.toString();
+      if (stdout.length < 256 * 1024) {
+        stdout += data.toString();
+      }
     });
     child.stderr?.on('data', (data) => {
-      stderr += data.toString();
+      if (stderr.length < 256 * 1024) {
+        stderr += data.toString();
+      }
     });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      reject(err);
+    });
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve({ code, signal, stdout, stderr, timedOut });
+    });
   });
+}
+
+let activeCommandRunner: CommandRunner = defaultRunCommand;
+
+export function setTranscodeCommandRunnerForTesting(runner: CommandRunner | null): void {
+  activeCommandRunner = runner || defaultRunCommand;
 }
 
 function getFfprobePath(): string {
@@ -68,16 +174,28 @@ function getFfprobePath(): string {
     : path.join(path.dirname(ffmpegPath), `${probeName}${extension}`);
 }
 
-export async function probeMedia(filePath: string) {
-  const result = await runCommand(getFfprobePath(), [
-    '-v',
-    'error',
-    '-show_entries',
-    'format=format_name,duration:stream=codec_type,codec_name,width,height',
-    '-of',
-    'json',
-    filePath,
-  ]);
+export async function probeMedia(
+  filePath: string,
+  options: { timeoutMs?: number; abortSignal?: AbortSignal } = {}
+) {
+  const timeoutMs =
+    options.timeoutMs ?? getPositiveEnvInt('FFPROBE_TIMEOUT_MS', DEFAULT_FFPROBE_TIMEOUT_MS);
+  const result = await activeCommandRunner(
+    getFfprobePath(),
+    [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=format_name,duration:stream=codec_type,codec_name,width,height',
+      '-of',
+      'json',
+      filePath,
+    ],
+    { timeoutMs, abortSignal: options.abortSignal }
+  );
+  if (result.timedOut || result.signal === 'SIGKILL') {
+    throw new Error('Délai dépassé lors de la vérification ffprobe.');
+  }
   if (result.code !== 0) {
     throw new Error(
       `Échec de vérification ffprobe : ${result.stderr.trim() || `code ${result.code}`}`
@@ -158,6 +276,17 @@ export function validateFrameSequenceHeader(
     expectedDuration,
     frameFormat,
     audioByteLength,
+    ...(typeof raw.generationId === 'string' ? { generationId: raw.generationId } : {}),
+    ...(typeof raw.approvalFingerprint === 'string'
+      ? { approvalFingerprint: raw.approvalFingerprint }
+      : {}),
+    ...(typeof raw.mediaRightsFingerprint === 'string'
+      ? { mediaRightsFingerprint: raw.mediaRightsFingerprint }
+      : {}),
+    ...(typeof raw.aiReviewFingerprint === 'string'
+      ? { aiReviewFingerprint: raw.aiReviewFingerprint }
+      : {}),
+    ...(typeof raw.nonce === 'string' ? { nonce: raw.nonce } : {}),
   };
 }
 
@@ -174,12 +303,15 @@ function decodeBase64Payload(raw: string): Buffer {
 
 export async function parseFrameSequenceStreamToWorkDir(
   req: AsyncIterable<Buffer | string>,
-  workDir: string
+  workDir: string,
+  options: { maxBodyBytes?: number } = {}
 ): Promise<{
   header: FrameSequenceHeader;
   framePattern: string;
   audioPath: string;
 }> {
+  const maxBodyBytes = options.maxBodyBytes ?? MAX_ANFS_BODY_BYTES;
+  let totalBytesReceived = 0;
   let stage: 'magic' | 'header' | 'audio' | 'frame_len' | 'frame_data' | 'done' = 'magic';
   let stash: Buffer = Buffer.alloc(0);
   let headerLen = 0;
@@ -220,6 +352,11 @@ export async function parseFrameSequenceStreamToWorkDir(
     for await (const rawChunk of req) {
       const chunk = typeof rawChunk === 'string' ? Buffer.from(rawChunk) : rawChunk;
       if (chunk.length === 0) continue;
+      totalBytesReceived += chunk.length;
+      if (totalBytesReceived > maxBodyBytes) {
+        throw new PayloadTooLargeError('Flux vidéo trop volumineux.');
+      }
+
       stash = stash.length > 0 ? Buffer.concat([stash, chunk]) : chunk;
 
       let keepLooping = true;
@@ -332,6 +469,11 @@ export async function writeJsonFrameSequenceToWorkDir(
     expectedDuration: payload.expectedDuration,
     frameFormat: payload.frameFormat || 'jpeg',
     audioByteLength: audioBuffer.length,
+    generationId: payload.generationId,
+    approvalFingerprint: payload.approvalFingerprint,
+    mediaRightsFingerprint: payload.mediaRightsFingerprint,
+    aiReviewFingerprint: payload.aiReviewFingerprint,
+    nonce: payload.nonce,
   });
 
   const audioPath = assertConfinedPath(workDir, path.join(workDir, 'audio.wav'));
@@ -363,11 +505,16 @@ export async function muxFrameSequenceToMp4(params: {
   outputPath: string;
   fps: number;
   expectedDuration: number;
+  timeoutMs?: number;
+  abortSignal?: AbortSignal;
 }): Promise<{
   outputPath: string;
   probe: Awaited<ReturnType<typeof probeMedia>>;
 }> {
   const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
+  const ffmpegTimeoutMs =
+    params.timeoutMs ?? getPositiveEnvInt('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS);
+
   const ffmpegArgs = [
     '-y',
     '-start_number',
@@ -404,15 +551,24 @@ export async function muxFrameSequenceToMp4(params: {
     params.outputPath,
   ];
 
-  console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} ${ffmpegArgs.join(' ')}`);
-  const ffmpegResult = await runCommand(ffmpegPath, ffmpegArgs);
+  console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} (${params.fps} FPS)`);
+  const ffmpegResult = await activeCommandRunner(ffmpegPath, ffmpegArgs, {
+    timeoutMs: ffmpegTimeoutMs,
+    abortSignal: params.abortSignal,
+  });
+
+  if (ffmpegResult.timedOut || ffmpegResult.signal === 'SIGKILL') {
+    throw new Error('Délai dépassé lors de l’encodage FFmpeg.');
+  }
   if (ffmpegResult.code !== 0 || !fs.existsSync(params.outputPath)) {
     throw new Error(
       `Erreur FFmpeg (code ${ffmpegResult.code}): ${ffmpegResult.stderr.slice(-800)}`
     );
   }
 
-  const probe = await probeMedia(params.outputPath);
+  const probe = await probeMedia(params.outputPath, {
+    abortSignal: params.abortSignal,
+  });
   const hasH264 = probe.streams.some(
     (stream) => stream.codec_type === 'video' && stream.codec_name === 'h264'
   );
@@ -431,231 +587,176 @@ export async function muxFrameSequenceToMp4(params: {
   return { outputPath: params.outputPath, probe };
 }
 
+function extractFrameBundleMeta(
+  header: FrameSequenceHeader
+): Partial<ExportFrameBundleMetadata> {
+  return {
+    generationId: header.generationId,
+    approvalFingerprint: header.approvalFingerprint,
+    mediaRightsFingerprint: header.mediaRightsFingerprint,
+    aiReviewFingerprint: header.aiReviewFingerprint,
+    nonce: header.nonce,
+  };
+}
+
+function streamFileToResponse(filePath: string, res: ServerResponse): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const readStream = fs.createReadStream(filePath);
+    readStream.on('error', (err) => reject(err));
+    res.on('close', () => resolve());
+    readStream.on('end', () => resolve());
+    readStream.pipe(res);
+  });
+}
+
 export async function handleTranscodeRequest(
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<boolean> {
   if (!req.url) return false;
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const url = new URL(req.url, 'http://127.0.0.1:3000');
   if (url.pathname !== '/api/transcode') {
     return false;
   }
 
   if (req.method !== 'POST') {
-    res.statusCode = 405;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(
-      JSON.stringify({
-        success: false,
-        error: 'Méthode non autorisée. Utilisez POST.',
-      })
+    sendJsonError(res, 405, 'Méthode non autorisée. Utilisez POST.');
+    return true;
+  }
+
+  if (!requireStudioAccessAuth(req, res)) {
+    return true;
+  }
+
+  const hourlyQuota = getConfiguredHourlyQuota('TRANSCODE_RATE_LIMIT_PER_HOUR', 30);
+  if (!enforcePerIpRateLimit(req, res, 'transcode', hourlyQuota)) {
+    return true;
+  }
+
+  const rawExportAuthHeader = req.headers[EXPORT_AUTH_HEADER];
+  const exportAuthHeader = Array.isArray(rawExportAuthHeader)
+    ? rawExportAuthHeader[0]
+    : rawExportAuthHeader;
+
+  if (!parseExportAuthorizationHeader(exportAuthHeader)) {
+    sendJsonError(
+      res,
+      403,
+      'Export vidéo refusé : jeton d’autorisation d’export manquant ou invalide.'
+    );
+    return true;
+  }
+
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const isAnfs = contentType.includes('application/x-ainews-frame-sequence');
+  const isJson = contentType.includes('application/json');
+  if (!isAnfs && !isJson) {
+    sendJsonError(
+      res,
+      403,
+      'Format de flux non autorisé : seul un paquet vérifié avec empreintes d’approbation est accepté.'
+    );
+    return true;
+  }
+
+  if (!acquireTranscodeSlot()) {
+    sendJsonError(
+      res,
+      429,
+      'Trop de conversions vidéo simultanées (maximum 2). Veuillez patienter avant de relancer.'
     );
     return true;
   }
 
   const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ainews-transcode-'));
   const outputPath = assertConfinedPath(workDir, path.join(workDir, 'output.mp4'));
-  const cleanup = async () => {
-    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+  const abortController = new AbortController();
+  const onReqClose = () => {
+    abortController.abort();
   };
+  req.on('close', onReqClose);
 
   try {
-    const contentType = String(req.headers['content-type'] || '').toLowerCase();
     const headerExpectedDuration = Number(req.headers['x-expected-duration']);
+    let header: FrameSequenceHeader;
+    let framePattern: string;
+    let audioPath: string;
 
-    if (contentType.includes('application/x-ainews-frame-sequence')) {
-      console.log('[FFmpeg Frame Mux] Receiving deterministic ANFS frame sequence...');
-      const { header, framePattern, audioPath } = await parseFrameSequenceStreamToWorkDir(
+    if (isAnfs) {
+      const parsed = await parseFrameSequenceStreamToWorkDir(req, workDir, {
+        maxBodyBytes: getPositiveEnvInt('TRANSCODE_MAX_BODY_BYTES', MAX_ANFS_BODY_BYTES),
+      });
+      header = parsed.header;
+      framePattern = parsed.framePattern;
+      audioPath = parsed.audioPath;
+    } else {
+      const payload = await readBoundedJsonBody<JsonFrameSequencePayload>(
         req,
-        workDir
+        getPositiveEnvInt('TRANSCODE_MAX_JSON_BYTES', MAX_JSON_TRANSCODE_BYTES)
       );
-      const expectedDuration =
-        Number.isFinite(headerExpectedDuration) && headerExpectedDuration > 0
-          ? headerExpectedDuration
-          : header.expectedDuration;
+      const written = await writeJsonFrameSequenceToWorkDir(payload, workDir);
+      header = written.header;
+      framePattern = written.framePattern;
+      audioPath = written.audioPath;
+    }
 
-      const { probe } = await muxFrameSequenceToMp4({
-        framePattern,
-        audioPath,
-        outputPath,
-        fps: header.fps,
-        expectedDuration,
-      });
-
-      const stat = await fs.promises.stat(outputPath);
-      console.log(
-        `[FFmpeg Frame Mux] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${header.frameCount} frames @ ${header.fps}fps)`
-      );
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Length', stat.size);
-      res.setHeader('Content-Disposition', 'attachment; filename="video-actualite-broadcast.mp4"');
-
-      const readStream = fs.createReadStream(outputPath);
-      readStream.on('close', () => void cleanup());
-      readStream.on('error', (err) => {
-        console.error('[FFmpeg Frame Mux Stream Error]:', err);
-        if (!res.headersSent) {
-          res.statusCode = 500;
-          res.end(
-            JSON.stringify({
-              success: false,
-              error: 'Erreur lors de l’envoi du MP4 vérifié.',
-            })
-          );
-        }
-        void cleanup();
-      });
-      readStream.pipe(res);
+    const authCheck = verifyAndConsumeExportAuthorization(
+      exportAuthHeader,
+      extractFrameBundleMeta(header)
+    );
+    if (!authCheck.ok) {
+      sendJsonError(res, authCheck.statusCode, authCheck.error);
       return true;
     }
 
-    if (contentType.includes('application/json')) {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-      }
-      const payload = JSON.parse(
-        Buffer.concat(chunks).toString('utf8')
-      ) as JsonFrameSequencePayload;
-      const { header, framePattern, audioPath } = await writeJsonFrameSequenceToWorkDir(
-        payload,
-        workDir
-      );
-      const expectedDuration =
-        Number.isFinite(headerExpectedDuration) && headerExpectedDuration > 0
-          ? headerExpectedDuration
-          : header.expectedDuration;
+    const expectedDuration =
+      Number.isFinite(headerExpectedDuration) && headerExpectedDuration > 0
+        ? headerExpectedDuration
+        : header.expectedDuration;
 
-      const { probe } = await muxFrameSequenceToMp4({
-        framePattern,
-        audioPath,
-        outputPath,
-        fps: header.fps,
-        expectedDuration,
-      });
-
-      const stat = await fs.promises.stat(outputPath);
-      console.log(`[FFmpeg JSON Frame Mux] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s)`);
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Length', stat.size);
-      res.setHeader('Content-Disposition', 'attachment; filename="video-actualite-broadcast.mp4"');
-
-      const readStream = fs.createReadStream(outputPath);
-      readStream.on('close', () => void cleanup());
-      readStream.on('error', () => void cleanup());
-      readStream.pipe(res);
-      return true;
-    }
-
-    console.log('[FFmpeg Transcode] Receiving video stream for processing...');
-    const inputPath = assertConfinedPath(workDir, path.join(workDir, 'input.webm'));
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-    }
-    const inputBuffer = Buffer.concat(chunks);
-
-    if (inputBuffer.length < 100) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: 'Flux vidéo reçu vide ou invalide.',
-        })
-      );
-      await cleanup();
-      return true;
-    }
-
-    await fs.promises.writeFile(inputPath, inputBuffer);
-
-    const ffmpegArgs = [
-      '-y',
-      '-i',
-      inputPath,
-      '-c:v',
-      'libx264',
-      '-crf',
-      '18',
-      '-preset',
-      'fast',
-      '-pix_fmt',
-      'yuv420p',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '192k',
-      '-af',
-      'loudnorm=I=-14:LRA=7:TP=-1',
-      '-movflags',
-      '+faststart',
+    const { probe } = await muxFrameSequenceToMp4({
+      framePattern,
+      audioPath,
       outputPath,
-    ];
-
-    const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
-    const ffmpegResult = await runCommand(ffmpegPath, ffmpegArgs);
-    if (ffmpegResult.code !== 0 || !fs.existsSync(outputPath)) {
-      throw new Error(
-        `Erreur FFmpeg (code ${ffmpegResult.code}): ${ffmpegResult.stderr.slice(-800)}`
-      );
-    }
-
-    if (!Number.isFinite(headerExpectedDuration) || headerExpectedDuration <= 0) {
-      throw new Error('Durée attendue absente ou invalide pour vérifier la vidéo exportée.');
-    }
-    const probe = await probeMedia(outputPath);
-    const hasH264 = probe.streams.some(
-      (stream) => stream.codec_type === 'video' && stream.codec_name === 'h264'
-    );
-    const hasAac = probe.streams.some(
-      (stream) => stream.codec_type === 'audio' && stream.codec_name === 'aac'
-    );
-    if (!probe.formatName.split(',').includes('mp4') || !hasH264 || !hasAac) {
-      throw new Error('La sortie vérifiée n’est pas un MP4 H.264/AAC.');
-    }
-    if (Math.abs(probe.duration - headerExpectedDuration) > 0.5) {
-      throw new Error(
-        `Durée MP4 invalide : ${probe.duration.toFixed(2)} s au lieu de ${headerExpectedDuration.toFixed(2)} s.`
-      );
-    }
+      fps: header.fps,
+      expectedDuration,
+      abortSignal: abortController.signal,
+    });
 
     const stat = await fs.promises.stat(outputPath);
-    console.log(`[FFmpeg Transcode] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s)`);
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Content-Length', stat.size);
-    res.setHeader('Content-Disposition', 'attachment; filename="video-actualite-broadcast.mp4"');
-
-    const readStream = fs.createReadStream(outputPath);
-    readStream.on('close', () => void cleanup());
-    readStream.on('error', (err) => {
-      console.error('[FFmpeg Transcode Stream Error]:', err);
-      if (!res.headersSent) {
-        res.statusCode = 500;
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: 'Erreur lors de l’envoi du MP4 vérifié.',
-          })
-        );
-      }
-      void cleanup();
-    });
-    readStream.pipe(res);
-  } catch (err: any) {
-    console.error('[FFmpeg Handler Error]:', err);
-    res.statusCode = 500;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(
-      JSON.stringify({
-        success: false,
-        error: err?.message || 'Erreur lors du traitement du flux vidéo.',
-      })
+    console.log(
+      `[FFmpeg Frame Mux] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${header.frameCount} frames @ ${header.fps}fps)`
     );
-    await cleanup();
+
+    if (!res.headersSent) {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', stat.size);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Disposition', 'attachment; filename="video-actualite-broadcast.mp4"');
+    }
+
+    await streamFileToResponse(outputPath, res);
+    return true;
+  } catch (err) {
+    console.error('[FFmpeg Handler Error]:', err);
+    if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+      sendJsonError(res, err.statusCode, err.message);
+      return true;
+    }
+    if (!res.headersSent) {
+      sendJsonError(
+        res,
+        500,
+        'Échec de la conversion vidéo MP4 sur le serveur. Réessayez après vérification du projet.'
+      );
+    } else {
+      res.destroy();
+    }
+    return true;
+  } finally {
+    req.off('close', onReqClose);
+    releaseTranscodeSlot();
+    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }
-  return true;
 }

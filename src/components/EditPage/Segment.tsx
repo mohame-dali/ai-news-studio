@@ -15,6 +15,8 @@ import {
   message,
 } from "antd";
 import {
+  CheckCircleOutlined,
+  CloseCircleOutlined,
   CopyOutlined,
   DeleteOutlined,
   PlusOutlined,
@@ -27,9 +29,10 @@ import MediaAsset from "./MediaAsset";
 import SceneConfigPanel from "./SceneConfigPanel";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
 import { fr } from "@/lib/i18n";
-import { SegmentType, Tab } from "@/types";
+import { AiVisualStatus, SegmentType, Tab } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import {
+  applySegmentAiVisualReview,
   applySegmentLicenseCertification,
   evaluateSegmentMediaRights,
   replaceSegmentMainMedia,
@@ -103,9 +106,13 @@ export const Segment: FC<SegmentProps> = ({
 
   const statusTag = (() => {
     if (rightsEvaluation?.isAiReconstruction) {
-      return rightsEvaluation.isBlocked
-        ? { color: "error" as const, label: "IA non conforme" }
-        : { color: "gold" as const, label: "Reconstitution IA" };
+      if (rightsEvaluation.aiVisualStatus === "approved" && !rightsEvaluation.isBlocked) {
+        return { color: "success" as const, label: fr.editorial.aiVisualStatus.approved };
+      }
+      if (rightsEvaluation.aiVisualStatus === "rejected") {
+        return { color: "error" as const, label: fr.editorial.aiVisualStatus.rejected };
+      }
+      return { color: "warning" as const, label: fr.editorial.aiVisualStatus.pending_review };
     }
     switch (rightsEvaluation?.status) {
       case "licensed":
@@ -119,6 +126,32 @@ export const Segment: FC<SegmentProps> = ({
         return { color: "default" as const, label: "Non requis (Scène / Interne)" };
     }
   })();
+
+  const handleAiVisualReview = (nextStatus: AiVisualStatus) => {
+    const baseSegment =
+      (form.getFieldValue([
+        "tabs",
+        manuscriptIndex,
+        "manuscript",
+        "segments",
+        position,
+      ]) as SegmentType | undefined) || watchedSegment;
+    if (!baseSegment) return;
+
+    const result = applySegmentAiVisualReview(baseSegment, nextStatus);
+    if (!result.ok) {
+      message.error(result.error || "Impossible de mettre à jour la validation IA.");
+      return;
+    }
+    syncSegmentUpdate(result.segment);
+    if (nextStatus === "approved") {
+      message.success(fr.editorial.aiVisualStatus.approved);
+    } else if (nextStatus === "rejected") {
+      message.warning(fr.editorial.aiVisualStatus.rejected);
+    } else {
+      message.info(fr.editorial.aiVisualStatus.pending_review);
+    }
+  };
 
   const handleToggleLicense = (checked: boolean) => {
     const baseSegment =
@@ -317,31 +350,63 @@ export const Segment: FC<SegmentProps> = ({
 
               <Col xs={24} sm={12} key="licenseValidation">
                 <div className="p-2 bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-md">
-                  <div className="flex items-center justify-between mb-1 gap-1">
+                  <div className="flex items-center justify-between mb-1 gap-1 flex-wrap">
                     <span className="text-[11px] font-semibold text-blue-900 dark:text-blue-200 flex items-center gap-1">
-                      <SafetyCertificateOutlined /> Carte de Droits
+                      <SafetyCertificateOutlined />{" "}
+                      {rightsEvaluation?.isAiReconstruction ? "Reconstitution visuelle (IA)" : "Carte de Droits"}
                     </span>
                     <Tag color={statusTag.color} className="text-[10px] m-0">
                       {statusTag.label}
                     </Tag>
                   </div>
-                  <Switch
-                    checked={rightsEvaluation?.status === "licensed"}
-                    disabled={!rightsEvaluation?.requiresCertification}
-                    onChange={handleToggleLicense}
-                    checkedChildren="Licence certifiée"
-                    unCheckedChildren={
-                      rightsEvaluation?.requiresCertification
-                        ? "Licence non certifiée"
-                        : "Aucun média externe actif"
-                    }
-                    className="w-full text-xs"
-                  />
-                  {rightsEvaluation?.requiresCertification && (
-                    <div className="mt-1 text-[10px] text-gray-600 dark:text-gray-300 truncate">
-                      {rightsEvaluation.source} ·{" "}
-                      {rightsEvaluation.license || "Licence inconnue / à renseigner"}
+                  {rightsEvaluation?.isAiReconstruction ? (
+                    <div className="space-y-1.5">
+                      <Flex gap={6} wrap="wrap">
+                        <Button
+                          size="small"
+                          type={rightsEvaluation.aiVisualStatus === "approved" && !rightsEvaluation.isBlocked ? "primary" : "default"}
+                          icon={<CheckCircleOutlined />}
+                          onClick={() => handleAiVisualReview("approved")}
+                          className="text-[11px]"
+                        >
+                          Valider IA
+                        </Button>
+                        <Button
+                          size="small"
+                          danger
+                          type={rightsEvaluation.aiVisualStatus === "rejected" ? "primary" : "default"}
+                          icon={<CloseCircleOutlined />}
+                          onClick={() => handleAiVisualReview("rejected")}
+                          className="text-[11px]"
+                        >
+                          Refuser IA
+                        </Button>
+                      </Flex>
+                      <div className="text-[10px] text-gray-600 dark:text-gray-300">
+                        {rightsEvaluation.reason || "Mention « Reconstitution visuelle » requise (non certifiable photo)."}
+                      </div>
                     </div>
+                  ) : (
+                    <>
+                      <Switch
+                        checked={rightsEvaluation?.status === "licensed"}
+                        disabled={!rightsEvaluation?.requiresCertification}
+                        onChange={handleToggleLicense}
+                        checkedChildren="Licence certifiée"
+                        unCheckedChildren={
+                          rightsEvaluation?.requiresCertification
+                            ? "Licence non certifiée"
+                            : "Aucun média externe actif"
+                        }
+                        className="w-full text-xs"
+                      />
+                      {rightsEvaluation?.requiresCertification && (
+                        <div className="mt-1 text-[10px] text-gray-600 dark:text-gray-300 truncate">
+                          {rightsEvaluation.source} ·{" "}
+                          {rightsEvaluation.license || "Licence inconnue / à renseigner"}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               </Col>

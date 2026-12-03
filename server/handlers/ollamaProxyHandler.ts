@@ -1,16 +1,20 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
+import {
+  PayloadTooLargeError,
+  enforcePerIpRateLimit,
+  getConfiguredHourlyQuota,
+  readBoundedBuffer,
+  requireStudioAccessAuth,
+  sendJsonError,
+} from '../security.ts';
 
-function readRequestBody(req: IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer | string) => {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
-}
+const ALLOWED_OLLAMA_ROUTES: Record<string, Set<string>> = {
+  '/api/ollama/tags': new Set(['GET']),
+  '/api/ollama/version': new Set(['GET']),
+  '/api/ollama/generate': new Set(['POST']),
+  '/api/ollama/chat': new Set(['POST']),
+};
 
 export async function handleOllamaProxyRequest(
   req: IncomingMessage,
@@ -23,6 +27,10 @@ export async function handleOllamaProxyRequest(
     return false;
   }
 
+  if (!requireStudioAccessAuth(req, res)) {
+    return true;
+  }
+
   const baseUrl = (
     process.env.OLLAMA_BASE_URL ||
     process.env.OLLAMA_URL ||
@@ -31,6 +39,10 @@ export async function handleOllamaProxyRequest(
   ).replace(/\/+$/, '');
 
   if (reqUrl.pathname === '/api/ollama/health') {
+    if (req.method !== 'GET') {
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
     const checkedAt = new Date().toISOString();
     try {
       const healthRes = await fetch(`${baseUrl}/api/tags`, {
@@ -47,7 +59,6 @@ export async function handleOllamaProxyRequest(
             reachable: false,
             status: 'offline',
             models: [],
-            baseUrl,
             error: `Ollama HTTP ${healthRes.status}`,
             checkedAt,
           })
@@ -68,11 +79,10 @@ export async function handleOllamaProxyRequest(
           reachable: true,
           status: 'active',
           models,
-          baseUrl,
           checkedAt,
         })
       );
-    } catch (err) {
+    } catch {
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
       res.end(
@@ -81,8 +91,7 @@ export async function handleOllamaProxyRequest(
           reachable: false,
           status: 'offline',
           models: [],
-          baseUrl,
-          error: err instanceof Error ? err.message : `Ollama hors ligne sur ${baseUrl}`,
+          error: 'Ollama hors ligne.',
           checkedAt,
         })
       );
@@ -90,15 +99,39 @@ export async function handleOllamaProxyRequest(
     return true;
   }
 
-  const subPath = reqUrl.pathname.replace(/^\/api\/ollama/, '/api') + reqUrl.search;
+  const allowedMethods = ALLOWED_OLLAMA_ROUTES[reqUrl.pathname];
+  if (!allowedMethods) {
+    sendJsonError(res, 403, 'Route Ollama non autorisée.');
+    return true;
+  }
+
+  const method = (req.method || 'GET').toUpperCase();
+  if (!allowedMethods.has(method)) {
+    sendJsonError(res, 405, 'Méthode non autorisée pour cette route Ollama.');
+    return true;
+  }
+
+  if (method === 'POST') {
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'ollama-proxy',
+        getConfiguredHourlyQuota('OLLAMA_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
+      return true;
+    }
+  }
+
+  const subPath = reqUrl.pathname.replace(/^\/api\/ollama/, '/api');
   const targetUrl = `${baseUrl}${subPath}`;
   const isTagsProbe = reqUrl.pathname === '/api/ollama/tags';
   const timeoutMs = isTagsProbe ? 2500 : 300_000;
 
   try {
-    const method = req.method || 'GET';
     const hasBody = method !== 'GET' && method !== 'HEAD';
-    const bodyBuffer = hasBody ? await readRequestBody(req) : undefined;
+    const bodyBuffer = hasBody ? await readBoundedBuffer(req, 2 * 1024 * 1024) : undefined;
 
     const headers: Record<string, string> = {};
     if (typeof req.headers['content-type'] === 'string') {
@@ -121,7 +154,11 @@ export async function handleOllamaProxyRequest(
     res.statusCode = upstreamRes.status;
     res.setHeader('Content-Type', contentType);
     res.end(responseBuffer);
-  } catch {
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      sendJsonError(res, err.statusCode, err.message);
+      return true;
+    }
     if (isTagsProbe) {
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
@@ -129,19 +166,13 @@ export async function handleOllamaProxyRequest(
         JSON.stringify({
           reachable: false,
           models: [],
-          error: `Ollama non démarré sur ${baseUrl}`,
+          error: 'Ollama non démarré.',
         })
       );
       return true;
     }
 
-    res.statusCode = 503;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(
-      JSON.stringify({
-        error: `Le serveur Ollama est inaccessible sur ${baseUrl}`,
-      })
-    );
+    sendJsonError(res, 503, 'Le serveur Ollama local est inaccessible.');
   }
   return true;
 }

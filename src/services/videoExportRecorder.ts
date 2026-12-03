@@ -44,6 +44,7 @@ import {
   TtsWord,
 } from "@/services/ttsService";
 import { PlayerConfig, ProcessedManuscript } from "@/types";
+import type { ExportFrameBundleMetadata } from "@/lib/exportAuthorization";
 
 export const ANFS_MAGIC = "ANFS";
 export const ANFS_MIME_TYPE = "application/x-ainews-frame-sequence";
@@ -258,6 +259,7 @@ export function encodeFrameSequenceBundle(params: {
   frameFormat: "jpeg" | "png" | "webp";
   audioWavBlob: Blob;
   frameBlobs: Blob[];
+  authMetadata?: ExportFrameBundleMetadata;
 }): Blob {
   const headerJson = JSON.stringify({
     fps: params.fps,
@@ -267,6 +269,7 @@ export function encodeFrameSequenceBundle(params: {
     expectedDuration: params.expectedDuration,
     frameFormat: params.frameFormat,
     audioByteLength: params.audioWavBlob.size,
+    ...(params.authMetadata ? params.authMetadata : {}),
   });
 
   const encoder = new TextEncoder();
@@ -500,6 +503,10 @@ export async function recordPlayerVideo(
   timelineSpec: TimelineSpec;
   frameCount: number;
   fps: number;
+  width: number;
+  height: number;
+  audioWavBlob: Blob;
+  frameBlobs: Blob[];
 }> {
   const isVertical = options.exportType === "Vertical";
   const width = isVertical ? 1080 : 1920;
@@ -787,5 +794,9 @@ export async function recordPlayerVideo(
     timelineSpec,
     frameCount: frameBlobs.length,
     fps,
+    width,
+    height,
+    audioWavBlob,
+    frameBlobs,
   };
 }

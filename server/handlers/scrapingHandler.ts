@@ -4,11 +4,19 @@ import { Readability } from '@mozilla/readability';
 import Parser from 'rss-parser';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
-import ipaddr from 'ipaddr.js';
-import { lookup } from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadEnvFiles } from '../env.ts';
+import { SafeFetchError, safeFetchUrl } from '../safeFetch.ts';
+import {
+  BadJsonBodyError,
+  PayloadTooLargeError,
+  enforcePerIpRateLimit,
+  getConfiguredHourlyQuota,
+  readBoundedJsonBody,
+  requireStudioAccessAuth,
+  sendJsonError,
+} from '../security.ts';
 import type { SourceAccessStatus, SourceTier } from '../../src/types/index.ts';
 import {
   analyzeClusterIndependence,
@@ -19,79 +27,6 @@ import {
   normalizeCanonicalPublisher,
   selectPreferredClusterArticle,
 } from '../../src/lib/sourceIntelligence.ts';
-
-const FORBIDDEN_RANGES = new Set([
-  'loopback',
-  'private',
-  'linkLocal',
-  'carrierGradeNat',
-  'reserved',
-  'unspecified',
-  'broadcast',
-  'uniqueLocal',
-]);
-
-/**
- * Validates whether a target URL is safe to fetch (anti-SSRF check).
- * Rejects non-HTTP(S) protocols and all private, loopback, link-local,
- * carrier-grade NAT, or reserved IPv4/IPv6 address ranges.
- */
-async function isUrlForbidden(rawUrl: string): Promise<boolean> {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return true;
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return true;
-  }
-
-  const hostname = parsed.hostname.toLowerCase();
-  const cleanHost =
-    hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
-
-  if (
-    cleanHost === 'localhost' ||
-    cleanHost.endsWith('.localhost') ||
-    cleanHost.endsWith('.local') ||
-    cleanHost.endsWith('.internal') ||
-    cleanHost.endsWith('.onion')
-  ) {
-    return true;
-  }
-
-  if (ipaddr.isValid(cleanHost)) {
-    try {
-      const addr = ipaddr.process(cleanHost);
-      if (FORBIDDEN_RANGES.has(addr.range())) {
-        return true;
-      }
-    } catch {
-      return true;
-    }
-  }
-
-  try {
-    const records = await lookup(cleanHost, { all: true });
-    if (!records || records.length === 0) {
-      return true;
-    }
-    for (const record of records) {
-      if (ipaddr.isValid(record.address)) {
-        const addr = ipaddr.process(record.address);
-        if (FORBIDDEN_RANGES.has(addr.range())) {
-          return true;
-        }
-      }
-    }
-  } catch {
-    return true;
-  }
-
-  return false;
-}
 
 export const NEWS_CATEGORIES = [
   'france',
@@ -1691,50 +1626,23 @@ export async function fetchFeedLimited(
   maxBytes = 2 * 1024 * 1024,
   timeoutMs = 8000
 ): Promise<string> {
-  const res = await fetch(url, {
+  const res = await safeFetchUrl(url, {
+    maxBytes,
+    timeoutMs,
+    maxRedirects: 5,
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       Accept: 'application/rss+xml, application/xml, text/xml, */*',
       'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
     },
-    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} (${res.statusText})`);
   }
 
-  const contentLength = res.headers.get('content-length');
-  if (contentLength && parseInt(contentLength, 10) > maxBytes) {
-    throw new Error('Flux RSS trop volumineux (> 2 Mo)');
-  }
-
-  const text = await res.text();
-  if (text.length > maxBytes) {
-    throw new Error('Flux RSS trop volumineux (> 2 Mo)');
-  }
-  return text;
-}
-
-function parseJsonBody(req: IncomingMessage): Promise<any> {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 512 * 1024) {
-        reject(new Error('Payload too large'));
-      }
-    });
-    req.on('end', () => {
-      try {
-        resolve(body ? JSON.parse(body) : {});
-      } catch (err) {
-        reject(err);
-      }
-    });
-    req.on('error', reject);
-  });
+  return res.text();
 }
 
 export async function handleScrapingRequest(
@@ -1746,25 +1654,20 @@ export async function handleScrapingRequest(
 
   if (fullUrl.pathname === '/api/scrape-url' || fullUrl.pathname === '/api/scrape') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const scrapeLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-scrape', scrapeLimit)) {
       return true;
     }
 
     const targetUrl = fullUrl.searchParams.get('url');
     if (!targetUrl) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: "Le paramètre 'url' est obligatoire." }));
-      return true;
-    }
-
-    if (await isUrlForbidden(targetUrl)) {
-      console.warn(`[SSRF Blocked] Refusing access to forbidden URL: ${targetUrl}`);
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Invalid or forbidden URL' }));
+      sendJsonError(res, 400, "Le paramètre 'url' est obligatoire.");
       return true;
     }
 
@@ -1772,8 +1675,10 @@ export async function handleScrapingRequest(
       const parsedTarget = new URL(targetUrl);
       console.log('[Scraper] Fetching:', targetUrl);
 
-      let currentUrl = targetUrl;
-      let response = await fetch(currentUrl, {
+      const response = await safeFetchUrl(targetUrl, {
+        maxBytes: 5 * 1024 * 1024,
+        timeoutMs: 15000,
+        maxRedirects: 3,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -1790,36 +1695,8 @@ export async function handleScrapingRequest(
           'upgrade-insecure-requests': '1',
           'Cache-Control': 'no-cache',
         },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(15000),
       });
-
-      let redirects = 0;
-      while ([301, 302, 303, 307, 308].includes(response.status) && redirects < 3) {
-        const redirectLocation = response.headers.get('location');
-        if (!redirectLocation) break;
-        currentUrl = new URL(redirectLocation, currentUrl).toString();
-        if (await isUrlForbidden(currentUrl)) {
-          console.warn(`[SSRF Blocked] Refusing redirect to forbidden URL: ${currentUrl}`);
-          res.statusCode = 400;
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ success: false, error: 'Invalid or forbidden URL' }));
-          return true;
-        }
-        redirects++;
-        response = await fetch(currentUrl, {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            Accept:
-              'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-            'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
-            'Cache-Control': 'no-cache',
-          },
-          redirect: 'manual',
-          signal: AbortSignal.timeout(15000),
-        });
-      }
+      const currentUrl = response.url;
 
       if (!response.ok) {
         if ([402, 403, 451].includes(response.status)) {
@@ -1895,7 +1772,7 @@ export async function handleScrapingRequest(
         return true;
       }
 
-      const html = await response.text();
+      const html = response.text();
       const $ = cheerio.load(html);
 
       let title =
@@ -2270,68 +2147,45 @@ export async function handleScrapingRequest(
           paragraphCount: paragraphs.length,
         })
       );
-    } catch (err: any) {
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: `Erreur d'extraction web : ${err.message || String(err)}`,
-        })
-      );
+    } catch (err: unknown) {
+      if (err instanceof SafeFetchError) {
+        console.warn(`[SSRF Blocked] ${err.code}: ${targetUrl}`);
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      console.error('[Scraper] Unexpected scrape error:', err);
+      sendJsonError(res, 500, "Erreur d'extraction web sur le serveur.");
     }
     return true;
   }
 
   if (fullUrl.pathname === '/api/fetch-rss') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const scrapeLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-scrape', scrapeLimit)) {
       return true;
     }
 
     const rssUrl = fullUrl.searchParams.get('url');
     if (!rssUrl) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({ success: false, error: "Le paramètre 'url' du flux RSS est requis." })
-      );
-      return true;
-    }
-
-    if (await isUrlForbidden(rssUrl)) {
-      console.warn(`[SSRF Blocked] Refusing access to forbidden RSS URL: ${rssUrl}`);
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Invalid or forbidden URL' }));
+      sendJsonError(res, 400, "Le paramètre 'url' du flux RSS est requis.");
       return true;
     }
 
     try {
       console.log('[Scraper] Fetching RSS:', rssUrl);
-      const parser = new Parser({
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          Accept: 'application/rss+xml, application/xml, text/xml, */*',
-          'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
-        },
-        timeout: 15000,
-      });
-
-      const feed = await parser.parseURL(rssUrl);
+      const xmlText = await fetchFeedLimited(rssUrl, 2 * 1024 * 1024, 15000);
+      const parser = new Parser();
+      const feed = await parser.parseString(xmlText);
 
       if (!feed.items || feed.items.length === 0) {
-        res.statusCode = 404;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: 'Le flux RSS est valide mais ne comporte aucun article récent.',
-          })
-        );
+        sendJsonError(res, 404, 'Le flux RSS est valide mais ne comporte aucun article récent.');
         return true;
       }
 
@@ -2384,20 +2238,21 @@ export async function handleScrapingRequest(
           items,
         })
       );
-    } catch (err: any) {
-      res.statusCode = 502;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: `Impossible de récupérer le flux RSS : ${err.message || String(err)}`,
-        })
-      );
+    } catch (err: unknown) {
+      if (err instanceof SafeFetchError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      console.error('[Scraper] RSS error:', err);
+      sendJsonError(res, 502, 'Impossible de récupérer le flux RSS.');
     }
     return true;
   }
 
   if (fullUrl.pathname === '/api/news/sources' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     const allSources = loadConfiguredSources();
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -2406,22 +2261,22 @@ export async function handleScrapingRequest(
   }
 
   if (fullUrl.pathname === '/api/news/sources' && req.method === 'POST') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const scrapeLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-scrape', scrapeLimit)) {
+      return true;
+    }
     try {
-      const body = await parseJsonBody(req);
+      const body = await readBoundedJsonBody<{ url?: string; category?: string; region?: string; name?: string }>(
+        req,
+        64 * 1024
+      );
       const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
 
       if (!rawUrl) {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ success: false, error: "L'adresse URL du flux RSS est requise." }));
-        return true;
-      }
-
-      if (await isUrlForbidden(rawUrl)) {
-        console.warn(`[SSRF Blocked] Refusing custom feed URL: ${rawUrl}`);
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ success: false, error: 'URL interdite ou non autorisée (SSRF)' }));
+        sendJsonError(res, 400, "L'adresse URL du flux RSS est requise.");
         return true;
       }
 
@@ -2430,14 +2285,7 @@ export async function handleScrapingRequest(
       const parsedFeed = await parser.parseString(xml);
 
       if (!parsedFeed || !parsedFeed.items || parsedFeed.items.length === 0) {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: "Le flux RSS est valide mais ne comporte aucun article récent.",
-          })
-        );
+        sendJsonError(res, 400, 'Le flux RSS est valide mais ne comporte aucun article récent.');
         return true;
       }
 
@@ -2470,20 +2318,21 @@ export async function handleScrapingRequest(
           itemCount: parsedFeed.items.length,
         })
       );
-    } catch (err: any) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: `Impossible de valider ce flux RSS : ${err.message || String(err)}`,
-        })
-      );
+    } catch (err: unknown) {
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError || err instanceof SafeFetchError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      console.error('[NewsSources] Custom RSS validation error:', err);
+      sendJsonError(res, 400, 'Impossible de valider ce flux RSS.');
     }
     return true;
   }
 
   if (fullUrl.pathname === '/api/news/worldnews-quota' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify(getWorldNewsQuotaStatus()));
@@ -2491,6 +2340,13 @@ export async function handleScrapingRequest(
   }
 
   if (fullUrl.pathname === '/api/news/worldnews' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const newsLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-discovery', newsLimit)) {
+      return true;
+    }
     const forceRefresh =
       fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
     const categories = fullUrl.searchParams.get('categories') || undefined;
@@ -2531,6 +2387,9 @@ export async function handleScrapingRequest(
   }
 
   if (fullUrl.pathname === '/api/news/mediastack-quota' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify(getMediastackQuotaStatus()));
@@ -2538,6 +2397,13 @@ export async function handleScrapingRequest(
   }
 
   if (fullUrl.pathname === '/api/news/mediastack' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const newsLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-discovery', newsLimit)) {
+      return true;
+    }
     const forceRefresh =
       fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
     const languages = fullUrl.searchParams.get('languages') || 'fr';
@@ -2571,9 +2437,14 @@ export async function handleScrapingRequest(
 
   if (fullUrl.pathname === '/api/news/gdelt-context') {
     if (req.method !== 'GET') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez GET.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const newsLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-discovery', newsLimit)) {
       return true;
     }
     const query = (
@@ -2582,14 +2453,7 @@ export async function handleScrapingRequest(
       ''
     ).trim();
     if (!query) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: "Le paramètre 'query' est requis pour interroger GDELT DOC 2.0.",
-        })
-      );
+      sendJsonError(res, 400, "Le paramètre 'query' est requis pour interroger GDELT DOC 2.0.");
       return true;
     }
     const timespan = fullUrl.searchParams.get('timespan') || '7d';
@@ -2610,6 +2474,13 @@ export async function handleScrapingRequest(
   }
 
   if (fullUrl.pathname === '/api/news/trending' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const newsLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-discovery', newsLimit)) {
+      return true;
+    }
     const forceRefresh =
       fullUrl.searchParams.get('refresh') === 'true' || fullUrl.searchParams.get('refresh') === '1';
 
@@ -2636,22 +2507,10 @@ export async function handleScrapingRequest(
     } else {
       const allSources = loadConfiguredSources();
       const enabledSources = allSources.filter((s) => s.enabled);
-      const parser = new Parser({
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          Accept: 'application/rss+xml, application/xml, text/xml, */*',
-          'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
-        },
-        timeout: 8000,
-      });
+      const parser = new Parser();
 
       const feedResults = await Promise.allSettled(
         enabledSources.map(async (src) => {
-          if (await isUrlForbidden(src.url)) {
-            throw new Error('URL interdite par le filtre de sécurité SSRF');
-          }
-
           const xml = await fetchFeedLimited(src.url, 2 * 1024 * 1024, 8000);
           const feed = await parser.parseString(xml);
           const srcCategory = normalizeNewsCategory(src.category || src.region);

@@ -183,6 +183,9 @@ export const aiProvenanceSidecarSchema = z.object({
   width: z.number().positive().optional(),
   height: z.number().positive().optional(),
   editorialUseAllowed: z.boolean(),
+  generatedByAi: z.boolean().optional(),
+  aiReviewedAt: z.string().optional(),
+  aiReviewedBy: z.string().optional(),
   documentaryCertificationAllowed: z.literal(false),
 });
 
@@ -235,7 +238,10 @@ export type MediaAsset = {
   mediaType: "image" | "video";
   editorialUseAllowed: boolean;
   provenance?: "VERIFIED_PRESS" | "PUBLIC_DATA" | "ORIGINAL_GRAPHIC" | "AI_RECONSTRUCTION";
+  generatedByAi?: boolean;
   visualStatus?: AiVisualStatus;
+  aiReviewedAt?: string;
+  aiReviewedBy?: string;
   provenanceSidecarUrl?: string;
   promptSummary?: string;
   aiGeneratorProvider?: string;
@@ -262,7 +268,10 @@ export const imageSchema = z.object({
   provenance: z
     .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
     .optional(),
+  generatedByAi: z.boolean().optional(),
   visualStatus: aiVisualStatusEnum.optional(),
+  aiReviewedAt: z.string().optional(),
+  aiReviewedBy: z.string().optional(),
   provenanceSidecarUrl: z.string().optional(),
   promptSummary: z.string().optional(),
   aiGeneratorProvider: z.string().optional(),
@@ -295,7 +304,10 @@ export const videoSchema = z.object({
   provenance: z
     .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
     .optional(),
+  generatedByAi: z.boolean().optional(),
   visualStatus: aiVisualStatusEnum.optional(),
+  aiReviewedAt: z.string().optional(),
+  aiReviewedBy: z.string().optional(),
   provenanceSidecarUrl: z.string().optional(),
   promptSummary: z.string().optional(),
   aiGeneratorProvider: z.string().optional(),
@@ -975,6 +987,55 @@ export interface RankedNewsItem extends NewsGroupItem {
   isAiRanked: boolean;
 }
 
+export type ApprovalProductionContext = {
+  voiceSettings?: {
+    defaultVoice?: string;
+    stability?: number;
+    similarityBoost?: number;
+    style?: number;
+    useSpeakerBoost?: boolean;
+    ttsEngine?: string;
+  };
+  stylePreset?: EditorialStylePresetId;
+  captionsSettings?: {
+    textColors?: { text?: string; background?: string };
+    fonts?: Record<string, string>;
+    showCaptions?: boolean;
+  };
+  renderSettings?: {
+    logo?: string;
+    channelLogoUrl?: string;
+    logoStyle?: string;
+    showLogo?: boolean;
+    backgroundMusic?: string;
+    backgroundMusicVolume?: number;
+    intro?: { portrait?: string; landscape?: string; duration?: number; offset?: number };
+    outro?: { portrait?: string; landscape?: string; duration?: number; offset?: number };
+    wipe?: { portrait?: string; landscape?: string; duration?: number; offset?: number };
+    reporterVideos?: {
+      intro?: Record<string, { portrait: string; landscape: string; duration: number; selected?: boolean }>;
+      outro?: Record<string, { portrait: string; landscape: string; duration: number; selected?: boolean }>;
+    };
+    audioMix?: {
+      syncSilence?: number;
+      segmentPause?: number;
+      segmentPauseSilence?: number;
+      maxVolume?: number;
+      minVolume?: number;
+    };
+  };
+};
+
+export type EditorialApprovalRecord = {
+  approvedAt: string;
+  approvedBy: string;
+  note?: string;
+  approvalFingerprint: string;
+  mediaRightsFingerprint?: string;
+  aiReviewFingerprint?: string;
+  productionContext?: ApprovalProductionContext;
+};
+
 export type Tab = {
   storyId?: string;
   articleUrl: string;
@@ -990,6 +1051,7 @@ export type Tab = {
   approvedScriptSnapshot?: string[];
   approvedFingerprint?: string;
   approvedAt?: string;
+  approval?: EditorialApprovalRecord;
   durationOption?: DurationOption;
   isSensitive?: boolean;
   sources?: Array<{ name: string; url?: string }>;

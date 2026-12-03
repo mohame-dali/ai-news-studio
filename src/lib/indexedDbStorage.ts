@@ -1,5 +1,7 @@
 import type { MediaRightsAudit, ProjectOption } from "@/types";
 import type { GenerationRecord } from "./storage";
+import { evaluateEditionGate } from "./editorialGate";
+import { evaluateEditionMediaRights } from "./renderedMedia";
 
 export const IDB_DB_NAME = "videofy_news_studio_db";
 export const IDB_DB_VERSION = 1;
@@ -39,6 +41,7 @@ export interface ProjectBackupEnvelope {
   schemaVersion: 1;
   app: "ai-news-studio";
   exportedAt: string;
+  complianceWarnings?: string[];
   generation: GenerationRecord;
 }
 
@@ -382,12 +385,71 @@ export async function getAllRightsAuditRecords(): Promise<StoredRightsAuditRecor
   return Array.from(merged.values());
 }
 
+const SENSITIVE_KEY_PATTERN =
+  /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|credentials|private[_-]?key|client[_-]?secret|bearer|authorization|studio[_-]?access[_-]?token|export[_-]?auth[_-]?secret|export[_-]?authorization|ollama[_-]?api[_-]?key|gemini[_-]?api[_-]?key|openai[_-]?api[_-]?key)$/i;
+
+function sanitizeBackupValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== "object") return value;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeBackupValue(item, seen));
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_KEY_PATTERN.test(key)) {
+      continue;
+    }
+    if (val !== undefined) {
+      out[key] = sanitizeBackupValue(val, seen);
+    }
+  }
+  return out;
+}
+
+export function sanitizeGenerationForBackup(record: GenerationRecord): GenerationRecord {
+  return sanitizeBackupValue(record) as GenerationRecord;
+}
+
+export function evaluateBackupComplianceWarnings(record: GenerationRecord): string[] {
+  const warnings: string[] = [];
+  const tabs = Array.isArray(record?.data) ? record.data : [];
+  const gate = evaluateEditionGate(tabs, record?.config);
+  const rights = evaluateEditionMediaRights(tabs);
+
+  if (!gate.canExport) {
+    warnings.push(
+      "Attention : cette sauvegarde contient un ou plusieurs sujets non approuvés (export MP4 bloqué tant que l'approbation n'est pas finalisée)."
+    );
+  }
+  const hasPendingOrRejectedAi = rights.segments.some(
+    (seg) => seg.isAiReconstruction && seg.isBlocked
+  );
+  if (hasPendingOrRejectedAi) {
+    warnings.push(
+      "Attention : une ou plusieurs illustrations générées par IA sont en attente de validation ou refusées."
+    );
+  }
+  if (rights.blockingIssues.some((issue) => !rights.segments.find((s) => s.segmentId === issue.segmentId && s.isAiReconstruction))) {
+    warnings.push(
+      "Attention : certains médias externes utilisés ont des droits ou licences non résolus."
+    );
+  }
+  return warnings;
+}
+
 export function serializeGenerationBackup(record: GenerationRecord): string {
+  const sanitized = sanitizeGenerationForBackup(record);
+  const complianceWarnings = evaluateBackupComplianceWarnings(sanitized);
   const envelope: ProjectBackupEnvelope = {
     schemaVersion: 1,
     app: "ai-news-studio",
     exportedAt: new Date().toISOString(),
-    generation: record,
+    ...(complianceWarnings.length > 0 ? { complianceWarnings } : {}),
+    generation: sanitized,
   };
   return JSON.stringify(envelope, null, 2);
 }
@@ -409,5 +471,5 @@ export function parseGenerationBackupJson(rawJson: string): GenerationRecord {
     throw new Error("Fichier de sauvegarde JSON invalide ou incomplet.");
   }
 
-  return candidate as GenerationRecord;
+  return sanitizeGenerationForBackup(candidate as GenerationRecord);
 }

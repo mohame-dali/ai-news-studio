@@ -16,12 +16,13 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { applyEditorialStylePresetToConfig } from "@/lib/constants";
-import { getGeneration, saveGeneration } from "@/lib/storage";
+import { getGeneration, revalidateApprovedTabs, saveGeneration } from "@/lib/storage";
+import { ensureUniqueTabStoryIds } from "@/lib/scriptFingerprint";
 
 const { TextArea } = Input;
 
 export const EditConfig: FC = () => {
-  const { config, setConfig, generationId } = useGlobalState();
+  const { config, setConfig, generationId, setTabs } = useGlobalState();
   const [configJsonString, setConfigJsonString] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -54,10 +55,19 @@ export const EditConfig: FC = () => {
     if (generationId) {
       const existing = getGeneration(generationId);
       if (existing) {
+        const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(
+          ensureUniqueTabStoryIds(existing.data),
+          nextConfig
+        );
+        setTabs(revalidatedTabs);
         saveGeneration({
           ...existing,
           config: nextConfig,
+          data: revalidatedTabs,
         });
+        if (invalidatedStories.length > 0) {
+          message.warning(fr.editorial.approvalInvalidatedOnEdit);
+        }
       }
     }
     setConfigJsonString(JSON.stringify(nextConfig, null, 2));

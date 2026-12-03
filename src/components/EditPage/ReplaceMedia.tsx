@@ -43,6 +43,7 @@ import {
   isAiReconstructionMedia,
   isFreeEditorialProviderLicense,
 } from "@/lib/renderedMedia";
+import { fr } from "@/lib/i18n";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
 
 type ProviderFilter = "all" | Exclude<MediaProviderId, "generated">;
@@ -216,7 +217,13 @@ export const ReplaceMedia: React.FC<Props> = ({
         licenseValidated: verifiedEditorialLicense,
         source: item.source || providerDisplay,
         provider,
-        ...(isAiRec ? { provenance: "AI_RECONSTRUCTION" as const } : {}),
+        ...(isAiRec
+          ? {
+              provenance: "AI_RECONSTRUCTION" as const,
+              generatedByAi: true,
+              visualStatus: item.visualStatus || ("pending_review" as const),
+            }
+          : {}),
         mediaId,
         sourceUrl,
         ...(item.localPath ? { localPath: item.localPath } : {}),
@@ -242,7 +249,13 @@ export const ReplaceMedia: React.FC<Props> = ({
         licenseValidated: verifiedEditorialLicense,
         source: item.source || providerDisplay,
         provider,
-        ...(isAiRec ? { provenance: "AI_RECONSTRUCTION" as const } : {}),
+        ...(isAiRec
+          ? {
+              provenance: "AI_RECONSTRUCTION" as const,
+              generatedByAi: true,
+              visualStatus: item.visualStatus || ("pending_review" as const),
+            }
+          : {}),
         mediaId,
         sourceUrl,
         ...(item.localPath ? { localPath: item.localPath } : {}),
@@ -272,7 +285,7 @@ export const ReplaceMedia: React.FC<Props> = ({
 
     if (isAiRec) {
       message.info(
-        "Reconstitution visuelle sélectionnée : la mention « Reconstitution visuelle » sera incrustée sur la vidéo."
+        "Reconstitution visuelle sélectionnée (en attente de validation IA) : la mention « Reconstitution visuelle » sera incrustée sur la vidéo."
       );
     } else if (!editorialUseAllowed) {
       message.warning(
@@ -355,8 +368,20 @@ export const ReplaceMedia: React.FC<Props> = ({
               <SafetyCertificateOutlined /> Carte de Droits d&apos;Auteur
             </Typography.Text>
             {currentIsAiReconstruction ? (
-              <Tag color="gold" className="text-[11px] font-semibold">
-                ⓘ Reconstitution visuelle (Non certifiable photo)
+              <Tag
+                color={
+                  currentMedia && "visualStatus" in currentMedia && currentMedia.visualStatus === "approved"
+                    ? "success"
+                    : currentMedia && "visualStatus" in currentMedia && currentMedia.visualStatus === "rejected"
+                    ? "error"
+                    : "warning"
+                }
+                className="text-[11px] font-semibold"
+              >
+                ⓘ Reconstitution visuelle ·{" "}
+                {currentMedia && "visualStatus" in currentMedia && currentMedia.visualStatus
+                  ? fr.editorial.aiVisualStatus[currentMedia.visualStatus]
+                  : fr.editorial.aiVisualStatus.pending_review}
               </Tag>
             ) : isCurrentCertified ? (
               <Tag color="success" className="text-[11px] font-semibold">

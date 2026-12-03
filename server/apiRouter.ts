@@ -4,6 +4,7 @@ import { loadEnvFiles } from './env.ts';
 import { handleScrapingRequest } from './handlers/scrapingHandler.ts';
 import { handleTtsRequest } from './handlers/ttsHandler.ts';
 import { handleMediaRequest } from './handlers/mediaHandler.ts';
+import { handleExportAuthRequest } from './handlers/exportAuthHandler.ts';
 import { handleTranscodeRequest } from './handlers/transcodeHandler.ts';
 import { handleOllamaProxyRequest } from './handlers/ollamaProxyHandler.ts';
 
@@ -26,6 +27,7 @@ export async function handleApiRequest(
   if (await handleScrapingRequest(req, res)) return true;
   if (await handleTtsRequest(req, res)) return true;
   if (await handleMediaRequest(req, res)) return true;
+  if (await handleExportAuthRequest(req, res)) return true;
   if (await handleTranscodeRequest(req, res)) return true;
   if (await handleOllamaProxyRequest(req, res)) return true;
 
@@ -51,7 +53,7 @@ export function createApiMiddleware() {
         res.end(
           JSON.stringify({
             success: false,
-            error: err instanceof Error ? err.message : 'Erreur serveur interne.',
+            error: 'Erreur serveur interne.',
           })
         );
       }

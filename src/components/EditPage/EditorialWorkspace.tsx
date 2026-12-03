@@ -55,6 +55,7 @@ import {
 } from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import { hasValidStoryScript } from "@/lib/editorialGate";
+import { evaluateSegmentMediaRights } from "@/lib/renderedMedia";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
 import {
   DEFAULT_FRENCH_TTS_VOICE,
@@ -179,6 +180,23 @@ export const EditorialWorkspace: FC<Props> = ({
       scriptQuality.contextCoverage) /
       4
   );
+
+  const pendingMediaSummary = useMemo(() => {
+    let pendingAiCount = 0;
+    let uncertifiedRightsCount = 0;
+    segments.forEach((seg, segIdx) => {
+      const ev = evaluateSegmentMediaRights(seg, {
+        segmentIndex: segIdx,
+        globalSegmentIndex: segIdx + 1,
+      });
+      if (ev.isAiReconstruction && ev.isBlocked) {
+        pendingAiCount += 1;
+      } else if (ev.isBlocked) {
+        uncertifiedRightsCount += 1;
+      }
+    });
+    return { pendingAiCount, uncertifiedRightsCount };
+  }, [segments]);
 
   const statusMenuItems: MenuProps["items"] = [
     {
@@ -950,6 +968,24 @@ export const EditorialWorkspace: FC<Props> = ({
                 </div>
               </Flex>
             </div>
+          )}
+
+          {(pendingMediaSummary.pendingAiCount > 0 ||
+            pendingMediaSummary.uncertifiedRightsCount > 0) && (
+            <Alert
+              type="warning"
+              showIcon
+              title="Médias & visuels IA à finaliser avant l'export MP4"
+              description={
+                <span className="text-xs">
+                  {pendingMediaSummary.pendingAiCount > 0 &&
+                    `${pendingMediaSummary.pendingAiCount} illustration(s) IA en attente de validation ou refusée(s). `}
+                  {pendingMediaSummary.uncertifiedRightsCount > 0 &&
+                    `${pendingMediaSummary.uncertifiedRightsCount} média(s) externe(s) sans licence certifiée. `}
+                  L&apos;export MP4 restera bloqué tant que ces vérifications ne sont pas validées.
+                </span>
+              }
+            />
           )}
 
           <div>

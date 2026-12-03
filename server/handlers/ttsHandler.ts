@@ -5,6 +5,15 @@ import { URL } from 'node:url';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import type { SegmentAudioAlignment, WordCue } from '../../src/types/index.ts';
 import { loadEnvFiles } from '../env.ts';
+import {
+  BadJsonBodyError,
+  PayloadTooLargeError,
+  enforcePerIpRateLimit,
+  getConfiguredHourlyQuota,
+  readBoundedJsonBody,
+  requireStudioAccessAuth,
+  sendJsonError,
+} from '../security.ts';
 
 export type { SegmentAudioAlignment, WordCue };
 
@@ -804,20 +813,6 @@ export async function synthesizeSpeechServer(options: {
   return resultPayload;
 }
 
-function readJsonBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let bodyStr = '';
-    req.on('data', (chunk) => {
-      bodyStr += chunk.toString();
-      if (bodyStr.length > 512 * 1024) {
-        reject(new Error('Requête TTS trop volumineuse.'));
-      }
-    });
-    req.on('end', () => resolve(bodyStr));
-    req.on('error', reject);
-  });
-}
-
 export async function handleTtsRequest(
   req: IncomingMessage,
   res: ServerResponse
@@ -826,6 +821,9 @@ export async function handleTtsRequest(
   const fullUrl = new URL(req.url, 'http://127.0.0.1:3000');
 
   if (fullUrl.pathname === '/api/tts/health' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     const kokoro = await probeKokoroAvailability();
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -841,6 +839,9 @@ export async function handleTtsRequest(
   }
 
   if (fullUrl.pathname === '/api/tts/voices' && req.method === 'GET') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
     const kokoro = await probeKokoroAvailability();
     const kokoroOption: TtsVoiceOption = {
       ...KOKORO_VOICE_OPTION,
@@ -863,46 +864,47 @@ export async function handleTtsRequest(
 
   if (fullUrl.pathname === '/api/tts') {
     if (req.method !== 'POST') {
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: false, error: 'Méthode non autorisée. Utilisez POST.' }));
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez POST.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'tts',
+        getConfiguredHourlyQuota('TTS_RATE_LIMIT_PER_HOUR', 180)
+      )
+    ) {
       return true;
     }
 
     try {
-      const bodyStr = await readJsonBody(req);
-      let parsedBody: { text?: string; voice?: string; rate?: string | number } = {};
-      if (bodyStr) {
-        try {
-          parsedBody = JSON.parse(bodyStr);
-        } catch {
-          res.statusCode = 400;
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ success: false, error: 'JSON de requête invalide.' }));
-          return true;
-        }
-      }
+      const parsedBody = await readBoundedJsonBody<{
+        text?: string;
+        voice?: string;
+        rate?: string | number;
+      }>(req, 512 * 1024);
 
       const resultPayload = await synthesizeSpeechServer({
-        text: parsedBody.text || '',
-        voice: parsedBody.voice,
+        text: typeof parsedBody.text === 'string' ? parsedBody.text : '',
+        voice: typeof parsedBody.voice === 'string' ? parsedBody.voice : undefined,
       });
 
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ success: true, ...resultPayload }));
     } catch (err: unknown) {
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
       const { ttsUrl, pythonPath } = getKokoroEnvConfig();
       const safeMsg = sanitizeLocalServiceError(err, [ttsUrl, pythonPath]);
       console.error('[TTS Handler] Synthesis error:', safeMsg);
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          success: false,
-          error: `Erreur TTS : ${safeMsg}`,
-        })
-      );
+      sendJsonError(res, 500, 'Erreur lors de la synthèse vocale sur le serveur.');
     }
 
     return true;

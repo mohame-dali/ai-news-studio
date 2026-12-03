@@ -1,10 +1,20 @@
-import { EditorialStatus, NewsCategory, Tab, normalizeNewsCategory } from "@/types";
+import type {
+  ApprovalProductionContext,
+  Config,
+  EditorialStatus,
+  NewsCategory,
+  Tab,
+} from "../types";
+import { normalizeNewsCategory } from "../types";
 import {
-  TabApprovalValidationResult,
+  type TabApprovalValidationResult,
   getTabStoryId,
   isTabApprovalValid,
 } from "./scriptFingerprint";
-import { evaluateEditionMediaRights } from "./renderedMedia";
+import {
+  evaluateEditionMediaRights,
+  evaluateSegmentMediaRights,
+} from "./renderedMedia";
 
 export interface StoryGateEvaluation {
   storyId: string;
@@ -16,6 +26,8 @@ export interface StoryGateEvaluation {
   hasValidScript: boolean;
   isApprovedStatus: boolean;
   isApprovalIntegrityValid: boolean;
+  hasUnapprovedAiMedia: boolean;
+  aiBlockingReasons: string[];
   invalidationReason?: TabApprovalValidationResult["reason"];
   isReadyForExport: boolean;
 }
@@ -41,7 +53,11 @@ export function hasValidStoryScript(tab: Tab | undefined | null): boolean {
   });
 }
 
-export function evaluateStoryReadiness(tab: Tab, index: number): StoryGateEvaluation {
+export function evaluateStoryReadiness(
+  tab: Tab,
+  index: number,
+  productionContext?: ApprovalProductionContext | Config | null
+): StoryGateEvaluation {
   const storyId = getTabStoryId(tab, index);
   const title = tab.manuscript?.meta?.title?.trim() || `Sujet #${index + 1}`;
   const category = tab.category
@@ -52,8 +68,26 @@ export function evaluateStoryReadiness(tab: Tab, index: number): StoryGateEvalua
   const editorialStatus: EditorialStatus = tab.editorialStatus || "under_review";
   const validScript = hasValidStoryScript(tab);
   const isApprovedStatus = editorialStatus === "approved";
-  const integrity = isTabApprovalValid(tab);
+  const integrity = isTabApprovalValid(tab, productionContext);
   const isApprovalIntegrityValid = isApprovedStatus && integrity.valid;
+
+  const aiBlockingReasons: string[] = [];
+  (tab.manuscript?.segments || []).forEach((seg, segmentIndex) => {
+    const rights = evaluateSegmentMediaRights(seg, {
+      tabIndex: index,
+      storyId,
+      storyOrder: index + 1,
+      storyTitle: title,
+      segmentIndex,
+      globalSegmentIndex: segmentIndex + 1,
+    });
+    if (rights.isAiReconstruction && rights.isBlocked) {
+      aiBlockingReasons.push(
+        `Séquence ${segmentIndex + 1} : ${rights.reason || "Illustration IA en attente de validation."}`
+      );
+    }
+  });
+  const hasUnapprovedAiMedia = aiBlockingReasons.length > 0;
 
   return {
     storyId,
@@ -65,8 +99,11 @@ export function evaluateStoryReadiness(tab: Tab, index: number): StoryGateEvalua
     hasValidScript: validScript,
     isApprovedStatus,
     isApprovalIntegrityValid,
+    hasUnapprovedAiMedia,
+    aiBlockingReasons,
     invalidationReason: integrity.reason,
-    isReadyForExport: validScript && isApprovedStatus && isApprovalIntegrityValid,
+    isReadyForExport:
+      validScript && isApprovedStatus && isApprovalIntegrityValid && !hasUnapprovedAiMedia,
   };
 }
 
@@ -84,7 +121,13 @@ export function deriveEditionEditorialStatus(stories: StoryGateEvaluation[]): Ed
   if (stories.some((s) => s.editorialStatus === "corrections_required")) {
     return "corrections_required";
   }
-  if (stories.some((s) => s.editorialStatus === "under_review" || (s.isApprovedStatus && !s.isApprovalIntegrityValid))) {
+  if (
+    stories.some(
+      (s) =>
+        s.editorialStatus === "under_review" ||
+        (s.isApprovedStatus && (!s.isApprovalIntegrityValid || s.hasUnapprovedAiMedia))
+    )
+  ) {
     return "under_review";
   }
   if (stories.some((s) => s.editorialStatus === "script_generated")) {
@@ -99,7 +142,10 @@ export function deriveEditionEditorialStatus(stories: StoryGateEvaluation[]): Ed
 /**
  * Evaluate strict export eligibility for single-story projects and multi-story Daily Editions.
  */
-export function evaluateEditionGate(tabs: Tab[] | undefined | null): EditionGateEvaluation {
+export function evaluateEditionGate(
+  tabs: Tab[] | undefined | null,
+  productionContext?: ApprovalProductionContext | Config | null
+): EditionGateEvaluation {
   const safeTabs = Array.isArray(tabs) ? tabs : [];
   if (safeTabs.length === 0) {
     return {
@@ -113,11 +159,14 @@ export function evaluateEditionGate(tabs: Tab[] | undefined | null): EditionGate
     };
   }
 
-  const stories = safeTabs.map((tab, idx) => evaluateStoryReadiness(tab, idx));
+  const stories = safeTabs.map((tab, idx) =>
+    evaluateStoryReadiness(tab, idx, productionContext)
+  );
   const blockingReasons: string[] = [];
 
   for (const story of stories) {
-    const prefix = safeTabs.length > 1 ? `Sujet #${story.order} (« ${story.title} »)` : `« ${story.title} »`;
+    const prefix =
+      safeTabs.length > 1 ? `Sujet #${story.order} (« ${story.title} »)` : `« ${story.title} »`;
 
     if (!story.hasValidScript) {
       blockingReasons.push(`${prefix} : aucun script valide.`);
@@ -129,9 +178,16 @@ export function evaluateEditionGate(tabs: Tab[] | undefined | null): EditionGate
         blockingReasons.push(`${prefix} : métadonnées sources modifiées depuis la validation.`);
       } else if (story.invalidationReason === "missing_snapshot") {
         blockingReasons.push(`${prefix} : empreinte de validation manquante, revalidation requise.`);
+      } else if (story.invalidationReason === "production_changed") {
+        blockingReasons.push(`${prefix} : Modification après validation : l’approbation a été révoquée.`);
       } else {
         blockingReasons.push(`${prefix} : script modifié depuis la validation.`);
       }
+    }
+    if (story.hasUnapprovedAiMedia) {
+      story.aiBlockingReasons.forEach((reason) => {
+        blockingReasons.push(`${prefix} : ${reason}`);
+      });
     }
   }
 
@@ -166,9 +222,10 @@ export function validateExportExecution(params: {
   exportType: string;
   hasUnvalidatedRights?: boolean;
   mediaRightsReason?: string;
+  productionContext?: ApprovalProductionContext | Config | null;
 }): ExportExecutionCheck {
-  const { tabs, exportType, hasUnvalidatedRights, mediaRightsReason } = params;
-  const gate = evaluateEditionGate(tabs);
+  const { tabs, exportType, hasUnvalidatedRights, mediaRightsReason, productionContext } = params;
+  const gate = evaluateEditionGate(tabs, productionContext);
 
   if (exportType === "Projet AI News Studio") {
     return { allowed: true, gate };
@@ -200,4 +257,3 @@ export function validateExportExecution(params: {
 
   return { allowed: true, gate };
 }
-

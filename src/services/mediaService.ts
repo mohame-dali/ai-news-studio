@@ -71,6 +71,7 @@ export interface MediaResult {
   title?: string;
   downloadLocation?: string;
   visualStatus?: AiVisualStatus;
+  generatedByAi?: boolean;
   provenanceSidecarUrl?: string;
   promptSummary?: string;
   aiGeneratorProvider?: string;
@@ -129,9 +130,10 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
     sourceUrl,
     mediaType,
     editorialUseAllowed: item.editorialUseAllowed ?? true,
-    ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION"
+    ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION" || item.generatedByAi
       ? {
           provenance: "AI_RECONSTRUCTION" as const,
+          generatedByAi: true,
           visualStatus: item.visualStatus || "pending_review",
         }
       : item.provenance
@@ -159,9 +161,10 @@ function mapApiItemToMediaResult(
   return {
     id: item.id || mediaId,
     provider,
-    ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION"
+    ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION" || item.generatedByAi
       ? {
           provenance: "AI_RECONSTRUCTION" as const,
+          generatedByAi: true,
           visualStatus: item.visualStatus || "pending_review",
         }
       : item.provenance
@@ -273,6 +276,8 @@ export async function generateAiReconstruction(params: {
         ...data.item,
         provider: "generated",
         provenance: "AI_RECONSTRUCTION",
+        generatedByAi: true,
+        visualStatus: "pending_review",
         editorialUseAllowed: true,
         license: data.item.license || `AI Reconstruction (${provider})`,
       },

@@ -231,10 +231,15 @@ export const fr = {
     currentVersion: "Version éditée par le journaliste",
     approvalRequiredForDownload: "Validation éditoriale requise",
     approvalRequiredForDownloadDesc: "Le sujet doit être validé par le journaliste avant de pouvoir exporter ou télécharger la vidéo finale. Veuillez approuver le script dans l'espace éditorial.",
-    approvalInvalidatedOnEdit: "Validation annulée suite à modification",
-    approvalInvalidatedOnEditDesc: "Le script a été modifié après validation. Veuillez réviser et approuver à nouveau avant l'exportation.",
-    scriptChangedSinceApproval: "Le script a été modifié depuis la validation",
-    scriptChangedSinceApprovalDesc: "Le script actuel diffère de la version approuvée. Veuillez réviser et approuver à nouveau avant l'exportation.",
+    approvalInvalidatedOnEdit: "Modification après validation : l’approbation a été révoquée.",
+    approvalInvalidatedOnEditDesc: "Le contenu ou les réglages de production ont été modifiés après validation. Veuillez réviser et approuver à nouveau avant l'exportation.",
+    scriptChangedSinceApproval: "Le contenu de production a été modifié depuis la validation",
+    scriptChangedSinceApprovalDesc: "La version actuelle diffère de l'état approuvé. Veuillez réviser et approuver à nouveau avant l'exportation.",
+    aiVisualStatus: {
+      pending_review: "Illustration IA en attente de validation",
+      approved: "Illustration IA validée",
+      rejected: "Illustration IA refusée",
+    },
   },
 };
 

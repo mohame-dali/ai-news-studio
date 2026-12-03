@@ -3,7 +3,7 @@ import { Alert, Button, Form, Input, Modal, Progress, Radio, Switch, Typography,
 import { DownloadOutlined, FileProtectOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
-import { recordPlayerVideo, ExportProgress } from "@/services/videoExportRecorder";
+import { recordPlayerVideo, encodeFrameSequenceBundle, ExportProgress } from "@/services/videoExportRecorder";
 import {
   buildSynchronizedAudioOnlyExport,
   syncEditionAudioTimeline,
@@ -11,9 +11,22 @@ import {
 import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from "@/services/ollamaClient";
 import { evaluateEditionGate, validateExportExecution } from "@/lib/editorialGate";
 import { evaluateEditionMediaRights } from "@/lib/renderedMedia";
-import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
+import {
+  computeEditionExportFingerprints,
+  EXPORT_AUTH_HEADER,
+  type ExportAuthorization,
+} from "@/lib/exportAuthorization";
+import { extractApprovalProductionContext } from "@/lib/scriptFingerprint";
+import { serializeGenerationBackup } from "@/lib/indexedDbStorage";
+import {
+  evaluateBackupComplianceWarnings,
+  getGeneration,
+  revalidateApprovedTabs,
+  updateGenerationData,
+  type GenerationRecord,
+} from "@/lib/storage";
 import { resolveTikTokMetadataFacts } from "@/lib/tiktokMetadata";
-import type { ProcessedManuscript, Tab } from "@/types";
+import type { Tab } from "@/types";
 
 export { resolveTikTokMetadataFacts };
 
@@ -91,19 +104,42 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   ))];
 
   // Strict multi-story / single-story edition approval gate
-  const gate = useMemo(() => evaluateEditionGate(tabs), [tabs]);
+  const gate = useMemo(() => evaluateEditionGate(tabs, config?.config), [tabs, config?.config]);
   const editorialStatus = gate.derivedEditorialStatus;
   const isApproved = gate.canExport;
 
-  const downloadAsJsonProject = (title: string) => {
-    const data = {
+  const buildCompleteBackupRecord = (): GenerationRecord => {
+    const existing = generationId ? getGeneration(generationId) : null;
+    const nowIso = new Date().toISOString();
+    const resolvedId = generationId || existing?.id || config?.projectId || `proj-${Date.now()}`;
+    return {
+      id: resolvedId,
+      projectId: existing?.projectId || config?.projectId || resolvedId,
+      brandId: existing?.brandId || "default",
       config: config.config,
-      manuscripts: tabs.map(({ manuscript }) => manuscript),
-      articleUrls: tabs.map(({ articleUrl }) => articleUrl),
-      exportedAt: new Date().toISOString(),
+      data: tabs,
+      project: existing?.project || {
+        id: config?.projectId || resolvedId,
+        name: edition?.editionTitle || processedManuscripts[0]?.meta?.title || "Projet AI News Studio",
+      },
+      edition: edition || existing?.edition,
+      createdDate: existing?.createdDate || nowIso,
+      updatedAt: nowIso,
+      editorialStatus,
+      originalArticle: existing?.originalArticle || tabs[0]?.originalArticle,
     };
+  };
 
-    const blob = new Blob([JSON.stringify(data, null, 2)], {
+  const backupWarnings = useMemo(
+    () => evaluateBackupComplianceWarnings(buildCompleteBackupRecord()),
+    [tabs, config?.config, edition, generationId, editorialStatus]
+  );
+
+  const downloadAsJsonProject = (title: string) => {
+    const record = buildCompleteBackupRecord();
+    const serialized = serializeGenerationBackup(record);
+
+    const blob = new Blob([serialized], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
@@ -113,7 +149,11 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     a.download = `${title || "projet-ai-news-studio"}-${currentTime}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    message.success("Fichier projet JSON téléchargé avec succès");
+    if (backupWarnings.length > 0) {
+      message.warning("Sauvegarde JSON complète téléchargée (sujet non finalisé pour publication).");
+    } else {
+      message.success("Sauvegarde JSON complète du projet téléchargée avec succès");
+    }
     setOpen(false);
   };
 
@@ -244,7 +284,10 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       }
 
       // All publication exports enforce strict edition gate (UI + execution path)
-      const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(tabs);
+      const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(
+        tabs,
+        config?.config
+      );
       if (invalidatedStories.length > 0) {
         setTabs(revalidatedTabs);
         if (generationId) {
@@ -254,7 +297,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         message.error(
           `${
             revalidatedTabs.length > 1 ? `Sujet #${first.index + 1} : ` : ""
-          }${fr.editorial.scriptChangedSinceApproval}`
+          }${fr.editorial.approvalInvalidatedOnEdit}`
         );
         setIsProcessing(false);
         return;
@@ -266,6 +309,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         exportType: values.exportType,
         hasUnvalidatedRights: !freshMediaRights.canExport,
         mediaRightsReason: freshMediaRights.blockingReasons[0],
+        productionContext: config?.config,
       });
       if (!executionCheck.allowed) {
         message.error(executionCheck.errorMessage || fr.editorial.approvalRequiredForDownload);
@@ -284,7 +328,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         return;
       }
 
-      // 1. Real client-side canvas rendering & MediaRecorder video capture
+      // 1. Real client-side canvas rendering & deterministic audio mix
       const result = await recordPlayerVideo(
         processedManuscripts,
         config?.config?.player,
@@ -302,7 +346,8 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         }
       );
 
-      // Persist any measured AudioBuffer durations & recalculated start/end back onto edition tabs
+      // Persist any measured AudioBuffer durations & verify post-measurement approval integrity
+      let finalApprovedTabs: Tab[] = revalidatedTabs;
       const measuredBuffers: Record<string, { duration: number }> = {};
       result.cues.forEach((cue) => {
         if (cue.audioBuffer && cue.audioBuffer.duration > 0) {
@@ -312,14 +357,80 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       if (Object.keys(measuredBuffers).length > 0) {
         const syncedTabsResult = syncEditionAudioTimeline(revalidatedTabs, measuredBuffers);
         if (syncedTabsResult.changed) {
-          setTabs(syncedTabsResult.tabs);
+          const postSyncRevalidation = revalidateApprovedTabs(
+            syncedTabsResult.tabs,
+            config?.config
+          );
+          setTabs(postSyncRevalidation.tabs);
           if (generationId) {
-            updateGenerationData(generationId, syncedTabsResult.tabs);
+            updateGenerationData(generationId, postSyncRevalidation.tabs);
           }
+          if (postSyncRevalidation.invalidatedStories.length > 0) {
+            message.error(fr.editorial.approvalInvalidatedOnEdit);
+            setIsProcessing(false);
+            return;
+          }
+          finalApprovedTabs = postSyncRevalidation.tabs;
         }
       }
 
-      let finalBlob = result.blob;
+      // 2. Request signed server-side ExportAuthorization token before muxing
+      const resolvedGenerationId =
+        generationId || config?.projectId || `gen-${Date.now()}`;
+      const productionContext = extractApprovalProductionContext(config?.config);
+      const expectedFingerprints = computeEditionExportFingerprints(
+        finalApprovedTabs,
+        productionContext
+      );
+
+      setExportProgress({
+        percent: 95,
+        message: "Vérification serveur de l'approbation et des droits médias...",
+      });
+
+      const authRes = await fetch("/api/export/authorize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          generationId: resolvedGenerationId,
+          tabs: finalApprovedTabs,
+          productionContext,
+          expectedFingerprints,
+        }),
+      });
+      const authJson = (await authRes.json().catch(() => null)) as {
+        success?: boolean;
+        authorization?: ExportAuthorization;
+        error?: string;
+      } | null;
+
+      if (!authRes.ok || !authJson?.success || !authJson.authorization) {
+        message.error(
+          authJson?.error || "Autorisation serveur d'export vidéo refusée."
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      const authorization = authJson.authorization;
+      const authorizedBundleBlob = encodeFrameSequenceBundle({
+        fps: result.fps,
+        width: result.width,
+        height: result.height,
+        expectedDuration: result.totalMixedDuration,
+        frameFormat: "jpeg",
+        audioWavBlob: result.audioWavBlob,
+        frameBlobs: result.frameBlobs,
+        authMetadata: {
+          generationId: authorization.generationId,
+          approvalFingerprint: authorization.approvalFingerprint,
+          mediaRightsFingerprint: authorization.mediaRightsFingerprint,
+          aiReviewFingerprint: authorization.aiReviewFingerprint,
+          nonce: authorization.nonce,
+        },
+      });
+
+      let finalBlob = authorizedBundleBlob;
       const finalFilename = `${values.title || "video-actualite"}-${values.exportType.toLowerCase()}.mp4`;
       const expectedDuration = result.totalMixedDuration > 0 ? result.totalMixedDuration : 10;
 
@@ -332,10 +443,11 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         const transcodeRes = await fetch("/api/transcode", {
           method: "POST",
           headers: {
-            "Content-Type": result.blob.type || "application/x-ainews-frame-sequence",
+            "Content-Type": authorizedBundleBlob.type || "application/x-ainews-frame-sequence",
             "X-Expected-Duration": String(expectedDuration),
+            [EXPORT_AUTH_HEADER]: JSON.stringify(authorization),
           },
-          body: result.blob,
+          body: authorizedBundleBlob,
         });
 
         if (!transcodeRes.ok) {
@@ -348,7 +460,11 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         }
       } catch (transcodeErr) {
         console.error("[FFmpeg Transcode Request Error]:", transcodeErr);
-        message.error("Échec de la conversion MP4. Veuillez vérifier que FFmpeg est installé.");
+        message.error(
+          transcodeErr instanceof Error
+            ? transcodeErr.message
+            : "Échec de la conversion MP4. Veuillez vérifier que FFmpeg est installé."
+        );
         return;
       }
 
@@ -431,6 +547,22 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         />
       )}
 
+      {backupWarnings.length > 0 && (
+        <Alert
+          type="info"
+          showIcon
+          title="Sauvegarde JSON complète (.json) — avertissements de conformité"
+          description={
+            <ul className="list-disc list-inside text-xs mt-1 space-y-0.5">
+              {backupWarnings.map((warn, idx) => (
+                <li key={`backup-warn-${idx}`}>{warn}</li>
+              ))}
+            </ul>
+          }
+          className="mb-4"
+        />
+      )}
+
       <Form<FormType>
         form={downloadForm}
         onFinish={handleDownload}
@@ -440,7 +572,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
             edition?.editionTitle ||
             processedManuscripts[0]?.meta?.title ||
             "sujet-actualite",
-          exportType: "Vertical",
+          exportType: isApproved && !hasUnvalidatedRights ? "Vertical" : "Projet AI News Studio",
           logo: true,
           audio: true,
           voice: true,

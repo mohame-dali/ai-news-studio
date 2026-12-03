@@ -1,7 +1,9 @@
 import {
+  ApprovalProductionContext,
   ArticleSourceData,
   Config,
   EditionMetadata,
+  EditorialApprovalRecord,
   EditorialStatus,
   NewsCategory,
   ProjectOption,
@@ -15,16 +17,23 @@ import {
   computeTabApprovalFingerprint,
   createScriptSnapshot,
   ensureUniqueTabStoryIds,
+  extractApprovalProductionContext,
   getTabStoryId,
   isTabApprovalValid,
 } from "./scriptFingerprint";
 import {
+  computeEditionAiReviewFingerprint,
+  computeEditionMediaRightsFingerprint,
+} from "./exportAuthorization";
+import {
+  evaluateBackupComplianceWarnings,
   idbGetAllGenerations,
   idbGetAllProjects,
   idbGetGeneration,
   idbSaveGeneration,
   idbSaveProject,
   parseGenerationBackupJson,
+  sanitizeGenerationForBackup,
   serializeGenerationBackup,
 } from "./indexedDbStorage";
 
@@ -46,7 +55,7 @@ export interface InvalidatedStoryInfo {
   storyId: string;
   index: number;
   title: string;
-  reason: "script_changed" | "metadata_changed" | "missing_snapshot";
+  reason: "script_changed" | "metadata_changed" | "missing_snapshot" | "production_changed";
 }
 
 const STORAGE_KEY_GENERATIONS = "videofy_generations";
@@ -100,12 +109,20 @@ export function applyTabEditorialStatus(
   target: string | number,
   status: EditorialStatus,
   note?: string,
-  scriptSnapshot?: string[]
+  scriptSnapshot?: string[],
+  options?: {
+    approvedBy?: string;
+    productionContext?: ApprovalProductionContext | Config | null;
+  }
 ): Tab[] {
   const targetIdx = findTabIndexByTarget(tabs, target);
   if (targetIdx < 0) return tabs;
 
   const nowIso = new Date().toISOString();
+  const normalizedContext: ApprovalProductionContext | undefined =
+    options?.productionContext && "people" in options.productionContext
+      ? extractApprovalProductionContext(options.productionContext)
+      : (options?.productionContext as ApprovalProductionContext | undefined);
 
   return tabs.map((tab, idx) => {
     if (idx !== targetIdx) {
@@ -122,14 +139,27 @@ export function applyTabEditorialStatus(
     });
 
     if (status === "approved") {
+      const approvalFingerprint = computeTabApprovalFingerprint(tab, normalizedContext);
+      const mediaRightsFingerprint = computeEditionMediaRightsFingerprint([tab]);
+      const aiReviewFingerprint = computeEditionAiReviewFingerprint([tab]);
+      const approvalRecord: EditorialApprovalRecord = {
+        approvedAt: nowIso,
+        approvedBy: options?.approvedBy || "Journaliste responsable",
+        ...(note ? { note } : {}),
+        approvalFingerprint,
+        mediaRightsFingerprint,
+        aiReviewFingerprint,
+        ...(normalizedContext ? { productionContext: normalizedContext } : {}),
+      };
       return {
         ...tab,
         storyId: getTabStoryId(tab, idx),
         editorialStatus: "approved",
         approvedScriptSnapshot:
           scriptSnapshot && scriptSnapshot.length > 0 ? scriptSnapshot : createScriptSnapshot([tab]),
-        approvedFingerprint: computeTabApprovalFingerprint(tab),
+        approvedFingerprint: approvalFingerprint,
         approvedAt: nowIso,
+        approval: approvalRecord,
         revisions,
       };
     }
@@ -140,12 +170,16 @@ export function applyTabEditorialStatus(
       editorialStatus: status,
       approvedFingerprint: undefined,
       approvedAt: undefined,
+      approval: undefined,
       revisions,
     };
   });
 }
 
-export function revalidateApprovedTabs(tabs: Tab[]): {
+export function revalidateApprovedTabs(
+  tabs: Tab[],
+  productionContext?: ApprovalProductionContext | Config | null
+): {
   tabs: Tab[];
   invalidatedStories: InvalidatedStoryInfo[];
 } {
@@ -157,7 +191,7 @@ export function revalidateApprovedTabs(tabs: Tab[]): {
       return tab;
     }
 
-    const check = isTabApprovalValid(tab);
+    const check = isTabApprovalValid(tab, productionContext);
     if (check.valid || !check.reason || check.reason === "not_approved") {
       return tab;
     }
@@ -173,11 +207,9 @@ export function revalidateApprovedTabs(tabs: Tab[]): {
     });
 
     const note =
-      check.reason === "metadata_changed"
-        ? "Validation annulée suite à modification des métadonnées ou sources"
-        : check.reason === "missing_snapshot"
-        ? "Validation réinitialisée : empreinte de validation absente"
-        : "Validation annulée suite à modification du script";
+      check.reason === "missing_snapshot"
+        ? "Modification après validation : l’approbation a été révoquée (empreinte manquante)."
+        : "Modification après validation : l’approbation a été révoquée.";
 
     return {
       ...tab,
@@ -185,6 +217,7 @@ export function revalidateApprovedTabs(tabs: Tab[]): {
       editorialStatus: "under_review" as EditorialStatus,
       approvedFingerprint: undefined,
       approvedAt: undefined,
+      approval: undefined,
       revisions: [
         ...(tab.revisions || []),
         {
@@ -407,7 +440,7 @@ export async function loadGenerationAsync(id: string): Promise<GenerationRecord 
 export function saveGeneration(record: GenerationRecord): void {
   try {
     const normalizedData = ensureUniqueTabStoryIds(record.data || []);
-    const gate = evaluateEditionGate(normalizedData);
+    const gate = evaluateEditionGate(normalizedData, record.config);
 
     const selectedCategories: NewsCategory[] = [];
     for (const tab of normalizedData) {
@@ -471,9 +504,15 @@ export function updateGenerationData(id: string, data: Tab[]): GenerationRecord 
   const existing = getGeneration(id);
   if (!existing) return null;
 
-  const { tabs: revalidatedTabs } = revalidateApprovedTabs(ensureUniqueTabStoryIds(data));
+  const { tabs: revalidatedTabs } = revalidateApprovedTabs(
+    ensureUniqueTabStoryIds(data),
+    existing.config
+  );
   existing.data = revalidatedTabs;
-  existing.editorialStatus = evaluateEditionGate(revalidatedTabs).derivedEditorialStatus;
+  existing.editorialStatus = evaluateEditionGate(
+    revalidatedTabs,
+    existing.config
+  ).derivedEditorialStatus;
 
   if (revalidatedTabs.length === 1 && revalidatedTabs[0]?.originalArticle) {
     existing.originalArticle = revalidatedTabs[0].originalArticle;
@@ -498,11 +537,15 @@ export function updateEditorialStatus(
     targetStoryKeyOrIndex,
     status,
     note,
-    scriptSnapshot
+    scriptSnapshot,
+    { productionContext: existing.config }
   );
 
   existing.data = nextTabs;
-  existing.editorialStatus = evaluateEditionGate(nextTabs).derivedEditorialStatus;
+  existing.editorialStatus = evaluateEditionGate(
+    nextTabs,
+    existing.config
+  ).derivedEditorialStatus;
   saveGeneration(existing);
   return getGeneration(id);
 }
@@ -520,6 +563,8 @@ export function getProjectList(): ProjectOption[] {
     { id: "mars-water-discovery", name: "Mission Martienne — Eau Liquide" },
   ];
 }
+
+export { evaluateBackupComplianceWarnings, sanitizeGenerationForBackup };
 
 export function exportGenerationBackup(id: string): string {
   const record = getGeneration(id);

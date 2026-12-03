@@ -208,7 +208,7 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
         res.end(
           JSON.stringify({
             success: false,
-            error: err instanceof Error ? err.message : 'Erreur serveur interne.',
+            error: 'Erreur serveur interne.',
           })
         );
       }
