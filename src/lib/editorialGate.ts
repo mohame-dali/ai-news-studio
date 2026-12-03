@@ -4,17 +4,17 @@ import type {
   EditorialStatus,
   NewsCategory,
   Tab,
-} from "../types";
-import { normalizeNewsCategory } from "../types";
+} from "../types/index.ts";
+import { normalizeNewsCategory } from "../types/index.ts";
 import {
   type TabApprovalValidationResult,
   getTabStoryId,
   isTabApprovalValid,
-} from "./scriptFingerprint";
+} from "./scriptFingerprint.ts";
 import {
   evaluateEditionMediaRights,
   evaluateSegmentMediaRights,
-} from "./renderedMedia";
+} from "./renderedMedia.ts";
 
 export interface StoryGateEvaluation {
   storyId: string;

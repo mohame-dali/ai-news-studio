@@ -10,8 +10,7 @@ import {
 } from '../src/lib/exportAuthorization.ts';
 import { evaluateEditionGate } from '../src/lib/editorialGate.ts';
 import { evaluateEditionMediaRights } from '../src/lib/renderedMedia.ts';
-import { ensureUniqueTabStoryIds } from '../src/lib/scriptFingerprint.ts';
-import { revalidateApprovedTabs } from '../src/lib/storage.ts';
+import { ensureUniqueTabStoryIds, revalidateApprovedTabs } from '../src/lib/scriptFingerprint.ts';
 
 export const NONCE_REPLAY_TTL_MS = 10 * 60 * 1000; // >= 10 minutes
 export const MAX_CONCURRENT_TRANSCODES = 2;

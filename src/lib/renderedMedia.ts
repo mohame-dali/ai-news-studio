@@ -5,12 +5,12 @@ import type {
   MediaRightsAudit,
   SegmentType,
   Tab,
-} from "../types";
+} from "../types/index.ts";
 import {
   computeMediaRightsHash,
   getMediaAssetId,
   getTabStoryId,
-} from "./scriptFingerprint";
+} from "./scriptFingerprint.ts";
 
 export type MediaRightsStatus =
   | "unused"

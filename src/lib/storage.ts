@@ -14,12 +14,14 @@ import { buildDefaultConfig, defaultBrands } from "./constants";
 import { sampleNewsStories, sampleSourceArticles } from "./sampleStories";
 import { evaluateEditionGate } from "./editorialGate";
 import {
+  type InvalidatedStoryInfo,
   computeTabApprovalFingerprint,
   createScriptSnapshot,
   ensureUniqueTabStoryIds,
   extractApprovalProductionContext,
   getTabStoryId,
   isTabApprovalValid,
+  revalidateApprovedTabs,
 } from "./scriptFingerprint";
 import {
   computeEditionAiReviewFingerprint,
@@ -51,12 +53,8 @@ export type GenerationRecord = {
   originalArticle?: ArticleSourceData;
 };
 
-export interface InvalidatedStoryInfo {
-  storyId: string;
-  index: number;
-  title: string;
-  reason: "script_changed" | "metadata_changed" | "missing_snapshot" | "production_changed";
-}
+export type { InvalidatedStoryInfo };
+export { revalidateApprovedTabs };
 
 const STORAGE_KEY_GENERATIONS = "videofy_generations";
 const STORAGE_KEY_PROJECTS = "videofy_projects";
@@ -176,65 +174,6 @@ export function applyTabEditorialStatus(
   });
 }
 
-export function revalidateApprovedTabs(
-  tabs: Tab[],
-  productionContext?: ApprovalProductionContext | Config | null
-): {
-  tabs: Tab[];
-  invalidatedStories: InvalidatedStoryInfo[];
-} {
-  const invalidatedStories: InvalidatedStoryInfo[] = [];
-  let changed = false;
-
-  const nextTabs = tabs.map((tab, idx) => {
-    if (tab.editorialStatus !== "approved") {
-      return tab;
-    }
-
-    const check = isTabApprovalValid(tab, productionContext);
-    if (check.valid || !check.reason || check.reason === "not_approved") {
-      return tab;
-    }
-
-    changed = true;
-    const storyId = getTabStoryId(tab, idx);
-    const title = tab.manuscript?.meta?.title?.trim() || `Sujet #${idx + 1}`;
-    invalidatedStories.push({
-      storyId,
-      index: idx,
-      title,
-      reason: check.reason,
-    });
-
-    const note =
-      check.reason === "missing_snapshot"
-        ? "Modification après validation : l’approbation a été révoquée (empreinte manquante)."
-        : "Modification après validation : l’approbation a été révoquée.";
-
-    return {
-      ...tab,
-      storyId,
-      editorialStatus: "under_review" as EditorialStatus,
-      approvedFingerprint: undefined,
-      approvedAt: undefined,
-      approval: undefined,
-      revisions: [
-        ...(tab.revisions || []),
-        {
-          timestamp: new Date().toISOString(),
-          status: "under_review" as EditorialStatus,
-          note,
-          snapshotTexts: (tab.manuscript?.segments || []).map((s) => s.text || ""),
-        },
-      ],
-    };
-  });
-
-  return {
-    tabs: changed ? nextTabs : tabs,
-    invalidatedStories,
-  };
-}
 
 export function initializeStorage(): void {
   try {

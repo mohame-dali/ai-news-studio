@@ -78,6 +78,9 @@ export const sizeSchema = z.object({
 export const imageAssetSchema = z.object({
   id: z.string(),
   size: sizeSchema,
+  url: z.string().optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
 });
 
 export const blurRegionSchema = z.object({
@@ -104,8 +107,11 @@ export type MediaRightsAudit = z.infer<typeof mediaRightsAuditSchema>;
 export const customAudioSchema = z.object({
   id: z.string().optional(),
   src: z.string().optional(),
+  name: z.string().optional(),
   duration: z.number().positive().optional(),
   length: z.number().optional(),
+  type: z.string().optional(),
+  volume: z.number().optional(),
   mimeType: z.string().optional(),
 });
 

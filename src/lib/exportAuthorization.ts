@@ -1,12 +1,12 @@
-import type { ApprovalProductionContext, Config, Tab } from "../types";
-import { evaluateEditionMediaRights, hasRequiredAiDisclosure, isAiReconstructionMedia } from "./renderedMedia";
+import type { ApprovalProductionContext, Config, Tab } from "../types/index.ts";
+import { evaluateEditionMediaRights, hasRequiredAiDisclosure, isAiReconstructionMedia } from "./renderedMedia.ts";
 import {
   canonicalJsonStringify,
   computeTabApprovalFingerprint,
   extractApprovalProductionContext,
   getTabStoryId,
   sha256Hex,
-} from "./scriptFingerprint";
+} from "./scriptFingerprint.ts";
 
 /**
  * Shared client/server ExportAuthorization token contract.
