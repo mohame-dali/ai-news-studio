@@ -1,30 +1,36 @@
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath, URL } from 'node:url';
-import { viteScrapingPlugin } from './plugins/viteScrapingPlugin.ts';
-import { viteTtsPlugin } from './plugins/viteTtsPlugin.ts';
-import { viteMediaPlugin } from './plugins/viteMediaPlugin.ts';
-import { viteTranscodePlugin } from './plugins/viteTranscodePlugin.ts';
-import { viteOllamaProxyPlugin } from './plugins/viteOllamaProxyPlugin.ts';
+import { loadEnvFiles } from './server/env.ts';
+import { createApiMiddleware } from './server/apiRouter.ts';
 
-export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), '');
-  for (const [key, value] of Object.entries(env)) {
-    if (process.env[key] === undefined) {
-      process.env[key] = value;
-    }
-  }
+function viteSharedApiPlugin(): Plugin {
+  return {
+    name: 'vite-shared-api-router',
+    configureServer(server) {
+      loadEnvFiles(process.cwd());
+      server.middlewares.use(createApiMiddleware());
+      server.httpServer?.on('error', (err: NodeJS.ErrnoException) => {
+        if (err.code === 'EADDRINUSE') {
+          console.error(
+            `[AI News Studio] Erreur : le port 3000 est déjà utilisé (EADDRINUSE). ` +
+              `Arrêtez l'autre serveur en cours d'exécution (ex. \`npm start\` ou une autre instance \`npm run dev\`) puis réessayez.`
+          );
+        }
+      });
+    },
+  };
+}
+
+export default defineConfig(() => {
+  loadEnvFiles(process.cwd(), true);
 
   return {
     plugins: [
       react(),
       tailwindcss(),
-      viteScrapingPlugin(),
-      viteTtsPlugin(),
-      viteMediaPlugin(),
-      viteTranscodePlugin(),
-      viteOllamaProxyPlugin(),
+      viteSharedApiPlugin(),
     ],
     resolve: {
       alias: {
@@ -34,7 +40,8 @@ export default defineConfig(({ mode }) => {
     server: {
       host: '0.0.0.0',
       port: 3000,
-      allowedHosts: true,
+      strictPort: true,
+      allowedHosts: true as const,
     },
   };
 });

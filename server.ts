@@ -225,6 +225,18 @@ if (isEntrypoint) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
   const server = createAppServer();
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `[AI News Studio] Erreur : le port ${port} sur ${host} est déjà utilisé (EADDRINUSE). ` +
+          `Arrêtez le processus existant (ex. \`npm run dev\` ou un autre serveur sur le port ${port}) ` +
+          `ou spécifiez un autre port via \`PORT=3001 npm start\`.`
+      );
+      process.exit(1);
+    }
+    console.error('[AI News Studio] Erreur au démarrage du serveur :', err);
+    process.exit(1);
+  });
   server.listen(port, host, () => {
     console.log(`[AI News Studio] Standalone server listening on http://${host}:${port}`);
   });
