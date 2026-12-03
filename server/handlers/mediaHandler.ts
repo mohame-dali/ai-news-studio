@@ -98,6 +98,7 @@ function sanitizeMediaError(raw: string, secrets: Array<string | undefined>): st
   return clean
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
     .replace(/(x-goog-api-key[:\s=]+)[A-Za-z0-9._~+/-]+/gi, '$1[REDACTED]')
+    .replace(/(api-key[:\s=]+)[A-Za-z0-9._~+/-]+/gi, '$1[REDACTED]')
     .replace(/([?&](?:key|wskey|access_key|client_id|token)=)[^&\s]+/gi, '$1[REDACTED]');
 }
 
@@ -110,6 +111,8 @@ export function resolveMediaProviderKeys() {
   };
 }
 
+export const DEFAULT_AZURE_MAI_MODEL = 'MAI-Image-2.6-Flash';
+
 export function resolveAiProviderKeys() {
   loadEnvFiles();
   return {
@@ -117,6 +120,9 @@ export function resolveAiProviderKeys() {
     cloudflareApiToken: process.env.CLOUDFLARE_API_TOKEN?.trim() || undefined,
     pollinationsApiKey: process.env.POLLINATIONS_API_KEY?.trim() || undefined,
     geminiApiKey: process.env.GEMINI_API_KEY?.trim() || undefined,
+    azureMaiEndpoint: process.env.AZURE_MAI_ENDPOINT?.trim() || undefined,
+    azureMaiApiKey: process.env.AZURE_MAI_API_KEY?.trim() || undefined,
+    azureMaiModel: process.env.AZURE_MAI_MODEL?.trim() || DEFAULT_AZURE_MAI_MODEL,
   };
 }
 
@@ -1407,12 +1413,13 @@ export async function handleMediaRequest(
         rawProvider !== 'comfyui' &&
         rawProvider !== 'cloudflare-ai' &&
         rawProvider !== 'pollinations' &&
-        rawProvider !== 'google-ai-studio'
+        rawProvider !== 'google-ai-studio' &&
+        rawProvider !== 'azure_mai'
       ) {
         sendJsonError(
           res,
           400,
-          'Fournisseur IA inconnu. Valeurs autorisées : comfyui, cloudflare-ai, pollinations, google-ai-studio.'
+          'Fournisseur IA inconnu. Valeurs autorisées : comfyui, cloudflare-ai, pollinations, google-ai-studio, azure_mai.'
         );
         return true;
       }
@@ -1546,9 +1553,9 @@ export const COMFYUI_DEFAULT_HEIGHT = 1344;
 export const COMFYUI_HISTORY_TIMEOUT_MS = 120_000;
 const ALLOWED_LOCAL_COMFY_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const SAFE_CACHED_MEDIA_NAME_RE =
-  /^(?:comfy|ai-cf|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i;
+  /^(?:comfy|ai-cf|ai-azure|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i;
 const SAFE_CACHED_SIDECAR_NAME_RE =
-  /^(?:comfy|ai-cf|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)\.meta\.json$/i;
+  /^(?:comfy|ai-cf|ai-azure|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)\.meta\.json$/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export function getCachedMediaDir(): string {
@@ -2184,7 +2191,12 @@ export async function generateComfyUiImageServer(options: {
   }
 }
 
-export type AiGeneratorId = 'comfyui' | 'cloudflare-ai' | 'pollinations' | 'google-ai-studio';
+export type AiGeneratorId =
+  | 'comfyui'
+  | 'cloudflare-ai'
+  | 'pollinations'
+  | 'google-ai-studio'
+  | 'azure_mai';
 
 export interface AiProvidersStatusMap {
   comfyui: {
@@ -2209,6 +2221,11 @@ export interface AiProvidersStatusMap {
     available: boolean;
     label: string;
   };
+  azure_mai: {
+    configured: boolean;
+    available: boolean;
+    label: string;
+  };
 }
 
 export async function getAiProvidersStatusServer(options: {
@@ -2220,6 +2237,7 @@ export async function getAiProvidersStatusServer(options: {
   ]);
   const cloudflareReady = Boolean(aiKeys.cloudflareAccountId && aiKeys.cloudflareApiToken);
   const geminiReady = Boolean(aiKeys.geminiApiKey);
+  const azureMaiReady = Boolean(aiKeys.azureMaiEndpoint && aiKeys.azureMaiApiKey);
   return {
     comfyui: {
       configured: comfyHealth.configured,
@@ -2242,6 +2260,11 @@ export async function getAiProvidersStatusServer(options: {
       configured: geminiReady,
       available: geminiReady,
       label: 'Google AI Studio',
+    },
+    azure_mai: {
+      configured: azureMaiReady,
+      available: azureMaiReady,
+      label: `Microsoft Foundry (${aiKeys.azureMaiModel})`,
     },
   };
 }
@@ -3023,6 +3046,276 @@ export async function generateGoogleAiStudioImageServer(options: {
   }
 }
 
+export function validateAzureMaiEndpoint(rawEndpoint?: string): URL {
+  const candidate = (rawEndpoint || '').trim();
+  if (!candidate) {
+    throw new Error('AZURE_MAI_ENDPOINT non configuré sur le serveur.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("Format d'URL AZURE_MAI_ENDPOINT invalide.");
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('AZURE_MAI_ENDPOINT doit utiliser le protocole HTTPS.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Authentification intégrée dans AZURE_MAI_ENDPOINT interdite.');
+  }
+  if (parsed.port && parsed.port !== '443') {
+    throw new Error('Port personnalisé non autorisé pour AZURE_MAI_ENDPOINT.');
+  }
+  const cleanHost = parsed.hostname.replace(/\.$/, '').toLowerCase();
+  const safeHostRe = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.services\.ai\.azure\.com$/;
+  if (!cleanHost.endsWith('.services.ai.azure.com') || !safeHostRe.test(cleanHost)) {
+    throw new Error(
+      'AZURE_MAI_ENDPOINT doit être un domaine https://*.services.ai.azure.com valide.'
+    );
+  }
+  return new URL(`https://${cleanHost}`);
+}
+
+export function buildAzureMaiImagePayload(options: {
+  prompt: string;
+  model?: string;
+  width?: number;
+  height?: number;
+}): { model: string; prompt: string; width: number; height: number } {
+  const prompt = options.prompt.replace(/\s+/g, ' ').trim();
+  const model = options.model?.trim() || resolveAiProviderKeys().azureMaiModel;
+  const normalizeDim = (val: number | undefined, def: number, max: number) =>
+    typeof val === 'number' && Number.isFinite(val)
+      ? Math.min(max, Math.max(256, Math.round(val / 8) * 8))
+      : def;
+  const useStandardVertical =
+    (options.width === undefined && options.height === undefined) ||
+    (options.width === 1080 && options.height === 1920);
+  const width = useStandardVertical ? 768 : normalizeDim(options.width, 768, 1536);
+  const height = useStandardVertical ? 1344 : normalizeDim(options.height, 1344, 1536);
+  return {
+    model,
+    prompt,
+    width,
+    height,
+  };
+}
+
+export async function decodeAzureMaiImageResponse(
+  res: Response,
+  secrets: Array<string | undefined> = []
+): Promise<
+  | { ok: true; bytes: Buffer; ext: '.png' | '.jpg' | '.webp' }
+  | { ok: false; error: string }
+> {
+  let json: {
+    data?: Array<{ b64_json?: string; url?: string }>;
+    b64_json?: string;
+    error?: { message?: string };
+  };
+  try {
+    json = (await res.json()) as {
+      data?: Array<{ b64_json?: string; url?: string }>;
+      b64_json?: string;
+      error?: { message?: string };
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Réponse JSON Microsoft Foundry (MAI-Image) invalide.',
+    };
+  }
+
+  if (json?.error?.message) {
+    return {
+      ok: false,
+      error: sanitizeMediaError(json.error.message, secrets),
+    };
+  }
+
+  const rawBase64 = json?.data?.[0]?.b64_json || json?.b64_json || '';
+  const cleanB64 = rawBase64
+    .replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '')
+    .replace(/\s+/g, '');
+  if (!cleanB64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64)) {
+    return {
+      ok: false,
+      error: 'Réponse Microsoft Foundry sans champ b64_json exploitable.',
+    };
+  }
+
+  const bytes = Buffer.from(cleanB64, 'base64');
+  const ext = detectMagicRasterExtension(bytes);
+  if (!ext || bytes.length === 0) {
+    return {
+      ok: false,
+      error: 'Flux image b64_json retourné par Microsoft Foundry invalide ou vide.',
+    };
+  }
+  return { ok: true, bytes, ext };
+}
+
+export async function generateAzureMaiImageServer(options: {
+  prompt: string;
+  width?: number;
+  height?: number;
+  seed?: number;
+  model?: string;
+  fetchImpl?: typeof fetch;
+  mediaDir?: string;
+}): Promise<{
+  ok: boolean;
+  configured?: boolean;
+  statusCode?: number;
+  item?: NormalizedMediaItem;
+  error?: string;
+}> {
+  const { azureMaiEndpoint, azureMaiApiKey, azureMaiModel } = resolveAiProviderKeys();
+  if (!azureMaiEndpoint || !azureMaiApiKey) {
+    return {
+      ok: false,
+      configured: false,
+      statusCode: 503,
+      error:
+        'Microsoft Foundry non configuré sur le serveur (AZURE_MAI_ENDPOINT / AZURE_MAI_API_KEY requis).',
+    };
+  }
+
+  let validatedOrigin: URL;
+  try {
+    validatedOrigin = validateAzureMaiEndpoint(azureMaiEndpoint);
+  } catch (err) {
+    return {
+      ok: false,
+      configured: false,
+      statusCode: 400,
+      error: err instanceof Error ? err.message : 'AZURE_MAI_ENDPOINT invalide.',
+    };
+  }
+
+  const prompt = options.prompt.replace(/\s+/g, ' ').trim();
+  if (!prompt) {
+    return { ok: false, configured: true, statusCode: 400, error: 'Prompt vide.' };
+  }
+
+  const activeModel = options.model?.trim() || azureMaiModel || DEFAULT_AZURE_MAI_MODEL;
+  const payload = buildAzureMaiImagePayload({
+    prompt,
+    model: activeModel,
+    width: options.width,
+    height: options.height,
+  });
+
+  const fetchFn = options.fetchImpl || fetch;
+  const endpoint = `${validatedOrigin.origin}/mai/v1/images/generations`;
+
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'api-key': azureMaiApiKey,
+      },
+      body: JSON.stringify(payload),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    if (res.status === 429) {
+      return {
+        ok: false,
+        configured: true,
+        statusCode: 429,
+        error: sanitizeMediaError(
+          'Quota Microsoft Foundry dépassé (HTTP 429). Réessayez plus tard ou sélectionnez un autre générateur.',
+          [azureMaiApiKey, azureMaiEndpoint]
+        ),
+      };
+    }
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return {
+        ok: false,
+        configured: true,
+        statusCode: res.status === 400 ? 400 : 503,
+        error: sanitizeMediaError(
+          `Microsoft Foundry HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 160)}` : ''}`,
+          [azureMaiApiKey, azureMaiEndpoint]
+        ),
+      };
+    }
+
+    const decoded = await decodeAzureMaiImageResponse(res, [azureMaiApiKey, azureMaiEndpoint]);
+    if (!decoded.ok) {
+      return {
+        ok: false,
+        configured: true,
+        statusCode: 503,
+        error: decoded.error,
+      };
+    }
+
+    const mediaId = `ai-azure-${crypto.randomUUID()}`;
+    const saved = saveCachedAiImageBuffer({
+      bytes: decoded.bytes,
+      mediaId,
+      ext: decoded.ext,
+      mediaDir: options.mediaDir,
+      promptSummary: prompt,
+      generatorProvider: 'azure_mai',
+      width: payload.width,
+      height: payload.height,
+      seed: options.seed,
+    });
+
+    const item: NormalizedMediaItem = {
+      id: mediaId,
+      mediaId,
+      provider: 'generated',
+      provenance: 'AI_RECONSTRUCTION',
+      generatedByAi: true,
+      visualStatus: 'pending_review',
+      type: 'image',
+      mediaType: 'image',
+      url: saved.publicUrl,
+      thumbnail: saved.publicUrl,
+      author: `Microsoft Foundry (${activeModel})`,
+      width: payload.width,
+      height: payload.height,
+      license: `AI Reconstruction (Microsoft Foundry · ${activeModel})`,
+      licenseUrl: '',
+      source: `Microsoft Foundry (${activeModel})`,
+      sourceUrl: saved.publicUrl,
+      attribution: `ⓘ Reconstitution visuelle · Microsoft Foundry (${activeModel})`,
+      editorialUseAllowed: true,
+      title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
+      description: prompt,
+      provenanceSidecarUrl: saved.sidecarUrl,
+      imageSha256: saved.imageSha256,
+      sidecarImageSha256: saved.imageSha256,
+      promptSummary: prompt.slice(0, 500),
+      aiGeneratorProvider: 'azure_mai',
+      ...(typeof options.seed === 'number' && Number.isFinite(options.seed)
+        ? { seed: Math.max(0, Math.floor(options.seed)) }
+        : {}),
+    };
+
+    return { ok: true, configured: true, item };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      statusCode: 503,
+      error: sanitizeMediaError(
+        `Microsoft Foundry indisponible : ${err instanceof Error ? err.message : String(err)}`,
+        [azureMaiApiKey, azureMaiEndpoint]
+      ),
+    };
+  }
+}
+
 export async function generateAiImageServer(options: {
   provider?: AiGeneratorId;
   prompt: string;
@@ -3064,6 +3357,16 @@ export async function generateAiImageServer(options: {
   }
   if (provider === 'google-ai-studio') {
     return generateGoogleAiStudioImageServer({
+      prompt: options.prompt,
+      width: options.width,
+      height: options.height,
+      seed: options.seed,
+      fetchImpl: options.fetchImpl,
+      mediaDir: options.mediaDir,
+    });
+  }
+  if (provider === 'azure_mai') {
+    return generateAzureMaiImageServer({
       prompt: options.prompt,
       width: options.width,
       height: options.height,

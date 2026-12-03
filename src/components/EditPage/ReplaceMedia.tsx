@@ -134,6 +134,11 @@ export const ReplaceMedia: React.FC<Props> = ({
       available: false,
       label: "Google AI Studio",
     },
+    azure_mai: {
+      configured: false,
+      available: false,
+      label: "Microsoft Foundry (MAI-Image-2.6-Flash)",
+    },
   });
   const [aiGenerator, setAiGenerator] = useState<AiGeneratorId>("pollinations");
   const [aiTypeLabel, setAiTypeLabel] = useState<AiTypeLabel>(() =>
@@ -178,6 +183,8 @@ export const ReplaceMedia: React.FC<Props> = ({
       setAiProviders(providers);
       if (providers["cloudflare-ai"].available) {
         setAiGenerator("cloudflare-ai");
+      } else if (providers.azure_mai?.available) {
+        setAiGenerator("azure_mai");
       } else if (providers["google-ai-studio"].available) {
         setAiGenerator("google-ai-studio");
       } else if (providers.pollinations.configured) {
@@ -1030,7 +1037,13 @@ export const ReplaceMedia: React.FC<Props> = ({
               </Typography.Text>
               <Flex gap={4} wrap="wrap">
                 {(
-                  ["comfyui", "cloudflare-ai", "pollinations", "google-ai-studio"] as AiGeneratorId[]
+                  [
+                    "comfyui",
+                    "cloudflare-ai",
+                    "pollinations",
+                    "google-ai-studio",
+                    "azure_mai",
+                  ] as AiGeneratorId[]
                 ).map((genId) => {
                   const st = aiProviders[genId];
                   const shortName =
@@ -1040,7 +1053,9 @@ export const ReplaceMedia: React.FC<Props> = ({
                         ? "Cloudflare"
                         : genId === "google-ai-studio"
                           ? "Google AI Studio"
-                          : "Pollinations";
+                          : genId === "azure_mai"
+                            ? "Microsoft Foundry"
+                            : "Pollinations";
                   const isReady = genId === "pollinations" ? st.configured : st.available;
                   return (
                     <Tag
@@ -1081,6 +1096,10 @@ export const ReplaceMedia: React.FC<Props> = ({
                     {
                       value: "google-ai-studio",
                       label: `Google AI Studio${aiProviders["google-ai-studio"].configured ? " — configuré" : " — clé requise"}`,
+                    },
+                    {
+                      value: "azure_mai",
+                      label: `Microsoft Foundry (MAI-Image)${aiProviders.azure_mai.configured ? " — configuré" : " — clé requise"}`,
                     },
                   ]}
                 />

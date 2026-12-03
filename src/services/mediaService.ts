@@ -22,7 +22,12 @@ export interface MediaProviderStatus {
   generated?: boolean;
 }
 
-export type AiGeneratorId = "comfyui" | "cloudflare-ai" | "pollinations" | "google-ai-studio";
+export type AiGeneratorId =
+  | "comfyui"
+  | "cloudflare-ai"
+  | "pollinations"
+  | "google-ai-studio"
+  | "azure_mai";
 
 export interface AiProviderEntryStatus {
   configured: boolean;
@@ -37,6 +42,7 @@ export interface AiProvidersStatus {
   "cloudflare-ai": AiProviderEntryStatus;
   pollinations: AiProviderEntryStatus;
   "google-ai-studio": AiProviderEntryStatus;
+  azure_mai: AiProviderEntryStatus;
 }
 
 export interface ComfyUiHealthStatus {
@@ -101,6 +107,9 @@ function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
     src.includes("pollinations") ||
     src.includes("google ai studio") ||
     src.includes("gemini") ||
+    src.includes("microsoft foundry") ||
+    src.includes("mai-image") ||
+    src.includes("azure") ||
     url.includes("/api/media/cached/") ||
     url.includes("/api/media/generated/")
   ) {
@@ -228,6 +237,11 @@ export async function getAiProvidersStatus(): Promise<AiProvidersStatus> {
       available: false,
       label: "Google AI Studio",
     },
+    azure_mai: {
+      configured: false,
+      available: false,
+      label: "Microsoft Foundry (MAI-Image-2.6-Flash)",
+    },
   };
   try {
     const res = await fetch("/api/media/ai-providers");
@@ -241,6 +255,7 @@ export async function getAiProvidersStatus(): Promise<AiProvidersStatus> {
       "cloudflare-ai": data.providers["cloudflare-ai"] || fallback["cloudflare-ai"],
       pollinations: data.providers.pollinations || fallback.pollinations,
       "google-ai-studio": data.providers["google-ai-studio"] || fallback["google-ai-studio"],
+      azure_mai: data.providers.azure_mai || fallback.azure_mai,
     };
   } catch {
     return fallback;
