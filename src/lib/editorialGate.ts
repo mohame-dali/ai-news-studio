@@ -1,11 +1,14 @@
 import type {
   ApprovalProductionContext,
   Config,
+  DossierClaimEntry,
   EditorialStatus,
   NewsCategory,
   Tab,
+  TranscriptDossier,
 } from "../types/index.ts";
 import { normalizeNewsCategory } from "../types/index.ts";
+import { contentFingerprint } from "./contentHash.ts";
 import {
   type TabApprovalValidationResult,
   getTabStoryId,
@@ -15,6 +18,290 @@ import {
   evaluateEditionMediaRights,
   evaluateSegmentMediaRights,
 } from "./renderedMedia.ts";
+
+export interface ScriptGenerationReadiness {
+  canGenerate: boolean;
+  hasExternalSources: boolean;
+  hasDossier: boolean;
+  dossierReviewed: boolean;
+  unresolvedClaimsCount: number;
+  unresolvedBlockingClaimsCount: number;
+  contradictingUnresolvedCount: number;
+  rejectedClaimsCount: number;
+  verifiedClaimsCount: number;
+  opinionAttributedCount: number;
+  provenanceMatchesCurrentSources: boolean;
+  externalSourcesFingerprint: string;
+  dossierFingerprint: string;
+  combinedFingerprint: string;
+  blockingReasons: string[];
+  warnings: string[];
+}
+
+export function computeExternalSourcesFingerprint(tab: Tab | undefined | null): string {
+  if (!tab) return contentFingerprint({ empty: true });
+  const orig = tab.originalArticle;
+  const payload = {
+    articleUrl: tab.articleUrl || tab.manuscript?.meta?.articleUrl || "",
+    title: orig?.title || tab.manuscript?.meta?.title || "",
+    publisher: orig?.publisher || "",
+    pubdate: orig?.pubdate || tab.manuscript?.meta?.pubdate || "",
+    content: orig?.content || "",
+    facts: (tab.sourceMetadata?.facts || []).map((f) => ({
+      fact: f.fact,
+      who: f.who || "",
+      where: f.where || "",
+      when: f.when || "",
+      number: f.number || "",
+      quote: f.quote || "",
+    })),
+    sources: (tab.sources || tab.manuscript?.meta?.sources || []).map((s) => ({
+      name: s.name || "",
+      url: s.url || "",
+    })),
+    clusterArticles: (tab.clusterArticles || []).map((a) => ({
+      title: a.title,
+      link: a.link,
+      source: a.source,
+      pubDate: a.pubDate,
+    })),
+    externalSources: (tab.externalSources || []).map((s) => ({
+      id: s.id || "",
+      sourceKind: s.sourceKind,
+      title: s.title,
+      url: s.url || "",
+      publisher: s.publisher || "",
+      publishedAt: s.publishedAt || "",
+      excerpt: s.excerpt || "",
+      content: s.content || "",
+      facts: s.facts || [],
+      verified: Boolean(s.verified),
+    })),
+  };
+  return contentFingerprint(payload);
+}
+
+export function computeTranscriptDossierFingerprint(
+  dossier: TranscriptDossier | undefined | null
+): string {
+  if (!dossier) return "none";
+  return contentFingerprint({
+    videoId: dossier.videoId,
+    title: dossier.title || "",
+    channelTitle: dossier.channelTitle,
+    watchUrl: dossier.watchUrl,
+    publishedAt: dossier.publishedAt || "",
+    language: dossier.language || "fr",
+    sourceKind: dossier.sourceKind || "srt",
+    fullText: dossier.fullText,
+    reviewed: Boolean(dossier.reviewed),
+    claims: (dossier.claims || []).map((c) => ({
+      id: c.id,
+      claimText: c.claimText,
+      speaker: c.speaker || "",
+      timecode: c.timecode || "",
+      resolution: {
+        status: c.resolution.status,
+        materialToCentralClaim: c.resolution.materialToCentralClaim,
+        contradictsVerifiedSource: c.resolution.contradictsVerifiedSource,
+        reason: c.resolution.reason || "",
+        sourceRef: c.resolution.sourceRef || "",
+      },
+    })),
+    claimsRequiringVerification: dossier.claimsRequiringVerification || [],
+    directQuotes: dossier.directQuotes || [],
+    opinions: dossier.opinions || [],
+  });
+}
+
+export function computeCombinedResearchFingerprint(tab: Tab | undefined | null): string {
+  const externalSourcesFingerprint = computeExternalSourcesFingerprint(tab);
+  const dossierFingerprint = computeTranscriptDossierFingerprint(tab?.youtubeDossier);
+  return contentFingerprint({
+    externalSourcesFingerprint,
+    dossierFingerprint,
+  });
+}
+
+function hasRssOrPressExternalSources(tab: Tab | undefined | null): boolean {
+  if (!tab) return false;
+  if ((tab.originalArticle?.content || "").trim().length > 0) return true;
+  if ((tab.originalArticle?.title || "").trim().length > 0 && (tab.sources?.length || 0) > 0) {
+    return true;
+  }
+  if ((tab.sourceMetadata?.facts || []).some((f) => Boolean(f?.fact?.trim()))) return true;
+  if (
+    (tab.externalSources || []).some(
+      (s) =>
+        s.sourceKind !== "youtube" &&
+        Boolean((s.content || s.excerpt || s.title || "").trim())
+    )
+  ) {
+    return true;
+  }
+  if ((tab.clusterArticles || []).length > 0) return true;
+  return false;
+}
+
+function isValidBooleanFlag(value: unknown): value is boolean {
+  return typeof value === "boolean";
+}
+
+function normalizeClaimTextKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function evaluateScriptGenerationReadiness(
+  tab: Tab | undefined | null
+): ScriptGenerationReadiness {
+  const externalSourcesFingerprint = computeExternalSourcesFingerprint(tab);
+  const dossier = tab?.youtubeDossier;
+  const dossierFingerprint = computeTranscriptDossierFingerprint(dossier);
+  const combinedFingerprint = contentFingerprint({
+    externalSourcesFingerprint,
+    dossierFingerprint,
+  });
+
+  const hasExternalSources = hasRssOrPressExternalSources(tab);
+  const hasDossier = Boolean(dossier);
+  const dossierReviewed = Boolean(
+    dossier?.reviewed === true && tab?.researchState?.dossierReviewed !== false
+  );
+
+  const blockingReasons: string[] = [];
+  const warnings: string[] = [];
+
+  if (!hasExternalSources && !hasDossier) {
+    blockingReasons.push(
+      "Aucune source externe (RSS/article) ni dossier documentaire disponible pour générer un script."
+    );
+  } else if (hasDossier && !hasExternalSources) {
+    blockingReasons.push(
+      "Le contenu YouTube ne peut pas servir de preuve documentaire autonome : associez au moins une source RSS, article de presse ou source officielle."
+    );
+  }
+
+  let unresolvedClaimsCount = 0;
+  let unresolvedBlockingClaimsCount = 0;
+  let contradictingUnresolvedCount = 0;
+  let rejectedClaimsCount = 0;
+  let verifiedClaimsCount = 0;
+  let opinionAttributedCount = 0;
+
+  if (dossier) {
+    if (!dossier.fullText || !dossier.fullText.trim()) {
+      blockingReasons.push(
+        "Le dossier YouTube ne contient aucun texte de transcription vérifié."
+      );
+    }
+    if (!dossierReviewed) {
+      blockingReasons.push(
+        "Le dossier YouTube doit être relu et marqué comme vérifié (reviewed) avant génération."
+      );
+    }
+
+    const claims: DossierClaimEntry[] = Array.isArray(dossier.claims) ? dossier.claims : [];
+    const seenClaimTexts = new Set<string>();
+
+    for (const claim of claims) {
+      seenClaimTexts.add(normalizeClaimTextKey(claim.claimText));
+      const res = claim?.resolution;
+      if (
+        !res ||
+        !isValidBooleanFlag(res.materialToCentralClaim) ||
+        !isValidBooleanFlag(res.contradictsVerifiedSource)
+      ) {
+        unresolvedClaimsCount += 1;
+        unresolvedBlockingClaimsCount += 1;
+        blockingReasons.push(
+          `Décision éditoriale incomplète sur « ${claim.claimText.slice(0, 64)} » (champs booléens requis).`
+        );
+        continue;
+      }
+
+      if (res.status === "verified") {
+        verifiedClaimsCount += 1;
+        if (res.contradictsVerifiedSource) {
+          warnings.push(
+            `Attention : l'affirmation « ${claim.claimText.slice(0, 56)} » est marquée vérifiée tout en contredisant une autre source.`
+          );
+        }
+      } else if (res.status === "rejected") {
+        rejectedClaimsCount += 1;
+      } else if (res.status === "opinion_attributed") {
+        opinionAttributedCount += 1;
+      } else {
+        // unresolved
+        unresolvedClaimsCount += 1;
+        if (res.contradictsVerifiedSource) {
+          contradictingUnresolvedCount += 1;
+          unresolvedBlockingClaimsCount += 1;
+          blockingReasons.push(
+            `Contradiction non résolue avec une source vérifiée : « ${claim.claimText.slice(0, 72)} ».`
+          );
+        } else if (res.materialToCentralClaim) {
+          unresolvedBlockingClaimsCount += 1;
+          blockingReasons.push(
+            `Affirmation centrale non résolue dans le dossier : « ${claim.claimText.slice(0, 72)} ».`
+          );
+        } else {
+          warnings.push(
+            `Affirmation secondaire non résolue (exclue du script) : « ${claim.claimText.slice(0, 64)} ».`
+          );
+        }
+      }
+    }
+
+    for (const pendingText of dossier.claimsRequiringVerification || []) {
+      const norm = normalizeClaimTextKey(pendingText);
+      if (!norm) continue;
+      if (!seenClaimTexts.has(norm)) {
+        unresolvedClaimsCount += 1;
+        unresolvedBlockingClaimsCount += 1;
+        blockingReasons.push(
+          `Affirmation à vérifier non résolue : « ${pendingText.slice(0, 72)} ».`
+        );
+      }
+    }
+  }
+
+  let provenanceMatchesCurrentSources = true;
+  if (tab?.scriptProvenance) {
+    provenanceMatchesCurrentSources =
+      tab.scriptProvenance.externalSourcesFingerprint === externalSourcesFingerprint &&
+      tab.scriptProvenance.dossierFingerprint === dossierFingerprint &&
+      tab.scriptProvenance.combinedFingerprint === combinedFingerprint;
+    if (!provenanceMatchesCurrentSources) {
+      warnings.push(
+        "Les sources externes ou le dossier YouTube ont été modifiés depuis la dernière génération du script."
+      );
+    }
+  }
+
+  return {
+    canGenerate: blockingReasons.length === 0,
+    hasExternalSources,
+    hasDossier,
+    dossierReviewed,
+    unresolvedClaimsCount,
+    unresolvedBlockingClaimsCount,
+    contradictingUnresolvedCount,
+    rejectedClaimsCount,
+    verifiedClaimsCount,
+    opinionAttributedCount,
+    provenanceMatchesCurrentSources,
+    externalSourcesFingerprint,
+    dossierFingerprint,
+    combinedFingerprint,
+    blockingReasons,
+    warnings,
+  };
+}
 
 export interface StoryGateEvaluation {
   storyId: string;
@@ -28,6 +315,8 @@ export interface StoryGateEvaluation {
   isApprovalIntegrityValid: boolean;
   hasUnapprovedAiMedia: boolean;
   aiBlockingReasons: string[];
+  hasResearchBlocker: boolean;
+  researchBlockingReasons: string[];
   invalidationReason?: TabApprovalValidationResult["reason"];
   isReadyForExport: boolean;
 }
@@ -89,6 +378,23 @@ export function evaluateStoryReadiness(
   });
   const hasUnapprovedAiMedia = aiBlockingReasons.length > 0;
 
+  const researchBlockingReasons: string[] = [];
+  const hasResearchArtifact = Boolean(
+    tab.youtubeDossier || tab.researchState || tab.scriptProvenance
+  );
+  if (hasResearchArtifact) {
+    const genReadiness = evaluateScriptGenerationReadiness(tab);
+    if (tab.youtubeDossier && !genReadiness.canGenerate) {
+      researchBlockingReasons.push(...genReadiness.blockingReasons);
+    }
+    if (tab.scriptProvenance && !genReadiness.provenanceMatchesCurrentSources) {
+      researchBlockingReasons.push(
+        "Les sources externes ou le dossier YouTube ont été modifiés depuis la génération du script — régénérez ou revalidez le script."
+      );
+    }
+  }
+  const hasResearchBlocker = researchBlockingReasons.length > 0;
+
   return {
     storyId,
     index,
@@ -101,9 +407,15 @@ export function evaluateStoryReadiness(
     isApprovalIntegrityValid,
     hasUnapprovedAiMedia,
     aiBlockingReasons,
+    hasResearchBlocker,
+    researchBlockingReasons,
     invalidationReason: integrity.reason,
     isReadyForExport:
-      validScript && isApprovedStatus && isApprovalIntegrityValid && !hasUnapprovedAiMedia,
+      validScript &&
+      isApprovedStatus &&
+      isApprovalIntegrityValid &&
+      !hasUnapprovedAiMedia &&
+      !hasResearchBlocker,
   };
 }
 
@@ -125,7 +437,8 @@ export function deriveEditionEditorialStatus(stories: StoryGateEvaluation[]): Ed
     stories.some(
       (s) =>
         s.editorialStatus === "under_review" ||
-        (s.isApprovedStatus && (!s.isApprovalIntegrityValid || s.hasUnapprovedAiMedia))
+        (s.isApprovedStatus &&
+          (!s.isApprovalIntegrityValid || s.hasUnapprovedAiMedia || s.hasResearchBlocker))
     )
   ) {
     return "under_review";
@@ -186,6 +499,11 @@ export function evaluateEditionGate(
     }
     if (story.hasUnapprovedAiMedia) {
       story.aiBlockingReasons.forEach((reason) => {
+        blockingReasons.push(`${prefix} : ${reason}`);
+      });
+    }
+    if (story.hasResearchBlocker) {
+      story.researchBlockingReasons.forEach((reason) => {
         blockingReasons.push(`${prefix} : ${reason}`);
       });
     }
@@ -257,3 +575,4 @@ export function validateExportExecution(params: {
 
   return { allowed: true, gate };
 }
+

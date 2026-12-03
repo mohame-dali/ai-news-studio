@@ -57,6 +57,12 @@ export interface NormalizedMediaItem extends MediaAsset {
   title?: string;
   description?: string;
   downloadLocation?: string;
+  provenanceSidecarUrl?: string;
+  imageSha256?: string;
+  sidecarImageSha256?: string;
+  promptSummary?: string;
+  aiGeneratorProvider?: string;
+  seed?: number;
 }
 
 export type OpenverseMediaItem = NormalizedMediaItem;
@@ -1538,6 +1544,9 @@ const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
 const ALLOWED_LOCAL_COMFY_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const SAFE_CACHED_MEDIA_NAME_RE =
   /^(?:comfy|ai-cf|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)$/i;
+const SAFE_CACHED_SIDECAR_NAME_RE =
+  /^(?:comfy|ai-cf|ai-pollinations|ai-google|ai)-[a-z0-9-]+\.(png|jpg|jpeg|webp)\.meta\.json$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export function getCachedMediaDir(): string {
   loadEnvFiles();
@@ -1550,25 +1559,123 @@ export function getComfyUiMediaDir(): string {
   return getCachedMediaDir();
 }
 
-function serveCachedMediaFile(rawName: string, res: ServerResponse): void {
-  const safeName = path.basename(rawName);
-  if (!SAFE_CACHED_MEDIA_NAME_RE.test(safeName)) {
-    res.statusCode = 400;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ success: false, error: 'Nom de fichier média invalide.' }));
+function sendCachedMediaError(
+  res: ServerResponse,
+  statusCode: number,
+  error: string,
+  extra?: Record<string, unknown>
+): void {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.end(JSON.stringify({ success: false, error, ...(extra || {}) }));
+}
+
+function isPathWithinBaseDir(baseDir: string, candidatePath: string): boolean {
+  const rel = path.relative(baseDir, candidatePath);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.includes(path.sep));
+}
+
+export function serveCachedMediaFile(rawName: string, res: ServerResponse): void {
+  if (
+    !rawName ||
+    rawName.includes('..') ||
+    rawName.includes('/') ||
+    rawName.includes('\\') ||
+    rawName.includes('\0') ||
+    /%2e|%2f|%5c|%00/i.test(rawName)
+  ) {
+    sendCachedMediaError(res, 400, 'Chemin média non autorisé.');
+    return;
+  }
+
+  let decodedName = '';
+  try {
+    decodedName = decodeURIComponent(rawName);
+  } catch {
+    sendCachedMediaError(res, 400, 'Nom de fichier média mal formé.');
+    return;
+  }
+
+  if (
+    !decodedName ||
+    decodedName.includes('..') ||
+    decodedName.includes('/') ||
+    decodedName.includes('\\') ||
+    decodedName.includes('\0')
+  ) {
+    sendCachedMediaError(res, 400, 'Chemin média non autorisé.');
+    return;
+  }
+
+  const isSidecar = SAFE_CACHED_SIDECAR_NAME_RE.test(decodedName);
+  const isImage = !isSidecar && SAFE_CACHED_MEDIA_NAME_RE.test(decodedName);
+  if (!isSidecar && !isImage) {
+    sendCachedMediaError(res, 400, 'Nom de fichier média invalide.');
     return;
   }
 
   const baseDir = getCachedMediaDir();
-  const resolved = path.resolve(baseDir, safeName);
-  if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) {
-    res.statusCode = 404;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ success: false, error: 'Image générée introuvable.' }));
+  const resolved = path.resolve(baseDir, decodedName);
+  if (!isPathWithinBaseDir(baseDir, resolved)) {
+    sendCachedMediaError(res, 400, 'Chemin média hors répertoire autorisé.');
     return;
   }
 
-  const ext = path.extname(safeName).toLowerCase();
+  if (isSidecar) {
+    const imageFilename = decodedName.slice(0, -'.meta.json'.length);
+    const resolvedImage = path.resolve(baseDir, imageFilename);
+    if (!isPathWithinBaseDir(baseDir, resolvedImage)) {
+      sendCachedMediaError(res, 400, 'Chemin média associé hors répertoire autorisé.');
+      return;
+    }
+    if (!fs.existsSync(resolved) || !fs.existsSync(resolvedImage)) {
+      sendCachedMediaError(res, 404, 'Sidecar ou image générée introuvable.');
+      return;
+    }
+
+    let sidecarJson: Record<string, unknown>;
+    try {
+      sidecarJson = JSON.parse(fs.readFileSync(resolved, 'utf8')) as Record<string, unknown>;
+    } catch {
+      sendCachedMediaError(res, 409, 'Métadonnées sidecar IA illisibles ou corrompues.');
+      return;
+    }
+
+    const declaredSha =
+      typeof sidecarJson.imageSha256 === 'string'
+        ? sidecarJson.imageSha256.trim().toLowerCase()
+        : '';
+    const imageBytes = fs.readFileSync(resolvedImage);
+    const actualSha = crypto.createHash('sha256').update(imageBytes).digest('hex').toLowerCase();
+
+    if (!SHA256_HEX_RE.test(declaredSha) || declaredSha !== actualSha) {
+      sendCachedMediaError(
+        res,
+        409,
+        'Intégrité du visuel IA compromise : empreinte SHA-256 non concordante.',
+        {
+          expectedSha256: declaredSha || null,
+          actualSha256: actualSha,
+        }
+      );
+      return;
+    }
+
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify(sidecarJson));
+    return;
+  }
+
+  if (!fs.existsSync(resolved)) {
+    sendCachedMediaError(res, 404, 'Image générée introuvable.');
+    return;
+  }
+
+  const ext = path.extname(decodedName).toLowerCase();
   const mime =
     ext === '.jpg' || ext === '.jpeg'
       ? 'image/jpeg'
@@ -1905,6 +2012,11 @@ export async function generateComfyUiImageServer(options: {
       mediaId,
       ext,
       mediaDir: options.mediaDir,
+      promptSummary: prompt,
+      generatorProvider: 'comfyui',
+      width,
+      height,
+      seed,
     });
 
     const item: NormalizedMediaItem = {
@@ -1929,6 +2041,12 @@ export async function generateComfyUiImageServer(options: {
       editorialUseAllowed: true,
       title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
       description: prompt,
+      provenanceSidecarUrl: saved.sidecarUrl,
+      imageSha256: saved.imageSha256,
+      sidecarImageSha256: saved.imageSha256,
+      promptSummary: prompt.slice(0, 500),
+      aiGeneratorProvider: 'comfyui',
+      seed,
     };
 
     return { ok: true, item };
@@ -2037,7 +2155,13 @@ function saveCachedAiImageBuffer(params: {
   mediaId: string;
   ext: '.png' | '.jpg' | '.jpeg' | '.webp';
   mediaDir?: string;
-}): { safeFilename: string; publicUrl: string } {
+  promptSummary?: string;
+  generatorProvider?: string;
+  width?: number;
+  height?: number;
+  seed?: number;
+  aiTypeLabel?: string;
+}): { safeFilename: string; publicUrl: string; sidecarUrl: string; imageSha256: string } {
   const safeFilename = `${params.mediaId}${params.ext}`;
   const mediaDir = params.mediaDir ? path.resolve(params.mediaDir) : getCachedMediaDir();
   fs.mkdirSync(mediaDir, { recursive: true });
@@ -2045,10 +2169,41 @@ function saveCachedAiImageBuffer(params: {
   if (!resolved.startsWith(mediaDir + path.sep)) {
     throw new Error('Chemin de stockage média non autorisé.');
   }
+  const imageSha256 = crypto.createHash('sha256').update(params.bytes).digest('hex').toLowerCase();
   fs.writeFileSync(resolved, params.bytes);
+
+  const publicUrl = `/api/media/cached/${safeFilename}`;
+  const sidecarUrl = `/api/media/cached/${safeFilename}.meta.json`;
+  const sidecarPayload = {
+    schemaVersion: 1,
+    mediaId: params.mediaId,
+    assetUrl: publicUrl,
+    sidecarUrl,
+    provenance: 'AI_RECONSTRUCTION',
+    generatedByAi: true,
+    visualStatus: 'pending_review',
+    disclosureLabel: params.aiTypeLabel || 'Reconstitution visuelle',
+    digitalSourceType:
+      'http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia',
+    imageSha256,
+    promptSummary: (params.promptSummary || '').slice(0, 500),
+    generatorProvider: params.generatorProvider || 'unknown',
+    ...(typeof params.seed === 'number' && Number.isFinite(params.seed)
+      ? { seed: Math.floor(params.seed) }
+      : {}),
+    ...(typeof params.width === 'number' ? { width: params.width } : {}),
+    ...(typeof params.height === 'number' ? { height: params.height } : {}),
+    editorialUseAllowed: true,
+    documentaryCertificationAllowed: false,
+    createdAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(`${resolved}.meta.json`, JSON.stringify(sidecarPayload, null, 2), 'utf8');
+
   return {
     safeFilename,
-    publicUrl: `/api/media/cached/${safeFilename}`,
+    publicUrl,
+    sidecarUrl,
+    imageSha256,
   };
 }
 
@@ -2056,6 +2211,7 @@ export async function generateCloudflareAiImageServer(options: {
   prompt: string;
   width?: number;
   height?: number;
+  seed?: number;
   fetchImpl?: typeof fetch;
   mediaDir?: string;
 }): Promise<{ ok: boolean; configured?: boolean; item?: NormalizedMediaItem; error?: string }> {
@@ -2170,6 +2326,11 @@ export async function generateCloudflareAiImageServer(options: {
       mediaId,
       ext,
       mediaDir: options.mediaDir,
+      promptSummary: prompt,
+      generatorProvider: 'cloudflare-ai',
+      width,
+      height,
+      seed: options.seed,
     });
 
     const item: NormalizedMediaItem = {
@@ -2194,6 +2355,14 @@ export async function generateCloudflareAiImageServer(options: {
       editorialUseAllowed: true,
       title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
       description: prompt,
+      provenanceSidecarUrl: saved.sidecarUrl,
+      imageSha256: saved.imageSha256,
+      sidecarImageSha256: saved.imageSha256,
+      promptSummary: prompt.slice(0, 500),
+      aiGeneratorProvider: 'cloudflare-ai',
+      ...(typeof options.seed === 'number' && Number.isFinite(options.seed)
+        ? { seed: Math.floor(options.seed) }
+        : {}),
     };
 
     return { ok: true, configured: true, item };
@@ -2213,6 +2382,7 @@ export async function generatePollinationsImageServer(options: {
   prompt: string;
   width?: number;
   height?: number;
+  seed?: number;
   fetchImpl?: typeof fetch;
   mediaDir?: string;
 }): Promise<{ ok: boolean; configured?: boolean; item?: NormalizedMediaItem; error?: string }> {
@@ -2236,7 +2406,11 @@ export async function generatePollinationsImageServer(options: {
       : 1920;
 
   const fetchFn = options.fetchImpl || fetch;
-  const endpoint = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=flux&width=${width}&height=${height}&nologo=true`;
+  const seedParam =
+    typeof options.seed === 'number' && Number.isFinite(options.seed)
+      ? `&seed=${Math.max(0, Math.floor(options.seed))}`
+      : '';
+  const endpoint = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=flux&width=${width}&height=${height}&nologo=true${seedParam}`;
   const headers: Record<string, string> = {
     Accept: 'image/png, image/jpeg, image/webp',
   };
@@ -2280,6 +2454,11 @@ export async function generatePollinationsImageServer(options: {
       mediaId,
       ext,
       mediaDir: options.mediaDir,
+      promptSummary: prompt,
+      generatorProvider: 'pollinations',
+      width,
+      height,
+      seed: options.seed,
     });
 
     const item: NormalizedMediaItem = {
@@ -2304,6 +2483,14 @@ export async function generatePollinationsImageServer(options: {
       editorialUseAllowed: true,
       title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
       description: prompt,
+      provenanceSidecarUrl: saved.sidecarUrl,
+      imageSha256: saved.imageSha256,
+      sidecarImageSha256: saved.imageSha256,
+      promptSummary: prompt.slice(0, 500),
+      aiGeneratorProvider: 'pollinations',
+      ...(typeof options.seed === 'number' && Number.isFinite(options.seed)
+        ? { seed: Math.max(0, Math.floor(options.seed)) }
+        : {}),
     };
 
     return { ok: true, configured: Boolean(pollinationsApiKey), item };
@@ -2323,6 +2510,7 @@ export async function generateGoogleAiStudioImageServer(options: {
   prompt: string;
   width?: number;
   height?: number;
+  seed?: number;
   fetchImpl?: typeof fetch;
   mediaDir?: string;
 }): Promise<{
@@ -2462,6 +2650,11 @@ export async function generateGoogleAiStudioImageServer(options: {
       mediaId,
       ext,
       mediaDir: options.mediaDir,
+      promptSummary: prompt,
+      generatorProvider: 'google-ai-studio',
+      width,
+      height,
+      seed: options.seed,
     });
 
     const item: NormalizedMediaItem = {
@@ -2486,6 +2679,14 @@ export async function generateGoogleAiStudioImageServer(options: {
       editorialUseAllowed: true,
       title: `Reconstitution visuelle : ${prompt.slice(0, 72)}`,
       description: prompt,
+      provenanceSidecarUrl: saved.sidecarUrl,
+      imageSha256: saved.imageSha256,
+      sidecarImageSha256: saved.imageSha256,
+      promptSummary: prompt.slice(0, 500),
+      aiGeneratorProvider: 'google-ai-studio',
+      ...(typeof options.seed === 'number' && Number.isFinite(options.seed)
+        ? { seed: Math.max(0, Math.floor(options.seed)) }
+        : {}),
     };
 
     return { ok: true, configured: true, item };
@@ -2526,6 +2727,7 @@ export async function generateAiImageServer(options: {
       prompt: options.prompt,
       width: options.width,
       height: options.height,
+      seed: options.seed,
       fetchImpl: options.fetchImpl,
       mediaDir: options.mediaDir,
     });
@@ -2535,6 +2737,7 @@ export async function generateAiImageServer(options: {
       prompt: options.prompt,
       width: options.width,
       height: options.height,
+      seed: options.seed,
       fetchImpl: options.fetchImpl,
       mediaDir: options.mediaDir,
     });
@@ -2544,6 +2747,7 @@ export async function generateAiImageServer(options: {
       prompt: options.prompt,
       width: options.width,
       height: options.height,
+      seed: options.seed,
       fetchImpl: options.fetchImpl,
       mediaDir: options.mediaDir,
     });

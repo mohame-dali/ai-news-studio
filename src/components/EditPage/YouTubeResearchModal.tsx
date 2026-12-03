@@ -1,4 +1,4 @@
-import React, { FC, useEffect, useState } from "react";
+import React, { FC, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Button,
@@ -9,21 +9,34 @@ import {
   Input,
   InputNumber,
   Modal,
+  Select,
   Space,
   Tag,
   Typography,
   message,
 } from "antd";
 import {
+  CheckCircleOutlined,
   FileTextOutlined,
   LinkOutlined,
+  SaveOutlined,
   SearchOutlined,
   SoundOutlined,
+  ThunderboltOutlined,
   UploadOutlined,
   YoutubeOutlined,
 } from "@ant-design/icons";
-import type { Tab } from "@/types";
+import type {
+  ClaimResolutionStatus,
+  Tab,
+  TranscriptDossier,
+} from "@/types";
 import { getTabStoryId } from "@/lib/scriptFingerprint";
+import {
+  buildDossierFromTranscript,
+  evaluateScriptGenerationReadiness,
+  resolveDossierClaim,
+} from "@/lib/transcriptDossierGate";
 import {
   type ParsedSrtResponse,
   type WhisperTranscriptionResponse,
@@ -41,6 +54,8 @@ interface YouTubeResearchModalProps {
   open: boolean;
   onClose: () => void;
   tab: Tab;
+  onSaveDossier?: (dossier: TranscriptDossier | undefined) => void;
+  onGenerateCombinedScript?: () => void;
 }
 
 function isSafeHttpsUrl(rawUrl?: string): boolean {
@@ -57,6 +72,8 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
   open,
   onClose,
   tab,
+  onSaveDossier,
+  onGenerateCombinedScript,
 }) => {
   const storyId = getTabStoryId(tab, 0);
   const storyTitle =
@@ -73,6 +90,8 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
   const [statusLoading, setStatusLoading] = useState(false);
   const [searching, setSearching] = useState(false);
   const [results, setResults] = useState<YouTubeResearchCandidate[]>([]);
+  const [selectedVideo, setSelectedVideo] =
+    useState<YouTubeResearchCandidate | null>(null);
   const [lastQuery, setLastQuery] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -87,8 +106,13 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
   const [whisperResult, setWhisperResult] =
     useState<WhisperTranscriptionResponse | null>(null);
 
+  const [draftDossier, setDraftDossier] = useState<TranscriptDossier | null>(
+    () => tab.youtubeDossier || null
+  );
+
   useEffect(() => {
     if (!open) return;
+    setDraftDossier(tab.youtubeDossier || null);
     let active = true;
     setStatusLoading(true);
     setErrorMsg(null);
@@ -107,7 +131,14 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
     return () => {
       active = false;
     };
-  }, [open]);
+  }, [open, tab.youtubeDossier]);
+
+  const draftReadiness = useMemo(() => {
+    return evaluateScriptGenerationReadiness({
+      ...tab,
+      youtubeDossier: draftDossier || undefined,
+    });
+  }, [tab, draftDossier]);
 
   const handleDiscover = async () => {
     setSearching(true);
@@ -209,20 +240,125 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
     }
   };
 
+  const handleBuildDossier = () => {
+    const sourceText =
+      whisperResult?.transcriptText?.trim() || parsedSrt?.fullText?.trim() || "";
+    if (!sourceText) {
+      message.warning(
+        "Analysez d'abord un fichier SRT ou une transcription locale Whisper."
+      );
+      return;
+    }
+    const nextDossier = buildDossierFromTranscript({
+      videoId: selectedVideo?.videoId || draftDossier?.videoId || "manual-srt",
+      title: selectedVideo?.title || draftDossier?.title || storyTitle,
+      channelTitle:
+        selectedVideo?.channelTitle ||
+        draftDossier?.channelTitle ||
+        "Source audiovisuelle importée",
+      watchUrl:
+        selectedVideo?.watchUrl ||
+        draftDossier?.watchUrl ||
+        "https://www.youtube.com",
+      fullText: sourceText,
+      sourceKind: whisperResult ? "whisper" : "srt",
+      existingDossier: draftDossier,
+    });
+    setDraftDossier(nextDossier);
+    message.success(
+      `Dossier structuré créé (${nextDossier.claims.length} affirmation(s) extraites). Relisez et qualifiez chaque affirmation.`
+    );
+  };
+
+  const handleUpdateClaimResolution = (
+    claimId: string,
+    patch: {
+      status?: ClaimResolutionStatus;
+      reason?: string;
+      sourceRef?: string;
+      materialToCentralClaim?: boolean;
+      contradictsVerifiedSource?: boolean;
+    }
+  ) => {
+    if (!draftDossier) return;
+    const existingClaim = draftDossier.claims.find((c) => c.id === claimId);
+    if (!existingClaim) return;
+
+    const nextStatus = patch.status ?? existingClaim.resolution.status;
+    const nextMaterial =
+      typeof patch.materialToCentralClaim === "boolean"
+        ? patch.materialToCentralClaim
+        : existingClaim.resolution.materialToCentralClaim;
+    const nextContradicts =
+      typeof patch.contradictsVerifiedSource === "boolean"
+        ? patch.contradictsVerifiedSource
+        : existingClaim.resolution.contradictsVerifiedSource;
+    const nextReason =
+      patch.reason !== undefined
+        ? patch.reason
+        : existingClaim.resolution.reason || "Qualifié par la rédaction";
+    const nextSourceRef =
+      patch.sourceRef !== undefined
+        ? patch.sourceRef
+        : existingClaim.resolution.sourceRef;
+
+    const updated = resolveDossierClaim(draftDossier, claimId, {
+      status: nextStatus,
+      reason: nextReason || "Qualifié par la rédaction",
+      sourceRef: nextSourceRef,
+      materialToCentralClaim: nextMaterial,
+      contradictsVerifiedSource: nextContradicts,
+    });
+    setDraftDossier(updated);
+  };
+
+  const handleSaveDossier = () => {
+    if (!onSaveDossier) return;
+    onSaveDossier(draftDossier || undefined);
+    message.success("Dossier de recherche YouTube enregistré sur le sujet.");
+  };
+
+  const handleGenerateFromModal = () => {
+    if (!onSaveDossier || !onGenerateCombinedScript) return;
+    onSaveDossier(draftDossier || undefined);
+    onGenerateCombinedScript();
+    onClose();
+  };
+
   return (
     <Modal
       open={open}
       onCancel={onClose}
       footer={[
+        onSaveDossier ? (
+          <Button
+            key="save-dossier"
+            icon={<SaveOutlined />}
+            onClick={handleSaveDossier}
+          >
+            Enregistrer le dossier
+          </Button>
+        ) : null,
+        onGenerateCombinedScript ? (
+          <Button
+            key="gen-combined"
+            type="primary"
+            icon={<ThunderboltOutlined />}
+            disabled={!draftReadiness.canGenerate}
+            onClick={handleGenerateFromModal}
+          >
+            Générer le script (RSS + YouTube)
+          </Button>
+        ) : null,
         <Button key="close" onClick={onClose}>
           Fermer
         </Button>,
-      ]}
-      width={780}
+      ].filter(Boolean)}
+      width={860}
       title={
         <Space>
           <YoutubeOutlined className="text-red-600 text-lg" />
-          <span>Recherche documentaire YouTube (P1-F · Optionnel)</span>
+          <span>Veille & Dossier de recherche YouTube (P1-F / P1-G)</span>
         </Space>
       }
     >
@@ -230,8 +366,8 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
         <Alert
           type="info"
           showIcon
-          title="Outil de veille documentaire isolé — aucun téléchargement ni intégration vidéo"
-          description="Utilise exclusivement l'API officielle YouTube Data API v3 côté serveur (ou un fichier SRT / audio local fourni par vos soins). Les résultats ne modifient ni les droits médias ni le script."
+          title="Outil de veille documentaire isolé — preuve externe RSS requise"
+          description="Utilise l'API officielle YouTube Data API v3 côté serveur (ou un fichier SRT / audio local). Les transcriptions ne servent jamais de preuve autonome : elles doivent être relues, résolues et croisées avec la source RSS/presse avant génération."
           className="text-xs"
         />
 
@@ -307,7 +443,7 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
           )}
         </div>
 
-        <div className="max-h-[240px] overflow-y-auto space-y-2">
+        <div className="max-h-[210px] overflow-y-auto space-y-2">
           {results.length === 0 ? (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
@@ -318,50 +454,69 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
               }
             />
           ) : (
-            results.map((item) => (
-              <div
-                key={item.videoId}
-                className="p-2.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 flex gap-3 items-start"
-              >
-                {isSafeHttpsUrl(item.thumbnailUrl) && (
-                  <img
-                    src={item.thumbnailUrl}
-                    alt={item.title}
-                    className="w-24 h-14 object-cover rounded shrink-0 bg-gray-100"
-                  />
-                )}
-                <div className="flex-1 min-w-0 space-y-1">
-                  <Flex justify="space-between" align="start" gap="small">
-                    <Text strong className="text-xs line-clamp-2">
-                      {item.title}
-                    </Text>
-                    <Tag color="blue" className="!mr-0 text-[10px] shrink-0">
-                      Score {item.relevanceScore}%
-                    </Tag>
-                  </Flex>
-                  <Flex gap={6} wrap="wrap" align="center">
-                    <Tag className="!mr-0 text-[10px]">{item.channelTitle}</Tag>
-                    <Tag className="!mr-0 text-[10px]">{item.durationFormatted}</Tag>
-                    <Tag color={item.hasCaptions ? "green" : "default"} className="!mr-0 text-[10px]">
-                      {item.hasCaptions ? "Sous-titres" : "Sans sous-titres"}
-                    </Tag>
-                    <Tag color="gold" className="!mr-0 text-[10px]">
-                      Référence uniquement
-                    </Tag>
-                  </Flex>
-                  {isSafeHttpsUrl(item.watchUrl) && (
-                    <a
-                      href={item.watchUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-[11px] text-blue-600 hover:underline inline-flex items-center gap-1"
-                    >
-                      <LinkOutlined /> Ouvrir sur YouTube
-                    </a>
+            results.map((item) => {
+              const isSelected = selectedVideo?.videoId === item.videoId;
+              return (
+                <div
+                  key={item.videoId}
+                  className={`p-2.5 rounded-lg border flex gap-3 items-start ${
+                    isSelected
+                      ? "border-blue-500 bg-blue-50/40 dark:bg-blue-950/30"
+                      : "border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800"
+                  }`}
+                >
+                  {isSafeHttpsUrl(item.thumbnailUrl) && (
+                    <img
+                      src={item.thumbnailUrl}
+                      alt={item.title}
+                      className="w-24 h-14 object-cover rounded shrink-0 bg-gray-100"
+                    />
                   )}
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <Flex justify="space-between" align="start" gap="small">
+                      <Text strong className="text-xs line-clamp-2">
+                        {item.title}
+                      </Text>
+                      <Tag color="blue" className="!mr-0 text-[10px] shrink-0">
+                        Score {item.relevanceScore}%
+                      </Tag>
+                    </Flex>
+                    <Flex gap={6} wrap="wrap" align="center">
+                      <Tag className="!mr-0 text-[10px]">{item.channelTitle}</Tag>
+                      <Tag className="!mr-0 text-[10px]">{item.durationFormatted}</Tag>
+                      <Tag
+                        color={item.hasCaptions ? "green" : "default"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        {item.hasCaptions ? "Sous-titres" : "Sans sous-titres"}
+                      </Tag>
+                      <Tag color="gold" className="!mr-0 text-[10px]">
+                        Référence uniquement
+                      </Tag>
+                    </Flex>
+                    <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+                      {isSafeHttpsUrl(item.watchUrl) && (
+                        <a
+                          href={item.watchUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] text-blue-600 hover:underline inline-flex items-center gap-1"
+                        >
+                          <LinkOutlined /> Ouvrir sur YouTube
+                        </a>
+                      )}
+                      <Button
+                        size="small"
+                        type={isSelected ? "primary" : "default"}
+                        onClick={() => setSelectedVideo(item)}
+                      >
+                        {isSelected ? "Référence sélectionnée" : "Associer au dossier"}
+                      </Button>
+                    </Flex>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -387,7 +542,7 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
               </label>
             </Flex>
             <Input.TextArea
-              rows={4}
+              rows={3}
               size="small"
               value={srtInput}
               onChange={(e) => setSrtInput(e.target.value)}
@@ -402,7 +557,7 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
               Analyser le SRT
             </Button>
             {parsedSrt && (
-              <div className="p-2 rounded bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] max-h-28 overflow-y-auto">
+              <div className="p-2 rounded bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] max-h-24 overflow-y-auto">
                 <Text strong className="block mb-1">
                   {parsedSrt.cueCount} séquence(s) · {parsedSrt.totalDurationSeconds}s
                 </Text>
@@ -421,7 +576,7 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
               </Text>
             </Space>
             <Text type="secondary" className="text-[11px] block">
-              Téléversez un extrait audio ou vidéo local via formulaire multipart sécurisé. Aucun chemin disque client n&apos;est accepté.
+              Téléversez un extrait audio ou vidéo local via formulaire multipart sécurisé.
             </Text>
             <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-gray-300 dark:border-gray-600 text-xs cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800">
               <UploadOutlined />
@@ -435,7 +590,7 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
               />
             </label>
             {whisperResult && (
-              <div className="p-2 rounded bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800 text-[11px] max-h-28 overflow-y-auto">
+              <div className="p-2 rounded bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800 text-[11px] max-h-24 overflow-y-auto">
                 <Text strong className="block mb-1">
                   {whisperResult.fileName} ({whisperResult.cues.length} séquences)
                 </Text>
@@ -446,6 +601,162 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
             )}
           </div>
         </div>
+
+        <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+          <Button
+            size="small"
+            type="dashed"
+            disabled={!parsedSrt?.fullText && !whisperResult?.transcriptText}
+            onClick={handleBuildDossier}
+          >
+            Structurer la transcription en dossier éditorial (P1-G)
+          </Button>
+          {draftDossier && (
+            <Button
+              size="small"
+              danger
+              type="text"
+              onClick={() => {
+                setDraftDossier(null);
+                onSaveDossier?.(undefined);
+              }}
+            >
+              Retirer le dossier YouTube
+            </Button>
+          )}
+        </Flex>
+
+        {draftDossier && (
+          <div className="p-3 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-blue-950/20 space-y-3">
+            <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+              <div>
+                <Text strong className="text-xs block">
+                  Dossier structuré : {draftDossier.title || draftDossier.videoId} (
+                  {draftDossier.channelTitle})
+                </Text>
+                <Text type="secondary" className="text-[11px]">
+                  {draftDossier.claims.length} affirmation(s) ·{" "}
+                  {draftDossier.directQuotes.length} citation(s) directe(s)
+                </Text>
+              </div>
+              <Checkbox
+                checked={draftDossier.reviewed}
+                onChange={(e) =>
+                  setDraftDossier((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          reviewed: e.target.checked,
+                          reviewedAt: e.target.checked
+                            ? new Date().toISOString()
+                            : undefined,
+                        }
+                      : null
+                  )
+                }
+              >
+                <Text strong className="text-xs">
+                  Dossier relu et validé par la rédaction
+                </Text>
+              </Checkbox>
+            </Flex>
+
+            {!draftReadiness.canGenerate ? (
+              <Alert
+                type="warning"
+                showIcon
+                className="text-xs"
+                title="Conditions requises avant génération combinée (RSS + YouTube)"
+                description={
+                  <ul className="list-disc list-inside mb-0">
+                    {draftReadiness.blockingReasons.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                }
+              />
+            ) : (
+              <Alert
+                type="success"
+                showIcon
+                icon={<CheckCircleOutlined />}
+                className="text-xs"
+                title="Dossier prêt pour la génération du script combiné (RSS + YouTube)."
+              />
+            )}
+
+            <div className="max-h-[210px] overflow-y-auto space-y-2">
+              {draftDossier.claims.map((claim) => (
+                <div
+                  key={claim.id}
+                  className="p-2.5 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 space-y-2 text-xs"
+                >
+                  <Flex justify="space-between" align="start" gap="small">
+                    <Text className="text-xs flex-1">{claim.claimText}</Text>
+                    <Select
+                      size="small"
+                      className="w-44 shrink-0"
+                      value={claim.resolution.status}
+                      onChange={(statusVal: ClaimResolutionStatus) =>
+                        handleUpdateClaimResolution(claim.id, { status: statusVal })
+                      }
+                      options={[
+                        { value: "unresolved", label: "Non résolu" },
+                        { value: "verified", label: "Vérifié (source externe)" },
+                        { value: "opinion_attributed", label: "Opinion attribuée" },
+                        { value: "rejected", label: "Rejeté (exclu)" },
+                      ]}
+                    />
+                  </Flex>
+                  <Flex wrap="wrap" gap="small" align="center">
+                    <Checkbox
+                      checked={claim.resolution.materialToCentralClaim}
+                      onChange={(e) =>
+                        handleUpdateClaimResolution(claim.id, {
+                          materialToCentralClaim: e.target.checked,
+                        })
+                      }
+                    >
+                      <span className="text-[11px]">Matériel pour le sujet central</span>
+                    </Checkbox>
+                    <Checkbox
+                      checked={claim.resolution.contradictsVerifiedSource}
+                      onChange={(e) =>
+                        handleUpdateClaimResolution(claim.id, {
+                          contradictsVerifiedSource: e.target.checked,
+                        })
+                      }
+                    >
+                      <span className="text-[11px]">Contredit une source vérifiée</span>
+                    </Checkbox>
+                  </Flex>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <Input
+                      size="small"
+                      placeholder="Justification éditoriale..."
+                      value={claim.resolution.reason || ""}
+                      onChange={(e) =>
+                        handleUpdateClaimResolution(claim.id, {
+                          reason: e.target.value,
+                        })
+                      }
+                    />
+                    <Input
+                      size="small"
+                      placeholder="Référence / source externe (optionnel)"
+                      value={claim.resolution.sourceRef || ""}
+                      onChange={(e) =>
+                        handleUpdateClaimResolution(claim.id, {
+                          sourceRef: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </Modal>
   );

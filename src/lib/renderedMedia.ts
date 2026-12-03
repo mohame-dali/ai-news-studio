@@ -1,4 +1,5 @@
 import type {
+  AiImageCandidate,
   AiVisualStatus,
   BlurRegion,
   MediaAssetType,
@@ -198,6 +199,49 @@ export function hasRequiredAiDisclosure(media?: MediaAssetType | null): boolean 
   );
 }
 
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function validateAiMediaSha256Integrity(
+  media?: MediaAssetType | null,
+  requireSidecar = false
+): { ok: boolean; reason?: string } {
+  if (!media || media.type === "map") {
+    return { ok: false, reason: "Type de média IA invalide." };
+  }
+  const imageSha =
+    "imageSha256" in media && typeof media.imageSha256 === "string"
+      ? media.imageSha256.trim().toLowerCase()
+      : "";
+  const sidecarSha =
+    "sidecarImageSha256" in media && typeof media.sidecarImageSha256 === "string"
+      ? media.sidecarImageSha256.trim().toLowerCase()
+      : "";
+  const sidecarUrl =
+    "provenanceSidecarUrl" in media && typeof media.provenanceSidecarUrl === "string"
+      ? media.provenanceSidecarUrl.trim()
+      : "";
+
+  const mustVerify = requireSidecar || Boolean(imageSha || sidecarSha || sidecarUrl);
+  if (!mustVerify) {
+    return { ok: true };
+  }
+  if (!SHA256_HEX_RE.test(imageSha) || !SHA256_HEX_RE.test(sidecarSha)) {
+    return {
+      ok: false,
+      reason:
+        "Empreinte SHA-256 ou sidecar .meta.json manquant(e) pour ce visuel IA — exécutez « Valider ce visuel IA ».",
+    };
+  }
+  if (imageSha !== sidecarSha) {
+    return {
+      ok: false,
+      reason:
+        "Intégrité SHA-256 compromise : l'empreinte du visuel IA ne correspond pas à son sidecar .meta.json.",
+    };
+  }
+  return { ok: true };
+}
+
 export function isDocumentaryPhotoCertificationAllowed(
   media?: MediaAssetType | null
 ): boolean {
@@ -296,7 +340,11 @@ export function formatMediaAttributionText(
 
   if (isAiReconstructionMedia(media)) {
     const source = media.source?.trim() || "IA locale ComfyUI";
-    return `ⓘ Reconstitution visuelle · ${source}`;
+    const label =
+      "aiTypeLabel" in media && media.aiTypeLabel
+        ? media.aiTypeLabel
+        : "Reconstitution visuelle";
+    return `ⓘ ${label} · ${source}`;
   }
 
   const author = inferMediaAuthor(media);
@@ -405,6 +453,7 @@ export function evaluateSegmentMediaRights(
     storyTitle?: string;
     segmentIndex?: number;
     globalSegmentIndex?: number;
+    requireAiSidecarSha256?: boolean;
   } = {}
 ): SegmentMediaRightsEvaluation {
   const tabIndex = options.tabIndex ?? 0;
@@ -492,11 +541,17 @@ export function evaluateSegmentMediaRights(
         ? activeMedia.visualStatus
         : "pending_review";
 
+    const shaCheck = validateAiMediaSha256Integrity(
+      activeMedia,
+      Boolean(options.requireAiSidecarSha256)
+    );
+
     if (
       editorialDisallowed ||
       !hasAiProvenance ||
       !hasGeneratedFlag ||
       !hasDisclosure ||
+      !shaCheck.ok ||
       illegallyCertifiedAsDocPhoto ||
       visualStatus !== "approved"
     ) {
@@ -515,6 +570,11 @@ export function evaluateSegmentMediaRights(
         status = "unlicensed";
         reason =
           "Le marquage generatedByAi: true est requis sur toute illustration générée par IA.";
+      } else if (!shaCheck.ok) {
+        status = "unlicensed";
+        reason =
+          shaCheck.reason ||
+          "Intégrité SHA-256 non vérifiée entre l'image IA et son sidecar .meta.json.";
       } else if (editorialDisallowed) {
         status = "unlicensed";
         reason = "Utilisation éditoriale interdite sur cette illustration générée par IA.";
@@ -1069,6 +1129,23 @@ export function applySegmentAiVisualReview(
       rightsAudit: undefined,
     },
   };
+}
+
+/**
+ * Append an AI image candidate into `segment.aiCandidates[]` using bounded FIFO max 4 retention.
+ */
+export function appendAiImageCandidate(
+  existing: AiImageCandidate[] | undefined,
+  nextCandidate: AiImageCandidate,
+  maxCandidates = 4
+): AiImageCandidate[] {
+  const limit = Math.max(1, maxCandidates);
+  const filtered = (existing || []).filter((item) => item.id !== nextCandidate.id);
+  const combined = [...filtered, nextCandidate];
+  if (combined.length <= limit) {
+    return combined;
+  }
+  return combined.slice(combined.length - limit);
 }
 
 export function getUnvalidatedRenderedMedia(

@@ -1,6 +1,7 @@
 import type {
   BroadcastNewsCategory,
   GraphicMode,
+  ImageFitCheck,
   MediaFitScore,
   NewsSceneSpec,
   PersistedExtractedFact,
@@ -518,3 +519,100 @@ export function routeSemanticSceneForSegment(
     alignment: "center",
   };
 }
+
+// ============================================================================
+// P1-G: AI & Editorial Image Fit + Misleading-Risk Evaluation
+// ============================================================================
+
+const VISIBLE_TEXT_RISK_RE =
+  /\b(?:text|texte|letters?|typography|headline|banner|newspaper|journal|caption|watermark|filigrane|panneau|pancarte|ecrit|chiffres)\b/i;
+
+const FAKE_ARCHIVE_CLAIM_RE =
+  /\b(?:archive\s*photo|breaking\s*news|live\s*cam|surveillance\s*footage|photo\s*afp|reuters\s*photo|authentic\s*photo|photo\s*reelle)\b/i;
+
+const LIKENESS_RISK_RE =
+  /\b(?:photorealistic\s+portrait|exact\s+likeness|deepfake|sosie|portrait\s+realiste)\b/i;
+
+export function evaluateImageFitAndRisk(
+  candidate: MediaFitCandidateInput & {
+    prompt?: string;
+    isAiGenerated?: boolean;
+  },
+  context: MediaFitContext = {}
+): ImageFitCheck {
+  const baseFit = scoreMediaCandidateFit(
+    {
+      ...candidate,
+      description: candidate.description || candidate.prompt,
+    },
+    {
+      ...context,
+      minScore: context.minScore ?? 60,
+    }
+  );
+
+  const combinedText = normalizeFitText(
+    [
+      candidate.prompt || "",
+      candidate.title || "",
+      candidate.description || "",
+      candidate.attribution || "",
+    ].join(" ")
+  );
+
+  const reasons = [...baseFit.reasons];
+  let misleadingRisk = 0;
+  const hasVisibleTextRisk = VISIBLE_TEXT_RISK_RE.test(combinedText);
+
+  if (hasVisibleTextRisk) {
+    misleadingRisk += 30;
+    reasons.push("Risque d'artefacts textuels visibles ou de faux bandeaux dans l'image.");
+  }
+
+  if (FAKE_ARCHIVE_CLAIM_RE.test(combinedText)) {
+    misleadingRisk += 65;
+    reasons.push(
+      "Risque trompeur élevé : mention d'archive photo authentique ou de direct non compatible avec une illustration."
+    );
+  }
+
+  if (LIKENESS_RISK_RE.test(combinedText)) {
+    misleadingRisk += 40;
+    reasons.push(
+      "Risque de ressemblance trompeuse avec une personne réelle."
+    );
+  }
+
+  if (!baseFit.editorialEligible) {
+    misleadingRisk = Math.max(misleadingRisk, 80);
+  }
+
+  if (baseFit.keywordScore < 20) {
+    misleadingRisk += 35;
+    reasons.push("Décalage thématique fort entre le visuel proposé et la narration du segment.");
+  }
+
+  const clampedMisleadingRisk = Math.max(0, Math.min(100, misleadingRisk));
+  const overallFit = Math.max(
+    0,
+    Math.min(100, Math.round(baseFit.score - (hasVisibleTextRisk ? 10 : 0)))
+  );
+  const needsReview = overallFit < 60;
+  const blocked = clampedMisleadingRisk >= 60;
+
+  if (needsReview && !reasons.some((r) => r.includes("60"))) {
+    reasons.push(
+      `Score d'adéquation insuffisant (${overallFit}/100 < 60) : révision ou nouveau cadrage requis.`
+    );
+  }
+
+  return {
+    overallFit,
+    misleadingRisk: clampedMisleadingRisk,
+    hasVisibleTextRisk,
+    needsReview,
+    blocked,
+    reasons: Array.from(new Set(reasons)),
+  };
+}
+

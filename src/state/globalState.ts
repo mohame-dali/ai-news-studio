@@ -1,16 +1,27 @@
 import { create } from "zustand";
 import {
+  AiImageCandidate,
   Config,
   EditionMetadata,
   EditorialStatus,
   ProcessedManuscript,
   ProjectOption,
+  ScriptProvenance,
+  StoryResearchState,
   Tab,
+  TranscriptDossier,
 } from "@/types";
 import { buildDefaultConfig } from "@/lib/constants";
 import { sampleNewsStories } from "@/lib/sampleStories";
 
-export type { Tab, EditorialStatus };
+export type {
+  AiImageCandidate,
+  EditorialStatus,
+  ScriptProvenance,
+  StoryResearchState,
+  Tab,
+  TranscriptDossier,
+};
 
 export interface GlobalStoreState {
   config: { projectId: string; config: Config };

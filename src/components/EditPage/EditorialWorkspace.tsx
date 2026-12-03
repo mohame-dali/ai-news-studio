@@ -43,6 +43,7 @@ import {
   NewsSceneSpec,
   SegmentType,
   Tab,
+  TranscriptDossier,
 } from "@/types";
 import {
   DEFAULT_EDITORIAL_STYLE_PRESET,
@@ -55,7 +56,10 @@ import {
   verifyScriptAgainstSource,
 } from "@/lib/editorialVerifier";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
-import { hasValidStoryScript } from "@/lib/editorialGate";
+import {
+  evaluateScriptGenerationReadiness,
+  hasValidStoryScript,
+} from "@/lib/editorialGate";
 import { evaluateSegmentMediaRights } from "@/lib/renderedMedia";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
 import {
@@ -86,6 +90,8 @@ interface Props {
   onSelectHookVariant?: (variantText: string) => void;
   onChangeTabVoice?: (voice: string | undefined) => void;
   onInsertGdeltChart?: (spec: NewsSceneSpec) => void;
+  onSaveYoutubeDossier?: (dossier: TranscriptDossier | undefined) => void;
+  onGenerateCombinedScript?: () => void;
   isSplitView: boolean;
   onToggleSplitView: () => void;
 }
@@ -114,6 +120,8 @@ export const EditorialWorkspace: FC<Props> = ({
   onSelectHookVariant,
   onChangeTabVoice,
   onInsertGdeltChart,
+  onSaveYoutubeDossier,
+  onGenerateCombinedScript,
   isSplitView,
   onToggleSplitView,
 }) => {
@@ -183,6 +191,22 @@ export const EditorialWorkspace: FC<Props> = ({
       scriptQuality.contextCoverage) /
       4
   );
+
+  const researchReadiness = useMemo(() => {
+    return evaluateScriptGenerationReadiness(tab);
+  }, [tab]);
+
+  const hasYoutubeDossier = Boolean(tab.youtubeDossier);
+  const researchBlocksApproval =
+    (hasYoutubeDossier && !researchReadiness.canGenerate) ||
+    (Boolean(tab.scriptProvenance) && !researchReadiness.provenanceMatchesCurrentSources);
+
+  const approvalDisabledReason = !hasValidScript
+    ? "Ajoutez au moins une séquence de narration non vide avant de valider ce sujet."
+    : researchBlocksApproval
+      ? researchReadiness.blockingReasons[0] ||
+        "Le dossier de recherche (RSS + YouTube) doit être résolu et à jour avant validation."
+      : undefined;
 
   const pendingMediaSummary = useMemo(() => {
     let pendingAiCount = 0;
@@ -430,17 +454,11 @@ export const EditorialWorkspace: FC<Props> = ({
 
           {/* Mandatory Human Approval Action */}
           {currentStatus !== "approved" ? (
-            <Tooltip
-              title={
-                !hasValidScript
-                  ? "Ajoutez au moins une séquence de narration non vide avant de valider ce sujet."
-                  : undefined
-              }
-            >
+            <Tooltip title={approvalDisabledReason}>
               <Button
                 size="small"
                 type="primary"
-                disabled={!hasValidScript}
+                disabled={!hasValidScript || researchBlocksApproval}
                 className="bg-emerald-600 hover:bg-emerald-500 font-semibold"
                 icon={<SafetyCertificateOutlined />}
                 onClick={() => setShowApprovalModal(true)}
@@ -465,6 +483,75 @@ export const EditorialWorkspace: FC<Props> = ({
           title={extractionWarning}
           description="L'article complet était protégé par un mur payant ou incomplet ; le script s'appuie sur le résumé RSS officiel."
         />
+      )}
+
+      {/* P1-G Dossier & Provenance Bar */}
+      {(tab.youtubeDossier || tab.scriptProvenance || onGenerateCombinedScript) && (
+        <div className="mt-3 p-2.5 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50/70 dark:bg-gray-800/40 space-y-2">
+          <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+            <Flex align="center" gap={6} wrap="wrap">
+              <Tag color={researchReadiness.hasExternalSources ? "success" : "error"} className="!mr-0 text-[11px]">
+                {researchReadiness.hasExternalSources ? "Source RSS / Presse OK" : "Source RSS manquante"}
+              </Tag>
+              {tab.youtubeDossier ? (
+                <Tag color={tab.youtubeDossier.reviewed ? "blue" : "warning"} className="!mr-0 text-[11px]">
+                  Dossier YouTube : {tab.youtubeDossier.reviewed ? "Relu" : "À relire"} (
+                  {tab.youtubeDossier.claims.length} point(s))
+                </Tag>
+              ) : (
+                <Tag color="default" className="!mr-0 text-[11px]">
+                  Aucun dossier YouTube attaché
+                </Tag>
+              )}
+              {tab.scriptProvenance && (
+                <Tag
+                  color={researchReadiness.provenanceMatchesCurrentSources ? "cyan" : "error"}
+                  className="!mr-0 text-[11px] font-mono"
+                >
+                  Provenance {tab.scriptProvenance.combinedFingerprint.slice(0, 8)} ·{" "}
+                  {researchReadiness.provenanceMatchesCurrentSources
+                    ? "À jour"
+                    : "Sources modifiées"}
+                </Tag>
+              )}
+            </Flex>
+            {onGenerateCombinedScript && (
+              <Tooltip
+                title={
+                  !researchReadiness.canGenerate
+                    ? researchReadiness.blockingReasons[0] ||
+                      "Complétez le dossier et la source externe avant génération."
+                    : "Générer le script structuré (5-6 séquences) depuis RSS + YouTube"
+                }
+              >
+                <Button
+                  size="small"
+                  type="default"
+                  icon={<ThunderboltOutlined />}
+                  disabled={currentStatus === "approved" || !researchReadiness.canGenerate}
+                  onClick={onGenerateCombinedScript}
+                >
+                  Générer le script (RSS + YouTube)
+                </Button>
+              </Tooltip>
+            )}
+          </Flex>
+          {researchBlocksApproval && researchReadiness.blockingReasons.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              className="text-xs"
+              title="Revue requise avant génération ou validation éditoriale"
+              description={
+                <ul className="list-disc list-inside mb-0">
+                  {researchReadiness.blockingReasons.map((reason, idx) => (
+                    <li key={`rr-${idx}`}>{reason}</li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
+        </div>
       )}
 
       {/* Storyboard Slot Badges & Editable QUOI / POURQUOI / ET POUR LA FRANCE Beats */}
@@ -1070,6 +1157,8 @@ export const EditorialWorkspace: FC<Props> = ({
         open={showYouTubeModal}
         onClose={() => setShowYouTubeModal(false)}
         tab={tab}
+        onSaveDossier={onSaveYoutubeDossier}
+        onGenerateCombinedScript={onGenerateCombinedScript}
       />
     </div>
   );

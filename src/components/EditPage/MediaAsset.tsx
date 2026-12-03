@@ -1,6 +1,6 @@
 import React, { FC, useState } from "react";
 import { Button, Dropdown, MenuProps, Space, Tooltip } from "antd";
-import { MediaAssetType } from "@/types";
+import { AiImageCandidate, MediaAssetType, SegmentType, Tab } from "@/types";
 import {
   CaretRightOutlined,
   DownOutlined,
@@ -20,6 +20,9 @@ interface Props {
   onChange?: (value?: MediaAssetType) => void;
   allMedia?: MediaAssetType[];
   editable?: boolean;
+  segment?: SegmentType;
+  tab?: Tab;
+  onUpdateAiCandidates?: (candidates: AiImageCandidate[]) => void;
 }
 
 export const MediaAsset: FC<Props> = ({
@@ -27,6 +30,9 @@ export const MediaAsset: FC<Props> = ({
   onChange = () => {},
   allMedia = [],
   editable = true,
+  segment,
+  tab,
+  onUpdateAiCandidates,
 }) => {
   const [isEditAssetOpen, setIsEditAssetOpen] = useState(false);
   const [addType, setAddType] = useState<string | null>(null);
@@ -140,6 +146,9 @@ export const MediaAsset: FC<Props> = ({
       {isEditAssetOpen && currentType === "image" && (
         <EditImage
           image={value?.type === "image" ? value : undefined}
+          segment={segment}
+          tab={tab}
+          onUpdateAiCandidates={onUpdateAiCandidates}
           onClose={() => {
             setIsEditAssetOpen(false);
             setAddType(null);

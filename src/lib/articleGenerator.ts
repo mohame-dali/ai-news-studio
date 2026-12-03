@@ -3,16 +3,20 @@ import {
   BroadcastNewsCategory,
   CameraMovement,
   Config,
+  DossierClaimEntry,
   EditorialBeats,
   EditorialFormatId,
   ManuscriptType,
   MediaAssetType,
   Mood,
   NewsSceneSpec,
+  ScriptProvenance,
+  ScriptQualityCheck,
   SegmentSlotType,
   SegmentType,
   SourceAccessStatus,
   SourceTier,
+  Tab,
   TabSourceMetadata,
   TextPlacement,
 } from "@/types";
@@ -31,6 +35,10 @@ import {
   evaluateScriptQuality,
 } from "@/lib/editorialVerifier";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
+import {
+  evaluateScriptGenerationReadiness,
+  type ScriptGenerationReadiness,
+} from "./editorialGate.ts";
 
 export const PAYWALL_PARTIAL_WARNING =
   "Contenu partiel (source protégée / extrait RSS) — vérification manuelle requise";
@@ -1645,4 +1653,575 @@ function extractChartDataFromSpecs(
   pourquoiText: string
 ): NewsSceneSpec | null {
   return extractVerifiedChartSpec(facts, headline, pourquoiText);
+}
+
+export interface CombinedResearchScriptResult {
+  tab: Tab;
+  readiness: ScriptGenerationReadiness;
+  segments: SegmentType[];
+  editorialBeats: EditorialBeats;
+  scriptProvenance: ScriptProvenance;
+  scriptQuality: ScriptQualityCheck;
+}
+
+function normalizeSentenceForExclusion(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function formatAttributedQuoteLine(params: {
+  quote: string;
+  speaker?: string;
+  channelTitle?: string;
+}): string {
+  const cleanQuote = params.quote.replace(/[«»"“”]/g, "").replace(/\s+/g, " ").trim();
+  const speaker = (params.speaker || params.channelTitle || "un intervenant").trim();
+  const channel = params.channelTitle?.trim();
+  const prefix =
+    channel && !speaker.toLowerCase().includes(channel.toLowerCase())
+      ? `Selon ${speaker} (${channel}) : `
+      : `Selon ${speaker} : `;
+  const words = cleanQuote.split(/\s+/).filter(Boolean).slice(0, 14).join(" ");
+  return `${prefix}« ${words} ».`;
+}
+
+export async function generateScriptFromCombinedResearch(
+  tab: Tab,
+  options: {
+    teaseStoryTitle?: string;
+    includeOpinionQuotes?: boolean;
+    fetchMedia?: boolean;
+  } = {}
+): Promise<CombinedResearchScriptResult> {
+  const readiness = evaluateScriptGenerationReadiness(tab);
+  if (!readiness.canGenerate) {
+    throw new Error(
+      readiness.blockingReasons[0] ||
+        "Génération bloquée : vérifiez les sources externes et le dossier YouTube."
+    );
+  }
+
+  const title = (
+    tab.originalArticle?.title ||
+    tab.manuscript?.meta?.title ||
+    tab.externalSources?.[0]?.title ||
+    "Actualité vérifiée"
+  ).trim();
+  const publisher =
+    tab.originalArticle?.publisher ||
+    tab.externalSources?.find((s) => s.sourceKind !== "youtube")?.publisher ||
+    tab.sources?.[0]?.name ||
+    "Rédaction";
+  const pubdate =
+    tab.originalArticle?.pubdate ||
+    tab.manuscript?.meta?.pubdate ||
+    new Date().toISOString();
+  const formattedSourceDate = formatFrenchSourceDate(tab.eventDate || pubdate);
+  const broadcastCategory = tab.broadcastCategory;
+  const storyNumber = tab.storyOrder;
+  const isSensitive = Boolean(
+    tab.isSensitive ||
+      tab.manuscript?.meta?.isSensitive ||
+      isSensitiveTopic(`${title} ${tab.originalArticle?.content || ""}`)
+  );
+
+  const dossier = tab.youtubeDossier;
+  const dossierClaims: DossierClaimEntry[] = dossier?.claims || [];
+  const rejectedClaims = dossierClaims.filter((c) => c.resolution.status === "rejected");
+  const verifiedClaims = dossierClaims.filter((c) => c.resolution.status === "verified");
+  const opinionClaims = dossierClaims.filter(
+    (c) => c.resolution.status === "opinion_attributed"
+  );
+  const rejectedNormSet = new Set(
+    rejectedClaims.map((c) => normalizeSentenceForExclusion(c.claimText)).filter(Boolean)
+  );
+  const isNotRejected = (text: string): boolean => {
+    const norm = normalizeSentenceForExclusion(text);
+    if (!norm) return false;
+    for (const rej of rejectedNormSet) {
+      if (rej.length >= 12 && (norm.includes(rej) || rej.includes(norm))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Combine verified facts from external RSS/article sources + verified YouTube dossier claims
+  const baseFacts: ExtractedFact[] = [
+    ...(tab.sourceMetadata?.facts || []).filter((f) => isNotRejected(f.fact)),
+    ...(tab.externalSources || [])
+      .filter((s) => s.sourceKind !== "youtube")
+      .flatMap((s) => s.facts || [])
+      .filter((f) => isNotRejected(f.fact)),
+  ];
+
+  if (baseFacts.length === 0 && tab.originalArticle?.content) {
+    const sentences = tab.originalArticle.content
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 20 && isNotRejected(s))
+      .slice(0, 4);
+    sentences.forEach((s) => {
+      baseFacts.push({
+        fact: s,
+        who: publisher,
+      });
+    });
+  }
+
+  for (const vc of verifiedClaims) {
+    baseFacts.push({
+      fact: vc.claimText,
+      who: vc.speaker || dossier?.channelTitle,
+      when: vc.timecode,
+    });
+  }
+
+  const combinedFacts: ExtractedFact[] =
+    baseFacts.length > 0
+      ? baseFacts
+      : [{ fact: title, who: publisher }];
+
+  const syntheticSourceArticle: ArticleSourceData = tab.originalArticle || {
+    title,
+    publisher,
+    pubdate,
+    url: tab.articleUrl,
+    content: [
+      ...combinedFacts.map((f) => f.fact),
+      ...(tab.externalSources || []).map((s) => s.excerpt || s.content || s.title),
+    ]
+      .filter(Boolean)
+      .join(" "),
+    importedAt: new Date().toISOString(),
+    fetcherId: "combined-research",
+  };
+
+  const fallback = buildFactGroundedFallbackScript({
+    title,
+    facts: combinedFacts,
+    sourceArticle: syntheticSourceArticle,
+    isSensitive,
+    teaseStoryTitle: options.teaseStoryTitle,
+  });
+
+  // 1. HOOK (0-3s)
+  const hookText = sanitizeSpokenFrenchSentence(fallback.hook, 15) || fallback.hook;
+
+  // 2. FAITS ÉTABLIS (QUOI)
+  const verifiedPrimary =
+    verifiedClaims[0]?.claimText || combinedFacts[0]?.fact || fallback.quoi;
+  const factsEstablishedText =
+    sanitizeSpokenFrenchSentence(verifiedPrimary, 18) || fallback.quoi;
+
+  // 3. CONTEXTE & MÉCANISMES (POURQUOI)
+  const contextCandidate =
+    combinedFacts[1]?.fact ||
+    tab.externalSources?.find((s) => s.sourceKind !== "youtube")?.excerpt ||
+    fallback.pourquoi;
+  const contextText =
+    sanitizeSpokenFrenchSentence(contextCandidate, 18) || fallback.pourquoi;
+
+  // 4. CITATIONS & POINTS DE VUE (capped at 1–2 quotes with explicit attribution)
+  const rawQuoteEntries: Array<{ quote: string; speaker?: string; channelTitle?: string }> = [];
+  if (dossier && options.includeOpinionQuotes !== false) {
+    for (const q of dossier.directQuotes || []) {
+      if (rawQuoteEntries.length >= 2) break;
+      if (typeof q === "string") {
+        if (isNotRejected(q)) {
+          rawQuoteEntries.push({ quote: q, channelTitle: dossier.channelTitle });
+        }
+      } else if (q?.quote && isNotRejected(q.quote)) {
+        rawQuoteEntries.push({
+          quote: q.quote,
+          speaker: q.speaker,
+          channelTitle: dossier.channelTitle,
+        });
+      }
+    }
+    if (rawQuoteEntries.length === 0) {
+      for (const op of opinionClaims) {
+        if (rawQuoteEntries.length >= 2) break;
+        rawQuoteEntries.push({
+          quote: op.claimText,
+          speaker: op.speaker || dossier.channelTitle,
+          channelTitle: dossier.channelTitle,
+        });
+      }
+    }
+  }
+
+  const cappedQuotes = rawQuoteEntries.slice(0, 2);
+  const quotesBeatText =
+    cappedQuotes.length > 0
+      ? cappedQuotes.map((q) => formatAttributedQuoteLine(q)).join(" ")
+      : `Selon ${publisher}, ces éléments restent encadrés par les vérifications officielles.`;
+
+  // 5. IMPACT CONCRET (FRANCE / OUTRO)
+  const impactCandidate =
+    combinedFacts[2]?.fact || fallback.pourLaFrance || fallback.closing;
+  const impactText =
+    sanitizeSpokenFrenchSentence(impactCandidate, 16) || fallback.pourLaFrance;
+
+  // 6. POINT DE VIGILANCE (conditional when contradictions, paywalled/partial source, sensitive topic, or attributed opinion)
+  const hasContradiction = dossierClaims.some(
+    (c) => c.resolution.contradictsVerifiedSource && c.resolution.status !== "rejected"
+  );
+  const isPaywalledOrPartial =
+    tab.accessStatus === "paywalled" ||
+    tab.accessStatus === "partial_rss" ||
+    Boolean(tab.originalArticle?.isPaywalled) ||
+    Boolean(tab.extractionWarning);
+  const needsVigilanceBeat =
+    hasContradiction ||
+    isPaywalledOrPartial ||
+    isSensitive ||
+    opinionClaims.length > 0 ||
+    rejectedClaims.length > 0;
+
+  let vigilanceText = "";
+  if (needsVigilanceBeat) {
+    if (hasContradiction) {
+      vigilanceText =
+        "Point de vigilance : certaines déclarations divergent des bilans publics vérifiés.";
+    } else if (isPaywalledOrPartial) {
+      vigilanceText =
+        "Point de vigilance : synthèse établie sur extraits sourcés et dossier vérifié.";
+    } else if (opinionClaims.length > 0) {
+      vigilanceText =
+        "Point de vigilance : ces analyses reflètent le point de vue de leur auteur.";
+    } else {
+      vigilanceText =
+        "Point de vigilance : dossier suivi avec prudence par la rédaction.";
+    }
+  }
+
+  const beatsSpec: Array<{
+    slotType: SegmentSlotType;
+    slotLabel: string;
+    text: string;
+    mood: Mood;
+    cameraMovement: CameraMovement;
+    style: TextPlacement;
+    minSec: number;
+    maxSec: number;
+    scene?: NewsSceneSpec;
+  }> = [
+    {
+      slotType: "HOOK",
+      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ACCROCHE 0-3s"),
+      text: hookText,
+      mood: "dramatic",
+      cameraMovement: "zoom-in",
+      style: "bottom",
+      minSec: 2.6,
+      maxSec: 3.4,
+      scene: {
+        type: "kinetic-type",
+        provenance: "ORIGINAL_GRAPHIC",
+        kicker: "LE JOUR EN CLAIR",
+        headline: hookText,
+        highlightWords: pickHighlightWords(hookText),
+        alignment: "center",
+      },
+    },
+    {
+      slotType: "QUOI",
+      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "FAITS ÉTABLIS"),
+      text: factsEstablishedText,
+      mood: "neutral",
+      cameraMovement: "zoom-in",
+      style: "bottom",
+      minSec: 4.5,
+      maxSec: 6.0,
+      scene:
+        routeSemanticSceneForSegment({
+          caption: factsEstablishedText,
+          facts: combinedFacts,
+          category: broadcastCategory,
+          slotType: "QUOI",
+          hasFittedExternalMedia: false,
+          title,
+        }) || {
+          type: "kinetic-type",
+          provenance: "ORIGINAL_GRAPHIC",
+          kicker: "FAITS ÉTABLIS",
+          headline: factsEstablishedText,
+          highlightWords: pickHighlightWords(factsEstablishedText),
+          alignment: "left",
+        },
+    },
+    {
+      slotType: "POURQUOI",
+      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CONTEXTE & MÉCANISMES"),
+      text: contextText,
+      mood: "dramatic",
+      cameraMovement: "pan-right",
+      style: "bottom",
+      minSec: 5.5,
+      maxSec: 7.5,
+      scene:
+        extractVerifiedChartSpec(combinedFacts, title, contextText) ||
+        routeSemanticSceneForSegment({
+          caption: contextText,
+          facts: combinedFacts,
+          category: broadcastCategory,
+          slotType: "POURQUOI",
+          hasFittedExternalMedia: false,
+          title,
+        }) || {
+          type: "whiteboard",
+          provenance: "ORIGINAL_GRAPHIC",
+          headline: "Contexte et mécanismes",
+          paperStyle: "grid",
+          elements: [
+            {
+              kind: "box",
+              label: factsEstablishedText.slice(0, 56),
+              xNorm: 0.08,
+              yNorm: 0.25,
+              wNorm: 0.84,
+              hNorm: 0.16,
+            },
+            {
+              kind: "arrow",
+              xNorm: 0.5,
+              yNorm: 0.42,
+              toXNorm: 0.5,
+              toYNorm: 0.51,
+            },
+            {
+              kind: "callout",
+              label: contextText.slice(0, 62),
+              xNorm: 0.08,
+              yNorm: 0.53,
+              wNorm: 0.84,
+              hNorm: 0.18,
+            },
+          ],
+        },
+    },
+    {
+      slotType: "QUOI",
+      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CITATIONS & POINTS DE VUE"),
+      text: quotesBeatText,
+      mood: "mellow",
+      cameraMovement: "pan-left",
+      style: "middle",
+      minSec: 4.5,
+      maxSec: 6.5,
+      scene:
+        cappedQuotes.length > 0
+          ? {
+              type: "quote",
+              provenance: "VERIFIED_PRESS",
+              quote: cappedQuotes[0].quote,
+              speaker: cappedQuotes[0].speaker || cappedQuotes[0].channelTitle || publisher,
+              badgeLabel: "CITATION ATTRIBUÉE",
+            }
+          : {
+              type: "kinetic-type",
+              provenance: "ORIGINAL_GRAPHIC",
+              kicker: "POINTS DE VUE",
+              headline: quotesBeatText,
+              highlightWords: pickHighlightWords(quotesBeatText),
+              alignment: "left",
+            },
+    },
+    {
+      slotType: "FRANCE",
+      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "IMPACT CONCRET"),
+      text: impactText,
+      mood: isSensitive ? "neutral" : "hopeful",
+      cameraMovement: "zoom-out",
+      style: "bottom",
+      minSec: 4.5,
+      maxSec: 6.2,
+      scene: (() => {
+        const num = extractBigNumberFromText(impactText, combinedFacts);
+        if (num) {
+          return {
+            type: "big-number" as const,
+            provenance: "ORIGINAL_GRAPHIC" as const,
+            formattedValue: num.formattedValue,
+            unit: num.unit,
+            badgeLabel: "IMPACT CONCRET",
+            contextText: impactText,
+          };
+        }
+        return {
+          type: "kinetic-type" as const,
+          provenance: "ORIGINAL_GRAPHIC" as const,
+          kicker: "IMPACT CONCRET",
+          headline: impactText,
+          highlightWords: pickHighlightWords(impactText),
+          alignment: "center" as const,
+        };
+      })(),
+    },
+  ];
+
+  if (needsVigilanceBeat && vigilanceText) {
+    beatsSpec.push({
+      slotType: "OUTRO",
+      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POINT DE VIGILANCE"),
+      text: vigilanceText,
+      mood: "neutral",
+      cameraMovement: "none",
+      style: "bottom",
+      minSec: 3.2,
+      maxSec: 4.5,
+      scene: {
+        type: "kinetic-type",
+        provenance: "ORIGINAL_GRAPHIC",
+        kicker: "POINT DE VIGILANCE",
+        headline: vigilanceText,
+        highlightWords: pickHighlightWords(vigilanceText),
+        alignment: "center",
+      },
+    });
+  }
+
+  const derivedBeats: EditorialBeats = {
+    quoi: factsEstablishedText,
+    pourquoi: contextText,
+    pourLaFrance: impactText,
+  };
+
+  let openverseMediaList: (MediaResult | null)[] = [];
+  if (options.fetchMedia) {
+    try {
+      openverseMediaList = await fetchMediaCollectionForSegments(
+        title,
+        beatsSpec.map((b) => b.text),
+        syntheticSourceArticle.content
+      );
+    } catch {
+      openverseMediaList = [];
+    }
+  }
+
+  let currentTime = 0;
+  const segments: SegmentType[] = beatsSpec.map((beat, index) => {
+    const segDuration = estimateSpokenDuration(beat.text, beat.minSec, beat.maxSec);
+    const start = Math.round(currentTime * 10) / 10;
+    const end = Math.round((currentTime + segDuration) * 10) / 10;
+    currentTime = end;
+
+    const mainMedia = buildMainMediaFromOpenverse(
+      openverseMediaList[index] || null,
+      index,
+      title
+    );
+
+    return {
+      id: `${storyNumber || 1}-research-${beat.slotType.toLowerCase()}-${index + 1}`,
+      type: "segment",
+      mood: beat.mood,
+      style: beat.style,
+      cameraMovement: beat.cameraMovement,
+      text: beat.text,
+      texts: [
+        {
+          type: "text",
+          line_id: index + 1,
+          text: beat.text,
+          who: "default",
+          start,
+          end,
+          displayText: beat.text,
+        },
+      ],
+      mainMedia,
+      images: [mainMedia],
+      scene: beat.scene,
+      category: broadcastCategory,
+      storyNumber,
+      sourceDate: formattedSourceDate,
+      editorialBeats: derivedBeats,
+      slotType: beat.slotType,
+      slotLabel: beat.slotLabel,
+      start,
+      end,
+    };
+  });
+
+  const scriptQuality = evaluateScriptQuality(
+    segments,
+    syntheticSourceArticle,
+    combinedFacts,
+    { isSensitive }
+  );
+
+  const generatedAt = new Date().toISOString();
+  const scriptProvenance: ScriptProvenance = {
+    fingerprintAlgorithm: "fnv1a64",
+    externalSourcesFingerprint: readiness.externalSourcesFingerprint,
+    dossierFingerprint: readiness.dossierFingerprint,
+    combinedFingerprint: readiness.combinedFingerprint,
+    generatedAt,
+    generatorMode: "deterministic",
+    sourceCount:
+      1 +
+      (tab.externalSources?.length || 0) +
+      (dossier ? 1 : 0),
+    verifiedClaimIds: verifiedClaims.map((c) => c.id),
+    rejectedClaimIds: rejectedClaims.map((c) => c.id),
+    quotedCount: cappedQuotes.length,
+    attributionNotes: cappedQuotes.map((q) =>
+      q.speaker ? `${q.speaker} (${q.channelTitle || publisher})` : q.channelTitle || publisher
+    ),
+  };
+
+  const nextTab: Tab = {
+    ...tab,
+    editorialStatus: "script_generated",
+    approvedFingerprint: undefined,
+    approvedAt: undefined,
+    approval: undefined,
+    editorialBeats: derivedBeats,
+    scriptQuality,
+    scriptProvenance,
+    researchState: {
+      ...tab.researchState,
+      dossierReviewed: readiness.dossierReviewed,
+      externalSourcesFingerprint: readiness.externalSourcesFingerprint,
+      dossierFingerprint: readiness.dossierFingerprint,
+      combinedFingerprint: readiness.combinedFingerprint,
+      lastUpdatedAt: generatedAt,
+    },
+    sourceMetadata: {
+      ...tab.sourceMetadata,
+      facts: combinedFacts,
+      extractedAt: tab.sourceMetadata?.extractedAt || generatedAt,
+      sourceTitle: tab.sourceMetadata?.sourceTitle || title,
+      scriptQuality,
+    },
+    manuscript: {
+      ...tab.manuscript,
+      meta: {
+        ...tab.manuscript.meta,
+        title: tab.manuscript?.meta?.title || title,
+        pubdate: tab.manuscript?.meta?.pubdate || pubdate,
+        byline: tab.manuscript?.meta?.byline || publisher,
+        isSensitive,
+        scriptQuality,
+      },
+      segments,
+      media: segments.map((s) => s.mainMedia!).filter(Boolean),
+    },
+  };
+
+  return {
+    tab: nextTab,
+    readiness,
+    segments,
+    editorialBeats: derivedBeats,
+    scriptProvenance,
+    scriptQuality,
+  };
 }

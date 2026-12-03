@@ -180,12 +180,14 @@ export const aiProvenanceSidecarSchema = z.object({
   provider: z.literal("generated"),
   generatorProvider: z.string(),
   provenance: z.literal("AI_RECONSTRUCTION"),
+  digitalSourceType: z.string().optional(),
   visualStatus: aiVisualStatusEnum,
   disclosureLabel: z.literal("Reconstitution visuelle"),
   promptSummary: z.string(),
   createdAt: z.string(),
   assetUrl: z.string(),
   sidecarUrl: z.string().optional(),
+  imageSha256: z.string().optional(),
   width: z.number().positive().optional(),
   height: z.number().positive().optional(),
   editorialUseAllowed: z.boolean(),
@@ -249,8 +251,11 @@ export type MediaAsset = {
   aiReviewedAt?: string;
   aiReviewedBy?: string;
   provenanceSidecarUrl?: string;
+  imageSha256?: string;
+  sidecarImageSha256?: string;
   promptSummary?: string;
   aiGeneratorProvider?: string;
+  aiTypeLabel?: "Illustration générée par IA" | "Reconstitution visuelle";
   fitScore?: number;
 };
 
@@ -279,8 +284,11 @@ export const imageSchema = z.object({
   aiReviewedAt: z.string().optional(),
   aiReviewedBy: z.string().optional(),
   provenanceSidecarUrl: z.string().optional(),
+  imageSha256: z.string().optional(),
+  sidecarImageSha256: z.string().optional(),
   promptSummary: z.string().optional(),
   aiGeneratorProvider: z.string().optional(),
+  aiTypeLabel: z.enum(["Illustration générée par IA", "Reconstitution visuelle"]).optional(),
   fitScore: z.number().min(0).max(100).optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
@@ -315,8 +323,11 @@ export const videoSchema = z.object({
   aiReviewedAt: z.string().optional(),
   aiReviewedBy: z.string().optional(),
   provenanceSidecarUrl: z.string().optional(),
+  imageSha256: z.string().optional(),
+  sidecarImageSha256: z.string().optional(),
   promptSummary: z.string().optional(),
   aiGeneratorProvider: z.string().optional(),
+  aiTypeLabel: z.enum(["Illustration générée par IA", "Reconstitution visuelle"]).optional(),
   fitScore: z.number().min(0).max(100).optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
@@ -623,6 +634,65 @@ export type SegmentAudioAlignment = {
   words: WordCue[];
 };
 
+export const imageBriefModeEnum = z.enum([
+  "data_visual",
+  "illustration",
+  "reconstitution",
+]);
+export type ImageBriefMode = z.infer<typeof imageBriefModeEnum>;
+
+export const imageBriefSchema = z.object({
+  segmentId: z.string(),
+  visualMode: imageBriefModeEnum,
+  subjectSummary: z.string(),
+  scenePrompt: z.string(),
+  styleDirectives: z.array(z.string()),
+  forbiddenElements: z.array(z.string()),
+  normalizedNarration: z.string(),
+  editorialJustification: z.string(),
+  groundedBeatType: z.string().optional(),
+  generatedAt: z.string(),
+});
+export type ImageBrief = z.infer<typeof imageBriefSchema>;
+
+export const imageFitCheckSchema = z.object({
+  overallFit: z.number().min(0).max(100),
+  misleadingRisk: z.number().min(0).max(100),
+  hasVisibleTextRisk: z.boolean(),
+  needsReview: z.boolean(),
+  blocked: z.boolean(),
+  reasons: z.array(z.string()),
+});
+export type ImageFitCheck = z.infer<typeof imageFitCheckSchema>;
+
+export const aiImageCandidateSchema = z.object({
+  id: z.string(),
+  mediaId: z.string().optional(),
+  provider: z.string(),
+  url: z.string(),
+  prompt: z.string(),
+  seed: z.number().optional(),
+  rejectionReason: z.string().optional(),
+  imageSha256: z.string().optional(),
+  sidecarImageSha256: z.string().optional(),
+  provenanceSidecarUrl: z.string().optional(),
+  sidecarVerified: z.boolean().optional(),
+  visualStatus: aiVisualStatusEnum,
+  aiTypeLabel: z
+    .enum(["Illustration générée par IA", "Reconstitution visuelle"])
+    .optional(),
+  fitCheck: imageFitCheckSchema.optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
+  license: z.string().optional(),
+  source: z.string().optional(),
+  attribution: z.string().optional(),
+  createdAt: z.string(),
+  reviewedAt: z.string().optional(),
+  reviewedBy: z.string().optional(),
+});
+export type AiImageCandidate = z.infer<typeof aiImageCandidateSchema>;
+
 export const segmentSchema = z.object({
   id: z.union([z.number(), z.string()]),
   mood: moodEnum,
@@ -657,6 +727,8 @@ export const segmentSchema = z.object({
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
   rightsAuditHistory: z.array(mediaRightsAuditSchema).optional(),
+  imageBrief: imageBriefSchema.optional(),
+  aiCandidates: z.array(aiImageCandidateSchema).optional(),
 });
 
 export type SegmentType = z.infer<typeof segmentSchema>;
@@ -1042,6 +1114,96 @@ export type EditorialApprovalRecord = {
   productionContext?: ApprovalProductionContext;
 };
 
+export const claimResolutionStatusEnum = z.enum([
+  "unresolved",
+  "verified",
+  "rejected",
+  "opinion_attributed",
+]);
+export type ClaimResolutionStatus = z.infer<typeof claimResolutionStatusEnum>;
+
+export interface ClaimEditorialResolution {
+  status: ClaimResolutionStatus;
+  materialToCentralClaim: boolean;
+  contradictsVerifiedSource: boolean;
+  reason?: string;
+  sourceRef?: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+}
+
+export interface DossierClaimEntry {
+  id: string;
+  claimText: string;
+  speaker?: string;
+  timecode?: string;
+  resolution: ClaimEditorialResolution;
+}
+
+export interface DirectQuoteEntry {
+  id?: string;
+  quote: string;
+  speaker: string;
+  sourceTitle?: string;
+  timecode?: string;
+}
+
+export interface TranscriptDossier {
+  videoId: string;
+  title?: string;
+  channelTitle: string;
+  watchUrl: string;
+  publishedAt?: string;
+  language?: string;
+  sourceKind?: "srt" | "whisper" | "manual";
+  fullText: string;
+  reviewed: boolean;
+  reviewedAt?: string;
+  reviewedBy?: string;
+  claims: DossierClaimEntry[];
+  claimsRequiringVerification: string[];
+  directQuotes: Array<DirectQuoteEntry | string>;
+  opinions: Array<{ text: string; speaker?: string } | string>;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ExternalResearchSource {
+  id?: string;
+  sourceKind: "rss" | "article" | "official" | "youtube";
+  title: string;
+  url?: string;
+  publisher?: string;
+  publishedAt?: string;
+  excerpt?: string;
+  content?: string;
+  facts?: PersistedExtractedFact[];
+  verified?: boolean;
+}
+
+export interface StoryResearchState {
+  dossierReviewed?: boolean;
+  externalSourcesFingerprint?: string;
+  dossierFingerprint?: string;
+  combinedFingerprint?: string;
+  lastUpdatedAt?: string;
+  notes?: string;
+}
+
+export interface ScriptProvenance {
+  fingerprintAlgorithm: "fnv1a64";
+  externalSourcesFingerprint: string;
+  dossierFingerprint: string;
+  combinedFingerprint: string;
+  generatedAt: string;
+  generatorMode?: "ollama" | "deterministic";
+  sourceCount?: number;
+  verifiedClaimIds?: string[];
+  rejectedClaimIds?: string[];
+  quotedCount?: number;
+  attributionNotes?: string[];
+}
+
 export type Tab = {
   storyId?: string;
   articleUrl: string;
@@ -1071,6 +1233,10 @@ export type Tab = {
   voice?: string;
   accessStatus?: SourceAccessStatus;
   scriptQuality?: ScriptQualityCheck;
+  youtubeDossier?: TranscriptDossier;
+  researchState?: StoryResearchState;
+  scriptProvenance?: ScriptProvenance;
+  externalSources?: ExternalResearchSource[];
 };
 
 export interface GdeltContextPoint {

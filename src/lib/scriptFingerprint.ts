@@ -305,6 +305,10 @@ function canonicalizeMediaAssetForApproval(media: MediaAssetType | undefined | n
     aiReviewedBy: media.aiReviewedBy || null,
     aiGeneratorProvider: media.aiGeneratorProvider || null,
     promptSummary: media.promptSummary || null,
+    provenanceSidecarUrl: media.provenanceSidecarUrl || null,
+    imageSha256: media.imageSha256 || null,
+    sidecarImageSha256: media.sidecarImageSha256 || null,
+    aiTypeLabel: media.aiTypeLabel || null,
     blurRegions: (media.blurRegions || []).map((r) => ({
       x: r.x,
       y: r.y,
@@ -593,6 +597,37 @@ export function buildTabApprovalCanonicalPayload(
         activeMedia: canonicalizeMediaAssetForApproval(activeCandidate),
       };
     }),
+    ...(tab?.youtubeDossier
+      ? {
+          youtubeDossier: {
+            videoId: tab.youtubeDossier.videoId,
+            channelTitle: tab.youtubeDossier.channelTitle,
+            watchUrl: tab.youtubeDossier.watchUrl,
+            publishedAt: tab.youtubeDossier.publishedAt || null,
+            fullText: tab.youtubeDossier.fullText,
+            reviewed: Boolean(tab.youtubeDossier.reviewed),
+            claims: (tab.youtubeDossier.claims || []).map((c) => ({
+              id: c.id,
+              claimText: c.claimText,
+              resolution: {
+                status: c.resolution.status,
+                materialToCentralClaim: Boolean(c.resolution.materialToCentralClaim),
+                contradictsVerifiedSource: Boolean(c.resolution.contradictsVerifiedSource),
+                reason: c.resolution.reason || null,
+                sourceRef: c.resolution.sourceRef || null,
+              },
+            })),
+            claimsRequiringVerification: tab.youtubeDossier.claimsRequiringVerification || [],
+            directQuotes: tab.youtubeDossier.directQuotes || [],
+            opinions: tab.youtubeDossier.opinions || [],
+          },
+        }
+      : {}),
+    ...(tab?.externalSources && tab.externalSources.length > 0
+      ? { externalSources: tab.externalSources }
+      : {}),
+    ...(tab?.researchState ? { researchState: tab.researchState } : {}),
+    ...(tab?.scriptProvenance ? { scriptProvenance: tab.scriptProvenance } : {}),
   };
 }
 

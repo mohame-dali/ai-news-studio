@@ -11,7 +11,13 @@ import {
   UploadOutlined,
 } from "@ant-design/icons";
 import { Tab, useGlobalState } from "@/state/globalState";
-import { CustomAudioType, EditorialBeats, EditorialStatus, NewsSceneSpec } from "@/types";
+import {
+  CustomAudioType,
+  EditorialBeats,
+  EditorialStatus,
+  NewsSceneSpec,
+  TranscriptDossier,
+} from "@/types";
 import PreviewOutput from "./Preview/PreviewOutput";
 import SortableTabs from "../SortableTabs";
 import SegmentList from "./SegmentList";
@@ -31,7 +37,12 @@ import {
   updateGenerationData,
 } from "@/lib/storage";
 import { ensureUniqueTabStoryIds, getTabStoryId } from "@/lib/scriptFingerprint";
-import { evaluateEditionGate, evaluateStoryReadiness } from "@/lib/editorialGate";
+import {
+  evaluateEditionGate,
+  evaluateScriptGenerationReadiness,
+  evaluateStoryReadiness,
+} from "@/lib/editorialGate";
+import { generateScriptFromCombinedResearch } from "@/lib/articleGenerator";
 import {
   editorialStylePresets,
   resolveEditorialStylePresetId,
@@ -590,6 +601,80 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     setTabs(nextTabs);
   };
 
+  const handleSaveYoutubeDossier = (
+    targetStoryId: string,
+    dossier: TranscriptDossier | undefined
+  ) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const nextTabs = currentTabs.map((tabItem, idx) => {
+      if (idx !== targetIdx) return tabItem;
+      const draftTab: Tab = {
+        ...tabItem,
+        youtubeDossier: dossier,
+      };
+      const readiness = evaluateScriptGenerationReadiness(draftTab);
+      return {
+        ...draftTab,
+        researchState: {
+          ...tabItem.researchState,
+          dossierReviewed: readiness.dossierReviewed,
+          externalSourcesFingerprint: readiness.externalSourcesFingerprint,
+          dossierFingerprint: readiness.dossierFingerprint,
+          combinedFingerprint: readiness.combinedFingerprint,
+          lastUpdatedAt: new Date().toISOString(),
+        },
+      };
+    });
+
+    if (generationId) {
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+  };
+
+  const handleGenerateCombinedScript = async (targetStoryId: string) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const targetTab = currentTabs[targetIdx];
+    let generated: Awaited<ReturnType<typeof generateScriptFromCombinedResearch>>;
+    try {
+      generated = await generateScriptFromCombinedResearch(targetTab);
+    } catch (err) {
+      message.error(
+        err instanceof Error
+          ? err.message
+          : "Impossible de générer le script combiné tant que le dossier n'est pas validé."
+      );
+      return;
+    }
+
+    const latestTabs = getLatestTabsSnapshot();
+    const latestIdx = findTabIndexByTarget(latestTabs, targetStoryId);
+    const applyIdx = latestIdx >= 0 ? latestIdx : targetIdx;
+    const nextTabs = latestTabs.map((tabItem, idx) =>
+      idx === applyIdx ? generated.tab : tabItem
+    );
+
+    if (generationId) {
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+    message.success(
+      `Script combiné généré (${generated.tab.manuscript.segments.length} séquences · provenance horodatée).`
+    );
+  };
+
   const handleChangeStylePreset = (nextPreset: EditorialStylePresetId) => {
     if (!config?.config) return;
     const tokens = editorialStylePresets[nextPreset];
@@ -932,6 +1017,12 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 }
                                 onInsertGdeltChart={(chartSpec) =>
                                   handleInsertGdeltChart(uniqueId, chartSpec)
+                                }
+                                onSaveYoutubeDossier={(dossier) =>
+                                  handleSaveYoutubeDossier(uniqueId, dossier)
+                                }
+                                onGenerateCombinedScript={() =>
+                                  handleGenerateCombinedScript(uniqueId)
                                 }
                                 isSplitView={isSplitView}
                                 onToggleSplitView={() => setIsSplitView(!isSplitView)}

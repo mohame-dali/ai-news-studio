@@ -1,5 +1,12 @@
 import React, { useMemo, useRef, useState } from "react";
-import { BlurRegion, ImageType, MediaAssetType } from "@/types";
+import {
+  AiImageCandidate,
+  BlurRegion,
+  ImageType,
+  MediaAssetType,
+  SegmentType,
+  Tab,
+} from "@/types";
 import { Alert, Button, Form, Input, Modal, Space, Tag, Tooltip, Upload, message } from "antd";
 import ReactCrop, { Crop, PixelCrop } from "react-image-crop";
 import "react-image-crop/dist/ReactCrop.css";
@@ -18,6 +25,9 @@ interface Props {
   onClose: () => void;
   onSave: (asset: MediaAssetType) => void;
   alternativeMedia?: MediaAssetType[];
+  segment?: SegmentType;
+  tab?: Tab;
+  onUpdateAiCandidates?: (candidates: AiImageCandidate[]) => void;
 }
 
 export const EditImage: React.FC<Props> = ({
@@ -25,6 +35,9 @@ export const EditImage: React.FC<Props> = ({
   onClose,
   onSave,
   alternativeMedia = [],
+  segment,
+  tab,
+  onUpdateAiCandidates,
 }) => {
   const [form] = Form.useForm();
   const [activeTool, setActiveTool] = useState<"crop" | "blur">("crop");
@@ -64,6 +77,10 @@ export const EditImage: React.FC<Props> = ({
     aiReviewedBy?: string;
     aiGeneratorProvider?: string;
     promptSummary?: string;
+    provenanceSidecarUrl?: string;
+    imageSha256?: string;
+    sidecarImageSha256?: string;
+    aiTypeLabel?: ImageType["aiTypeLabel"];
     rightsAudit?: ImageType["rightsAudit"];
     originalUrl?: string;
     originalSource?: string;
@@ -88,6 +105,10 @@ export const EditImage: React.FC<Props> = ({
     aiReviewedBy: image?.aiReviewedBy,
     aiGeneratorProvider: image?.aiGeneratorProvider,
     promptSummary: image?.promptSummary,
+    provenanceSidecarUrl: image?.provenanceSidecarUrl,
+    imageSha256: image?.imageSha256,
+    sidecarImageSha256: image?.sidecarImageSha256,
+    aiTypeLabel: image?.aiTypeLabel,
     rightsAudit: image?.rightsAudit,
     originalUrl: image?.url,
     originalSource: image?.source,
@@ -211,6 +232,18 @@ export const EditImage: React.FC<Props> = ({
       ...(assetMeta.promptSummary && !identityOrRightsChanged
         ? { promptSummary: assetMeta.promptSummary }
         : {}),
+      ...(assetMeta.provenanceSidecarUrl && !identityOrRightsChanged
+        ? { provenanceSidecarUrl: assetMeta.provenanceSidecarUrl }
+        : {}),
+      ...(assetMeta.imageSha256 && !identityOrRightsChanged
+        ? { imageSha256: assetMeta.imageSha256 }
+        : {}),
+      ...(assetMeta.sidecarImageSha256 && !identityOrRightsChanged
+        ? { sidecarImageSha256: assetMeta.sidecarImageSha256 }
+        : {}),
+      ...(assetMeta.aiTypeLabel && !identityOrRightsChanged
+        ? { aiTypeLabel: assetMeta.aiTypeLabel }
+        : {}),
       rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: blurRegions.length > 0 ? blurRegions : undefined,
       imageAsset: {
@@ -259,6 +292,10 @@ export const EditImage: React.FC<Props> = ({
         aiReviewedBy: undefined,
         aiGeneratorProvider: undefined,
         promptSummary: undefined,
+        provenanceSidecarUrl: undefined,
+        imageSha256: undefined,
+        sidecarImageSha256: undefined,
+        aiTypeLabel: undefined,
         rightsAudit: undefined,
         originalUrl: result,
         originalSource: "Import local",
@@ -445,6 +482,9 @@ export const EditImage: React.FC<Props> = ({
 
         <ReplaceMedia
           alternativeMedia={alternativeMedia}
+          segment={segment}
+          tab={tab}
+          onUpdateAiCandidates={onUpdateAiCandidates}
           currentMedia={{
             type: "image",
             url: imageUrl,
@@ -459,6 +499,17 @@ export const EditImage: React.FC<Props> = ({
             sourceUrl: assetMeta.sourceUrl,
             localPath: assetMeta.localPath,
             editorialUseAllowed: assetMeta.editorialUseAllowed,
+            provenance: assetMeta.provenance,
+            generatedByAi: assetMeta.generatedByAi,
+            visualStatus: assetMeta.visualStatus,
+            aiReviewedAt: assetMeta.aiReviewedAt,
+            aiReviewedBy: assetMeta.aiReviewedBy,
+            aiGeneratorProvider: assetMeta.aiGeneratorProvider,
+            promptSummary: assetMeta.promptSummary,
+            provenanceSidecarUrl: assetMeta.provenanceSidecarUrl,
+            imageSha256: assetMeta.imageSha256,
+            sidecarImageSha256: assetMeta.sidecarImageSha256,
+            aiTypeLabel: assetMeta.aiTypeLabel,
             rightsAudit: assetMeta.rightsAudit,
             imageAsset: {
               id: assetMeta.id || "img-current",
@@ -482,6 +533,17 @@ export const EditImage: React.FC<Props> = ({
                 sourceUrl: selected.sourceUrl,
                 localPath: selected.localPath,
                 editorialUseAllowed: selected.editorialUseAllowed,
+                provenance: selected.provenance,
+                generatedByAi: selected.generatedByAi,
+                visualStatus: selected.visualStatus,
+                aiReviewedAt: selected.aiReviewedAt,
+                aiReviewedBy: selected.aiReviewedBy,
+                aiGeneratorProvider: selected.aiGeneratorProvider,
+                promptSummary: selected.promptSummary,
+                provenanceSidecarUrl: selected.provenanceSidecarUrl,
+                imageSha256: selected.imageSha256,
+                sidecarImageSha256: selected.sidecarImageSha256,
+                aiTypeLabel: selected.aiTypeLabel,
                 rightsAudit: selected.rightsAudit,
                 originalUrl: selected.url,
                 originalSource: selected.source,

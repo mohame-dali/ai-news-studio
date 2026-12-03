@@ -29,7 +29,7 @@ import MediaAsset from "./MediaAsset";
 import SceneConfigPanel from "./SceneConfigPanel";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
 import { fr } from "@/lib/i18n";
-import { AiVisualStatus, SegmentType, Tab } from "@/types";
+import { AiImageCandidate, AiVisualStatus, SegmentType, Tab } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import {
   applySegmentAiVisualReview,
@@ -37,6 +37,7 @@ import {
   evaluateSegmentMediaRights,
   replaceSegmentMainMedia,
 } from "@/lib/renderedMedia";
+import { verifyCachedAiMediaSidecar } from "@/services/mediaService";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
 
 interface SegmentProps {
@@ -77,6 +78,7 @@ export const Segment: FC<SegmentProps> = ({
   const allMedia =
     form?.getFieldValue(["tabs", manuscriptIndex, "manuscript", "media"]) || [];
 
+  const watchedTab = form?.getFieldValue(["tabs", manuscriptIndex]) as Tab | undefined;
   const watchedSegment = Form.useWatch(
     ["tabs", manuscriptIndex, "manuscript", "segments", position],
     form
@@ -127,8 +129,8 @@ export const Segment: FC<SegmentProps> = ({
     }
   })();
 
-  const handleAiVisualReview = (nextStatus: AiVisualStatus) => {
-    const baseSegment =
+  const handleAiVisualReview = async (nextStatus: AiVisualStatus) => {
+    let baseSegment =
       (form.getFieldValue([
         "tabs",
         manuscriptIndex,
@@ -137,6 +139,36 @@ export const Segment: FC<SegmentProps> = ({
         position,
       ]) as SegmentType | undefined) || watchedSegment;
     if (!baseSegment) return;
+
+    if (
+      nextStatus === "approved" &&
+      baseSegment.mainMedia &&
+      "provenanceSidecarUrl" in baseSegment.mainMedia &&
+      baseSegment.mainMedia.provenanceSidecarUrl
+    ) {
+      const sidecarCheck = await verifyCachedAiMediaSidecar(
+        baseSegment.mainMedia.provenanceSidecarUrl,
+        "imageSha256" in baseSegment.mainMedia ? baseSegment.mainMedia.imageSha256 : undefined
+      );
+      if (!sidecarCheck.ok || !sidecarCheck.imageSha256) {
+        message.error(
+          sidecarCheck.error ||
+            "Vérification du sidecar .meta.json requise avant d'approuver ce visuel IA."
+        );
+        return;
+      }
+      baseSegment = {
+        ...baseSegment,
+        mainMedia: {
+          ...baseSegment.mainMedia,
+          imageSha256:
+            "imageSha256" in baseSegment.mainMedia && baseSegment.mainMedia.imageSha256
+              ? baseSegment.mainMedia.imageSha256
+              : sidecarCheck.imageSha256,
+          sidecarImageSha256: sidecarCheck.imageSha256,
+        },
+      };
+    }
 
     const result = applySegmentAiVisualReview(baseSegment, nextStatus);
     if (!result.ok) {
@@ -220,6 +252,12 @@ export const Segment: FC<SegmentProps> = ({
             <Form.Item name={[position, "customAudio"]} hidden>
               <Input />
             </Form.Item>
+            <Form.Item name={[position, "aiCandidates"]} hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name={[position, "imageBrief"]} hidden>
+              <Input />
+            </Form.Item>
             <Form.Item
               name={[position, "licenseValidated"]}
               valuePropName="checked"
@@ -230,6 +268,23 @@ export const Segment: FC<SegmentProps> = ({
             <MediaAsset
               value={watchedSegment?.mainMedia}
               allMedia={allMedia}
+              segment={watchedSegment}
+              tab={watchedTab}
+              onUpdateAiCandidates={(nextCandidates: AiImageCandidate[]) => {
+                const baseSegment =
+                  (form.getFieldValue([
+                    "tabs",
+                    manuscriptIndex,
+                    "manuscript",
+                    "segments",
+                    position,
+                  ]) as SegmentType | undefined) || watchedSegment;
+                if (!baseSegment) return;
+                syncSegmentUpdate({
+                  ...baseSegment,
+                  aiCandidates: nextCandidates,
+                });
+              }}
               onChange={(nextMedia) => {
                 const baseSegment =
                   (form.getFieldValue([
@@ -366,7 +421,7 @@ export const Segment: FC<SegmentProps> = ({
                           size="small"
                           type={rightsEvaluation.aiVisualStatus === "approved" && !rightsEvaluation.isBlocked ? "primary" : "default"}
                           icon={<CheckCircleOutlined />}
-                          onClick={() => handleAiVisualReview("approved")}
+                          onClick={() => void handleAiVisualReview("approved")}
                           className="text-[11px]"
                         >
                           Valider IA
@@ -376,7 +431,7 @@ export const Segment: FC<SegmentProps> = ({
                           danger
                           type={rightsEvaluation.aiVisualStatus === "rejected" ? "primary" : "default"}
                           icon={<CloseCircleOutlined />}
-                          onClick={() => handleAiVisualReview("rejected")}
+                          onClick={() => void handleAiVisualReview("rejected")}
                           className="text-[11px]"
                         >
                           Refuser IA

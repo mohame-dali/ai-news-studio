@@ -73,8 +73,12 @@ export interface MediaResult {
   visualStatus?: AiVisualStatus;
   generatedByAi?: boolean;
   provenanceSidecarUrl?: string;
+  imageSha256?: string;
+  sidecarImageSha256?: string;
+  aiTypeLabel?: "Illustration générée par IA" | "Reconstitution visuelle";
   promptSummary?: string;
   aiGeneratorProvider?: string;
+  seed?: number;
   fitScore?: number;
 }
 
@@ -140,6 +144,9 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
         ? { provenance: item.provenance }
         : {}),
     ...(item.provenanceSidecarUrl ? { provenanceSidecarUrl: item.provenanceSidecarUrl } : {}),
+    ...(item.imageSha256 ? { imageSha256: item.imageSha256 } : {}),
+    ...(item.sidecarImageSha256 ? { sidecarImageSha256: item.sidecarImageSha256 } : {}),
+    ...(item.aiTypeLabel ? { aiTypeLabel: item.aiTypeLabel } : {}),
     ...(item.promptSummary ? { promptSummary: item.promptSummary } : {}),
     ...(item.aiGeneratorProvider ? { aiGeneratorProvider: item.aiGeneratorProvider } : {}),
     ...(typeof item.fitScore === "number" ? { fitScore: item.fitScore } : {}),
@@ -193,8 +200,12 @@ function mapApiItemToMediaResult(
     description: item.description,
     ...(item.downloadLocation ? { downloadLocation: item.downloadLocation } : {}),
     ...(item.provenanceSidecarUrl ? { provenanceSidecarUrl: item.provenanceSidecarUrl } : {}),
+    ...(item.imageSha256 ? { imageSha256: item.imageSha256 } : {}),
+    ...(item.sidecarImageSha256 ? { sidecarImageSha256: item.sidecarImageSha256 } : {}),
+    ...(item.aiTypeLabel ? { aiTypeLabel: item.aiTypeLabel } : {}),
     ...(item.promptSummary ? { promptSummary: item.promptSummary } : {}),
     ...(item.aiGeneratorProvider ? { aiGeneratorProvider: item.aiGeneratorProvider } : {}),
+    ...(typeof item.seed === "number" ? { seed: item.seed } : {}),
     ...(typeof item.fitScore === "number" ? { fitScore: item.fitScore } : {}),
   };
 }
@@ -243,6 +254,7 @@ export async function generateAiReconstruction(params: {
   width?: number;
   height?: number;
   steps?: number;
+  seed?: number;
 }): Promise<{ ok: boolean; item?: MediaResult; error?: string }> {
   const prompt = params.prompt.trim();
   if (!prompt) {
@@ -288,6 +300,89 @@ export async function generateAiReconstruction(params: {
     return {
       ok: false,
       error: err instanceof Error ? err.message : "Erreur réseau génération IA.",
+    };
+  }
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export async function verifyCachedAiMediaSidecar(
+  sidecarUrl: string,
+  expectedImageSha256?: string
+): Promise<{
+  ok: boolean;
+  imageSha256?: string;
+  digitalSourceType?: string;
+  status?: number;
+  error?: string;
+}> {
+  const cleanUrl = (sidecarUrl || "").trim();
+  if (
+    (!cleanUrl.startsWith("/api/media/cached/") && !cleanUrl.startsWith("/api/media/generated/")) ||
+    !cleanUrl.endsWith(".meta.json")
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: "URL de sidecar IA invalide (chemin /api/media/cached/*.meta.json requis).",
+    };
+  }
+  try {
+    const res = await fetch(cleanUrl, { cache: "no-store" });
+    const data = (await res.json().catch(() => ({}))) as {
+      imageSha256?: string;
+      digitalSourceType?: string;
+      error?: string;
+    };
+    if (res.status === 409) {
+      return {
+        ok: false,
+        status: 409,
+        error:
+          data?.error ||
+          "Intégrité SHA-256 non concordante entre l'image IA et son sidecar .meta.json.",
+      };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: data?.error || `Sidecar IA indisponible (HTTP ${res.status}).`,
+      };
+    }
+    const sidecarSha =
+      typeof data.imageSha256 === "string" ? data.imageSha256.trim().toLowerCase() : "";
+    if (!SHA256_HEX_RE.test(sidecarSha)) {
+      return {
+        ok: false,
+        status: 409,
+        error: "Empreinte SHA-256 absente ou invalide dans le sidecar .meta.json.",
+      };
+    }
+    if (
+      expectedImageSha256 &&
+      expectedImageSha256.trim().toLowerCase() !== sidecarSha
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        error:
+          "L'empreinte SHA-256 du sidecar ne correspond pas à l'empreinte attendue du visuel.",
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      imageSha256: sidecarSha,
+      digitalSourceType: data.digitalSourceType,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Erreur réseau lors de la vérification du sidecar IA.",
     };
   }
 }
