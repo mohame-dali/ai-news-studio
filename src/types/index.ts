@@ -117,7 +117,29 @@ export const customAudioSchema = z.object({
 
 export type CustomAudioType = z.infer<typeof customAudioSchema>;
 
+export const editorialEpistemicStatusEnum = z.enum([
+  "confirmed_fact",
+  "official_explanation",
+  "expert_interpretation",
+  "correlation",
+  "hypothesis",
+  "disputed_or_unknown",
+]);
+export type EditorialEpistemicStatus = z.infer<typeof editorialEpistemicStatusEnum>;
+
+export const sourceTierEnum = z.enum([
+  "official",
+  "independent_press",
+  "press",
+  "licensed_api",
+  "rss_feed",
+  "aggregator",
+]);
+
+export type SourceTier = z.infer<typeof sourceTierEnum>;
+
 export const extractedFactSchema = z.object({
+  id: z.string().optional(),
   fact: z.string(),
   who: z.string().optional(),
   where: z.string().optional(),
@@ -126,6 +148,10 @@ export const extractedFactSchema = z.object({
   date: z.string().optional(),
   numbers: z.array(z.string()).optional(),
   quote: z.string().optional(),
+  sourceId: z.string().optional(),
+  sourceTitle: z.string().optional(),
+  sourceTier: sourceTierEnum.optional(),
+  epistemicStatus: editorialEpistemicStatusEnum.optional(),
 });
 
 export type PersistedExtractedFact = z.infer<typeof extractedFactSchema>;
@@ -139,17 +165,6 @@ export const sourceAccessStatusEnum = z.enum([
 ]);
 
 export type SourceAccessStatus = z.infer<typeof sourceAccessStatusEnum>;
-
-export const sourceTierEnum = z.enum([
-  "official",
-  "independent_press",
-  "press",
-  "licensed_api",
-  "rss_feed",
-  "aggregator",
-]);
-
-export type SourceTier = z.infer<typeof sourceTierEnum>;
 
 export const scriptQualityCheckSchema = z.object({
   hookStrength: z.number().min(0).max(100),
@@ -211,6 +226,178 @@ export const mediaFitScoreSchema = z.object({
 
 export type MediaFitScore = z.infer<typeof mediaFitScoreSchema>;
 
+export const editorialCausalLinkSchema = z.object({
+  label: z.string(),
+  status: editorialEpistemicStatusEnum,
+  mechanism: z.string(),
+  supportingFactIds: z.array(z.string()),
+  sourceIds: z.array(z.string()),
+  attributedTo: z.string().optional(),
+  isPlainExplanation: z.boolean(),
+});
+export type EditorialCausalLink = z.infer<typeof editorialCausalLinkSchema>;
+
+export const editorialImpactedGroupSchema = z.object({
+  group: z.string(),
+  impactType: z.enum(["economic", "social", "institutional", "practical"]),
+  description: z.string(),
+  supported: z.boolean(),
+  figuresOrDates: z.array(z.string()),
+  factIds: z.array(z.string()),
+  sourceIds: z.array(z.string()),
+});
+export type EditorialImpactedGroup = z.infer<typeof editorialImpactedGroupSchema>;
+
+export const editorialQuestionEvaluationSchema = z.object({
+  questionKey: z.enum([
+    "what_happened",
+    "why_happened",
+    "how_mechanism_works",
+    "who_is_responsible",
+    "who_is_affected",
+    "practical_change",
+    "why_it_matters",
+    "not_immediately_obvious",
+    "what_remains_uncertain",
+    "what_happens_next",
+  ]),
+  question: z.string(),
+  relevant: z.boolean(),
+  answered: z.boolean(),
+  reason: z.string(),
+  summary: z.string().optional(),
+  factIds: z.array(z.string()),
+});
+export type EditorialQuestionEvaluation = z.infer<typeof editorialQuestionEvaluationSchema>;
+
+export const editorialNarrativeBeatRoleEnum = z.enum([
+  "HOOK",
+  "WHAT_HAPPENED",
+  "CONTEXT",
+  "WHY_HOW",
+  "WHO_IS_AFFECTED",
+  "CONCRETE_IMPACT",
+  "QUOTES",
+  "WHAT_HAPPENS_NEXT",
+  "VIGILANCE",
+]);
+export type EditorialNarrativeBeatRole = z.infer<typeof editorialNarrativeBeatRoleEnum>;
+
+export const editorialNarrativeBeatPlanSchema = z.object({
+  role: editorialNarrativeBeatRoleEnum,
+  label: z.string(),
+  summary: z.string(),
+  targetWords: z.number().int().positive(),
+  factIds: z.array(z.string()),
+  sourceIds: z.array(z.string()),
+  uncertaintyNote: z.string().optional(),
+});
+export type EditorialNarrativeBeatPlan = z.infer<typeof editorialNarrativeBeatPlanSchema>;
+
+export const editorialReasoningAnalysisSchema = z.object({
+  centralStory: z.object({
+    mainEvent: z.string(),
+    mostImportantFact: z.string(),
+    mostImportantFactId: z.string(),
+    actorsAndInstitutions: z.array(z.string()),
+    centralIssueOrTension: z.string(),
+    keyChangeVsPriorSituation: z.string(),
+  }),
+  background: z.object({
+    priorEventsOrDecisions: z.array(z.string()),
+    legalOrInstitutionalContext: z.array(z.string()),
+    contextRequiredForComprehension: z.string(),
+    contextCompleteness: z.enum(["complete", "partial", "minimal"]),
+    missingContextNotes: z.array(z.string()),
+  }),
+  causalAnalysis: z.object({
+    links: z.array(editorialCausalLinkSchema),
+    unknownOrDisputedCauses: z.array(z.string()),
+    plainMechanismSummary: z.string(),
+  }),
+  consequencesAndImpact: z.object({
+    affectedGroups: z.array(editorialImpactedGroupSchema),
+    figuresAndDeadlines: z.array(z.string()),
+    mechanismToPublicImpact: z.string(),
+    impactLimitationsNote: z.string().optional(),
+  }),
+  overlookedDimension: z.object({
+    angle: z.string().optional(),
+    angleType: z
+      .enum([
+        "announcement_vs_implementation",
+        "short_vs_long_term",
+        "indirect_consequence",
+        "claims_vs_facts_gap",
+        "none_grounded",
+      ])
+      .default("none_grounded"),
+    explanation: z.string(),
+    factIds: z.array(z.string()),
+    grounded: z.boolean(),
+  }),
+  uncertaintyAndNextSteps: z.object({
+    unconfirmedPoints: z.array(z.string()),
+    contradictions: z.array(z.string()),
+    missingEvidence: z.array(z.string()),
+    pendingDecisionsOrDeadlines: z.array(z.string()),
+    nextStepsSummary: z.string(),
+  }),
+  selectedQuestions: z.array(editorialQuestionEvaluationSchema),
+  narrativePlan: z.object({
+    recommendedAngle: z.string(),
+    recommendedFormatHint: z.enum(["DAILY_NEWS", "EXPLAINER"]),
+    explanatoryPotential: z.number().min(0).max(100),
+    isBreakingLimitedUpdate: z.boolean(),
+    beats: z.array(editorialNarrativeBeatPlanSchema),
+    hookAngles: z.array(z.string()),
+  }),
+  evidenceGaps: z.array(z.string()),
+  traceableFacts: z.array(extractedFactSchema),
+});
+export type EditorialReasoningAnalysis = z.infer<typeof editorialReasoningAnalysisSchema>;
+
+export const editorialValueFindingsSchema = z.object({
+  missingInformation: z.array(z.string()),
+  unsupportedInformation: z.array(z.string()),
+  unnecessaryInformation: z.array(z.string()),
+  repetitiveInformation: z.array(z.string()),
+  usefulExplanatoryInformation: z.array(z.string()),
+});
+export type EditorialValueFindings = z.infer<typeof editorialValueFindingsSchema>;
+
+export const editorialValueAssessmentSchema = z.object({
+  informationValue: z.number().min(0).max(100),
+  contextualValue: z.number().min(0).max(100),
+  explanatoryValue: z.number().min(0).max(100),
+  practicalValue: z.number().min(0).max(100),
+  analyticalValue: z.number().min(0).max(100),
+  clarity: z.number().min(0).max(100),
+  evidenceQuality: z.number().min(0).max(100),
+  overallScore: z.number().min(0).max(100),
+  depthClassification: z.enum([
+    "deep_explainer",
+    "standard_brief",
+    "short_update_limited_depth",
+  ]),
+  findings: editorialValueFindingsSchema,
+  warnings: z.array(z.string()),
+});
+export type EditorialValueAssessment = z.infer<typeof editorialValueAssessmentSchema>;
+
+export const editorialIntelligenceBundleSchema = z.object({
+  version: z.literal("p3.1"),
+  analyzedAt: z.string(),
+  sourceHierarchyUsed: z.array(z.string()),
+  generatorMode: z.enum(["ollama", "deterministic"]),
+  fallbackUsed: z.boolean(),
+  fallbackReason: z.string().optional(),
+  validationIssues: z.array(z.string()),
+  reasoning: editorialReasoningAnalysisSchema,
+  valueAssessment: editorialValueAssessmentSchema,
+});
+export type EditorialIntelligenceBundle = z.infer<typeof editorialIntelligenceBundleSchema>;
+
 export const tabSourceMetadataSchema = z.object({
   facts: z.array(extractedFactSchema).optional(),
   extractedAt: z.string().optional(),
@@ -220,6 +407,7 @@ export const tabSourceMetadataSchema = z.object({
   canonicalPublisher: z.string().optional(),
   independentSourceCount: z.number().int().positive().optional(),
   scriptQuality: scriptQualityCheckSchema.optional(),
+  editorialIntelligence: editorialIntelligenceBundleSchema.optional(),
 });
 
 export type TabSourceMetadata = z.infer<typeof tabSourceMetadataSchema>;
@@ -752,6 +940,10 @@ export const segmentSchema = z.object({
   slotType: segmentSlotTypeEnum.optional(),
   slotLabel: z.string().optional(),
   hookVariants: z.array(z.string()).optional(),
+  sourceFactIds: z.array(z.string()).optional(),
+  sourceIds: z.array(z.string()).optional(),
+  narrativeRole: editorialNarrativeBeatRoleEnum.optional(),
+  repetitionWarning: z.string().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
   rightsAuditHistory: z.array(mediaRightsAuditSchema).optional(),
@@ -774,6 +966,7 @@ export const manuscriptSchema = z.object({
     voice: z.string().optional(),
     isSensitive: z.boolean().optional(),
     scriptQuality: scriptQualityCheckSchema.optional(),
+    editorialIntelligence: editorialIntelligenceBundleSchema.optional(),
     sources: z.array(z.object({ name: z.string(), url: z.string().optional() })).optional(),
     prompt: z.array(z.any()).optional(),
     generatedSegments: z.array(segmentSchema).optional(),
@@ -1225,9 +1418,13 @@ export interface ScriptProvenance {
   combinedFingerprint: string;
   generatedAt: string;
   generatorMode?: "ollama" | "deterministic";
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
   sourceCount?: number;
   verifiedClaimIds?: string[];
   rejectedClaimIds?: string[];
+  sourceFactIds?: string[];
+  traceabilityCoverage?: number;
   quotedCount?: number;
   attributionNotes?: string[];
 }
@@ -1261,6 +1458,7 @@ export type Tab = {
   voice?: string;
   accessStatus?: SourceAccessStatus;
   scriptQuality?: ScriptQualityCheck;
+  editorialIntelligence?: EditorialIntelligenceBundle;
   youtubeDossier?: TranscriptDossier;
   researchState?: StoryResearchState;
   scriptProvenance?: ScriptProvenance;

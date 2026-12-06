@@ -47,6 +47,10 @@ export const AddFetchedArticle: FC<Props> = ({ open, setOpen, onChange }) => {
         editorialStatus: "script_generated",
         originalArticle: res.sourceArticle,
         ...(res.sourceMetadata ? { sourceMetadata: res.sourceMetadata } : {}),
+        ...(res.editorialBeats ? { editorialBeats: res.editorialBeats } : {}),
+        ...(res.editorialIntelligence
+          ? { editorialIntelligence: res.editorialIntelligence }
+          : {}),
         originalScriptSnapshot: res.manuscript.segments.map((s) => s.text || ""),
         revisions: [
           {

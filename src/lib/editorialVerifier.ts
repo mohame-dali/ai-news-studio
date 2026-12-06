@@ -207,9 +207,62 @@ export function verifyScriptAgainstSource(
       }
     }
 
-    // 2. Détection des nombres écrits en lettres (ex: douze, vingt)
+    // 2. Détection des nombres écrits en lettres (simples et composés : vingt-deux, soixante-dix, quatre-vingts...)
+    const compoundMatches =
+      segText
+        .toLowerCase()
+        .match(/\b(?:quatre-vingt(?:s|-dix(?:-(?:sept|huit|neuf))?|-(?:un|deux|trois|quatre|cinq|six|sept|huit|neuf))?|soixante-(?:et-onze|dix(?:-(?:sept|huit|neuf))?|onze|douze|treize|quatorze|quinze|seize)|(?:vingt|trente|quarante|cinquante|soixante)(?:-et-un|-(?:deux|trois|quatre|cinq|six|sept|huit|neuf)))\b/gi) ||
+      [];
+    const COMPOUND_VALUES: Record<string, number> = {
+      "quatre-vingt": 80,
+      "quatre-vingts": 80,
+      "quatre-vingt-dix": 90,
+      "soixante-dix": 70,
+    };
+    const coveredByCompound = new Set<string>();
+    for (const comp of compoundMatches) {
+      const compNorm = comp.toLowerCase();
+      compNorm.split("-").forEach((part) => coveredByCompound.add(part));
+      let val = COMPOUND_VALUES[compNorm];
+      if (val === undefined) {
+        if (compNorm.startsWith("quatre-vingt-dix-")) {
+          val = 90 + (FRENCH_NUMBER_WORDS[compNorm.split("-").pop() || ""] || 0);
+        } else if (compNorm.startsWith("quatre-vingt-")) {
+          val = 80 + (FRENCH_NUMBER_WORDS[compNorm.split("-").pop() || ""] || 0);
+        } else if (compNorm.startsWith("soixante-")) {
+          const tail = compNorm.replace(/^soixante-(?:et-)?/, "");
+          val = 60 + (FRENCH_NUMBER_WORDS[tail] || 0);
+        } else {
+          const parts = compNorm.split("-");
+          const tens = FRENCH_NUMBER_WORDS[parts[0]] || 0;
+          const unit = FRENCH_NUMBER_WORDS[parts[parts.length - 1]] || 0;
+          val = tens + unit;
+        }
+      }
+      if (val > 0) {
+        const hasCompound = sourceFullClean.includes(cleanText(compNorm));
+        const hasDigit = sourceNumericClean.includes(String(val));
+        if (!hasCompound && !hasDigit) {
+          segmentHadAlert = true;
+          alerts.push({
+            id: `alert-wordnum-${index}-${compNorm}`,
+            category: "chiffre",
+            severity: "warning",
+            segmentIndex: index + 1,
+            segmentId: seg.id,
+            term: comp,
+            explanation: `Le nombre composé « ${comp} » (${val}) ne figure pas dans la source.`,
+            suggestedAction: "Validez la conformité de ce montant avec l'article d'origine.",
+          });
+        }
+      }
+    }
+
     const words = segText.toLowerCase().split(/[^\wà-öø-ÿ]+/);
-    for (const w of words) {
+    for (let wi = 0; wi < words.length; wi++) {
+      const w = words[wi];
+      if (!w || coveredByCompound.has(w)) continue;
+      if ((w === "cent" || w === "cents") && words[wi - 1] === "pour") continue;
       if (FRENCH_NUMBER_WORDS[w] !== undefined && w.length > 2) {
         const val = FRENCH_NUMBER_WORDS[w];
         const hasWord = sourceFullClean.includes(cleanText(w));
@@ -535,17 +588,19 @@ export function evaluateScriptQuality(
   let fillerCount = 0;
   for (const segText of segmentTexts) {
     const segClean = cleanText(segText);
-    const words = segText.split(/\s+/).filter(Boolean);
-    if (words.length > maxWords + 2) {
-      longSentenceCount += 1;
-      readabilityScore -= words.length > 22 ? 25 : 14;
-    }
     const subSentences = segText
       .split(/[.!?;]+/)
       .map((s) => s.trim())
-      .filter((s) => s.split(/\s+/).length >= 3);
-    if (subSentences.length >= 3 || (segText.match(/,/g) || []).length >= 3) {
-      readabilityScore -= 12;
+      .filter((s) => s.split(/\s+/).filter(Boolean).length >= 2);
+    for (const sub of subSentences) {
+      const subWords = sub.split(/\s+/).filter(Boolean);
+      if (subWords.length > maxWords + 5) {
+        longSentenceCount += 1;
+        readabilityScore -= subWords.length > 26 ? 20 : 10;
+      }
+    }
+    if (subSentences.length >= 4 || (segText.match(/,/g) || []).length >= 4) {
+      readabilityScore -= 10;
     }
     if (FILLER_TRANSITION_REGEX.test(segClean)) {
       fillerCount += 1;

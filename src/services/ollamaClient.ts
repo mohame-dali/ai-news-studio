@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  EditorialReasoningAnalysis,
   NewsCategory,
   NewsGroupItem,
   RankedNewsItem,
@@ -1001,6 +1002,12 @@ Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description fac
   throw new Error("Extraction des faits insuffisante : au moins 5 faits vérifiables sont requis.");
 }
 
+export interface SectionEditorialContext {
+  reasoningSummary?: string;
+  customPromptDirective?: string;
+  allowMultiSentence?: boolean;
+}
+
 /**
  * Step 4.2.b — Section Script Generation with retry logic and strict Zod validation.
  */
@@ -1011,10 +1018,11 @@ export async function generateSectionWithOllama(
   wordBudget: number,
   isSensitive: boolean,
   model = "jpacifico/chocolatine-2.1:q4_k_m",
-  attempt = 1
+  attempt = 1,
+  editorialContext?: SectionEditorialContext
 ): Promise<string[]> {
   const factsFormatted = facts
-    .map((f, i) => `${i + 1}. ${f.fact}${f.number ? ` (Chiffre: ${f.number})` : ""}${f.where ? ` [Lieu: ${f.where}]` : ""}`)
+    .map((f, i) => `[fact-${i + 1}] ${f.fact}${f.number ? ` (Chiffre: ${f.number})` : ""}${f.where ? ` [Lieu: ${f.where}]` : ""}${f.when ? ` [Date: ${f.when}]` : ""}`)
     .join("\n");
 
   let sectionRules = "";
@@ -1022,29 +1030,43 @@ export async function generateSectionWithOllama(
     sectionRules =
       "Accroche : énonce directement le fait majeur le plus marquant et concret, avec un chiffre, lieu ou nom précis tiré des faits. Zéro promesse ('ça va changer votre vie'), zéro formule de bienvenue vague.";
   } else if (sectionKey === "contexte") {
-    sectionRules = "Contexte : expose les causes directes, l'historique récent et les acteurs impliqués.";
+    sectionRules = "Contexte : expose les causes directes, les antécédents ou le mécanisme utile pour comprendre l'enjeu, en respectant le degré de certitude.";
   } else if (sectionKey === "faits_cles") {
-    sectionRules = "Faits clés : détaille les chiffres vérifiés, les événements matériels et les faits confirmés.";
+    sectionRules = "Faits clés : détaille les chiffres vérifiés, les acteurs et les événements matériels sans répéter l'accroche.";
   } else if (sectionKey === "impact") {
     sectionRules =
-      "Impact citoyen : énonce les retombées concrètes pour les citoyens UNIQUEMENT si les faits l'indiquent explicitement. Sinon, écris ce qui est confirmé et ce qui demeure inconnu. Ne JAMAIS inventer de conséquence.";
+      "Impact citoyen : explique concrètement qui est concerné et comment, UNIQUEMENT si les faits l'indiquent explicitement. Sinon, écris sobrement ce qui reste à préciser.";
   } else if (sectionKey === "suite") {
     if (isSensitive) {
       sectionRules =
         "Clôture : reste sobre et factuel. SUJET SENSIBLE : aucune question d'engagement et aucune procédure non mentionnée dans les faits.";
     } else {
       sectionRules =
-        "Question finale : pose une question neutre sur le sujet, sans introduire de fait ni de prochaine étape non sourcée. Si l'article ne mentionne aucune étape future, réponds EXACTEMENT : 'Les prochaines étapes ne sont pas encore connues.'";
+        "Suite / Clôture : précise les prochaines échéances si elles figurent dans les faits, ou pose une question neutre sans introduire de fait nouveau.";
     }
   }
 
+  const maxSentenceWords = sectionKey === "accroche" ? 15 : 18;
+  const targetSentencesHint =
+    sectionKey === "accroche" || wordBudget < 20
+      ? "1 phrase courte (8 à 15 mots)"
+      : `1 à 3 phrases courtes (max ${wordBudget} mots au total, 18 mots max par phrase)`;
+
+  const reasoningBlock = editorialContext?.reasoningSummary
+    ? `\nAnalyse éditoriale vérifiée :\n${editorialContext.reasoningSummary}`
+    : "";
+  const directiveBlock = editorialContext?.customPromptDirective
+    ? `\nAngle demandé (sans jamais inventer de fait) : ${editorialContext.customPromptDirective.slice(0, 220)}`
+    : "";
+
   const prompt = `${EDITORIAL_RULES_PROMPT}
 Emplacement unique à rédiger pour ce passage : "${sectionLabel}" (${sectionKey}).
+Budget cible : ${targetSentencesHint}.
 Faits vérifiés disponibles :
-${factsFormatted}
+${factsFormatted}${reasoningBlock}${directiveBlock}
 Consigne de section : ${sectionRules}
-Style oral TikTok : voix active, zéro transition creuse ("en effet", "par ailleurs", "il est à noter que"), zéro formule d'ouverture robotique ("Voici les 5 informations..."), une idée par phrase entre 8 et 14 mots maximum. N'ajoute aucun fait hors de la liste.
-Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle orale de 8 à 14 mots."]}`;
+Style oral français : voix active, zéro transition creuse ("en effet", "par ailleurs", "il est à noter que"), zéro formule d'ouverture robotique. N'ajoute aucun fait hors de la liste.
+Réponds uniquement en JSON sous le format : {"lines": ["Phrase orale factuelle et fluide."]}`;
 
   let skipRetry = false;
   try {
@@ -1063,7 +1085,7 @@ Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle or
           prompt,
           stream: false,
           format: "json",
-          options: { temperature: 0.2, num_predict: 512 },
+          options: { temperature: 0.2, num_predict: 640 },
         }),
         signal: controller.signal,
       });
@@ -1082,11 +1104,23 @@ Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle or
           const validated = sectionScriptSchema.safeParse(parsed);
           if (validated.success && validated.data.lines.length > 0) {
             const sanitized = validated.data.lines
-              .map((line) => sanitizeSpokenFrenchSentence(line, 14))
+              .map((line) => sanitizeSpokenFrenchSentence(line, maxSentenceWords))
               .filter(Boolean);
-            const enforced = enforceMaxWordsPerSentence(sanitized, 14);
+            const enforced = enforceMaxWordsPerSentence(sanitized, maxSentenceWords);
             if (enforced.length >= 1) {
-              return [enforced[0]];
+              if (sectionKey === "accroche" || editorialContext?.allowMultiSentence === false || wordBudget < 20) {
+                return [enforced[0]];
+              }
+              const acceptedLines: string[] = [];
+              let wordTotal = 0;
+              for (const line of enforced) {
+                const count = line.split(/\s+/).filter(Boolean).length;
+                if (acceptedLines.length > 0 && wordTotal + count > wordBudget + 6) break;
+                acceptedLines.push(line);
+                wordTotal += count;
+                if (acceptedLines.length >= 3) break;
+              }
+              return acceptedLines.length > 0 ? acceptedLines : [enforced[0]];
             }
           }
         }
@@ -1099,7 +1133,16 @@ Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle or
   // If first attempt failed, retry once (Step 4.8) unless Ollama is unreachable
   if (!skipRetry && attempt < 2) {
     console.log(`[Section Script] Retrying section "${sectionKey}" once...`);
-    return generateSectionWithOllama(sectionKey, sectionLabel, facts, wordBudget, isSensitive, model, attempt + 1);
+    return generateSectionWithOllama(
+      sectionKey,
+      sectionLabel,
+      facts,
+      wordBudget,
+      isSensitive,
+      model,
+      attempt + 1,
+      editorialContext
+    );
   }
 
   markOllamaFallback(`[Section Script] Repli déterministe pour la section "${sectionKey}".`);
@@ -1116,6 +1159,186 @@ Réponds uniquement en JSON sous le format : {"lines": ["Une phrase factuelle or
       ? "Les autorités poursuivent le suivi de cette situation."
       : "Quelle conséquence vous paraît la plus décisive ?";
 
-  const cleanFallback = sanitizeSpokenFrenchSentence(relevantFact || "", 14);
+  const cleanFallback = sanitizeSpokenFrenchSentence(relevantFact || "", maxSentenceWords);
   return [cleanFallback || "Information vérifiée par la rédaction."];
+}
+
+export const explanatoryNarrativeResponseSchema = z.object({
+  beats: z
+    .array(
+      z.object({
+        role: z.string(),
+        text: z.string().min(4),
+        factIds: z.array(z.string()).optional(),
+      })
+    )
+    .min(3),
+  hookVariants: z.array(z.string()).optional(),
+  editorialBeats: z
+    .object({
+      quoi: z.string().optional(),
+      pourquoi: z.string().optional(),
+      pourLaFrance: z.string().optional(),
+    })
+    .optional(),
+});
+
+export type SynthesizedExplanatoryNarrative = z.infer<typeof explanatoryNarrativeResponseSchema>;
+
+export interface ExplanatorySynthesisResult {
+  ok: boolean;
+  data?: SynthesizedExplanatoryNarrative;
+  fallbackReason?: string;
+}
+
+/**
+ * P3.1 Editorial Intelligence Synthesis with Ollama.
+ * Transforms structured EditorialReasoningAnalysis (with fact IDs & epistemic labels) into natural spoken French.
+ */
+export async function synthesizeExplanatoryNarrativeWithOllama(params: {
+  title: string;
+  reasoning: EditorialReasoningAnalysis;
+  isSensitive: boolean;
+  angleDirective?: string;
+  directQuotes?: Array<{ quote: string; speaker?: string; channelTitle?: string }>;
+  model?: string;
+  timeoutMs?: number;
+}): Promise<ExplanatorySynthesisResult> {
+  const {
+    title,
+    reasoning,
+    isSensitive,
+    angleDirective,
+    directQuotes = [],
+    model = "jpacifico/chocolatine-2.1:q4_k_m",
+    timeoutMs = 45000,
+  } = params;
+
+  const traceableLines = reasoning.traceableFacts
+    .slice(0, 12)
+    .map(
+      (f, idx) =>
+        `[${f.id || `fact-${idx + 1}`}] (${f.sourceTier || "press"} · ${f.epistemicStatus || "confirmed_fact"}) ${f.fact}`
+    )
+    .join("\n");
+
+  const planLines = reasoning.narrativePlan.beats
+    .map(
+      (b) =>
+        `- ${b.role} (${b.label}, cible ~${b.targetWords} mots, factIds: ${b.factIds.join(", ") || "fact-1"}) : ${b.summary}${b.uncertaintyNote ? ` [Limite : ${b.uncertaintyNote}]` : ""}`
+    )
+    .join("\n");
+
+  const causalLines = reasoning.causalAnalysis.links
+    .map((l) => `- [${l.status}] ${l.mechanism} (facts: ${l.supportingFactIds.join(", ")})`)
+    .join("\n");
+
+  const quotesLines =
+    directQuotes.length > 0
+      ? directQuotes
+          .slice(0, 2)
+          .map((q) => `- ${q.speaker || q.channelTitle || "Intervenant"} : « ${q.quote} »`)
+          .join("\n")
+      : "Aucune citation directe requise.";
+
+  const prompt = `${EDITORIAL_RULES_PROMPT}
+Tu rédiges un script journalistique explicatif oral pour AI News Studio.
+SUJET : ${title}
+SENSIBLE : ${isSensitive ? "OUI (ton sobre et neutre, zéro sensationnalisme, aucune question d'engagement)" : "NON"}
+${angleDirective ? `ANGLE ÉDITORIAL DEMANDÉ (consigne rédactionnelle uniquement, aucun fait inventé) : ${angleDirective.slice(0, 220)}` : ""}
+
+RAISONNEMENT ÉDITORIAL STRUCTURÉ :
+- Fait central [${reasoning.centralStory.mostImportantFactId}] : ${reasoning.centralStory.mostImportantFact}
+- Ce qui change : ${reasoning.centralStory.keyChangeVsPriorSituation}
+- Contexte utile : ${reasoning.background.contextRequiredForComprehension}
+- Mécanismes & causalités (RESPECTE IMPÉRATIVEMENT LE STATUT DE CERTITUDE) :
+${causalLines || "- Aucun mécanisme supplémentaire établi."}
+- Impact & publics : ${reasoning.consequencesAndImpact.mechanismToPublicImpact}
+${reasoning.overlookedDimension.grounded ? `- Dimension moins visible : ${reasoning.overlookedDimension.explanation}` : ""}
+- Limites / incertitudes / suite : ${reasoning.uncertaintyAndNextSteps.nextStepsSummary}
+
+PLAN NARRATIF À PRODUIRE (respecte chaque rôle sans répéter les faits d'une séquence à l'autre) :
+${planLines}
+
+CITATIONS ATTRIBUÉES DISPONIBLES :
+${quotesLines}
+
+FAITS VÉRIFIÉS TRAÇABLES :
+${traceableLines}
+
+Réponds UNIQUEMENT en JSON strict :
+{
+  "beats": [
+    {"role": "HOOK", "text": "...", "factIds": ["fact-1"]},
+    {"role": "WHAT_HAPPENED", "text": "...", "factIds": ["fact-2"]},
+    {"role": "WHY_HOW", "text": "...", "factIds": ["fact-3"]},
+    {"role": "CONCRETE_IMPACT", "text": "...", "factIds": ["fact-4"]},
+    {"role": "WHAT_HAPPENS_NEXT", "text": "...", "factIds": ["fact-5"]}
+  ],
+  "hookVariants": ["Variante chiffre/fait", "Variante impact concret", "Variante enjeu/tension"],
+  "editorialBeats": {"quoi": "...", "pourquoi": "...", "pourLaFrance": "..."}
+}`;
+
+  try {
+    const status = await checkOllamaConnection(1500);
+    if (!status.reachable) {
+      return {
+        ok: false,
+        fallbackReason: status.error || "Ollama hors ligne — mode déterministe activé.",
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch("/api/ollama/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        model,
+        prompt,
+        stream: false,
+        format: "json",
+        options: { temperature: 0.2, num_predict: 1200 },
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        fallbackReason: `Ollama HTTP ${res.status} — repli déterministe appliqué.`,
+      };
+    }
+
+    const data = await res.json();
+    let raw = typeof data === "string" ? data : data?.response || data?.message?.content || "";
+    raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      return {
+        ok: false,
+        fallbackReason: "Réponse Ollama sans JSON structuré — repli déterministe appliqué.",
+      };
+    }
+
+    const parsed = JSON.parse(jsonMatch[0]);
+    const validated = explanatoryNarrativeResponseSchema.safeParse(parsed);
+    if (!validated.success) {
+      return {
+        ok: false,
+        fallbackReason: "Schéma JSON Ollama invalide — repli déterministe appliqué.",
+      };
+    }
+
+    return { ok: true, data: validated.data };
+  } catch (err) {
+    return {
+      ok: false,
+      fallbackReason:
+        err instanceof Error
+          ? `Synthèse Ollama indisponible (${err.message}) — repli déterministe appliqué.`
+          : "Synthèse Ollama indisponible — repli déterministe appliqué.",
+    };
+  }
 }

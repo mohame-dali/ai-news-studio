@@ -537,6 +537,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           editorialStatus: "script_generated" as const,
           originalArticle: enrichedSource,
           ...(enrichedSourceMetadata ? { sourceMetadata: enrichedSourceMetadata } : {}),
+          ...(result.editorialBeats ? { editorialBeats: result.editorialBeats } : {}),
+          ...(result.editorialIntelligence
+            ? { editorialIntelligence: result.editorialIntelligence }
+            : {}),
           durationOption: values.durationOption || "standard",
           isSensitive: cleanedManuscript.meta.isSensitive,
           sources: cleanedManuscript.meta.sources,

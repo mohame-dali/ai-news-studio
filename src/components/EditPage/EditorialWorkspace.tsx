@@ -23,6 +23,7 @@ import {
 import {
   AuditOutlined,
   BgColorsOutlined,
+  BulbOutlined,
   CheckCircleOutlined,
   ExclamationCircleOutlined,
   EyeOutlined,
@@ -55,6 +56,7 @@ import {
   evaluateScriptQuality,
   verifyScriptAgainstSource,
 } from "@/lib/editorialVerifier";
+import { recomputeTabEditorialIntelligence } from "@/lib/editorialIntelligence";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import {
   evaluateScriptGenerationReadiness,
@@ -134,6 +136,7 @@ export const EditorialWorkspace: FC<Props> = ({
   const [kokoroAvailable, setKokoroAvailable] = useState(false);
   const [gdeltLoading, setGdeltLoading] = useState(false);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
+  const [showIntelligenceDetails, setShowIntelligenceDetails] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -191,6 +194,10 @@ export const EditorialWorkspace: FC<Props> = ({
       scriptQuality.contextCoverage) /
       4
   );
+
+  const editorialIntelligence = useMemo(() => {
+    return recomputeTabEditorialIntelligence(tab, scriptQuality);
+  }, [tab, scriptQuality]);
 
   const researchReadiness = useMemo(() => {
     return evaluateScriptGenerationReadiness(tab);
@@ -550,6 +557,165 @@ export const EditorialWorkspace: FC<Props> = ({
                 </ul>
               }
             />
+          )}
+        </div>
+      )}
+
+      {/* P3.1 Editorial Intelligence & Editorial Value Summary */}
+      {editorialIntelligence && (
+        <div className="mt-3 p-2.5 rounded-lg border border-indigo-200/80 dark:border-indigo-900/70 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2">
+          <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+            <Flex align="center" gap={6} wrap="wrap" className="min-w-0 flex-1">
+              <BulbOutlined className="text-indigo-600 shrink-0" />
+              <Text strong className="text-xs text-indigo-950 dark:text-indigo-200 truncate max-w-[440px]">
+                Angle : {editorialIntelligence.reasoning.narrativePlan.recommendedAngle}
+              </Text>
+              <Tag
+                color={
+                  editorialIntelligence.valueAssessment.overallScore >= 75
+                    ? "success"
+                    : editorialIntelligence.valueAssessment.overallScore >= 55
+                      ? "blue"
+                      : "warning"
+                }
+                className="!mr-0 text-[11px] font-semibold"
+              >
+                Valeur éditoriale : {editorialIntelligence.valueAssessment.overallScore}%
+              </Tag>
+              <Tag color="geekblue" className="!mr-0 text-[11px]">
+                {editorialIntelligence.reasoning.narrativePlan.recommendedFormatHint === "EXPLAINER"
+                  ? "Format : Décryptage"
+                  : "Format : Brève JT"}{" "}
+                ({editorialIntelligence.reasoning.narrativePlan.explanatoryPotential}%)
+              </Tag>
+              <Tooltip
+                title={
+                  editorialIntelligence.fallbackReason ||
+                  (editorialIntelligence.generatorMode === "ollama"
+                    ? "Synthèse générée via Ollama et validée contre les sources."
+                    : "Synthèse déterministe fondée strictement sur les faits extraits.")
+                }
+              >
+                <Tag
+                  color={editorialIntelligence.generatorMode === "ollama" ? "purple" : "default"}
+                  className="!mr-0 text-[11px]"
+                >
+                  {editorialIntelligence.generatorMode === "ollama" ? "Ollama validé" : "Mode déterministe"}
+                </Tag>
+              </Tooltip>
+              {editorialIntelligence.valueAssessment.warnings.length > 0 && (
+                <Tag color="warning" className="!mr-0 text-[11px]">
+                  {editorialIntelligence.valueAssessment.warnings.length} point(s) d&apos;attention
+                </Tag>
+              )}
+            </Flex>
+            <Button
+              size="small"
+              type="link"
+              className="px-1 text-xs"
+              onClick={() => setShowIntelligenceDetails((prev) => !prev)}
+            >
+              {showIntelligenceDetails ? "Masquer l'analyse" : "Analyse & valeur éditoriale"}
+            </Button>
+          </Flex>
+
+          {showIntelligenceDetails && (
+            <div className="pt-2 border-t border-indigo-200/60 dark:border-indigo-800/50 space-y-2 text-xs">
+              <Row gutter={[10, 8]}>
+                <Col xs={24} md={12}>
+                  <Text strong className="block text-[11px] uppercase tracking-wider text-gray-500">
+                    Fait central & ce qui change
+                  </Text>
+                  <Paragraph className="mb-1 text-xs text-gray-800 dark:text-gray-200">
+                    {editorialIntelligence.reasoning.centralStory.mostImportantFact}
+                  </Paragraph>
+                  {editorialIntelligence.reasoning.causalAnalysis.links.length > 0 && (
+                    <div className="space-y-1 mt-1">
+                      <Text strong className="block text-[11px] uppercase tracking-wider text-gray-500">
+                        Causes & statut épistémique
+                      </Text>
+                      {editorialIntelligence.reasoning.causalAnalysis.links.slice(0, 3).map((link, idx) => (
+                        <div key={`cl-${idx}`} className="text-[11px] text-gray-700 dark:text-gray-300">
+                          <Tag color="blue" className="!mr-1 text-[10px]">
+                            {link.status}
+                          </Tag>
+                          {link.mechanism}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </Col>
+                <Col xs={24} md={12}>
+                  <Text strong className="block text-[11px] uppercase tracking-wider text-gray-500">
+                    Publics concernés & angles
+                  </Text>
+                  <Paragraph className="mb-1 text-xs text-gray-800 dark:text-gray-200">
+                    {editorialIntelligence.reasoning.consequencesAndImpact.affectedGroups.length > 0
+                      ? editorialIntelligence.reasoning.consequencesAndImpact.affectedGroups
+                          .map((g) => g.group)
+                          .join(" · ")
+                      : editorialIntelligence.reasoning.consequencesAndImpact.impactLimitationsNote ||
+                        "Publics concernés non précisés dans la source."}
+                  </Paragraph>
+                  {editorialIntelligence.reasoning.overlookedDimension.grounded && (
+                    <Paragraph className="mb-1 text-[11px] text-indigo-800 dark:text-indigo-200">
+                      <strong>Angle nuancé :</strong> {editorialIntelligence.reasoning.overlookedDimension.explanation}
+                    </Paragraph>
+                  )}
+                  <Text strong className="block text-[11px] uppercase tracking-wider text-gray-500 mt-1">
+                    Incertitudes / lacunes source
+                  </Text>
+                  <Paragraph className="mb-0 text-[11px] text-gray-600 dark:text-gray-300">
+                    {editorialIntelligence.reasoning.evidenceGaps[0] ||
+                      editorialIntelligence.reasoning.uncertaintyAndNextSteps.nextStepsSummary}
+                  </Paragraph>
+                </Col>
+              </Row>
+
+              <Flex wrap="wrap" gap={6} className="pt-1">
+                <Tag className="!mr-0 text-[11px]">
+                  Info : {editorialIntelligence.valueAssessment.informationValue}%
+                </Tag>
+                <Tag className="!mr-0 text-[11px]">
+                  Contexte : {editorialIntelligence.valueAssessment.contextualValue}%
+                </Tag>
+                <Tag className="!mr-0 text-[11px]">
+                  Explication : {editorialIntelligence.valueAssessment.explanatoryValue}%
+                </Tag>
+                <Tag className="!mr-0 text-[11px]">
+                  Pratique : {editorialIntelligence.valueAssessment.practicalValue}%
+                </Tag>
+                <Tag className="!mr-0 text-[11px]">
+                  Analyse : {editorialIntelligence.valueAssessment.analyticalValue}%
+                </Tag>
+                <Tag className="!mr-0 text-[11px]">
+                  Clarté : {editorialIntelligence.valueAssessment.clarity}%
+                </Tag>
+                <Tag className="!mr-0 text-[11px]">
+                  Preuve : {editorialIntelligence.valueAssessment.evidenceQuality}%
+                </Tag>
+              </Flex>
+
+              {editorialIntelligence.valueAssessment.warnings.length > 0 && (
+                <Alert
+                  type={
+                    editorialIntelligence.valueAssessment.findings.unsupportedInformation.length > 0
+                      ? "warning"
+                      : "info"
+                  }
+                  showIcon
+                  className="text-xs py-1.5"
+                  title="Alertes de valeur éditoriale"
+                  description={
+                    <ul className="list-disc list-inside mb-0">
+                      {editorialIntelligence.valueAssessment.warnings.map((w, i) => (
+                        <li key={`ei-w-${i}`}>{w}</li>
+                      ))}
+                    </ul>
+                  }
+                />
+              )}
+            </div>
           )}
         </div>
       )}

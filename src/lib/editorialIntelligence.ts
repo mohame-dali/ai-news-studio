@@ -1,0 +1,1667 @@
+import {
+  ArticleSourceData,
+  DossierClaimEntry,
+  DurationOption,
+  EditorialCausalLink,
+  EditorialEpistemicStatus,
+  EditorialImpactedGroup,
+  EditorialIntelligenceBundle,
+  EditorialNarrativeBeatPlan,
+  EditorialNarrativeBeatRole,
+  EditorialQuestionEvaluation,
+  EditorialReasoningAnalysis,
+  EditorialValueAssessment,
+  ExternalResearchSource,
+  PersistedExtractedFact,
+  ScriptQualityCheck,
+  SegmentType,
+  SourceTier,
+  Tab,
+  TranscriptDossier,
+} from "@/types";
+import { DURATION_PRESETS } from "./constants";
+import { verifyScriptAgainstSource } from "./editorialVerifier";
+
+export interface TraceableSourceEntry {
+  sourceId: string;
+  title: string;
+  publisher?: string;
+  tier: SourceTier;
+  kind: "official" | "article" | "rss" | "youtube";
+  priorityRank: number;
+  url?: string;
+  excerpt?: string;
+  content?: string;
+}
+
+export interface TraceableResearchDossier {
+  title: string;
+  publisher: string;
+  pubdate: string;
+  isSensitive: boolean;
+  isPartialOrPaywalled: boolean;
+  sources: TraceableSourceEntry[];
+  facts: PersistedExtractedFact[];
+  rejectedClaims: DossierClaimEntry[];
+  verifiedClaims: DossierClaimEntry[];
+  opinionClaims: DossierClaimEntry[];
+  contradictions: DossierClaimEntry[];
+  youtubeChannelTitle?: string;
+  directQuotes: Array<{ quote: string; speaker?: string; channelTitle?: string }>;
+  rawSourceText: string;
+}
+
+const STOPWORDS_FR = new Set([
+  "avec", "pour", "dans", "sans", "sous", "entre", "vers", "chez", "selon", "apres",
+  "avant", "pendant", "depuis", "contre", "mais", "donc", "alors", "ainsi", "comme",
+  "cette", "ceux", "celles", "leur", "leurs", "nous", "vous", "elles", "plus", "moins",
+  "tres", "bien", "fait", "sont", "etait", "seront", "etre", "avoir", "peut", "doit",
+  "faut", "reste", "france", "aujourd", "aujourdhui", "plusieurs", "tout", "tous",
+  "toute", "toutes", "dont", "quand", "quel", "quelle", "quels", "quelles", "aussi",
+  "encore", "meme", "autre", "autres", "fait", "faits", "etat", "pays", "nouveau",
+  "nouvelle", "nouvelles", "nouveaux", "premier", "premiere",
+]);
+
+const OFFICIAL_INSTITUTION_REGEX =
+  /\b(?:insee|bce|banque\s+centrale|banque\s+de\s+france|senat|assemblee\s+nationale|ministere|gouvernement|legifrance|conseil\s+constitutionnel|cour\s+des\s+comptes|commission\s+europeenne|parlement\s+europeen|eurostat|has|ansm|arcom|cnil|ademe|ofce|ocde|fmi|onu|ombudsman|prefecture)\b/i;
+
+const FILLER_REGEX =
+  /\b(?:en\s+effet|par\s+ailleurs|il\s+est\s+a\s+noter\s+que|il\s+convient\s+de\s+noter\s+que|a\s+cet\s+egard|de\s+surcroit|force\s+est\s+de\s+constater\s+que)\b/gi;
+
+const ROBOTIC_INTRO_REGEX =
+  /^(?:bonjour(?:\s+a\s+tous)?|bienvenue|dans\s+cette\s+video|voici\s+(?:les\s+\d+\s+informations?|l['’]actualite|notre\s+sujet)|aujourd['’]hui,?\s+nous\s+allons)\b/i;
+
+const CLICKBAIT_REGEX =
+  /(?:vous\s+n['’]allez\s+pas\s+croire|ce\s+que\s+personne\s+ne\s+vous\s+dit|scandale\s+cache|la\s+verite\s+choquante)/i;
+
+function normalizeText(value: string): string {
+  return (value || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function clampScore(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function tokenizeSignificant(text: string): string[] {
+  return normalizeText(text)
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 4 && !STOPWORDS_FR.has(t));
+}
+
+function computeJaccardOverlap(a: string, b: string): number {
+  const ta = new Set(tokenizeSignificant(a));
+  const tb = new Set(tokenizeSignificant(b));
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let shared = 0;
+  for (const tok of ta) {
+    if (tb.has(tok)) shared += 1;
+  }
+  const denom = Math.min(ta.size, tb.size);
+  return denom > 0 ? shared / denom : 0;
+}
+
+function getTierPriority(tier?: SourceTier, sourceKind?: ExternalResearchSource["sourceKind"]): number {
+  if (sourceKind === "official" || tier === "official") return 1;
+  if (tier === "independent_press" || tier === "press" || tier === "licensed_api") return 2;
+  if (sourceKind === "article" || sourceKind === "rss" || tier === "rss_feed") return 3;
+  if (sourceKind === "youtube") return 4;
+  return 3;
+}
+
+function inferSourceTier(
+  titleOrPublisher: string,
+  explicitTier?: SourceTier,
+  sourceKind?: ExternalResearchSource["sourceKind"]
+): SourceTier {
+  if (explicitTier) return explicitTier;
+  if (sourceKind === "official") return "official";
+  if (OFFICIAL_INSTITUTION_REGEX.test(normalizeText(titleOrPublisher))) {
+    return "official";
+  }
+  if (sourceKind === "article") return "press";
+  if (sourceKind === "rss") return "rss_feed";
+  return "press";
+}
+
+function isSentenceRejected(text: string, rejectedNorms: Set<string>): boolean {
+  const norm = normalizeText(text);
+  if (!norm) return true;
+  for (const rej of rejectedNorms) {
+    if (rej.length >= 10 && (norm.includes(rej) || rej.includes(norm))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inferFactEpistemicStatus(text: string, sourceTier: SourceTier, fromYoutube?: boolean): EditorialEpistemicStatus {
+  const clean = normalizeText(text);
+  if (/\b(?:conteste|contestent|diverge|divergent|incertain|inconnue?|a\s+confirmer|enquete\s+en\s+cours|non\s+confirme)\b/.test(clean)) {
+    return "disputed_or_unknown";
+  }
+  if (/\b(?:coincide|en\s+parallele|simultanement|tandis\s+que|sans\s+lien\s+etabli|correle)\b/.test(clean)) {
+    return "correlation";
+  }
+  if (/\b(?:pourrait|pourraient|envisage|hypothese|eventuellement|risquerait|risque\s+de)\b/.test(clean)) {
+    return "hypothesis";
+  }
+  if (
+    /\b(?:selon\s+(?:l['’]?economiste|les\s+analystes|des\s+experts?|un\s+rapport\s+d['’]experts?)|estiment?\s+(?:des|plusieurs)\s+experts?|analysent)\b/.test(
+      clean
+    )
+  ) {
+    return "expert_interpretation";
+  }
+  if (
+    /\b(?:selon\s+(?:le\s+ministere|le\s+gouvernement|la\s+direction|l['’]entreprise|la\s+prefecture|le\s+porte-parole)|explique\s+(?:le|la)|affirme|defend)\b/.test(
+      clean
+    )
+  ) {
+    return "official_explanation";
+  }
+  if (fromYoutube && sourceTier !== "official") {
+    return "confirmed_fact";
+  }
+  return "confirmed_fact";
+}
+
+function extractInlineNumbersAndDates(text: string): { numbers: string[]; dates: string[] } {
+  const numbers = Array.from(
+    new Set(
+      (
+        text.match(
+          /\b\d{1,3}(?:[\s\u00a0\u202f]\d{3})*(?:[.,]\d+)?\s*(?:%|€|euros?|Md€|M€|milliards?(?:\s+d['’]euros)?|millions?(?:\s+d['’]euros)?|points?|pts|foyers?|personnes?|emplois?|postes?|mois|ans?|jours?)\b/gi
+        ) || []
+      ).map((s) => s.trim())
+    )
+  );
+  const dates = Array.from(
+    new Set(
+      (
+        text.match(
+          /\b(?:\d{1,2}(?:er)?\s+(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|août|aout|septembre|octobre|novembre|décembre|decembre)(?:\s+\d{4})?|(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|août|aout|septembre|octobre|novembre|décembre|decembre)\s+\d{4}|(?:20\d\d|19\d\d)|T[1-4]\s+\d{4})\b/gi
+        ) || []
+      ).map((s) => s.trim())
+    )
+  );
+  return { numbers, dates };
+}
+
+function cleanSpokenClause(raw: string): string {
+  const cleaned = (raw || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(FILLER_REGEX, " ")
+    .replace(ROBOTIC_INTRO_REGEX, "")
+    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  const capped = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  return /[.?!…]$/.test(capped) ? capped : `${capped}.`;
+}
+
+/**
+ * Composes natural French spoken sentences tuned for oral clarity without mid-sentence word chopping.
+ * Supports multi-sentence word budgets cleanly.
+ */
+export function composeNaturalSpokenBeat(
+  candidates: string[],
+  maxWords: number,
+  options: { maxSentenceWords?: number; ensureQuestion?: boolean } = {}
+): string {
+  const maxPerSentence = options.maxSentenceWords ?? 20;
+  const sentences: string[] = [];
+  const seenKeys = new Set<string>();
+  let usedWords = 0;
+
+  for (const candidate of candidates) {
+    const subParts = (candidate || "")
+      .split(/(?<=[.!?])\s+/)
+      .map((part) => cleanSpokenClause(part))
+      .filter(Boolean);
+
+    for (const part of subParts) {
+      const key = normalizeText(part).replace(/[^a-z0-9]/g, "").slice(0, 48);
+      if (!key || seenKeys.has(key)) continue;
+
+      const words = part.split(/\s+/).filter(Boolean);
+      let fittedSentence = part;
+
+      if (words.length > maxPerSentence) {
+        // Prefer splitting at natural clause comma/conjunction rather than cutting abruptly
+        const clauses = part.split(/(?<=[,;:])\s+/);
+        let built = "";
+        for (const clause of clauses) {
+          const next = built ? `${built} ${clause}` : clause;
+          if (next.split(/\s+/).length <= maxPerSentence) {
+            built = next;
+          } else {
+            break;
+          }
+        }
+        fittedSentence = built
+          ? cleanSpokenClause(built.replace(/[,;:\-]+$/, ""))
+          : cleanSpokenClause(words.slice(0, maxPerSentence).join(" ").replace(/[,;:\-]+$/, ""));
+      }
+
+      const sentenceWords = fittedSentence.split(/\s+/).filter(Boolean).length;
+      if (sentences.length > 0 && usedWords + sentenceWords > maxWords) {
+        continue;
+      }
+      if (sentences.length === 0 && sentenceWords > Math.max(maxWords, maxPerSentence)) {
+        const trimmedWords = fittedSentence
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, Math.max(8, maxWords))
+          .join(" ")
+          .replace(/[,;:\-]+$/, "");
+        fittedSentence = cleanSpokenClause(trimmedWords);
+      }
+
+      seenKeys.add(key);
+      sentences.push(fittedSentence);
+      usedWords += fittedSentence.split(/\s+/).filter(Boolean).length;
+      if (usedWords >= Math.max(8, maxWords - 3)) break;
+    }
+    if (usedWords >= Math.max(8, maxWords - 3)) break;
+  }
+
+  let output = sentences.join(" ").trim();
+  if (options.ensureQuestion && output && !/\?$/.test(output)) {
+    output = `${output.replace(/[.!]+$/, "")} ?`;
+  }
+  return output;
+}
+
+/**
+ * Step 1 of P3.1: Build normalized, hierarchy-sorted traceable dossier from article + external sources + YouTube dossier.
+ */
+export function buildTraceableResearchDossier(input: {
+  title: string;
+  publisher?: string;
+  pubdate?: string;
+  isSensitive?: boolean;
+  isPartialOrPaywalled?: boolean;
+  sourceArticle?: ArticleSourceData;
+  facts?: PersistedExtractedFact[];
+  externalSources?: ExternalResearchSource[];
+  youtubeDossier?: TranscriptDossier;
+}): TraceableResearchDossier {
+  const title = (input.title || input.sourceArticle?.title || "Actualité vérifiée").trim();
+  const publisher = (input.publisher || input.sourceArticle?.publisher || "Rédaction").trim();
+  const pubdate = input.pubdate || input.sourceArticle?.pubdate || new Date().toISOString();
+  const dossier = input.youtubeDossier;
+  const claims = dossier?.claims || [];
+  const rejectedClaims = claims.filter((c) => c.resolution.status === "rejected");
+  const verifiedClaims = claims.filter((c) => c.resolution.status === "verified");
+  const opinionClaims = claims.filter((c) => c.resolution.status === "opinion_attributed");
+  const contradictions = claims.filter(
+    (c) => c.resolution.contradictsVerifiedSource && c.resolution.status !== "rejected"
+  );
+  const rejectedNorms = new Set(rejectedClaims.map((c) => normalizeText(c.claimText)).filter(Boolean));
+
+  const sources: TraceableSourceEntry[] = [];
+  const primaryTier = inferSourceTier(
+    `${publisher} ${title}`,
+    input.sourceArticle?.sourceTier,
+    input.sourceArticle?.accessStatus === "official" ? "official" : "article"
+  );
+  const primarySourceId = "src-primary";
+  sources.push({
+    sourceId: primarySourceId,
+    title,
+    publisher,
+    tier: primaryTier,
+    kind: primaryTier === "official" ? "official" : "article",
+    priorityRank: getTierPriority(primaryTier, primaryTier === "official" ? "official" : "article"),
+    url: input.sourceArticle?.url,
+    content: input.sourceArticle?.content,
+  });
+
+  (input.externalSources || []).forEach((ext, idx) => {
+    const extTier = inferSourceTier(
+      `${ext.publisher || ""} ${ext.title}`,
+      undefined,
+      ext.sourceKind
+    );
+    sources.push({
+      sourceId: ext.id || `src-ext-${idx + 1}`,
+      title: ext.title,
+      publisher: ext.publisher,
+      tier: extTier,
+      kind: ext.sourceKind,
+      priorityRank: getTierPriority(extTier, ext.sourceKind),
+      url: ext.url,
+      excerpt: ext.excerpt,
+      content: ext.content,
+    });
+  });
+
+  if (dossier) {
+    sources.push({
+      sourceId: `src-yt-${dossier.videoId}`,
+      title: dossier.title || dossier.channelTitle,
+      publisher: dossier.channelTitle,
+      tier: "press",
+      kind: "youtube",
+      priorityRank: 4,
+      url: dossier.watchUrl,
+      excerpt: dossier.fullText?.slice(0, 300),
+    });
+  }
+
+  sources.sort((a, b) => a.priorityRank - b.priorityRank);
+
+  const normalizedFacts: PersistedExtractedFact[] = [];
+  const seenFactNorms = new Set<string>();
+
+  const pushFact = (
+    rawFact: Partial<PersistedExtractedFact> & { fact: string },
+    sourceEntry: TraceableSourceEntry,
+    fromYoutube = false
+  ) => {
+    const factText = (rawFact.fact || "").replace(/\s+/g, " ").trim();
+    if (!factText || factText.length < 8) return;
+    if (isSentenceRejected(factText, rejectedNorms)) return;
+    const norm = normalizeText(factText);
+    if (seenFactNorms.has(norm)) return;
+    seenFactNorms.add(norm);
+
+    const extractedMeta = extractInlineNumbersAndDates(factText);
+    const id = rawFact.id || `fact-${normalizedFacts.length + 1}`;
+    normalizedFacts.push({
+      id,
+      fact: factText,
+      who: rawFact.who || sourceEntry.publisher,
+      where: rawFact.where,
+      when: rawFact.when || extractedMeta.dates[0],
+      date: rawFact.date || extractedMeta.dates[0],
+      number: rawFact.number || extractedMeta.numbers[0],
+      numbers: rawFact.numbers || (extractedMeta.numbers.length > 0 ? extractedMeta.numbers : undefined),
+      quote: rawFact.quote,
+      sourceId: rawFact.sourceId || sourceEntry.sourceId,
+      sourceTitle: rawFact.sourceTitle || sourceEntry.title,
+      sourceTier: rawFact.sourceTier || sourceEntry.tier,
+      epistemicStatus:
+        rawFact.epistemicStatus ||
+        inferFactEpistemicStatus(factText, sourceEntry.tier, fromYoutube),
+    });
+  };
+
+  // Tier-ordered ingestion:
+  // 1) Official external sources
+  for (const ext of input.externalSources || []) {
+    if (ext.sourceKind !== "official") continue;
+    const entry = sources.find((s) => s.url === ext.url || s.title === ext.title) || sources[0];
+    for (const f of ext.facts || []) pushFact(f, entry, false);
+    if ((!ext.facts || ext.facts.length === 0) && (ext.excerpt || ext.content)) {
+      const sents = (ext.content || ext.excerpt || "")
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 20);
+      sents.slice(0, 4).forEach((s) => pushFact({ fact: s, who: ext.publisher }, entry, false));
+    }
+  }
+
+  // 2) Primary facts + primary article sentences
+  const primaryEntry = sources.find((s) => s.sourceId === primarySourceId) || sources[0];
+  for (const f of input.facts || []) {
+    pushFact(f, primaryEntry, false);
+  }
+  if (input.sourceArticle?.content) {
+    const contentSents = input.sourceArticle.content
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 22 && s.length <= 260);
+    for (const s of contentSents) {
+      if (normalizedFacts.length >= 14) break;
+      pushFact({ fact: s, who: publisher }, primaryEntry, false);
+    }
+  }
+
+  // 3) Independent corroborating external sources (press/rss)
+  for (const ext of input.externalSources || []) {
+    if (ext.sourceKind === "official" || ext.sourceKind === "youtube") continue;
+    const entry = sources.find((s) => s.url === ext.url || s.title === ext.title) || primaryEntry;
+    for (const f of ext.facts || []) pushFact(f, entry, false);
+    if ((!ext.facts || ext.facts.length === 0) && (ext.excerpt || ext.content)) {
+      const sents = (ext.content || ext.excerpt || "")
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 20);
+      sents.slice(0, 3).forEach((s) => pushFact({ fact: s, who: ext.publisher }, entry, false));
+    }
+  }
+
+  // 4) Verified YouTube claims (only explicitly verified items; never raw unverified YT claims as fact)
+  if (dossier) {
+    const ytEntry = sources.find((s) => s.kind === "youtube") || primaryEntry;
+    for (const vc of verifiedClaims) {
+      pushFact(
+        {
+          fact: vc.claimText,
+          who: vc.speaker || dossier.channelTitle,
+          when: vc.timecode,
+        },
+        ytEntry,
+        true
+      );
+    }
+  }
+
+  if (normalizedFacts.length === 0) {
+    pushFact({ fact: title, who: publisher }, primaryEntry, false);
+  }
+
+  const directQuotes: Array<{ quote: string; speaker?: string; channelTitle?: string }> = [];
+  if (dossier) {
+    for (const q of dossier.directQuotes || []) {
+      if (directQuotes.length >= 2) break;
+      if (typeof q === "string") {
+        if (!isSentenceRejected(q, rejectedNorms)) {
+          directQuotes.push({ quote: q, channelTitle: dossier.channelTitle });
+        }
+      } else if (q?.quote && !isSentenceRejected(q.quote, rejectedNorms)) {
+        directQuotes.push({
+          quote: q.quote,
+          speaker: q.speaker,
+          channelTitle: dossier.channelTitle,
+        });
+      }
+    }
+    if (directQuotes.length === 0) {
+      for (const op of opinionClaims) {
+        if (directQuotes.length >= 2) break;
+        if (!isSentenceRejected(op.claimText, rejectedNorms)) {
+          directQuotes.push({
+            quote: op.claimText,
+            speaker: op.speaker || dossier.channelTitle,
+            channelTitle: dossier.channelTitle,
+          });
+        }
+      }
+    }
+  }
+
+  const rawSourceText = [
+    title,
+    input.sourceArticle?.content || "",
+    ...(input.externalSources || []).map((s) => `${s.title} ${s.excerpt || ""} ${s.content || ""}`),
+    ...normalizedFacts.map((f) => `${f.fact} ${f.who || ""} ${f.where || ""} ${f.when || ""} ${f.number || ""}`),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return {
+    title,
+    publisher,
+    pubdate,
+    isSensitive: Boolean(input.isSensitive),
+    isPartialOrPaywalled: Boolean(
+      input.isPartialOrPaywalled ||
+        input.sourceArticle?.isPaywalled ||
+        input.sourceArticle?.accessStatus === "paywalled" ||
+        input.sourceArticle?.accessStatus === "partial_rss" ||
+        input.sourceArticle?.extractionWarning
+    ),
+    sources,
+    facts: normalizedFacts,
+    rejectedClaims,
+    verifiedClaims,
+    opinionClaims,
+    contradictions,
+    youtubeChannelTitle: dossier?.channelTitle,
+    directQuotes,
+    rawSourceText,
+  };
+}
+
+/**
+ * Step 2 of P3.1: Perform Sections A–F Editorial Reasoning on verified research BEFORE narration synthesis.
+ */
+export function analyzeEditorialResearch(
+  dossier: TraceableResearchDossier,
+  options: {
+    durationOption?: DurationOption;
+    editorialFormat?: string;
+    totalWordBudget?: number;
+  } = {}
+): EditorialReasoningAnalysis {
+  const facts = dossier.facts;
+  const durationOption = options.durationOption || "standard";
+  const targetBudget = options.totalWordBudget || DURATION_PRESETS[durationOption].wordBudget;
+
+  // Score each fact to find the most important verified fact
+  const scoredFacts = facts.map((f, idx) => {
+    let score = 0;
+    if (f.sourceTier === "official") score += 25;
+    else if (f.sourceTier === "independent_press" || f.sourceTier === "press") score += 15;
+    if (f.number || (f.numbers && f.numbers.length > 0)) score += 20;
+    if (f.when || f.date) score += 10;
+    if (f.who) score += 8;
+    if (f.epistemicStatus === "confirmed_fact") score += 15;
+    if (idx === 0) score += 8;
+    return { fact: f, score };
+  });
+  scoredFacts.sort((a, b) => b.score - a.score);
+  const centralFact = scoredFacts[0]?.fact || facts[0];
+
+  // Extract verified actors / institutions
+  const actorSet = new Set<string>();
+  for (const f of facts) {
+    if (f.who && f.who.trim() && f.who.trim().length <= 60) {
+      actorSet.add(f.who.trim());
+    }
+    const acroMatches = f.fact.match(/\b[A-Z]{2,8}\b/g) || [];
+    for (const acr of acroMatches) {
+      if (OFFICIAL_INSTITUTION_REGEX.test(normalizeText(acr)) || acr.length >= 3) {
+        actorSet.add(acr);
+      }
+    }
+  }
+  const actorsAndInstitutions = Array.from(actorSet).slice(0, 6);
+
+  // Key change vs prior situation
+  const changeFact =
+    facts.find((f) =>
+      /\b(?:passe\s+de|augmente|baisse|recule|progresse|hausse|chute|remplace|supprime|instaure|entre\s+en\s+vigueur|desormais|nouveau|nouvelle|plafond|seuil|reforme|adopte)\b/i.test(
+        normalizeText(f.fact)
+      )
+    ) || centralFact;
+
+  const centralIssueFact =
+    facts.find((f) =>
+      /\b(?:debat|tension|blocage|deficit|greve|inflation|pouvoir\s+d['’]achat|conflit|desaccord|critique|opposition|arbitrage|risque|alerte|inquietude)\b/i.test(
+        normalizeText(f.fact)
+      )
+    ) || centralFact;
+
+  const centralStory = {
+    mainEvent: dossier.title,
+    mostImportantFact: centralFact.fact,
+    mostImportantFactId: centralFact.id || "fact-1",
+    actorsAndInstitutions,
+    centralIssueOrTension:
+      centralIssueFact.fact !== centralFact.fact
+        ? centralIssueFact.fact
+        : `Enjeu central : ${centralFact.fact}`,
+    keyChangeVsPriorSituation: changeFact.fact,
+  };
+
+  // Section B: Context & Background
+  const priorEventsOrDecisions: string[] = [];
+  const legalOrInstitutionalContext: string[] = [];
+  const contextFactIds: string[] = [];
+
+  for (const f of facts) {
+    const clean = normalizeText(f.fact);
+    if (
+      /\b(?:depuis|auparavant|en\s+20\d\d|precedemment|deja|rappel|suite\s+a|apres\s+le|historique|accord\s+de|crise\s+de)\b/.test(
+        clean
+      )
+    ) {
+      priorEventsOrDecisions.push(f.fact);
+      if (f.id) contextFactIds.push(f.id);
+    }
+    if (
+      /\b(?:loi|decret|ordonnance|directive|reglement|article|projet\s+de\s+loi|plf|plfss|constitution|parlement|senat|commission|tribunal|cour|convention|statut|mecanisme)\b/.test(
+        clean
+      )
+    ) {
+      legalOrInstitutionalContext.push(f.fact);
+      if (f.id) contextFactIds.push(f.id);
+    }
+  }
+
+  const missingContextNotes: string[] = [];
+  if (priorEventsOrDecisions.length === 0 && legalOrInstitutionalContext.length === 0) {
+    missingContextNotes.push(
+      "Les sources fournies ne détaillent pas les antécédents ni le cadre juridique antérieur."
+    );
+  }
+  if (dossier.isPartialOrPaywalled) {
+    missingContextNotes.push(
+      "Source partielle ou protégée : contexte historique potentiellement incomplet."
+    );
+  }
+
+  const contextCompleteness: "complete" | "partial" | "minimal" =
+    priorEventsOrDecisions.length > 0 && legalOrInstitutionalContext.length > 0
+      ? "complete"
+      : priorEventsOrDecisions.length > 0 || legalOrInstitutionalContext.length > 0
+        ? "partial"
+        : "minimal";
+
+  const backgroundSummaryParts = [
+    ...legalOrInstitutionalContext.slice(0, 1),
+    ...priorEventsOrDecisions.slice(0, 1),
+  ];
+  const contextRequiredForComprehension =
+    backgroundSummaryParts.join(" ") ||
+    facts[1]?.fact ||
+    "Contexte limité aux éléments immédiatement confirmés par la dépêche.";
+
+  // Section C: Causes & Mechanisms (with strict epistemic separation)
+  const causalLinks: EditorialCausalLink[] = [];
+  const unknownOrDisputedCauses: string[] = [];
+
+  for (const f of facts) {
+    const clean = normalizeText(f.fact);
+    const hasCausalCue =
+      /\b(?:parce\s+que|en\s+raison\s+de|a\s+cause\s+de|suite\s+a|sous\s+l['’]effet\s+de|provoque|entraine|explique\s+par|alimente\s+par|lie\s+a|mecanisme|fonctionne|permet\s+de|reduit|augmente|alourdit|compense)\b/.test(
+        clean
+      );
+    const hasCorrelationCue =
+      /\b(?:coincide|en\s+parallele|simultanement|tandis\s+que|dans\s+le\s+meme\s+temps|correle)\b/.test(
+        clean
+      );
+    const hasDisputedOrUnknownCue =
+      /\b(?:causes?\s+(?:[\w'’]+\s+){0,3}(?:restent?|sont|demeurent?)?\s*inconnues?|cause\s+indeterminee|origine\s+(?:du\s+sinistre\s+)?(?:inconnue|indeterminee)|enquete\s+(?:est\s+|serait\s+)?en\s+cours|a\s+determiner|conteste|contestent|diverge|divergent|sans\s+preuve|pas\s+encore\s+etabli|non\s+etabli|reste\s+a\s+expliquer)\b/.test(
+        clean
+      );
+
+    if (hasDisputedOrUnknownCue) {
+      unknownOrDisputedCauses.push(f.fact);
+      causalLinks.push({
+        label: "Explication disputée ou non confirmée",
+        status: "disputed_or_unknown",
+        mechanism: f.fact,
+        supportingFactIds: f.id ? [f.id] : [],
+        sourceIds: f.sourceId ? [f.sourceId] : [],
+        attributedTo: f.who,
+        isPlainExplanation: true,
+      });
+    } else if (hasCorrelationCue) {
+      causalLinks.push({
+        label: "Corrélation observée (sans causalité prouvée)",
+        status: "correlation",
+        mechanism: f.fact,
+        supportingFactIds: f.id ? [f.id] : [],
+        sourceIds: f.sourceId ? [f.sourceId] : [],
+        attributedTo: f.who,
+        isPlainExplanation: true,
+      });
+    } else if (hasCausalCue || f.epistemicStatus === "official_explanation" || f.epistemicStatus === "expert_interpretation" || f.epistemicStatus === "hypothesis") {
+      const status = f.epistemicStatus || "confirmed_fact";
+      const labelMap: Record<EditorialEpistemicStatus, string> = {
+        confirmed_fact: "Cause ou mécanisme confirmé",
+        official_explanation: "Explication officielle attribuée",
+        expert_interpretation: "Interprétation d'experts attribuée",
+        correlation: "Corrélation observée (sans causalité prouvée)",
+        hypothesis: "Hypothèse ou scénario évoqué",
+        disputed_or_unknown: "Explication disputée ou inconnue",
+      };
+      causalLinks.push({
+        label: labelMap[status],
+        status,
+        mechanism: f.fact,
+        supportingFactIds: f.id ? [f.id] : [],
+        sourceIds: f.sourceId ? [f.sourceId] : [],
+        attributedTo: f.who,
+        isPlainExplanation: f.fact.split(/\s+/).length <= 28,
+      });
+    }
+  }
+
+  for (const contr of dossier.contradictions) {
+    unknownOrDisputedCauses.push(
+      `Point contesté (${contr.speaker || dossier.youtubeChannelTitle || "dossier"}) : ${contr.claimText}`
+    );
+  }
+
+  const plainMechanismSummary =
+    causalLinks[0]?.mechanism ||
+    unknownOrDisputedCauses[0] ||
+    "Les sources décrivent les faits établis sans détailler davantage le mécanisme sous-jacent.";
+
+  // Section D: Consequences & Public Impact
+  const GROUP_PATTERNS: Array<{
+    regex: RegExp;
+    group: string;
+    impactType: EditorialImpactedGroup["impactType"];
+  }> = [
+    { regex: /\b(?:menages?|foyers?|consommateurs?|familles?|particuliers?)\b/i, group: "Ménages et consommateurs", impactType: "economic" },
+    { regex: /\b(?:salaries?|travailleurs?|employes?|agents?\s+publics?|cheminots?|soignants?)\b/i, group: "Salariés et actifs", impactType: "social" },
+    { regex: /\b(?:entreprises?|pme|artisans?|commercants?|industriels?|employeurs?)\b/i, group: "Entreprises et PME", impactType: "economic" },
+    { regex: /\b(?:retraites?|seniors?|pensionnes?)\b/i, group: "Retraités", impactType: "social" },
+    { regex: /\b(?:usagers?|voyageurs?|patients?|etudiants?|eleves?|parents?|locataires?|proprietaires?|automobilistes?|contribuables?|epargnants?)\b/i, group: "Usagers et citoyens concernés", impactType: "practical" },
+    { regex: /\b(?:communes?|collectivites?|mairies?|hopitaux?|ecoles?|universites?)\b/i, group: "Services publics et collectivités", impactType: "institutional" },
+  ];
+
+  const affectedGroups: EditorialImpactedGroup[] = [];
+  const figuresAndDeadlinesSet = new Set<string>();
+  const impactFactCandidates: PersistedExtractedFact[] = [];
+
+  for (const f of facts) {
+    const clean = normalizeText(f.fact);
+    if (f.number) figuresAndDeadlinesSet.add(f.number);
+    if (f.when) figuresAndDeadlinesSet.add(f.when);
+    (f.numbers || []).forEach((n) => figuresAndDeadlinesSet.add(n));
+
+    let matchedGroup = false;
+    for (const pat of GROUP_PATTERNS) {
+      if (pat.regex.test(clean)) {
+        matchedGroup = true;
+        if (!affectedGroups.some((g) => g.group === pat.group)) {
+          const inlineMeta = extractInlineNumbersAndDates(f.fact);
+          affectedGroups.push({
+            group: pat.group,
+            impactType: pat.impactType,
+            description: f.fact,
+            supported: true,
+            figuresOrDates: [...inlineMeta.numbers, ...inlineMeta.dates].slice(0, 4),
+            factIds: f.id ? [f.id] : [],
+            sourceIds: f.sourceId ? [f.sourceId] : [],
+          });
+        }
+      }
+    }
+    if (
+      matchedGroup ||
+      /\b(?:facture|prix|tarif|cout|budget|pouvoir\s+d['’]achat|cotisation|allocation|impot|prime|aide|indemnite|remboursement|delai|entre\s+en\s+vigueur)\b/i.test(
+        clean
+      )
+    ) {
+      impactFactCandidates.push(f);
+    }
+  }
+
+  const impactLimitationsNote =
+    affectedGroups.length === 0 && impactFactCandidates.length === 0
+      ? "Les sources disponibles ne précisent pas encore d'impact concret chiffré pour le public."
+      : undefined;
+
+  const mechanismToPublicImpact =
+    impactFactCandidates[0]?.fact ||
+    affectedGroups[0]?.description ||
+    impactLimitationsNote ||
+    "Impact direct non encore chiffré dans les sources disponibles.";
+
+  // Section E: Hidden or Overlooked Dimension (strictly grounded)
+  let overlookedAngleType: EditorialReasoningAnalysis["overlookedDimension"]["angleType"] =
+    "none_grounded";
+  let overlookedAngle: string | undefined = undefined;
+  let overlookedExplanation =
+    "Aucun angle secondaire supplémentaire n'est suffisamment étayé au-delà des faits principaux.";
+  let overlookedFactIds: string[] = [];
+
+  const implGapFact = facts.find((f) =>
+    /\b(?:decret\s+d['’]application|sous\s+reserve|reste\s+soumis|doit\s+encore\s+etre\s+vote|en\s+attente\s+de|entree\s+en\s+vigueur\s+(?:en|a)|pas\s+encore\s+applicable|mise\s+en\s+oeuvre\s+progressive)\b/i.test(
+      normalizeText(f.fact)
+    )
+  );
+  const timeSplitFact = facts.find((f) =>
+    /\b(?:a\s+court\s+terme|a\s+long\s+terme|temporaire|provisoire|jusqu['’]en|des\s+20\d\d|effet\s+differe)\b/i.test(
+      normalizeText(f.fact)
+    )
+  );
+  if (dossier.contradictions.length > 0) {
+    overlookedAngleType = "claims_vs_facts_gap";
+    overlookedAngle = "Écart entre déclarations et données vérifiées";
+    overlookedExplanation = `Divergence documentée entre une prise de position et les sources vérifiées : ${dossier.contradictions[0].claimText}`;
+  } else if (implGapFact) {
+    overlookedAngleType = "announcement_vs_implementation";
+    overlookedAngle = "Écart entre l'annonce et la mise en application";
+    overlookedExplanation = implGapFact.fact;
+    overlookedFactIds = implGapFact.id ? [implGapFact.id] : [];
+  } else if (timeSplitFact) {
+    overlookedAngleType = "short_vs_long_term";
+    overlookedAngle = "Effet immédiat vs portée à moyen terme";
+    overlookedExplanation = timeSplitFact.fact;
+    overlookedFactIds = timeSplitFact.id ? [timeSplitFact.id] : [];
+  } else if (facts.length >= 4 && affectedGroups.length >= 2) {
+    const secondaryImpact = affectedGroups[1];
+    overlookedAngleType = "indirect_consequence";
+    overlookedAngle = `Effet moins visible sur ${secondaryImpact.group.toLowerCase()}`;
+    overlookedExplanation = secondaryImpact.description;
+    overlookedFactIds = secondaryImpact.factIds;
+  }
+
+  // Section F: Uncertainty & What Happens Next
+  const unconfirmedPoints: string[] = [];
+  const contradictionTexts = dossier.contradictions.map((c) => c.claimText);
+  const missingEvidence: string[] = [...missingContextNotes];
+  if (impactLimitationsNote) missingEvidence.push(impactLimitationsNote);
+  if (dossier.isPartialOrPaywalled) {
+    missingEvidence.push("L'article complet n'était pas intégralement accessible sans mur payant.");
+  }
+
+  const pendingDecisionsOrDeadlines: string[] = [];
+  for (const f of facts) {
+    const clean = normalizeText(f.fact);
+    if (
+      /\b(?:a\s+confirmer|pas\s+encore|incertain|en\s+attente|enquete|provisoire|pourrait|devrait)\b/.test(
+        clean
+      )
+    ) {
+      unconfirmedPoints.push(f.fact);
+    }
+    if (
+      /\b(?:vote|audience|reunion|sommet|echeance|calendrier|prevu|attendu|d['’]ici|a\s+partir\s+du|des\s+(?:janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)|en\s+202[5-9])\b/.test(
+        clean
+      )
+    ) {
+      pendingDecisionsOrDeadlines.push(f.fact);
+    }
+  }
+
+  const nextStepsSummary =
+    pendingDecisionsOrDeadlines[0] ||
+    (contradictionTexts.length > 0
+      ? "Plusieurs points restent contestés ou en attente de confirmation officielle."
+      : "Aucune prochaine échéance chiffrée n'est précisée par les sources disponibles.");
+
+  // Evaluate High-Value Editorial Questions
+  const selectedQuestions: EditorialQuestionEvaluation[] = [
+    {
+      questionKey: "what_happened",
+      question: "Que s'est-il passé ?",
+      relevant: true,
+      answered: Boolean(centralFact.fact),
+      reason: "Question fondamentale de tout sujet d'actualité.",
+      summary: centralFact.fact,
+      factIds: centralFact.id ? [centralFact.id] : [],
+    },
+    {
+      questionKey: "why_happened",
+      question: "Pourquoi cela s'est-il produit ?",
+      relevant: causalLinks.length > 0 || facts.length >= 3,
+      answered: causalLinks.some((c) => c.status !== "disputed_or_unknown"),
+      reason:
+        causalLinks.length > 0
+          ? "Des éléments causaux ou explicatifs figurent dans la recherche."
+          : "Peu d'éléments causaux documentés dans cette dépêche courte.",
+      summary: causalLinks[0]?.mechanism,
+      factIds: causalLinks[0]?.supportingFactIds || [],
+    },
+    {
+      questionKey: "how_mechanism_works",
+      question: "Comment fonctionne le mécanisme ?",
+      relevant: legalOrInstitutionalContext.length > 0 || causalLinks.length > 0,
+      answered: legalOrInstitutionalContext.length > 0 || causalLinks.length > 0,
+      reason:
+        legalOrInstitutionalContext.length > 0
+          ? "Le dispositif implique une règle ou un mécanisme institutionnel à vulgariser."
+          : "Aucun mécanisme technique complexe à détailler.",
+      summary: legalOrInstitutionalContext[0] || causalLinks[0]?.mechanism,
+      factIds: contextFactIds.slice(0, 2),
+    },
+    {
+      questionKey: "who_is_responsible",
+      question: "Qui est responsable ou impliqué ?",
+      relevant: actorsAndInstitutions.length > 0,
+      answered: actorsAndInstitutions.length > 0,
+      reason: "Permet d'attribuer clairement les décisions et déclarations.",
+      summary: actorsAndInstitutions.join(", "),
+      factIds: centralFact.id ? [centralFact.id] : [],
+    },
+    {
+      questionKey: "who_is_affected",
+      question: "Qui est concerné ?",
+      relevant: affectedGroups.length > 0 || facts.length >= 3,
+      answered: affectedGroups.length > 0,
+      reason:
+        affectedGroups.length > 0
+          ? "Des groupes précis de citoyens ou d'entreprises sont identifiés."
+          : "Public concerné non précisé directement dans la source.",
+      summary: affectedGroups.map((g) => g.group).join(", "),
+      factIds: affectedGroups.flatMap((g) => g.factIds),
+    },
+    {
+      questionKey: "practical_change",
+      question: "Qu'est-ce qui change concrètement ?",
+      relevant: changeFact !== centralFact || affectedGroups.length > 0,
+      answered: affectedGroups.length > 0 || figuresAndDeadlinesSet.size > 0,
+      reason: "Ancre le récit sur des effets concrets vérifiables.",
+      summary: mechanismToPublicImpact,
+      factIds: impactFactCandidates[0]?.id ? [impactFactCandidates[0].id] : [],
+    },
+    {
+      questionKey: "why_it_matters",
+      question: "Pourquoi est-ce important ?",
+      relevant: true,
+      answered: Boolean(centralIssueFact.fact),
+      reason: "Relie le fait brut à son enjeu collectif.",
+      summary: centralIssueFact.fact,
+      factIds: centralIssueFact.id ? [centralIssueFact.id] : [],
+    },
+    {
+      questionKey: "not_immediately_obvious",
+      question: "Qu'est-ce qui n'est pas immédiatement évident ?",
+      relevant: overlookedAngleType !== "none_grounded",
+      answered: overlookedAngleType !== "none_grounded",
+      reason:
+        overlookedAngleType !== "none_grounded"
+          ? "Un angle nuancé (délai, écart, effet indirect) ressort des faits."
+          : "Aucun sous-texte supplémentaire n'est documenté dans la source.",
+      summary: overlookedAngleType !== "none_grounded" ? overlookedExplanation : undefined,
+      factIds: overlookedFactIds,
+    },
+    {
+      questionKey: "what_remains_uncertain",
+      question: "Qu'est-ce qui reste incertain ?",
+      relevant: unconfirmedPoints.length > 0 || contradictionTexts.length > 0 || dossier.isPartialOrPaywalled,
+      answered: unconfirmedPoints.length > 0 || contradictionTexts.length > 0 || missingEvidence.length > 0,
+      reason: "La transparence sur les limites de la preuve renforce la fiabilité.",
+      summary: contradictionTexts[0] || unconfirmedPoints[0] || missingEvidence[0],
+      factIds: [],
+    },
+    {
+      questionKey: "what_happens_next",
+      question: "Quelle est la suite ?",
+      relevant: pendingDecisionsOrDeadlines.length > 0,
+      answered: pendingDecisionsOrDeadlines.length > 0,
+      reason:
+        pendingDecisionsOrDeadlines.length > 0
+          ? "Des échéances ou votes à venir figurent dans la source."
+          : "Aucune échéance future documentée à ce stade.",
+      summary: pendingDecisionsOrDeadlines[0],
+      factIds: [],
+    },
+  ];
+
+  // Determine explanatory potential & breaking-update classification (reusable by hybrid format engine)
+  const isBreakingLimitedUpdate =
+    facts.length <= 2 &&
+    causalLinks.length === 0 &&
+    legalOrInstitutionalContext.length === 0 &&
+    affectedGroups.length === 0;
+
+  const explanatorySignalScore = clampScore(
+    (facts.length >= 4 ? 22 : facts.length * 6) +
+      (causalLinks.length > 0 ? 24 : 0) +
+      (legalOrInstitutionalContext.length > 0 ? 18 : 0) +
+      (affectedGroups.length > 0 ? 18 : 0) +
+      (overlookedAngleType !== "none_grounded" ? 12 : 0) +
+      (pendingDecisionsOrDeadlines.length > 0 ? 6 : 0)
+  );
+  const recommendedFormatHint: "DAILY_NEWS" | "EXPLAINER" =
+    explanatorySignalScore >= 60 && facts.length >= 4 ? "EXPLAINER" : "DAILY_NEWS";
+
+  // Build deduplicated NarrativePlan following editorial progression
+  const usedFactIds = new Set<string>();
+  const pickUnusedFact = (preferred?: PersistedExtractedFact): PersistedExtractedFact => {
+    if (preferred && (!preferred.id || !usedFactIds.has(preferred.id))) {
+      if (preferred.id) usedFactIds.add(preferred.id);
+      return preferred;
+    }
+    const unused = facts.find((f) => !f.id || !usedFactIds.has(f.id));
+    if (unused) {
+      if (unused.id) usedFactIds.add(unused.id);
+      return unused;
+    }
+    return preferred || centralFact;
+  };
+
+  const hookFact = centralFact;
+  if (hookFact.id) usedFactIds.add(hookFact.id);
+  const whatHappenedFact = pickUnusedFact(facts[0] === hookFact ? facts[1] : facts[0]);
+  const contextFact = pickUnusedFact(
+    facts.find((f) => legalOrInstitutionalContext.includes(f.fact) || priorEventsOrDecisions.includes(f.fact))
+  );
+  const whyHowFact = pickUnusedFact(
+    facts.find((f) => causalLinks.some((c) => c.mechanism === f.fact))
+  );
+  const impactFact = pickUnusedFact(impactFactCandidates[0]);
+  const nextFact = pickUnusedFact(
+    facts.find((f) => pendingDecisionsOrDeadlines.includes(f.fact) || f.fact === overlookedExplanation)
+  );
+
+  // Build 3 distinct grounded hook angles
+  const hookAngles: string[] = [];
+  const pushHookAngle = (raw: string) => {
+    const cleaned = composeNaturalSpokenBeat([raw], 15, { maxSentenceWords: 15 });
+    if (!cleaned) return;
+    if (!hookAngles.some((existing) => computeJaccardOverlap(existing, cleaned) >= 0.8)) {
+      hookAngles.push(cleaned);
+    }
+  };
+  // Angle 1: Key fact / figure
+  pushHookAngle(hookFact.fact);
+  // Angle 2: Direct impact or affected group
+  if (affectedGroups.length > 0 && impactFact) {
+    pushHookAngle(`${affectedGroups[0].group} : ${impactFact.fact}`);
+  } else if (impactFactCandidates[0]) {
+    pushHookAngle(impactFactCandidates[0].fact);
+  }
+  // Angle 3: Central tension / why-now mechanism
+  if (causalLinks[0]) {
+    pushHookAngle(causalLinks[0].mechanism);
+  } else if (overlookedAngleType !== "none_grounded") {
+    pushHookAngle(overlookedExplanation);
+  } else if (whatHappenedFact) {
+    pushHookAngle(whatHappenedFact.fact);
+  }
+  if (hookAngles.length < 3) {
+    const cleanShortTitle = dossier.title.replace(/[:\-–|].*$/, "").trim();
+    if (cleanShortTitle) {
+      pushHookAngle(`${cleanShortTitle} : ce qui évolue concrètement.`);
+      pushHookAngle(`Les points clés vérifiés sur ${cleanShortTitle}.`);
+    }
+  }
+
+  const preset = DURATION_PRESETS[durationOption];
+  const scale = targetBudget / Math.max(1, preset.wordBudget);
+  const w = (n: number) => Math.max(10, Math.round(n * scale));
+
+  const plannedBeats: EditorialNarrativeBeatPlan[] = [
+    {
+      role: "HOOK",
+      label: "Accroche",
+      summary: hookAngles[0] || hookFact.fact,
+      targetWords: w(15),
+      factIds: hookFact.id ? [hookFact.id] : [],
+      sourceIds: hookFact.sourceId ? [hookFact.sourceId] : [],
+    },
+    {
+      role: "WHAT_HAPPENED",
+      label: "Faits établis",
+      summary:
+        whatHappenedFact !== hookFact
+          ? whatHappenedFact.fact
+          : `${centralFact.fact}`,
+      targetWords: w(Math.max(18, Math.round(preset.sectionsBudget.faits_cles * 0.6))),
+      factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
+      sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
+    },
+    {
+      role: "WHY_HOW",
+      label: "Contexte & mécanismes",
+      summary:
+        causalLinks[0]?.mechanism ||
+        contextRequiredForComprehension ||
+        whyHowFact.fact,
+      targetWords: w(Math.max(20, preset.sectionsBudget.contexte)),
+      factIds: Array.from(
+        new Set([
+          ...(causalLinks[0]?.supportingFactIds || []),
+          ...(contextFact.id ? [contextFact.id] : []),
+          ...(whyHowFact.id ? [whyHowFact.id] : []),
+        ])
+      ),
+      sourceIds: Array.from(
+        new Set([
+          ...(causalLinks[0]?.sourceIds || []),
+          ...(whyHowFact.sourceId ? [whyHowFact.sourceId] : []),
+        ])
+      ),
+      uncertaintyNote: unknownOrDisputedCauses[0],
+    },
+    {
+      role: "CONCRETE_IMPACT",
+      label: "Impact concret",
+      summary: impactFactCandidates[0]?.fact || mechanismToPublicImpact || impactFact.fact,
+      targetWords: w(Math.max(18, preset.sectionsBudget.impact)),
+      factIds: impactFact.id ? [impactFact.id] : [],
+      sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
+      uncertaintyNote: impactLimitationsNote,
+    },
+    {
+      role: "WHAT_HAPPENS_NEXT",
+      label: dossier.isSensitive ? "Suivi & limites" : "Suite & enjeux",
+      summary:
+        pendingDecisionsOrDeadlines[0] ||
+        (overlookedAngleType !== "none_grounded" ? overlookedExplanation : nextFact.fact),
+      targetWords: w(Math.max(14, preset.sectionsBudget.suite)),
+      factIds: nextFact.id ? [nextFact.id] : [],
+      sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
+      uncertaintyNote: unconfirmedPoints[0] || contradictionTexts[0],
+    },
+  ];
+
+  const evidenceGaps = Array.from(
+    new Set([
+      ...missingEvidence,
+      ...(causalLinks.length === 0 ? ["Mécanisme causal non détaillé dans les sources."] : []),
+      ...(contradictionTexts.length > 0 ? ["Contradictions relevées entre sources à expliciter."] : []),
+    ])
+  );
+
+  return {
+    centralStory,
+    background: {
+      priorEventsOrDecisions: priorEventsOrDecisions.slice(0, 4),
+      legalOrInstitutionalContext: legalOrInstitutionalContext.slice(0, 4),
+      contextRequiredForComprehension,
+      contextCompleteness,
+      missingContextNotes,
+    },
+    causalAnalysis: {
+      links: causalLinks.slice(0, 5),
+      unknownOrDisputedCauses: Array.from(new Set(unknownOrDisputedCauses)).slice(0, 4),
+      plainMechanismSummary,
+    },
+    consequencesAndImpact: {
+      affectedGroups,
+      figuresAndDeadlines: Array.from(figuresAndDeadlinesSet).slice(0, 8),
+      mechanismToPublicImpact,
+      ...(impactLimitationsNote ? { impactLimitationsNote } : {}),
+    },
+    overlookedDimension: {
+      ...(overlookedAngle ? { angle: overlookedAngle } : {}),
+      angleType: overlookedAngleType,
+      explanation: overlookedExplanation,
+      factIds: overlookedFactIds,
+      grounded: overlookedAngleType !== "none_grounded",
+    },
+    uncertaintyAndNextSteps: {
+      unconfirmedPoints: unconfirmedPoints.slice(0, 4),
+      contradictions: contradictionTexts.slice(0, 4),
+      missingEvidence: missingEvidence.slice(0, 4),
+      pendingDecisionsOrDeadlines: pendingDecisionsOrDeadlines.slice(0, 4),
+      nextStepsSummary,
+    },
+    selectedQuestions,
+    narrativePlan: {
+      recommendedAngle:
+        overlookedAngle ||
+        (affectedGroups[0]
+          ? `${centralStory.mainEvent} — portée pour ${affectedGroups[0].group.toLowerCase()}`
+          : centralStory.centralIssueOrTension),
+      recommendedFormatHint,
+      explanatoryPotential: explanatorySignalScore,
+      isBreakingLimitedUpdate,
+      beats: plannedBeats,
+      hookAngles: hookAngles.slice(0, 3),
+    },
+    evidenceGaps,
+    traceableFacts: facts,
+  };
+}
+
+/**
+ * Detects repetitive or near-duplicate narration segments across beats.
+ */
+export function detectCrossBeatRepetition(segments: SegmentType[]): Array<{
+  segmentIndexA: number;
+  segmentIndexB: number;
+  similarity: number;
+  excerpt: string;
+}> {
+  const texts = segments.map((s) => (s.text || s.texts?.[0]?.text || "").trim());
+  const duplicates: Array<{
+    segmentIndexA: number;
+    segmentIndexB: number;
+    similarity: number;
+    excerpt: string;
+  }> = [];
+
+  for (let i = 0; i < texts.length; i++) {
+    if (!texts[i] || texts[i].split(/\s+/).length < 4) continue;
+    for (let j = i + 1; j < texts.length; j++) {
+      if (!texts[j] || texts[j].split(/\s+/).length < 4) continue;
+      const sim = computeJaccardOverlap(texts[i], texts[j]);
+      if (sim >= 0.72) {
+        duplicates.push({
+          segmentIndexA: i,
+          segmentIndexB: j,
+          similarity: Math.round(sim * 100) / 100,
+          excerpt: texts[j].slice(0, 72),
+        });
+      }
+    }
+  }
+  return duplicates;
+}
+
+/**
+ * Step 3 of P3.1: Editorial Value Assessment Layer scoring script against EditorialReasoningAnalysis & sources.
+ */
+export function evaluateEditorialValue(params: {
+  segments: SegmentType[];
+  reasoning: EditorialReasoningAnalysis;
+  sourceArticle?: ArticleSourceData;
+  scriptQuality?: ScriptQualityCheck;
+  rejectedClaims?: DossierClaimEntry[];
+}): EditorialValueAssessment {
+  const { segments, reasoning, sourceArticle, scriptQuality, rejectedClaims = [] } = params;
+  const segTexts = segments.map((s) => (s.text || s.texts?.[0]?.text || "").trim()).filter(Boolean);
+  const fullScript = segTexts.join(" ");
+  const fullClean = normalizeText(fullScript);
+
+  const verificationReport = verifyScriptAgainstSource(
+    segments,
+    sourceArticle,
+    reasoning.traceableFacts
+  );
+  const unsupportedAlerts = verificationReport.alerts.filter((a) => a.severity === "warning");
+
+  const missingInformation: string[] = [];
+  const unsupportedInformation: string[] = unsupportedAlerts.map(
+    (a) => `Séquence ${a.segmentIndex} : ${a.explanation}`
+  );
+  const unnecessaryInformation: string[] = [];
+  const repetitiveInformation: string[] = [];
+  const usefulExplanatoryInformation: string[] = [];
+
+  // Check rejected claim leaks
+  for (const rej of rejectedClaims) {
+    const normRej = normalizeText(rej.claimText);
+    if (normRej.length >= 10 && fullClean.includes(normRej)) {
+      unsupportedInformation.push(`Affirmation rejetée présente dans le script : "${rej.claimText}".`);
+    }
+  }
+
+  // Check robotic greetings / filler / clickbait
+  segTexts.forEach((txt, idx) => {
+    const clean = normalizeText(txt);
+    if (ROBOTIC_INTRO_REGEX.test(clean)) {
+      unnecessaryInformation.push(`Séquence ${idx + 1} : formule d'ouverture robotique.`);
+    }
+    if (FILLER_REGEX.test(clean)) {
+      unnecessaryInformation.push(`Séquence ${idx + 1} : transition creuse ou administrative.`);
+    }
+    if (CLICKBAIT_REGEX.test(clean)) {
+      unnecessaryInformation.push(`Séquence ${idx + 1} : formule sensationnaliste.`);
+    }
+  });
+
+  // Check cross-beat repetition
+  const reps = detectCrossBeatRepetition(segments);
+  for (const r of reps) {
+    repetitiveInformation.push(
+      `Répétition entre séquence ${r.segmentIndexA + 1} et ${r.segmentIndexB + 1} (${Math.round(r.similarity * 100)}%) : "${r.excerpt}".`
+    );
+  }
+
+  // Check whether available explanatory elements from reasoning were included
+  const scriptTokenSet = new Set(tokenizeSignificant(fullScript));
+  const coversFact = (factText: string) => {
+    const toks = tokenizeSignificant(factText);
+    if (toks.length === 0) return false;
+    const matched = toks.filter((t) => scriptTokenSet.has(t)).length;
+    return matched >= Math.min(2, toks.length);
+  };
+
+  if (coversFact(reasoning.centralStory.mostImportantFact)) {
+    usefulExplanatoryInformation.push("Fait central vérifié mis en avant dès l'ouverture.");
+  } else {
+    missingInformation.push("Le fait central principal identifié par le raisonnement n'apparaît pas clairement.");
+  }
+
+  const hasContextMaterial =
+    reasoning.background.priorEventsOrDecisions.length > 0 ||
+    reasoning.background.legalOrInstitutionalContext.length > 0;
+  if (hasContextMaterial) {
+    const contextHit = [
+      ...reasoning.background.legalOrInstitutionalContext,
+      ...reasoning.background.priorEventsOrDecisions,
+    ].some((c) => coversFact(c));
+    if (contextHit) {
+      usefulExplanatoryInformation.push("Contexte institutionnel ou historique intégré pour éclairer le sujet.");
+    } else {
+      missingInformation.push("Des repères de contexte disponibles dans les sources ne sont pas mobilisés dans le script.");
+    }
+  } else {
+    missingInformation.push(...reasoning.background.missingContextNotes);
+  }
+
+  const hasCausalMaterial = reasoning.causalAnalysis.links.length > 0;
+  if (hasCausalMaterial) {
+    const causalHit = reasoning.causalAnalysis.links.some((l) => coversFact(l.mechanism));
+    if (causalHit) {
+      usefulExplanatoryInformation.push("Causes ou mécanismes expliqués en conservant leur statut de certitude.");
+    } else {
+      missingInformation.push("Les explications causales disponibles dans la recherche sont absentes du script.");
+    }
+  }
+
+  const hasImpactMaterial = reasoning.consequencesAndImpact.affectedGroups.length > 0;
+  if (hasImpactMaterial) {
+    const impactHit = reasoning.consequencesAndImpact.affectedGroups.some((g) =>
+      coversFact(g.description)
+    );
+    if (impactHit) {
+      usefulExplanatoryInformation.push("Publics concernés et retombées concrètes identifiés avec chiffres/dates.");
+    } else {
+      missingInformation.push("Les publics directement concernés identifiés dans les sources manquent au script.");
+    }
+  }
+
+  if (reasoning.overlookedDimension.grounded && coversFact(reasoning.overlookedDimension.explanation)) {
+    usefulExplanatoryInformation.push(
+      `Angle analytique nuancé : ${reasoning.overlookedDimension.angle || "dimension moins visible"}.`
+    );
+  }
+
+  // Score the 7 dimensions cleanly
+  const informationValue = clampScore(
+    (coversFact(reasoning.centralStory.mostImportantFact) ? 55 : 25) +
+      Math.min(30, (reasoning.consequencesAndImpact.figuresAndDeadlines.length || 0) * 8) +
+      Math.min(15, reasoning.traceableFacts.length * 3) -
+      repetitiveInformation.length * 12
+  );
+
+  const contextualValue = clampScore(
+    hasContextMaterial
+      ? reasoning.background.contextCompleteness === "complete"
+        ? 88
+        : 72
+      : reasoning.narrativePlan.isBreakingLimitedUpdate
+        ? 55
+        : 45
+  );
+
+  const explanatoryValue = clampScore(
+    hasCausalMaterial
+      ? reasoning.causalAnalysis.links.some((l) => coversFact(l.mechanism))
+        ? 88
+        : 52
+      : reasoning.narrativePlan.isBreakingLimitedUpdate
+        ? 55
+        : 48
+  );
+
+  const practicalValue = clampScore(
+    hasImpactMaterial
+      ? reasoning.consequencesAndImpact.affectedGroups.some((g) => coversFact(g.description))
+        ? 88
+        : 52
+      : reasoning.consequencesAndImpact.figuresAndDeadlines.length > 0
+        ? 68
+        : 50
+  );
+
+  const analyticalValue = clampScore(
+    45 +
+      (reasoning.overlookedDimension.grounded ? 25 : 0) +
+      (reasoning.uncertaintyAndNextSteps.contradictions.length > 0 ||
+      reasoning.uncertaintyAndNextSteps.unconfirmedPoints.length > 0
+        ? 15
+        : 0) +
+      (reasoning.causalAnalysis.links.some(
+        (l) => l.status === "correlation" || l.status === "hypothesis" || l.status === "official_explanation"
+      )
+        ? 15
+        : 0)
+  );
+
+  const clarity = clampScore(
+    (scriptQuality?.readability ?? 85) -
+      unnecessaryInformation.length * 14 -
+      repetitiveInformation.length * 10
+  );
+
+  const evidenceQuality = clampScore(
+    95 -
+      unsupportedInformation.length * 22 -
+      (reasoning.evidenceGaps.length > 0 ? 10 : 0) -
+      (sourceArticle?.isPaywalled ? 10 : 0)
+  );
+
+  const overallScore = clampScore(
+    (informationValue +
+      contextualValue +
+      explanatoryValue +
+      practicalValue +
+      analyticalValue +
+      clarity +
+      evidenceQuality) /
+      7
+  );
+
+  const depthClassification: EditorialValueAssessment["depthClassification"] =
+    reasoning.narrativePlan.isBreakingLimitedUpdate
+      ? "short_update_limited_depth"
+      : reasoning.narrativePlan.explanatoryPotential >= 60
+        ? "deep_explainer"
+        : "standard_brief";
+
+  const warnings: string[] = [];
+  if (reasoning.narrativePlan.isBreakingLimitedUpdate) {
+    warnings.push(
+      "Brève d'actualité courte : les sources disponibles ne permettent pas encore une analyse causale approfondie."
+    );
+  }
+  if (unsupportedInformation.length > 0) {
+    warnings.push(...unsupportedInformation.slice(0, 3));
+  }
+  if (repetitiveInformation.length > 0) {
+    warnings.push(...repetitiveInformation.slice(0, 2));
+  }
+  if (unnecessaryInformation.length > 0) {
+    warnings.push(...unnecessaryInformation.slice(0, 2));
+  }
+  if (reasoning.background.missingContextNotes.length > 0 && !reasoning.narrativePlan.isBreakingLimitedUpdate) {
+    warnings.push(...reasoning.background.missingContextNotes);
+  }
+
+  return {
+    informationValue,
+    contextualValue,
+    explanatoryValue,
+    practicalValue,
+    analyticalValue,
+    clarity,
+    evidenceQuality,
+    overallScore,
+    depthClassification,
+    findings: {
+      missingInformation: Array.from(new Set(missingInformation)),
+      unsupportedInformation: Array.from(new Set(unsupportedInformation)),
+      unnecessaryInformation: Array.from(new Set(unnecessaryInformation)),
+      repetitiveInformation: Array.from(new Set(repetitiveInformation)),
+      usefulExplanatoryInformation: Array.from(new Set(usefulExplanatoryInformation)),
+    },
+    warnings: Array.from(new Set(warnings)),
+  };
+}
+
+export interface NarrativeValidationResult {
+  valid: boolean;
+  issues: string[];
+  traceabilityCoverage: number;
+}
+
+/**
+ * Strict validator for LLM-generated or edited explanatory scripts before acceptance.
+ * Checks rejected claims, fabricated numbers/dates/quotes, correlation->causation upgrades,
+ * cross-beat repetition, and traceability to sourceFactIds.
+ */
+export function validateSynthesizedNarrative(params: {
+  segments: SegmentType[];
+  dossier: TraceableResearchDossier;
+  reasoning: EditorialReasoningAnalysis;
+}): NarrativeValidationResult {
+  const { segments, dossier, reasoning } = params;
+  const issues: string[] = [];
+
+  if (!segments || segments.length === 0) {
+    return { valid: false, issues: ["Aucune séquence générée."], traceabilityCoverage: 0 };
+  }
+
+  const syntheticArticle: ArticleSourceData = {
+    title: dossier.title,
+    publisher: dossier.publisher,
+    pubdate: dossier.pubdate,
+    content: dossier.rawSourceText,
+    importedAt: new Date().toISOString(),
+    fetcherId: "editorial-intelligence",
+  };
+
+  const verification = verifyScriptAgainstSource(segments, syntheticArticle, reasoning.traceableFacts);
+  for (const alert of verification.alerts) {
+    if (alert.severity === "warning") {
+      issues.push(`Séquence ${alert.segmentIndex} (${alert.category}) : ${alert.explanation}`);
+    }
+  }
+
+  const fullText = segments.map((s) => s.text || s.texts?.[0]?.text || "").join(" ");
+  const fullClean = normalizeText(fullText);
+
+  // Reject if any explicitly rejected YouTube claim slipped in
+  for (const rej of dossier.rejectedClaims) {
+    const rejClean = normalizeText(rej.claimText);
+    if (rejClean.length >= 10 && fullClean.includes(rejClean)) {
+      issues.push(`Allégation rejetée détectée dans la synthèse : "${rej.claimText}".`);
+    }
+  }
+
+  // Prevent turning correlation/hypothesis-only evidence into definitive causation
+  const hasOnlyNonConfirmedCausal =
+    reasoning.causalAnalysis.links.length > 0 &&
+    reasoning.causalAnalysis.links.every(
+      (l) => l.status === "correlation" || l.status === "hypothesis" || l.status === "disputed_or_unknown"
+    );
+  if (
+    hasOnlyNonConfirmedCausal &&
+    /\b(?:est\s+la\s+cause\s+directe|a\s+directement\s+provoque|prouve\s+que\s+.+\s+entraine)\b/.test(fullClean)
+  ) {
+    issues.push(
+      "Le script transforme une corrélation ou une hypothèse en relation causale certaine."
+    );
+  }
+
+  // Reject clickbait or robotic greetings
+  if (ROBOTIC_INTRO_REGEX.test(fullClean) || CLICKBAIT_REGEX.test(fullClean)) {
+    issues.push("Formule d'ouverture robotique ou sensationnaliste détectée.");
+  }
+
+  // Reject cross-beat repetition
+  const reps = detectCrossBeatRepetition(segments);
+  for (const r of reps) {
+    issues.push(
+      `Répétition excessive entre séquences ${r.segmentIndexA + 1} et ${r.segmentIndexB + 1}.`
+    );
+  }
+
+  // Traceability check
+  let tracedCount = 0;
+  for (const seg of segments) {
+    const segText = (seg.text || seg.texts?.[0]?.text || "").trim();
+    if (!segText) continue;
+    if (seg.sourceFactIds && seg.sourceFactIds.length > 0) {
+      tracedCount += 1;
+      continue;
+    }
+    const segTokens = new Set(tokenizeSignificant(segText));
+    const matchesAnyFact = reasoning.traceableFacts.some((f) => {
+      const ft = tokenizeSignificant(f.fact);
+      return ft.some((t) => segTokens.has(t));
+    });
+    if (matchesAnyFact) tracedCount += 1;
+  }
+
+  const traceabilityCoverage =
+    segments.length > 0 ? Math.round((tracedCount / segments.length) * 100) : 0;
+
+  return {
+    valid: issues.length === 0,
+    issues,
+    traceabilityCoverage,
+  };
+}
+
+/**
+ * Convenience helper: computes the complete P3.1 EditorialIntelligenceBundle for a set of segments + research dossier.
+ */
+export function buildEditorialIntelligenceBundle(params: {
+  dossier: TraceableResearchDossier;
+  segments: SegmentType[];
+  reasoning?: EditorialReasoningAnalysis;
+  generatorMode: "ollama" | "deterministic";
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  sourceArticle?: ArticleSourceData;
+  scriptQuality?: ScriptQualityCheck;
+  durationOption?: DurationOption;
+}): EditorialIntelligenceBundle {
+  const reasoning =
+    params.reasoning ||
+    analyzeEditorialResearch(params.dossier, {
+      durationOption: params.durationOption,
+    });
+
+  const validation = validateSynthesizedNarrative({
+    segments: params.segments,
+    dossier: params.dossier,
+    reasoning,
+  });
+
+  const valueAssessment = evaluateEditorialValue({
+    segments: params.segments,
+    reasoning,
+    sourceArticle: params.sourceArticle,
+    scriptQuality: params.scriptQuality,
+    rejectedClaims: params.dossier.rejectedClaims,
+  });
+
+  return {
+    version: "p3.1",
+    analyzedAt: new Date().toISOString(),
+    sourceHierarchyUsed: params.dossier.sources.map(
+      (s) => `${s.tier}:${s.publisher || s.title}`
+    ),
+    generatorMode: params.generatorMode,
+    fallbackUsed: params.fallbackUsed,
+    ...(params.fallbackReason ? { fallbackReason: params.fallbackReason } : {}),
+    validationIssues: validation.issues,
+    reasoning,
+    valueAssessment,
+  };
+}
+
+/**
+ * Re-computes live EditorialIntelligenceBundle from an existing Tab when the journalist edits narration text.
+ */
+export function recomputeTabEditorialIntelligence(
+  tab: Tab,
+  scriptQuality?: ScriptQualityCheck
+): EditorialIntelligenceBundle | undefined {
+  const segments = tab.manuscript?.segments || [];
+  if (segments.length === 0) return tab.editorialIntelligence;
+
+  const title = tab.manuscript?.meta?.title || tab.originalArticle?.title || "Actualité";
+  const facts = tab.sourceMetadata?.facts || [];
+  const hasAnyEvidence =
+    Boolean(tab.originalArticle?.content) ||
+    facts.length > 0 ||
+    (tab.externalSources && tab.externalSources.length > 0) ||
+    Boolean(tab.youtubeDossier);
+
+  if (!hasAnyEvidence && !tab.editorialIntelligence) {
+    return undefined;
+  }
+
+  const dossier = buildTraceableResearchDossier({
+    title,
+    publisher: tab.originalArticle?.publisher || tab.sources?.[0]?.name,
+    pubdate: tab.originalArticle?.pubdate || tab.manuscript?.meta?.pubdate,
+    isSensitive: Boolean(tab.isSensitive || tab.manuscript?.meta?.isSensitive),
+    isPartialOrPaywalled: Boolean(tab.extractionWarning || tab.originalArticle?.isPaywalled),
+    sourceArticle: tab.originalArticle,
+    facts,
+    externalSources: tab.externalSources,
+    youtubeDossier: tab.youtubeDossier,
+  });
+
+  const reasoning = analyzeEditorialResearch(dossier, {
+    durationOption: tab.durationOption || tab.manuscript?.meta?.durationOption || "standard",
+  });
+
+  return buildEditorialIntelligenceBundle({
+    dossier,
+    segments,
+    reasoning,
+    generatorMode:
+      tab.editorialIntelligence?.generatorMode ||
+      tab.scriptProvenance?.generatorMode ||
+      "deterministic",
+    fallbackUsed:
+      tab.editorialIntelligence?.fallbackUsed ??
+      tab.scriptProvenance?.fallbackUsed ??
+      true,
+    fallbackReason:
+      tab.editorialIntelligence?.fallbackReason || tab.scriptProvenance?.fallbackReason,
+    sourceArticle: tab.originalArticle,
+    scriptQuality: scriptQuality || tab.scriptQuality,
+    durationOption: tab.durationOption || tab.manuscript?.meta?.durationOption || "standard",
+  });
+}

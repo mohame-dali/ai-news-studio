@@ -3,13 +3,16 @@ import {
   BroadcastNewsCategory,
   CameraMovement,
   Config,
-  DossierClaimEntry,
   EditorialBeats,
   EditorialFormatId,
+  EditorialIntelligenceBundle,
+  EditorialNarrativeBeatRole,
+  EditorialReasoningAnalysis,
   ManuscriptType,
   MediaAssetType,
   Mood,
   NewsSceneSpec,
+  PersistedExtractedFact,
   ScriptProvenance,
   ScriptQualityCheck,
   SegmentSlotType,
@@ -24,16 +27,23 @@ import {
   checkOllamaConnection,
   ExtractedFact,
   extractFactsWithOllama,
-  generateSectionWithOllama,
   sanitizeSpokenFrenchSentence,
+  synthesizeExplanatoryNarrativeWithOllama,
 } from "@/services/ollamaClient";
 import { DURATION_PRESETS, EDITORIAL_RULES_PROMPT, isSensitiveTopic } from "./constants";
 import { fetchMediaCollectionForSegments, MediaResult } from "@/services/mediaService";
-import { validateHookCandidate } from "@/lib/editorialRules";
 import {
   buildFactGroundedFallbackScript,
   evaluateScriptQuality,
 } from "@/lib/editorialVerifier";
+import {
+  analyzeEditorialResearch,
+  buildEditorialIntelligenceBundle,
+  buildTraceableResearchDossier,
+  composeNaturalSpokenBeat,
+  type TraceableResearchDossier,
+  validateSynthesizedNarrative,
+} from "@/lib/editorialIntelligence";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
 import {
   evaluateScriptGenerationReadiness,
@@ -438,6 +448,9 @@ interface SynthesizedTikTokBeats {
   beats: EditorialBeats;
   flashLines: [string, string];
   closing: string;
+  generatorMode: "ollama" | "deterministic";
+  fallbackUsed: boolean;
+  fallbackReason?: string;
 }
 
 function normalizeHookKey(text: string): string {
@@ -521,35 +534,45 @@ async function synthesizeTikTokStoryBeats(params: {
   isSensitive: boolean;
   broadcastCategory?: BroadcastNewsCategory;
   teaseStoryTitle?: string;
+  reasoning?: EditorialReasoningAnalysis;
 }): Promise<SynthesizedTikTokBeats> {
-  const { title, facts, sourceArticle, isSensitive, broadcastCategory, teaseStoryTitle } = params;
+  const { title, facts, sourceArticle, isSensitive, broadcastCategory, teaseStoryTitle, reasoning } = params;
 
-  const factsSummary = facts
+  const factsSummary = (reasoning?.traceableFacts || facts)
     .map(
       (f, idx) =>
-        `${idx + 1}. ${f.fact}${f.number ? ` [Chiffre: ${f.number}]` : ""}${f.where ? ` [Lieu: ${f.where}]` : ""}${f.when ? ` [Date: ${f.when}]` : ""}`
+        `[fact-${idx + 1}] ${f.fact}${f.number ? ` [Chiffre: ${f.number}]` : ""}${f.where ? ` [Lieu: ${f.where}]` : ""}${f.when ? ` [Date: ${f.when}]` : ""}`
     )
     .join("\n");
+
+  const reasoningContext = reasoning
+    ? `\nRaisonnement éditorial vérifié :
+- Fait central : ${reasoning.centralStory.mostImportantFact}
+- Contexte & mécanisme : ${reasoning.causalAnalysis.plainMechanismSummary}
+- Impact public : ${reasoning.consequencesAndImpact.mechanismToPublicImpact}
+- Limites / suite : ${reasoning.uncertaintyAndNextSteps.nextStepsSummary}`
+    : "";
 
   const teaseHint = teaseStoryTitle
     ? `Tu peux optionnellement évoquer en boucle ouverte ce sujet final : "${teaseStoryTitle}".`
     : "";
 
   const prompt = `Tu es rédacteur en chef d'un JT TikTok quotidien français ("LE JOUR EN CLAIR").
-Rédige des phrases ORALES en français actif, direct et percutant.
+Rédige des phrases ORALES en français actif, direct, explicatif et compréhensible.
 RÈGLES STRICTES :
 - N'invente AUCUN fait, chiffre, date ou conséquence absent des faits ci-dessous.
+- Distingue clairement fait confirmé, explication officielle, corrélation et hypothèse : ne transforme pas une corrélation en causalité certaine.
 - Zéro formule de bienvenue ou d'intro robotique ("Voici les 5 informations à retenir aujourd'hui", "Bonjour").
 - Zéro transition creuse ("en effet", "par ailleurs", "il est à noter que").
-- 1 idée = 1 phrase courte (8 à 14 mots maximum par phrase).
-- Accroche ("hook") : 0-3s, maximum 15 mots, basée sur le chiffre le plus marquant, la tension ou la conséquence directe en France. ${teaseHint}
+- Évite toute répétition entre "hook", "quoi", "pourquoi" et "pourLaFrance".
+- Accroche ("hook") : 0-3s, maximum 15 mots, basée sur le chiffre le plus marquant, la tension ou la conséquence directe. ${teaseHint}
 - Propose aussi "hookVariants" : exactement 3 variantes distinctes d'accroche 0-3s (<= 15 mots chacune : angle chiffre/fait, angle impact direct, angle enjeu/tension).
 - Sujet sensible (${isSensitive ? "OUI — ton sobre, aucune question d'engagement" : "NON"}).
 
 Catégorie : ${broadcastCategory || "Actualité"}
 Titre : ${title}
 Faits vérifiés :
-${factsSummary}
+${factsSummary}${reasoningContext}
 
 Réponds UNIQUEMENT en JSON strict :
 {
@@ -562,6 +585,8 @@ Réponds UNIQUEMENT en JSON strict :
   "flash2": "...",
   "closing": "..."
 }`;
+
+  let fallbackReason = "Ollama hors ligne — synthèse explicative déterministe appliquée.";
 
   try {
     const status = await checkOllamaConnection(2000);
@@ -576,7 +601,7 @@ Réponds UNIQUEMENT en JSON strict :
           prompt,
           stream: false,
           format: "json",
-          options: { temperature: 0.2, num_predict: 640 },
+          options: { temperature: 0.2, num_predict: 720 },
         }),
         signal: controller.signal,
       });
@@ -599,12 +624,12 @@ Réponds UNIQUEMENT en JSON strict :
             closing?: string;
           };
           const hook = sanitizeSpokenFrenchSentence(parsed.hook || "", 15);
-          const quoi = sanitizeSpokenFrenchSentence(parsed.quoi || "", 14);
-          const pourquoi = sanitizeSpokenFrenchSentence(parsed.pourquoi || "", 14);
-          const pourLaFrance = sanitizeSpokenFrenchSentence(parsed.pourLaFrance || "", 14);
-          const flash1 = sanitizeSpokenFrenchSentence(parsed.flash1 || quoi, 14);
-          const flash2 = sanitizeSpokenFrenchSentence(parsed.flash2 || pourLaFrance, 14);
-          const closing = sanitizeSpokenFrenchSentence(parsed.closing || "", 14);
+          const quoi = composeNaturalSpokenBeat([parsed.quoi || ""], 20, { maxSentenceWords: 16 });
+          const pourquoi = composeNaturalSpokenBeat([parsed.pourquoi || ""], 24, { maxSentenceWords: 17 });
+          const pourLaFrance = composeNaturalSpokenBeat([parsed.pourLaFrance || ""], 22, { maxSentenceWords: 16 });
+          const flash1 = sanitizeSpokenFrenchSentence(parsed.flash1 || quoi, 16);
+          const flash2 = sanitizeSpokenFrenchSentence(parsed.flash2 || pourLaFrance, 16);
+          const closing = sanitizeSpokenFrenchSentence(parsed.closing || "", 15);
 
           if (hook && quoi && pourquoi && pourLaFrance) {
             const finalClosing =
@@ -651,7 +676,12 @@ Réponds UNIQUEMENT en JSON strict :
               });
               const mergedVariants: string[] = [];
               const seenKeys = new Set<string>();
-              for (const candidate of [hook, ...rawVariants, ...fallbackVariants]) {
+              for (const candidate of [
+                hook,
+                ...rawVariants,
+                ...(reasoning?.narrativePlan.hookAngles || []),
+                ...fallbackVariants,
+              ]) {
                 const cleanVar = sanitizeSpokenFrenchSentence(candidate, 15);
                 const k = normalizeHookKey(cleanVar);
                 if (cleanVar && k && !seenKeys.has(k)) {
@@ -666,17 +696,26 @@ Réponds UNIQUEMENT en JSON strict :
                 beats: { quoi, pourquoi, pourLaFrance },
                 flashLines: [flash1 || quoi, flash2 || pourLaFrance],
                 closing: finalClosing,
+                generatorMode: "ollama",
+                fallbackUsed: false,
               };
             }
+            fallbackReason = "Sortie Ollama écartée par le contrôle factuel/qualité.";
           }
         }
+      } else {
+        fallbackReason = `Ollama HTTP ${res.status} — repli déterministe appliqué.`;
       }
     }
   } catch (err) {
+    fallbackReason =
+      err instanceof Error
+        ? `Ollama indisponible (${err.message}) — repli déterministe appliqué.`
+        : "Ollama indisponible — repli déterministe appliqué.";
     console.warn("[TikTok Scriptwriter] Repli déterministe :", err);
   }
 
-  // Deterministic high-retention offline fallback grounded strictly in extracted facts (P1-B)
+  // Deterministic explanatory fallback grounded strictly in reasoning + extracted facts (P3.1)
   const grounded = buildFactGroundedFallbackScript({
     title,
     facts,
@@ -685,24 +724,60 @@ Réponds UNIQUEMENT en JSON strict :
     teaseStoryTitle,
   });
 
+  const plannedQuoi = reasoning?.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.summary;
+  const plannedPourquoi = reasoning?.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.summary;
+  const plannedFrance = reasoning?.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.summary;
+
   const fallbackBeats: EditorialBeats = {
-    quoi: grounded.quoi,
-    pourquoi: grounded.pourquoi,
-    pourLaFrance: grounded.pourLaFrance,
+    quoi: (plannedQuoi && composeNaturalSpokenBeat([plannedQuoi], 18, { maxSentenceWords: 16 })) || grounded.quoi,
+    pourquoi:
+      (plannedPourquoi && composeNaturalSpokenBeat([plannedPourquoi], 22, { maxSentenceWords: 17 })) ||
+      grounded.pourquoi,
+    pourLaFrance:
+      (plannedFrance && composeNaturalSpokenBeat([plannedFrance], 20, { maxSentenceWords: 16 })) ||
+      grounded.pourLaFrance,
   };
 
-  return {
-    hook: grounded.hook,
-    hookVariants: buildDeterministicHookVariants({
-      primaryHook: grounded.hook,
+  const primaryHook =
+    (reasoning?.narrativePlan.hookAngles[0] &&
+      sanitizeSpokenFrenchSentence(reasoning.narrativePlan.hookAngles[0], 15)) ||
+    grounded.hook;
+
+  const variantsPool = [
+    ...(reasoning?.narrativePlan.hookAngles || []),
+    ...buildDeterministicHookVariants({
+      primaryHook,
       title,
       facts,
       beats: fallbackBeats,
       teaseStoryTitle,
     }),
+  ];
+  const dedupedVariants: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const v of variantsPool) {
+    const cleaned = sanitizeSpokenFrenchSentence(v, 15);
+    const k = normalizeHookKey(cleaned);
+    if (cleaned && k && !seenKeys.has(k)) {
+      seenKeys.add(k);
+      dedupedVariants.push(cleaned);
+    }
+    if (dedupedVariants.length >= 3) break;
+  }
+
+  return {
+    hook: primaryHook,
+    hookVariants: dedupedVariants,
     beats: fallbackBeats,
-    flashLines: grounded.flashLines,
+    flashLines: [
+      composeNaturalSpokenBeat([fallbackBeats.quoi], 16) || grounded.flashLines[0],
+      composeNaturalSpokenBeat([fallbackBeats.pourLaFrance || fallbackBeats.pourquoi], 16) ||
+        grounded.flashLines[1],
+    ],
     closing: grounded.closing,
+    generatorMode: "deterministic",
+    fallbackUsed: true,
+    fallbackReason,
   };
 }
 
@@ -769,9 +844,10 @@ export async function generateManuscriptFromInput(
   projectId: string;
   manuscript: ManuscriptType;
   sourceArticle?: ArticleSourceData;
-  facts?: ExtractedFact[];
+  facts?: PersistedExtractedFact[];
   sourceMetadata?: TabSourceMetadata;
   editorialBeats?: EditorialBeats;
+  editorialIntelligence?: EditorialIntelligenceBundle;
   broadcastCategory?: BroadcastNewsCategory;
 }> {
   let title = "";
@@ -1044,9 +1120,31 @@ export async function generateManuscriptFromInput(
     extractionWarning || extractionMethod === "rss-fallback" || content.trim().length < 220
   );
 
+  const sentenceCount = content
+    .split(/(?<=[.?!])\s+|\s*;\s*/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 22 && s.length < 240).length;
+
   options.onProgress?.("Extraction des faits");
   const facts = await extractFactsWithOllama(content, undefined, {
-    allowPartialFallback: isPartialSource,
+    allowPartialFallback: isPartialSource || sentenceCount < 5,
+  });
+
+  options.onProgress?.("Analyse éditoriale et raisonnement");
+  const traceableDossier: TraceableResearchDossier = buildTraceableResearchDossier({
+    title,
+    publisher,
+    pubdate: eventDate || pubdate,
+    isSensitive,
+    isPartialOrPaywalled: isPartialSource,
+    sourceArticle,
+    facts,
+  });
+  const normalizedFacts: PersistedExtractedFact[] = traceableDossier.facts;
+  const reasoning = analyzeEditorialResearch(traceableDossier, {
+    durationOption,
+    editorialFormat: options.editorialFormat,
+    totalWordBudget: duration.wordBudget,
   });
 
   const formattedSourceDate = formatFrenchSourceDate(eventDate || pubdate);
@@ -1060,11 +1158,12 @@ export async function generateManuscriptFromInput(
     options.onProgress?.("Rédaction TikTok (« LE JOUR EN CLAIR »)");
     const synthesized = await synthesizeTikTokStoryBeats({
       title,
-      facts,
+      facts: normalizedFacts,
       sourceArticle,
       isSensitive,
       broadcastCategory,
       teaseStoryTitle: options.includeColdOpenHook ? options.teaseStoryTitle : undefined,
+      reasoning,
     });
 
     const pacingMode =
@@ -1074,6 +1173,7 @@ export async function generateManuscriptFromInput(
     interface PlannedSlot {
       slotType: SegmentSlotType;
       slotLabel: string;
+      narrativeRole: EditorialNarrativeBeatRole;
       text: string;
       mood: Mood;
       cameraMovement: CameraMovement;
@@ -1081,6 +1181,7 @@ export async function generateManuscriptFromInput(
       minSec: number;
       maxSec: number;
       preferArchivalMedia: boolean;
+      factIds: string[];
       sceneFactory: (hasArchivalPhoto: boolean) => NewsSceneSpec | undefined;
     }
 
@@ -1090,6 +1191,7 @@ export async function generateManuscriptFromInput(
       plannedSlots.push({
         slotType: "HOOK",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ACCROCHE 0-3s"),
+        narrativeRole: "HOOK",
         text: synthesized.hook,
         mood: "dramatic",
         cameraMovement: "zoom-in",
@@ -1097,6 +1199,7 @@ export async function generateManuscriptFromInput(
         minSec: 2.5,
         maxSec: 3.3,
         preferArchivalMedia: false,
+        factIds: reasoning.narrativePlan.beats[0]?.factIds || [],
         sceneFactory: () => ({
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
@@ -1113,13 +1216,15 @@ export async function generateManuscriptFromInput(
       plannedSlots.push({
         slotType: "QUOI",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "QUOI"),
+        narrativeRole: "WHAT_HAPPENED",
         text: synthesized.beats.quoi,
         mood: "neutral",
         cameraMovement: "zoom-in",
         style: "bottom",
         minSec: 4.0,
-        maxSec: 5.2,
+        maxSec: 5.5,
         preferArchivalMedia: true,
+        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.factIds || [],
         sceneFactory: (hasArchival) =>
           hasArchival
             ? undefined
@@ -1154,13 +1259,15 @@ export async function generateManuscriptFromInput(
       plannedSlots.push({
         slotType: "POURQUOI",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POURQUOI"),
+        narrativeRole: "WHY_HOW",
         text: synthesized.beats.pourquoi,
         mood: "dramatic",
         cameraMovement: "pan-right",
         style: "bottom",
         minSec: 6.0,
-        maxSec: 7.8,
+        maxSec: 8.2,
         preferArchivalMedia: false,
+        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.factIds || [],
         sceneFactory: () => {
           if (geoTarget) {
             return {
@@ -1222,13 +1329,15 @@ export async function generateManuscriptFromInput(
       plannedSlots.push({
         slotType: "FRANCE",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ET POUR LA FRANCE ?"),
+        narrativeRole: "CONCRETE_IMPACT",
         text: pourLaFranceText,
         mood: "hopeful",
         cameraMovement: "zoom-out",
         style: "bottom",
         minSec: 5.0,
-        maxSec: 6.8,
+        maxSec: 7.2,
         preferArchivalMedia: false,
+        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.factIds || [],
         sceneFactory: () =>
           franceNum
             ? {
@@ -1257,6 +1366,7 @@ export async function generateManuscriptFromInput(
       plannedSlots.push({
         slotType: "FLASH",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "FLASH"),
+        narrativeRole: "WHAT_HAPPENED",
         text: flashText,
         mood: isSensitive ? "neutral" : "upbeat",
         cameraMovement: "zoom-in",
@@ -1264,6 +1374,7 @@ export async function generateManuscriptFromInput(
         minSec: 8.0,
         maxSec: 9.8,
         preferArchivalMedia: true,
+        factIds: normalizedFacts.slice(0, 2).map((f) => f.id || "fact-1"),
         sceneFactory: (hasArchival) => {
           if (hasArchival) return undefined;
           const semanticFlash = routeSemanticSceneForSegment({
@@ -1318,13 +1429,15 @@ export async function generateManuscriptFromInput(
       plannedSlots.push({
         slotType: "OUTRO",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CLÔTURE"),
+        narrativeRole: "WHAT_HAPPENS_NEXT",
         text: synthesized.closing,
         mood: isSensitive ? "neutral" : "hopeful",
         cameraMovement: "zoom-out",
         style: "middle",
         minSec: 2.8,
-        maxSec: 3.9,
+        maxSec: 4.2,
         preferArchivalMedia: false,
+        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENS_NEXT")?.factIds || [],
         sceneFactory: () => ({
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
@@ -1383,6 +1496,8 @@ export async function generateManuscriptFromInput(
         editorialBeats: synthesized.beats,
         slotType: slot.slotType,
         slotLabel: slot.slotLabel,
+        narrativeRole: slot.narrativeRole,
+        sourceFactIds: slot.factIds,
         ...(index === 0 && synthesized.hookVariants.length > 0
           ? { hookVariants: synthesized.hookVariants }
           : {}),
@@ -1391,8 +1506,19 @@ export async function generateManuscriptFromInput(
       };
     });
 
-    const scriptQuality = evaluateScriptQuality(segments, sourceArticle, facts, {
+    const scriptQuality = evaluateScriptQuality(segments, sourceArticle, normalizedFacts, {
       isSensitive,
+    });
+    const editorialIntelligence = buildEditorialIntelligenceBundle({
+      dossier: traceableDossier,
+      segments,
+      reasoning,
+      generatorMode: synthesized.generatorMode,
+      fallbackUsed: synthesized.fallbackUsed,
+      fallbackReason: synthesized.fallbackReason,
+      sourceArticle,
+      scriptQuality,
+      durationOption,
     });
 
     const manuscript: ManuscriptType = {
@@ -1403,9 +1529,10 @@ export async function generateManuscriptFromInput(
         articleUrl: projectId,
         uniqueId: `tab-${projectId}-${Date.now()}`,
         durationOption,
-        editorialFormat: "LE_JOUR_EN_CLAIR",
+        editorialFormat: options.editorialFormat,
         isSensitive,
         scriptQuality,
+        editorialIntelligence,
         sources: sourceUrl ? [{ name: publisher || "Source originale", url: sourceUrl }] : [],
         audio: {
           src: "/assets/voice-sample.wav",
@@ -1416,10 +1543,11 @@ export async function generateManuscriptFromInput(
     };
 
     const sourceMetadata: TabSourceMetadata = {
-      facts,
+      facts: normalizedFacts,
       extractedAt: new Date().toISOString(),
       sourceTitle: title,
       scriptQuality,
+      editorialIntelligence,
       ...(sourceUrl ? { sourceUrl } : {}),
       ...(accessStatus ? { accessStatus } : {}),
       ...(canonicalPublisher ? { canonicalPublisher } : {}),
@@ -1429,91 +1557,221 @@ export async function generateManuscriptFromInput(
       projectId,
       manuscript,
       sourceArticle,
-      facts,
+      facts: normalizedFacts,
       sourceMetadata,
       editorialBeats: synthesized.beats,
+      editorialIntelligence,
       broadcastCategory,
     };
   }
 
   // ============================================================================
-  // STANDARD SINGLE-STORY GENERATION (Preserved + Spoken French Sanitization)
+  // STANDARD SINGLE-STORY EXPLANATORY GENERATION (P3.1 + Ollama + Deterministic Fallback)
   // ============================================================================
-  const sectionDefinitions = [
-    ["accroche", "Accroche"],
-    ["faits_cles", "Faits clés"],
-    ["impact", "Impact"],
-    ["suite", isSensitive ? "Clôture factuelle (sujet sensible)" : "Question finale"],
-  ] as const;
-  const sectionLines: string[] = [];
-  for (const [key, label] of sectionDefinitions) {
-    options.onProgress?.(`Rédaction : ${label.toLowerCase()}`);
-    const modelSectionLabel = `${label}\n${EDITORIAL_RULES_PROMPT}`;
-    const lines = await generateSectionWithOllama(
-      key,
-      modelSectionLabel,
-      facts,
-      duration.sectionsBudget[key],
-      isSensitive
-    );
-    if (lines.length !== 1) {
-      throw new Error(`La section « ${label} » doit produire une phrase unique.`);
-    }
-    if (key === "accroche") {
-      const hook = sanitizeSpokenFrenchSentence(lines[0]?.trim() || "", 12);
-      const isGenericIntro =
-        /^(?:bonjour|bienvenue|dans cette vidéo|voici (?:l'actualité|notre sujet|les \d+ informations)|aujourd'hui,? nous)\b/i.test(
-          hook
-        );
-      const isSupported = facts.some(
-        (_, index) =>
-          validateHookCandidate({ text: hook, supportingFactId: `fact-${index + 1}` }, facts) === null
-      );
-      if (!isSupported || isGenericIntro) {
-        // Fallback strictly to grounded fact #1 sanitized to <= 12 words if LLM deviated
-        const fallbackHook = sanitizeSpokenFrenchSentence(facts[0]?.fact || "", 12);
-        const fallbackValid = facts.some(
-          (_, index) =>
-            validateHookCandidate({ text: fallbackHook, supportingFactId: `fact-${index + 1}` }, facts) === null
-        );
-        if (!fallbackValid) {
-          throw new Error("Accroche refusée : elle ne correspond pas assez clairement à un fait source vérifié.");
-        }
-        sectionLines.push(fallbackHook);
-        continue;
-      }
-      sectionLines.push(hook);
-      continue;
-    }
-    sectionLines.push(...lines);
-  }
-  const candidateStandardSegments: SegmentType[] = sectionLines.map((txt, idx) => ({
-    id: idx + 1,
-    type: "segment",
-    mood: "neutral",
-    style: "bottom",
-    cameraMovement: "zoom-in",
-    text: txt,
-    texts: [{ type: "text", line_id: idx + 1, text: txt }],
-  }));
-  const preliminaryStandardQuality = evaluateScriptQuality(
-    candidateStandardSegments,
-    sourceArticle,
-    facts,
-    { isSensitive }
-  );
-  const sentences =
-    preliminaryStandardQuality.unsupportedClaims > 0 ||
-    preliminaryStandardQuality.hookStrength < 45 ||
-    preliminaryStandardQuality.factualDensity < 35
-      ? buildFactGroundedFallbackScript({
-          title,
-          facts,
-          sourceArticle,
-          isSensitive,
-        }).sectionLines
-      : sectionLines;
+  options.onProgress?.("Synthèse éditoriale explicative");
 
+  const customAngleDirective =
+    config.manuscript?.script_prompt &&
+    config.manuscript.script_prompt.trim() !== EDITORIAL_RULES_PROMPT.trim()
+      ? config.manuscript.script_prompt.trim()
+      : undefined;
+
+  const synthesisAttempt = await synthesizeExplanatoryNarrativeWithOllama({
+    title,
+    reasoning,
+    isSensitive,
+    angleDirective: customAngleDirective,
+  });
+
+  const buildDeterministicStandardBeats = (): Array<{
+    role: EditorialNarrativeBeatRole;
+    slotType: SegmentSlotType;
+    slotName: string;
+    text: string;
+    factIds: string[];
+    mood: Mood;
+    camera: CameraMovement;
+    style: TextPlacement;
+  }> => {
+    const planBeats = reasoning.narrativePlan.beats;
+    const hookPlan = planBeats.find((b) => b.role === "HOOK");
+    const whatPlan = planBeats.find((b) => b.role === "WHAT_HAPPENED");
+    const whyPlan = planBeats.find((b) => b.role === "WHY_HOW");
+    const impactPlan = planBeats.find((b) => b.role === "CONCRETE_IMPACT");
+    const nextPlan = planBeats.find((b) => b.role === "WHAT_HAPPENS_NEXT");
+
+    const grounded = buildFactGroundedFallbackScript({
+      title,
+      facts: normalizedFacts,
+      sourceArticle,
+      isSensitive,
+    });
+
+    const hookText =
+      (hookPlan?.summary && sanitizeSpokenFrenchSentence(hookPlan.summary, 15)) || grounded.hook;
+
+    const whatText =
+      composeNaturalSpokenBeat(
+        [
+          whatPlan?.summary || "",
+          reasoning.centralStory.keyChangeVsPriorSituation !== reasoning.centralStory.mostImportantFact
+            ? reasoning.centralStory.keyChangeVsPriorSituation
+            : "",
+        ],
+        whatPlan?.targetWords || 28,
+        { maxSentenceWords: 18 }
+      ) || grounded.quoi;
+
+    const whyText =
+      composeNaturalSpokenBeat(
+        [
+          reasoning.causalAnalysis.plainMechanismSummary,
+          reasoning.background.contextRequiredForComprehension,
+        ],
+        whyPlan?.targetWords || 32,
+        { maxSentenceWords: 18 }
+      ) || grounded.pourquoi;
+
+    const impactText =
+      composeNaturalSpokenBeat(
+        [
+          reasoning.consequencesAndImpact.mechanismToPublicImpact,
+          reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : "",
+        ],
+        impactPlan?.targetWords || 28,
+        { maxSentenceWords: 18 }
+      ) || grounded.pourLaFrance;
+
+    const nextCandidate =
+      reasoning.uncertaintyAndNextSteps.pendingDecisionsOrDeadlines[0] ||
+      reasoning.uncertaintyAndNextSteps.unconfirmedPoints[0] ||
+      grounded.closing;
+    const nextText =
+      composeNaturalSpokenBeat([nextCandidate], nextPlan?.targetWords || 20, {
+        maxSentenceWords: 16,
+      }) || grounded.closing;
+
+    return [
+      {
+        role: "HOOK",
+        slotType: "HOOK",
+        slotName: "ACCROCHE",
+        text: hookText,
+        factIds: hookPlan?.factIds || [reasoning.centralStory.mostImportantFactId],
+        mood: "dramatic",
+        camera: "zoom-in",
+        style: "bottom",
+      },
+      {
+        role: "WHAT_HAPPENED",
+        slotType: "QUOI",
+        slotName: "FAITS CLÉS",
+        text: whatText,
+        factIds: whatPlan?.factIds || [],
+        mood: "neutral",
+        camera: "pan-right",
+        style: "bottom",
+      },
+      {
+        role: "WHY_HOW",
+        slotType: "POURQUOI",
+        slotName: "CONTEXTE & MÉCANISMES",
+        text: whyText,
+        factIds: whyPlan?.factIds || [],
+        mood: "dramatic",
+        camera: "zoom-out",
+        style: "middle",
+      },
+      {
+        role: "CONCRETE_IMPACT",
+        slotType: "FRANCE",
+        slotName: "IMPACT CONCRET",
+        text: impactText,
+        factIds: impactPlan?.factIds || [],
+        mood: isSensitive ? "neutral" : "hopeful",
+        camera: "pan-left",
+        style: "bottom",
+      },
+      {
+        role: "WHAT_HAPPENS_NEXT",
+        slotType: "OUTRO",
+        slotName: isSensitive ? "SUIVI & LIMITES" : "SUITE & ENJEUX",
+        text: nextText,
+        factIds: nextPlan?.factIds || [],
+        mood: isSensitive ? "neutral" : "upbeat",
+        camera: "zoom-out",
+        style: "top",
+      },
+    ];
+  };
+
+  let chosenBeats = buildDeterministicStandardBeats();
+  let generatorMode: "ollama" | "deterministic" = "deterministic";
+  let fallbackUsed = !synthesisAttempt.ok;
+  let fallbackReason = synthesisAttempt.fallbackReason;
+  let llmHookVariants: string[] = [];
+
+  if (synthesisAttempt.ok && synthesisAttempt.data) {
+    const roleSlotMap: Record<
+      string,
+      { role: EditorialNarrativeBeatRole; slotType: SegmentSlotType; slotName: string; mood: Mood; camera: CameraMovement; style: TextPlacement }
+    > = {
+      HOOK: { role: "HOOK", slotType: "HOOK", slotName: "ACCROCHE", mood: "dramatic", camera: "zoom-in", style: "bottom" },
+      WHAT_HAPPENED: { role: "WHAT_HAPPENED", slotType: "QUOI", slotName: "FAITS CLÉS", mood: "neutral", camera: "pan-right", style: "bottom" },
+      WHY_HOW: { role: "WHY_HOW", slotType: "POURQUOI", slotName: "CONTEXTE & MÉCANISMES", mood: "dramatic", camera: "zoom-out", style: "middle" },
+      CONCRETE_IMPACT: { role: "CONCRETE_IMPACT", slotType: "FRANCE", slotName: "IMPACT CONCRET", mood: isSensitive ? "neutral" : "hopeful", camera: "pan-left", style: "bottom" },
+      WHAT_HAPPENS_NEXT: { role: "WHAT_HAPPENS_NEXT", slotType: "OUTRO", slotName: isSensitive ? "SUIVI & LIMITES" : "SUITE & ENJEUX", mood: "neutral", camera: "zoom-out", style: "top" },
+    };
+
+    const candidateBeats = synthesisAttempt.data.beats.slice(0, 5).map((b, idx) => {
+      const upperRole = b.role.toUpperCase();
+      const mapped = roleSlotMap[upperRole] || Object.values(roleSlotMap)[idx] || roleSlotMap.WHAT_HAPPENED;
+      const budget = reasoning.narrativePlan.beats.find((pb) => pb.role === mapped.role)?.targetWords || 28;
+      const cleanText =
+        mapped.role === "HOOK"
+          ? sanitizeSpokenFrenchSentence(b.text, 15)
+          : composeNaturalSpokenBeat([b.text], Math.max(20, budget), { maxSentenceWords: 18 });
+      return {
+        ...mapped,
+        text: cleanText,
+        factIds: b.factIds && b.factIds.length > 0 ? b.factIds : [reasoning.centralStory.mostImportantFactId],
+      };
+    });
+
+    const candidateSegments: SegmentType[] = candidateBeats.map((b, idx) => ({
+      id: idx + 1,
+      type: "segment",
+      mood: b.mood,
+      style: b.style,
+      cameraMovement: b.camera,
+      text: b.text,
+      sourceFactIds: b.factIds,
+      texts: [{ type: "text", line_id: idx + 1, text: b.text }],
+    }));
+
+    const validation = validateSynthesizedNarrative({
+      segments: candidateSegments,
+      dossier: traceableDossier,
+      reasoning,
+    });
+
+    if (validation.valid && candidateBeats.every((b) => Boolean(b.text))) {
+      chosenBeats = candidateBeats;
+      generatorMode = "ollama";
+      fallbackUsed = false;
+      fallbackReason = undefined;
+      llmHookVariants = (synthesisAttempt.data.hookVariants || [])
+        .map((v) => sanitizeSpokenFrenchSentence(v, 15))
+        .filter(Boolean);
+    } else {
+      fallbackUsed = true;
+      fallbackReason =
+        validation.issues[0] ||
+        "Sortie Ollama rejetée par le contrôle de véracité — repli déterministe appliqué.";
+    }
+  }
+
+  const sentences = chosenBeats.map((b) => b.text);
   let openverseMediaList: (MediaResult | null)[] = [];
   try {
     openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content);
@@ -1521,28 +1779,51 @@ export async function generateManuscriptFromInput(
     console.warn("[ArticleGenerator] Échec de la recherche d’images Openverse :", mediaErr);
   }
 
-  const moodsList: Mood[] = ["neutral", "dramatic", "hopeful", "upbeat"];
-  const cameraMovementsList: CameraMovement[] = [
-    "zoom-in",
-    "pan-right",
-    "zoom-out",
-    "pan-left",
-  ];
-  const stylesList: TextPlacement[] = ["bottom", "middle", "bottom", "top"];
-  const standardSlotTypes: SegmentSlotType[] = ["HOOK", "QUOI", "FRANCE", "OUTRO"];
-  const standardSlotNames = ["ACCROCHE", "FAITS CLÉS", "IMPACT", "CLÔTURE"];
-
   const derivedBeats: EditorialBeats = {
-    quoi: sentences[1] || sentences[0] || "",
-    pourquoi: facts[1]?.fact || sentences[1] || "",
-    pourLaFrance: sentences[2] || "",
+    quoi:
+      chosenBeats.find((b) => b.role === "WHAT_HAPPENED")?.text ||
+      sentences[1] ||
+      sentences[0] ||
+      "",
+    pourquoi:
+      chosenBeats.find((b) => b.role === "WHY_HOW")?.text ||
+      reasoning.causalAnalysis.plainMechanismSummary,
+    pourLaFrance:
+      chosenBeats.find((b) => b.role === "CONCRETE_IMPACT")?.text ||
+      sentences[3] ||
+      sentences[2] ||
+      "",
   };
 
+  const mergedHookVariants: string[] = [];
+  const seenHookKeys = new Set<string>();
+  for (const cand of [
+    sentences[0] || "",
+    ...llmHookVariants,
+    ...reasoning.narrativePlan.hookAngles,
+    ...buildDeterministicHookVariants({
+      primaryHook: sentences[0] || "",
+      title,
+      facts: normalizedFacts,
+      beats: derivedBeats,
+    }),
+  ]) {
+    const cleanVar = sanitizeSpokenFrenchSentence(cand, 15);
+    const k = normalizeHookKey(cleanVar);
+    if (cleanVar && k && !seenHookKeys.has(k)) {
+      seenHookKeys.add(k);
+      mergedHookVariants.push(cleanVar);
+    }
+    if (mergedHookVariants.length >= 3) break;
+  }
+
   let currentTime = 0;
-  const segments: SegmentType[] = sentences.map((sentence, index) => {
-    const wordCount = sentence.split(/\s+/).length;
-    const segDur = Math.max(3.2, Math.min(6.5, wordCount * 0.42));
-    const start = currentTime;
+  const segments: SegmentType[] = chosenBeats.map((beat, index) => {
+    const wordCount = beat.text.split(/\s+/).filter(Boolean).length;
+    const minSec = beat.role === "HOOK" ? 2.6 : 4.2;
+    const maxSec = durationOption === "court" ? 6.5 : durationOption === "long" ? 26 : 16;
+    const segDur = Math.max(minSec, Math.min(maxSec, Math.round((wordCount / 2.35 + 0.5) * 10) / 10));
+    const start = Math.round(currentTime * 10) / 10;
     const end = Math.round((currentTime + segDur) * 10) / 10;
     currentTime = end;
 
@@ -1551,10 +1832,10 @@ export async function generateManuscriptFromInput(
     const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title);
     const semanticScene = !hasArchival
       ? routeSemanticSceneForSegment({
-          caption: sentence,
-          facts,
+          caption: beat.text,
+          facts: normalizedFacts,
           category: broadcastCategory,
-          slotType: standardSlotTypes[index],
+          slotType: beat.slotType,
           hasFittedExternalMedia: false,
           title,
         })
@@ -1563,19 +1844,19 @@ export async function generateManuscriptFromInput(
     return {
       id: index + 1,
       type: "segment",
-      mood: moodsList[index % moodsList.length],
-      style: stylesList[index % stylesList.length],
-      cameraMovement: cameraMovementsList[index % cameraMovementsList.length],
-      text: sentence,
+      mood: beat.mood,
+      style: beat.style,
+      cameraMovement: beat.camera,
+      text: beat.text,
       texts: [
         {
           type: "text",
           line_id: index + 1,
-          text: sentence,
+          text: beat.text,
           who: "default",
           start,
           end,
-          displayText: sentence,
+          displayText: beat.text,
         },
       ],
       mainMedia,
@@ -1585,25 +1866,29 @@ export async function generateManuscriptFromInput(
       storyNumber,
       sourceDate: formattedSourceDate,
       editorialBeats: derivedBeats,
-      slotType: standardSlotTypes[index],
-      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, standardSlotNames[index] || `SÉQUENCE ${index + 1}`),
-      ...(index === 0
-        ? {
-            hookVariants: buildDeterministicHookVariants({
-              primaryHook: sentence,
-              title,
-              facts,
-              beats: derivedBeats,
-            }),
-          }
-        : {}),
+      slotType: beat.slotType,
+      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, beat.slotName),
+      narrativeRole: beat.role,
+      sourceFactIds: beat.factIds,
+      ...(index === 0 && mergedHookVariants.length > 0 ? { hookVariants: mergedHookVariants } : {}),
       start,
       end,
     };
   });
 
-  const scriptQuality = evaluateScriptQuality(segments, sourceArticle, facts, {
+  const scriptQuality = evaluateScriptQuality(segments, sourceArticle, normalizedFacts, {
     isSensitive,
+  });
+  const editorialIntelligence = buildEditorialIntelligenceBundle({
+    dossier: traceableDossier,
+    segments,
+    reasoning,
+    generatorMode,
+    fallbackUsed,
+    fallbackReason,
+    sourceArticle,
+    scriptQuality,
+    durationOption,
   });
 
   const manuscript: ManuscriptType = {
@@ -1617,6 +1902,7 @@ export async function generateManuscriptFromInput(
       editorialFormat: options.editorialFormat,
       isSensitive,
       scriptQuality,
+      editorialIntelligence,
       sources: sourceUrl ? [{ name: publisher || "Source originale", url: sourceUrl }] : [],
       audio: {
         src: "/assets/voice-sample.wav",
@@ -1627,10 +1913,11 @@ export async function generateManuscriptFromInput(
   };
 
   const sourceMetadata: TabSourceMetadata = {
-    facts,
+    facts: normalizedFacts,
     extractedAt: new Date().toISOString(),
     sourceTitle: title,
     scriptQuality,
+    editorialIntelligence,
     ...(sourceUrl ? { sourceUrl } : {}),
     ...(accessStatus ? { accessStatus } : {}),
     ...(canonicalPublisher ? { canonicalPublisher } : {}),
@@ -1640,9 +1927,10 @@ export async function generateManuscriptFromInput(
     projectId,
     manuscript,
     sourceArticle,
-    facts,
+    facts: normalizedFacts,
     sourceMetadata,
     editorialBeats: derivedBeats,
+    editorialIntelligence,
     broadcastCategory,
   };
 }
@@ -1660,17 +1948,9 @@ export interface CombinedResearchScriptResult {
   readiness: ScriptGenerationReadiness;
   segments: SegmentType[];
   editorialBeats: EditorialBeats;
+  editorialIntelligence: EditorialIntelligenceBundle;
   scriptProvenance: ScriptProvenance;
   scriptQuality: ScriptQualityCheck;
-}
-
-function normalizeSentenceForExclusion(raw: string): string {
-  return raw
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 function formatAttributedQuoteLine(params: {
@@ -1723,6 +2003,7 @@ export async function generateScriptFromCombinedResearch(
   const formattedSourceDate = formatFrenchSourceDate(tab.eventDate || pubdate);
   const broadcastCategory = tab.broadcastCategory;
   const storyNumber = tab.storyOrder;
+  const durationOption = tab.durationOption || tab.manuscript?.meta?.durationOption || "standard";
   const isSensitive = Boolean(
     tab.isSensitive ||
       tab.manuscript?.meta?.isSensitive ||
@@ -1730,76 +2011,43 @@ export async function generateScriptFromCombinedResearch(
   );
 
   const dossier = tab.youtubeDossier;
-  const dossierClaims: DossierClaimEntry[] = dossier?.claims || [];
-  const rejectedClaims = dossierClaims.filter((c) => c.resolution.status === "rejected");
-  const verifiedClaims = dossierClaims.filter((c) => c.resolution.status === "verified");
-  const opinionClaims = dossierClaims.filter(
-    (c) => c.resolution.status === "opinion_attributed"
-  );
-  const rejectedNormSet = new Set(
-    rejectedClaims.map((c) => normalizeSentenceForExclusion(c.claimText)).filter(Boolean)
-  );
-  const isNotRejected = (text: string): boolean => {
-    const norm = normalizeSentenceForExclusion(text);
-    if (!norm) return false;
-    for (const rej of rejectedNormSet) {
-      if (rej.length >= 12 && (norm.includes(rej) || rej.includes(norm))) {
-        return false;
-      }
-    }
-    return true;
-  };
+  const isPaywalledOrPartial =
+    tab.accessStatus === "paywalled" ||
+    tab.accessStatus === "partial_rss" ||
+    Boolean(tab.originalArticle?.isPaywalled) ||
+    Boolean(tab.extractionWarning);
 
-  // Combine verified facts from external RSS/article sources + verified YouTube dossier claims
-  const baseFacts: ExtractedFact[] = [
-    ...(tab.sourceMetadata?.facts || []).filter((f) => isNotRejected(f.fact)),
-    ...(tab.externalSources || [])
-      .filter((s) => s.sourceKind !== "youtube")
-      .flatMap((s) => s.facts || [])
-      .filter((f) => isNotRejected(f.fact)),
-  ];
+  const traceableDossier = buildTraceableResearchDossier({
+    title,
+    publisher,
+    pubdate,
+    isSensitive,
+    isPartialOrPaywalled: isPaywalledOrPartial,
+    sourceArticle: tab.originalArticle,
+    facts: tab.sourceMetadata?.facts,
+    externalSources: tab.externalSources,
+    youtubeDossier: dossier,
+  });
 
-  if (baseFacts.length === 0 && tab.originalArticle?.content) {
-    const sentences = tab.originalArticle.content
-      .split(/(?<=[.!?])\s+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length >= 20 && isNotRejected(s))
-      .slice(0, 4);
-    sentences.forEach((s) => {
-      baseFacts.push({
-        fact: s,
-        who: publisher,
-      });
-    });
-  }
-
-  for (const vc of verifiedClaims) {
-    baseFacts.push({
-      fact: vc.claimText,
-      who: vc.speaker || dossier?.channelTitle,
-      when: vc.timecode,
-    });
-  }
-
-  const combinedFacts: ExtractedFact[] =
-    baseFacts.length > 0
-      ? baseFacts
-      : [{ fact: title, who: publisher }];
+  const combinedFacts = traceableDossier.facts;
+  const rejectedClaims = traceableDossier.rejectedClaims;
+  const verifiedClaims = traceableDossier.verifiedClaims;
+  const opinionClaims = traceableDossier.opinionClaims;
 
   const syntheticSourceArticle: ArticleSourceData = tab.originalArticle || {
     title,
     publisher,
     pubdate,
     url: tab.articleUrl,
-    content: [
-      ...combinedFacts.map((f) => f.fact),
-      ...(tab.externalSources || []).map((s) => s.excerpt || s.content || s.title),
-    ]
-      .filter(Boolean)
-      .join(" "),
+    content: traceableDossier.rawSourceText,
     importedAt: new Date().toISOString(),
     fetcherId: "combined-research",
   };
+
+  const reasoning = analyzeEditorialResearch(traceableDossier, {
+    durationOption,
+    editorialFormat: tab.manuscript?.meta?.editorialFormat,
+  });
 
   const fallback = buildFactGroundedFallbackScript({
     title,
@@ -1809,73 +2057,128 @@ export async function generateScriptFromCombinedResearch(
     teaseStoryTitle: options.teaseStoryTitle,
   });
 
-  // 1. HOOK (0-3s)
-  const hookText = sanitizeSpokenFrenchSentence(fallback.hook, 15) || fallback.hook;
+  // Deterministic explanatory baseline from P3.1 reasoning
+  const plannedHook = reasoning.narrativePlan.beats.find((b) => b.role === "HOOK");
+  const plannedWhat = reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED");
+  const plannedWhy = reasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW");
+  const plannedImpact = reasoning.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT");
 
-  // 2. FAITS ÉTABLIS (QUOI)
-  const verifiedPrimary =
-    verifiedClaims[0]?.claimText || combinedFacts[0]?.fact || fallback.quoi;
-  const factsEstablishedText =
-    sanitizeSpokenFrenchSentence(verifiedPrimary, 18) || fallback.quoi;
+  let hookText =
+    (plannedHook?.summary && sanitizeSpokenFrenchSentence(plannedHook.summary, 15)) ||
+    sanitizeSpokenFrenchSentence(fallback.hook, 15) ||
+    fallback.hook;
 
-  // 3. CONTEXTE & MÉCANISMES (POURQUOI)
-  const contextCandidate =
-    combinedFacts[1]?.fact ||
-    tab.externalSources?.find((s) => s.sourceKind !== "youtube")?.excerpt ||
-    fallback.pourquoi;
-  const contextText =
-    sanitizeSpokenFrenchSentence(contextCandidate, 18) || fallback.pourquoi;
+  let factsEstablishedText =
+    composeNaturalSpokenBeat(
+      [
+        verifiedClaims[0]?.claimText || "",
+        plannedWhat?.summary || "",
+        combinedFacts[0]?.fact || "",
+      ],
+      24,
+      { maxSentenceWords: 18 }
+    ) || fallback.quoi;
 
-  // 4. CITATIONS & POINTS DE VUE (capped at 1–2 quotes with explicit attribution)
-  const rawQuoteEntries: Array<{ quote: string; speaker?: string; channelTitle?: string }> = [];
-  if (dossier && options.includeOpinionQuotes !== false) {
-    for (const q of dossier.directQuotes || []) {
-      if (rawQuoteEntries.length >= 2) break;
-      if (typeof q === "string") {
-        if (isNotRejected(q)) {
-          rawQuoteEntries.push({ quote: q, channelTitle: dossier.channelTitle });
-        }
-      } else if (q?.quote && isNotRejected(q.quote)) {
-        rawQuoteEntries.push({
-          quote: q.quote,
-          speaker: q.speaker,
-          channelTitle: dossier.channelTitle,
-        });
-      }
+  let contextText =
+    composeNaturalSpokenBeat(
+      [
+        reasoning.causalAnalysis.plainMechanismSummary,
+        reasoning.background.contextRequiredForComprehension,
+        plannedWhy?.summary || "",
+      ],
+      28,
+      { maxSentenceWords: 18 }
+    ) || fallback.pourquoi;
+
+  let impactText =
+    composeNaturalSpokenBeat(
+      [
+        reasoning.consequencesAndImpact.mechanismToPublicImpact,
+        plannedImpact?.summary || "",
+        reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : "",
+      ],
+      26,
+      { maxSentenceWords: 18 }
+    ) || fallback.pourLaFrance;
+
+  // Optional Ollama synthesis grounded in EditorialReasoningAnalysis (strictly validated)
+  let generatorMode: "ollama" | "deterministic" = "deterministic";
+  let fallbackUsed = true;
+  let fallbackReason: string | undefined = "Ollama non sollicité ou hors ligne — mode déterministe appliqué.";
+
+  const cappedQuotes =
+    options.includeOpinionQuotes === false ? [] : traceableDossier.directQuotes.slice(0, 2);
+
+  const ollamaCombined = await synthesizeExplanatoryNarrativeWithOllama({
+    title,
+    reasoning,
+    isSensitive,
+    directQuotes: cappedQuotes,
+  });
+
+  if (ollamaCombined.ok && ollamaCombined.data) {
+    const findBeat = (role: string) =>
+      ollamaCombined.data!.beats.find((b) => b.role.toUpperCase() === role)?.text;
+
+    const llmHook = findBeat("HOOK");
+    const llmWhat = findBeat("WHAT_HAPPENED");
+    const llmWhy = findBeat("WHY_HOW");
+    const llmImpact = findBeat("CONCRETE_IMPACT");
+
+    const candHook = llmHook ? sanitizeSpokenFrenchSentence(llmHook, 15) : hookText;
+    const candWhat = llmWhat
+      ? composeNaturalSpokenBeat([llmWhat], 24, { maxSentenceWords: 18 })
+      : factsEstablishedText;
+    const candWhy = llmWhy
+      ? composeNaturalSpokenBeat([llmWhy], 28, { maxSentenceWords: 18 })
+      : contextText;
+    const candImpact = llmImpact
+      ? composeNaturalSpokenBeat([llmImpact], 26, { maxSentenceWords: 18 })
+      : impactText;
+
+    const testSegments: SegmentType[] = [candHook, candWhat, candWhy, candImpact].map((txt, idx) => ({
+      id: `comb-cand-${idx}`,
+      type: "segment",
+      mood: "neutral",
+      style: "bottom",
+      cameraMovement: "zoom-in",
+      text: txt,
+      texts: [{ type: "text", line_id: idx + 1, text: txt }],
+    }));
+
+    const llmValidation = validateSynthesizedNarrative({
+      segments: testSegments,
+      dossier: traceableDossier,
+      reasoning,
+    });
+
+    if (llmValidation.valid && candHook && candWhat && candWhy && candImpact) {
+      hookText = candHook;
+      factsEstablishedText = candWhat;
+      contextText = candWhy;
+      impactText = candImpact;
+      generatorMode = "ollama";
+      fallbackUsed = false;
+      fallbackReason = undefined;
+    } else {
+      fallbackUsed = true;
+      fallbackReason =
+        llmValidation.issues[0] ||
+        "Synthèse Ollama écartée par les garde-fous de véracité — repli déterministe appliqué.";
     }
-    if (rawQuoteEntries.length === 0) {
-      for (const op of opinionClaims) {
-        if (rawQuoteEntries.length >= 2) break;
-        rawQuoteEntries.push({
-          quote: op.claimText,
-          speaker: op.speaker || dossier.channelTitle,
-          channelTitle: dossier.channelTitle,
-        });
-      }
-    }
+  } else {
+    fallbackUsed = true;
+    fallbackReason = ollamaCombined.fallbackReason;
   }
 
-  const cappedQuotes = rawQuoteEntries.slice(0, 2);
+  // 4. CITATIONS & POINTS DE VUE (capped at 1–2 quotes with explicit attribution)
   const quotesBeatText =
     cappedQuotes.length > 0
       ? cappedQuotes.map((q) => formatAttributedQuoteLine(q)).join(" ")
       : `Selon ${publisher}, ces éléments restent encadrés par les vérifications officielles.`;
 
-  // 5. IMPACT CONCRET (FRANCE / OUTRO)
-  const impactCandidate =
-    combinedFacts[2]?.fact || fallback.pourLaFrance || fallback.closing;
-  const impactText =
-    sanitizeSpokenFrenchSentence(impactCandidate, 16) || fallback.pourLaFrance;
-
   // 6. POINT DE VIGILANCE (conditional when contradictions, paywalled/partial source, sensitive topic, or attributed opinion)
-  const hasContradiction = dossierClaims.some(
-    (c) => c.resolution.contradictsVerifiedSource && c.resolution.status !== "rejected"
-  );
-  const isPaywalledOrPartial =
-    tab.accessStatus === "paywalled" ||
-    tab.accessStatus === "partial_rss" ||
-    Boolean(tab.originalArticle?.isPaywalled) ||
-    Boolean(tab.extractionWarning);
+  const hasContradiction = traceableDossier.contradictions.length > 0;
   const needsVigilanceBeat =
     hasContradiction ||
     isPaywalledOrPartial ||
@@ -1903,6 +2206,8 @@ export async function generateScriptFromCombinedResearch(
   const beatsSpec: Array<{
     slotType: SegmentSlotType;
     slotLabel: string;
+    narrativeRole: EditorialNarrativeBeatRole;
+    factIds: string[];
     text: string;
     mood: Mood;
     cameraMovement: CameraMovement;
@@ -1914,6 +2219,8 @@ export async function generateScriptFromCombinedResearch(
     {
       slotType: "HOOK",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ACCROCHE 0-3s"),
+      narrativeRole: "HOOK",
+      factIds: plannedHook?.factIds || [reasoning.centralStory.mostImportantFactId],
       text: hookText,
       mood: "dramatic",
       cameraMovement: "zoom-in",
@@ -1932,12 +2239,14 @@ export async function generateScriptFromCombinedResearch(
     {
       slotType: "QUOI",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "FAITS ÉTABLIS"),
+      narrativeRole: "WHAT_HAPPENED",
+      factIds: plannedWhat?.factIds || [],
       text: factsEstablishedText,
       mood: "neutral",
       cameraMovement: "zoom-in",
       style: "bottom",
       minSec: 4.5,
-      maxSec: 6.0,
+      maxSec: 6.5,
       scene:
         routeSemanticSceneForSegment({
           caption: factsEstablishedText,
@@ -1958,12 +2267,14 @@ export async function generateScriptFromCombinedResearch(
     {
       slotType: "POURQUOI",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CONTEXTE & MÉCANISMES"),
+      narrativeRole: "WHY_HOW",
+      factIds: plannedWhy?.factIds || [],
       text: contextText,
       mood: "dramatic",
       cameraMovement: "pan-right",
       style: "bottom",
       minSec: 5.5,
-      maxSec: 7.5,
+      maxSec: 8.5,
       scene:
         extractVerifiedChartSpec(combinedFacts, title, contextText) ||
         routeSemanticSceneForSegment({
@@ -2008,12 +2319,14 @@ export async function generateScriptFromCombinedResearch(
     {
       slotType: "QUOI",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CITATIONS & POINTS DE VUE"),
+      narrativeRole: "QUOTES",
+      factIds: [],
       text: quotesBeatText,
       mood: "mellow",
       cameraMovement: "pan-left",
       style: "middle",
       minSec: 4.5,
-      maxSec: 6.5,
+      maxSec: 6.8,
       scene:
         cappedQuotes.length > 0
           ? {
@@ -2035,12 +2348,14 @@ export async function generateScriptFromCombinedResearch(
     {
       slotType: "FRANCE",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "IMPACT CONCRET"),
+      narrativeRole: "CONCRETE_IMPACT",
+      factIds: plannedImpact?.factIds || [],
       text: impactText,
       mood: isSensitive ? "neutral" : "hopeful",
       cameraMovement: "zoom-out",
       style: "bottom",
       minSec: 4.5,
-      maxSec: 6.2,
+      maxSec: 7.0,
       scene: (() => {
         const num = extractBigNumberFromText(impactText, combinedFacts);
         if (num) {
@@ -2069,12 +2384,14 @@ export async function generateScriptFromCombinedResearch(
     beatsSpec.push({
       slotType: "OUTRO",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POINT DE VIGILANCE"),
+      narrativeRole: "VIGILANCE",
+      factIds: [],
       text: vigilanceText,
       mood: "neutral",
       cameraMovement: "none",
       style: "bottom",
       minSec: 3.2,
-      maxSec: 4.5,
+      maxSec: 4.8,
       scene: {
         type: "kinetic-type",
         provenance: "ORIGINAL_GRAPHIC",
@@ -2104,6 +2421,8 @@ export async function generateScriptFromCombinedResearch(
       openverseMediaList = [];
     }
   }
+
+  const combinedHookVariants = reasoning.narrativePlan.hookAngles.slice(0, 3);
 
   let currentTime = 0;
   const segments: SegmentType[] = beatsSpec.map((beat, index) => {
@@ -2145,6 +2464,11 @@ export async function generateScriptFromCombinedResearch(
       editorialBeats: derivedBeats,
       slotType: beat.slotType,
       slotLabel: beat.slotLabel,
+      narrativeRole: beat.narrativeRole,
+      sourceFactIds: beat.factIds,
+      ...(index === 0 && combinedHookVariants.length > 0
+        ? { hookVariants: combinedHookVariants }
+        : {}),
       start,
       end,
     };
@@ -2157,6 +2481,28 @@ export async function generateScriptFromCombinedResearch(
     { isSensitive }
   );
 
+  const editorialIntelligence = buildEditorialIntelligenceBundle({
+    dossier: traceableDossier,
+    segments,
+    reasoning,
+    generatorMode,
+    fallbackUsed,
+    fallbackReason,
+    sourceArticle: syntheticSourceArticle,
+    scriptQuality,
+    durationOption,
+  });
+
+  const finalValidation = validateSynthesizedNarrative({
+    segments,
+    dossier: traceableDossier,
+    reasoning,
+  });
+
+  const allSegmentFactIds = Array.from(
+    new Set(segments.flatMap((s) => s.sourceFactIds || []))
+  );
+
   const generatedAt = new Date().toISOString();
   const scriptProvenance: ScriptProvenance = {
     fingerprintAlgorithm: "fnv1a64",
@@ -2164,13 +2510,17 @@ export async function generateScriptFromCombinedResearch(
     dossierFingerprint: readiness.dossierFingerprint,
     combinedFingerprint: readiness.combinedFingerprint,
     generatedAt,
-    generatorMode: "deterministic",
+    generatorMode,
+    fallbackUsed,
+    ...(fallbackReason ? { fallbackReason } : {}),
     sourceCount:
       1 +
       (tab.externalSources?.length || 0) +
       (dossier ? 1 : 0),
     verifiedClaimIds: verifiedClaims.map((c) => c.id),
     rejectedClaimIds: rejectedClaims.map((c) => c.id),
+    sourceFactIds: allSegmentFactIds,
+    traceabilityCoverage: finalValidation.traceabilityCoverage,
     quotedCount: cappedQuotes.length,
     attributionNotes: cappedQuotes.map((q) =>
       q.speaker ? `${q.speaker} (${q.channelTitle || publisher})` : q.channelTitle || publisher
@@ -2185,6 +2535,7 @@ export async function generateScriptFromCombinedResearch(
     approval: undefined,
     editorialBeats: derivedBeats,
     scriptQuality,
+    editorialIntelligence,
     scriptProvenance,
     researchState: {
       ...tab.researchState,
@@ -2200,6 +2551,7 @@ export async function generateScriptFromCombinedResearch(
       extractedAt: tab.sourceMetadata?.extractedAt || generatedAt,
       sourceTitle: tab.sourceMetadata?.sourceTitle || title,
       scriptQuality,
+      editorialIntelligence,
     },
     manuscript: {
       ...tab.manuscript,
@@ -2210,6 +2562,7 @@ export async function generateScriptFromCombinedResearch(
         byline: tab.manuscript?.meta?.byline || publisher,
         isSensitive,
         scriptQuality,
+        editorialIntelligence,
       },
       segments,
       media: segments.map((s) => s.mainMedia!).filter(Boolean),
@@ -2221,6 +2574,7 @@ export async function generateScriptFromCombinedResearch(
     readiness,
     segments,
     editorialBeats: derivedBeats,
+    editorialIntelligence,
     scriptProvenance,
     scriptQuality,
   };

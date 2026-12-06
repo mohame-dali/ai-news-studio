@@ -196,6 +196,9 @@ export function buildStoryTabFromResult(
     ...(accessStatus ? { accessStatus } : {}),
     storyOrder: orderIndex + 1,
     editorialBeats: result.editorialBeats,
+    ...(result.editorialIntelligence
+      ? { editorialIntelligence: result.editorialIntelligence }
+      : {}),
     extractionWarning,
     originalScriptSnapshot: cleanedManuscript.segments.map((s) => s.text || ""),
     revisions: [
