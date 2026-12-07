@@ -76,18 +76,19 @@ const PREFERRED_MEDIUM_LABELS: Record<string, string> = {
 };
 
 const EPISTEMIC_STATUS_LABELS: Record<string, string> = {
-  confirmed_fact: "Fait confirmé",
-  attributed_claim: "Déclaration attribuée",
-  uncertain_hypothesis: "Hypothèse / incertitude",
-  contested_claim: "Information contestée",
-  insufficient_evidence: "Preuves insuffisantes",
+  confirmed_fact: "Fait confirmé (confirmed_fact)",
+  official_explanation: "Explication officielle (official_explanation)",
+  expert_interpretation: "Interprétation d'expert (expert_interpretation)",
+  correlation: "Corrélation observée (correlation)",
+  hypothesis: "Hypothèse (hypothesis)",
+  disputed_or_unknown: "Contesté ou inconnu (disputed_or_unknown)",
 };
 
 const CONFLICT_KIND_LABELS: Record<string, string> = {
-  scene_mismatch: "Inadéquation de scène",
-  media_mismatch: "Inadéquation de média",
-  epistemic_mismatch: "Prudence factuelle",
-  thematic_overuse: "Illustration générique",
+  media_shadowed_by_scene: "Média masqué par une scène",
+  manual_scene_differs: "Scène manuelle différente",
+  manual_media_differs: "Média manuel différent",
+  breaking_evidence_caution: "Prudence factuelle (breaking)",
 };
 
 const SCORE_DIMENSION_LABELS: Array<{
@@ -354,7 +355,17 @@ export const SegmentVisualIntelligencePanel: FC<
               )}
             </Flex>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-[11px]">
+              <div>
+                <span className="text-gray-500 block">Traitement recommandé :</span>
+                <span className="font-medium text-gray-800 dark:text-gray-200">
+                  {requirement.recommendedScene
+                    ? `Scène ${requirement.recommendedScene.type}`
+                    : requirement.suggestedSceneType
+                      ? `Scène ${requirement.suggestedSceneType}`
+                      : PREFERRED_MEDIUM_LABELS[requirement.preferredMedium] || "Non renseigné"}
+                </span>
+              </div>
               <div>
                 <span className="text-gray-500 block">Entités requises :</span>
                 <span className="font-medium text-gray-800 dark:text-gray-200">

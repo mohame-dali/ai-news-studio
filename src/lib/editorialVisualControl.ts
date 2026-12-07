@@ -837,3 +837,152 @@ export function applyValidatedReplacementMediaToSegment(
       : "Média retiré de la séquence.",
   };
 }
+
+export interface EditionVisualWarningItem {
+  kind: string;
+  segmentId: string;
+  segmentIndex: number;
+  message: string;
+  isContinuity?: boolean;
+}
+
+export interface EditionVisualSummary {
+  hasVisualPlan: boolean;
+  uniqueVisualTypes: number;
+  conflictsCount: number;
+  repeatWarnings: string[];
+  dedupWarnings: EditionMediaDeduplicationWarning[];
+  actionableWarnings: EditionVisualWarningItem[];
+  repeatedMediaCount: number;
+  intentionalContinuityCount: number;
+  noAlternativeCount: number;
+  segmentsWithoutSuitableMedia: number;
+  segmentsNeedingAttention: number;
+  documentaryMediaCount: number;
+  illustrativeMediaCount: number;
+  aiMediaCount: number;
+  dataVizMediaCount: number;
+}
+
+export function computeEditionVisualSummary(tab?: Tab): EditionVisualSummary | null {
+  if (!tab) return null;
+  const segments = tab.manuscript?.segments || [];
+  const vp = tab.manuscript?.meta?.visualPlan;
+
+  const dedupWarnings = vp?.editionMediaWarnings || [];
+  const repeatWarnings = vp?.diversitySummary?.consecutiveRepeatWarnings || [];
+
+  let documentaryMediaCount = 0;
+  let illustrativeMediaCount = 0;
+  let aiMediaCount = 0;
+  let dataVizMediaCount = 0;
+  let segmentsWithoutSuitableMedia = 0;
+  let segmentsNeedingAttention = 0;
+
+  const sceneTypesSeen = new Set<string>();
+  const actionableWarnings: EditionVisualWarningItem[] = [];
+
+  segments.forEach((seg, idx) => {
+    const segIdStr = String(seg.id ?? idx);
+    if (seg.scene?.type) {
+      sceneTypesSeen.add(seg.scene.type);
+    } else if (seg.visualRequirement?.suggestedSceneType) {
+      sceneTypesSeen.add(seg.visualRequirement.suggestedSceneType);
+    }
+
+    const prov = extractMediaProvenanceSummary(seg.mainMedia, seg);
+    if (prov?.mediaCategory === "documentary_archival") {
+      documentaryMediaCount += 1;
+    } else if (prov?.mediaCategory === "thematic_stock") {
+      illustrativeMediaCount += 1;
+    } else if (prov?.mediaCategory === "ai_reconstruction") {
+      aiMediaCount += 1;
+    } else if (prov?.mediaCategory === "map_or_data_viz") {
+      dataVizMediaCount += 1;
+    }
+
+    const segRights = evaluateSegmentMediaRights(seg, { segmentIndex: idx });
+    const req = getEffectiveSegmentVisualRequirement(seg, tab, idx);
+    const requiresDoc =
+      req.visualIntent === "documentary_proof" ||
+      req.preferredMedium === "documentary_media" ||
+      req.preferredMedium === "archival_media";
+    const thematicOnDoc = Boolean(
+      requiresDoc && prov?.mediaCategory === "thematic_stock"
+    );
+
+    if (segRights.isBlocked || thematicOnDoc || (!seg.mainMedia && !seg.scene && !req.recommendedScene)) {
+      segmentsWithoutSuitableMedia += 1;
+    }
+
+    if (
+      segRights.isBlocked ||
+      thematicOnDoc ||
+      Boolean(req.conflict) ||
+      seg.visualControl?.recommendationStatus === "rejected"
+    ) {
+      segmentsNeedingAttention += 1;
+    }
+
+    if (req.conflict) {
+      actionableWarnings.push({
+        kind: req.conflict.kind,
+        segmentId: segIdStr,
+        segmentIndex: idx,
+        message: req.conflict.message,
+      });
+    }
+    if (thematicOnDoc) {
+      actionableWarnings.push({
+        kind: "thematic_on_documentary",
+        segmentId: segIdStr,
+        segmentIndex: idx,
+        message: `Séquence ${idx + 1} : illustration thématique utilisée alors qu'une preuve documentaire est attendue.`,
+      });
+    }
+  });
+
+  dedupWarnings.forEach((dw) => {
+    const matchedIdx = segments.findIndex((s, i) => String(s.id ?? i) === String(dw.segmentId));
+    actionableWarnings.push({
+      kind: dw.kind,
+      segmentId: String(dw.segmentId),
+      segmentIndex: matchedIdx >= 0 ? matchedIdx : 0,
+      message: dw.message,
+      isContinuity: dw.kind === "intentional_continuity",
+    });
+  });
+
+  const repeatedMediaCount = dedupWarnings.filter(
+    (w) =>
+      w.kind === "exact_duplicate" ||
+      w.kind === "near_duplicate" ||
+      w.kind === "no_alternative_available"
+  ).length;
+  const intentionalContinuityCount = dedupWarnings.filter(
+    (w) => w.kind === "intentional_continuity"
+  ).length;
+  const noAlternativeCount = dedupWarnings.filter(
+    (w) => w.kind === "no_alternative_available"
+  ).length;
+
+  return {
+    hasVisualPlan: Boolean(vp),
+    uniqueVisualTypes: vp?.diversitySummary?.uniqueVisualTypes ?? sceneTypesSeen.size,
+    conflictsCount:
+      vp?.diversitySummary?.conflictsCount ??
+      segments.filter((s) => Boolean(s.visualRequirement?.conflict)).length,
+    repeatWarnings,
+    dedupWarnings,
+    actionableWarnings,
+    repeatedMediaCount,
+    intentionalContinuityCount,
+    noAlternativeCount,
+    segmentsWithoutSuitableMedia,
+    segmentsNeedingAttention,
+    documentaryMediaCount,
+    illustrativeMediaCount,
+    aiMediaCount,
+    dataVizMediaCount,
+  };
+}

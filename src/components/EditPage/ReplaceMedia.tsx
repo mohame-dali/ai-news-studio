@@ -1449,10 +1449,18 @@ export const ReplaceMedia: React.FC<Props> = ({
                                 : "Modifications permises"}
                             </div>
                             <div>
-                              <strong>Scores :</strong> Sujet {review.evaluation.scores.eventSubjectRelevance} · Entités{" "}
+                              <strong>Scores (10 critères) :</strong> Sujet {review.evaluation.scores.eventSubjectRelevance} · Entités{" "}
                               {review.evaluation.scores.entityRelevance} · Géo {review.evaluation.scores.geographicRelevance} · Temps{" "}
-                              {review.evaluation.scores.temporalRelevance} · Doc {review.evaluation.scores.documentarySuitability}
+                              {review.evaluation.scores.temporalRelevance} · Exigence P3.3 {review.evaluation.scores.visualRequirementCompatibility} · Doc{" "}
+                              {review.evaluation.scores.documentarySuitability} · Ratio {review.evaluation.scores.aspectRatioFit} · Résolution{" "}
+                              {review.evaluation.scores.resolutionUsability} · Droits {review.evaluation.scores.rightsProvenanceScore} · Malus doublon{" "}
+                              {review.evaluation.scores.deduplicationPenalty}
                             </div>
+                            {review.evaluation.warnings.length > 0 && (
+                              <div className="text-amber-700 dark:text-amber-300">
+                                <strong>Alertes :</strong> {review.evaluation.warnings.join(" · ")}
+                              </div>
+                            )}
                             {review.blockReason && (
                               <div className="text-red-600 dark:text-red-400 font-medium">
                                 {review.blockReason}

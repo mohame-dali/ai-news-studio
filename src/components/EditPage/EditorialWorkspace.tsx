@@ -69,6 +69,7 @@ import {
   hasValidStoryScript,
 } from "@/lib/editorialGate";
 import { evaluateSegmentMediaRights } from "@/lib/renderedMedia";
+import { computeEditionVisualSummary } from "@/lib/editorialVisualControl";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
 import {
   DEFAULT_FRENCH_TTS_VOICE,
@@ -213,17 +214,18 @@ export const EditorialWorkspace: FC<Props> = ({
   }, [tab, scriptQuality]);
 
   const visualPlanSummary = useMemo(() => {
-    const vp = tab.manuscript?.meta?.visualPlan;
-    if (!vp) return null;
-    const dedupWarnings = vp.editionMediaWarnings || [];
-    return {
-      uniqueVisualTypes: vp.diversitySummary?.uniqueVisualTypes ?? 0,
-      conflictsCount: vp.diversitySummary?.conflictsCount ?? 0,
-      repeatWarnings: vp.diversitySummary?.consecutiveRepeatWarnings || [],
-      dedupWarnings,
-      dedupCount: dedupWarnings.length,
-    };
-  }, [tab.manuscript?.meta?.visualPlan]);
+    return computeEditionVisualSummary(tab);
+  }, [tab]);
+
+  const scrollToSegmentControl = (segmentIndex: number) => {
+    if (typeof document === "undefined") return;
+    const el = document.querySelector(
+      `[data-testid="segment-visual-control-${segmentIndex}"]`
+    );
+    if (el && "scrollIntoView" in el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  };
 
   const formatDecision = editorialIntelligence?.reasoning?.narrativePlan?.formatDecision;
   const selectedFormatMode: HybridEditorialFormatMode =
@@ -692,11 +694,15 @@ export const EditorialWorkspace: FC<Props> = ({
                   {editorialIntelligence.valueAssessment.warnings.length} point(s) d&apos;attention
                 </Tag>
               )}
-              {visualPlanSummary && (visualPlanSummary.dedupCount > 0 || visualPlanSummary.conflictsCount > 0) && (
-                <Tag color="orange" className="!mr-0 text-[11px]">
-                  Visuels P3.3 : {visualPlanSummary.dedupCount} doublon(s) · {visualPlanSummary.conflictsCount} conflit(s)
-                </Tag>
-              )}
+              {visualPlanSummary &&
+                (visualPlanSummary.dedupWarnings.length > 0 ||
+                  visualPlanSummary.conflictsCount > 0 ||
+                  visualPlanSummary.segmentsNeedingAttention > 0) && (
+                  <Tag color="orange" className="!mr-0 text-[11px]">
+                    Visuels P3.3 : {visualPlanSummary.segmentsNeedingAttention} attention ·{" "}
+                    {visualPlanSummary.dedupWarnings.length} dédup. · {visualPlanSummary.conflictsCount} conflit(s)
+                  </Tag>
+                )}
             </Flex>
             <Button
               size="small"
@@ -902,34 +908,82 @@ export const EditorialWorkspace: FC<Props> = ({
               )}
 
               {visualPlanSummary && (
-                <div className="p-2 rounded bg-white/80 dark:bg-gray-900/60 border border-slate-200 dark:border-slate-700 space-y-1 text-[11px]">
+                <div className="p-2 rounded bg-white/80 dark:bg-gray-900/60 border border-slate-200 dark:border-slate-700 space-y-1.5 text-[11px]">
                   <Flex justify="space-between" align="center" wrap="wrap" gap={6}>
                     <Text strong className="text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                      Planification visuelle & déduplication d&apos;édition (P3.3)
+                      Diversité visuelle & déduplication d&apos;édition (P3.3)
                     </Text>
                     <Space size={4} wrap>
                       <Tag className="!mr-0 text-[10px]">
                         Types visuels uniques : {visualPlanSummary.uniqueVisualTypes}
                       </Tag>
                       <Tag
-                        color={visualPlanSummary.conflictsCount > 0 ? "warning" : "success"}
+                        color={visualPlanSummary.repeatWarnings.length > 0 ? "warning" : "default"}
                         className="!mr-0 text-[10px]"
                       >
-                        Conflits : {visualPlanSummary.conflictsCount}
+                        Répétitions consécutives : {visualPlanSummary.repeatWarnings.length}
                       </Tag>
                       <Tag
-                        color={visualPlanSummary.dedupCount > 0 ? "orange" : "default"}
+                        color={visualPlanSummary.repeatedMediaCount > 0 ? "orange" : "default"}
                         className="!mr-0 text-[10px]"
                       >
-                        Alertes déduplication : {visualPlanSummary.dedupCount}
+                        Médias répétés : {visualPlanSummary.repeatedMediaCount}
+                      </Tag>
+                      {visualPlanSummary.intentionalContinuityCount > 0 && (
+                        <Tag color="blue" className="!mr-0 text-[10px]">
+                          Continuité intentionnelle : {visualPlanSummary.intentionalContinuityCount}
+                        </Tag>
+                      )}
+                      {visualPlanSummary.segmentsWithoutSuitableMedia > 0 && (
+                        <Tag color="error" className="!mr-0 text-[10px]">
+                          Sans média adapté : {visualPlanSummary.segmentsWithoutSuitableMedia}
+                        </Tag>
+                      )}
+                      <Tag
+                        color={visualPlanSummary.segmentsNeedingAttention > 0 ? "warning" : "success"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        Attention éditoriale : {visualPlanSummary.segmentsNeedingAttention}
                       </Tag>
                     </Space>
                   </Flex>
-                  {visualPlanSummary.dedupWarnings.length > 0 && (
-                    <ul className="list-disc list-inside mb-0 text-gray-700 dark:text-gray-300">
-                      {visualPlanSummary.dedupWarnings.slice(0, 4).map((dw, idx) => (
-                        <li key={`vp-dw-${idx}`}>
-                          [{dw.kind}] Segment {dw.segmentId} : {dw.message}
+                  {(visualPlanSummary.documentaryMediaCount > 0 ||
+                    visualPlanSummary.illustrativeMediaCount > 0 ||
+                    visualPlanSummary.aiMediaCount > 0 ||
+                    visualPlanSummary.dataVizMediaCount > 0) && (
+                    <div className="text-[10px] text-gray-600 dark:text-gray-300">
+                      <strong>Répartition active :</strong>{" "}
+                      {visualPlanSummary.documentaryMediaCount} documentaire(s) ·{" "}
+                      {visualPlanSummary.illustrativeMediaCount} illustration(s) thématique(s) ·{" "}
+                      {visualPlanSummary.dataVizMediaCount} carte(s)/données ·{" "}
+                      {visualPlanSummary.aiMediaCount} reconstitution(s) IA
+                    </div>
+                  )}
+                  {visualPlanSummary.repeatWarnings.length > 0 && (
+                    <ul className="list-disc list-inside mb-0 text-amber-800 dark:text-amber-200">
+                      {visualPlanSummary.repeatWarnings.slice(0, 3).map((rw, idx) => (
+                        <li key={`vp-rw-${idx}`}>{rw}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {visualPlanSummary.actionableWarnings.length > 0 && (
+                    <ul className="space-y-1 mb-0 pl-0 list-none">
+                      {visualPlanSummary.actionableWarnings.slice(0, 5).map((aw, idx) => (
+                        <li
+                          key={`vp-aw-${idx}`}
+                          className="flex items-center justify-between gap-2 text-gray-700 dark:text-gray-300"
+                        >
+                          <span>
+                            • [{aw.isContinuity ? "Continuité" : "Alerte"}] Séquence {aw.segmentIndex + 1} : {aw.message}
+                          </span>
+                          <Button
+                            size="small"
+                            type="link"
+                            className="p-0 h-auto text-[10px] shrink-0"
+                            onClick={() => scrollToSegmentControl(aw.segmentIndex)}
+                          >
+                            Aller à la séquence {aw.segmentIndex + 1}
+                          </Button>
                         </li>
                       ))}
                     </ul>
