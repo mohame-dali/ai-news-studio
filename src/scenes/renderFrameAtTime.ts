@@ -13,6 +13,7 @@ import {
   isVectorOrDataScene,
 } from "@/lib/renderedMedia";
 import {
+  isTimedWordsCompatibleWithText,
   rescaleSegmentAudioAlignment,
   wordCuesToTimedWords,
   type SafeTextBox,
@@ -345,11 +346,15 @@ export function renderFrameAtTime(
     : null;
 
   const scopedKey = `${slot.tabIndex}:${slot.segmentId}`;
-  const runtimeWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);
+  const rawRuntimeWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);
+  const runtimeWords = isTimedWordsCompatibleWithText(rawRuntimeWords, cleanCaption)
+    ? rawRuntimeWords
+    : undefined;
   const segWords =
     runtimeWords && runtimeWords.length > 0
       ? runtimeWords
-      : seg.audioAlignment?.words?.length
+      : isTimedWordsCompatibleWithText(seg.audioAlignment?.words, cleanCaption) &&
+        seg.audioAlignment?.words?.length
       ? wordCuesToTimedWords(
           seg.audioAlignment.audioDuration > 0 &&
             Math.abs(seg.audioAlignment.audioDuration - segDuration) > 0.02

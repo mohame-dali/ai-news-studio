@@ -22,6 +22,7 @@ import {
 import { DURATION_PRESETS } from "./constants";
 import { verifyScriptAgainstSource } from "./editorialVerifier";
 import {
+  isIntroductoryOrOrphanClause,
   splitFrenchSentences,
   trimFrenchSentenceSafely,
 } from "./frenchSentenceUtils";
@@ -198,22 +199,41 @@ function extractInlineNumbersAndDates(text: string): { numbers: string[]; dates:
   return { numbers, dates };
 }
 
-function cleanSpokenClause(raw: string): string {
+export function cleanSpokenClause(raw: string): string {
   const cleaned = (raw || "")
     .replace(/<[^>]+>/g, " ")
     .replace(FILLER_REGEX, " ")
     .replace(ROBOTIC_INTRO_REGEX, "")
-    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/^[,;:\-–—\s]+/, "")
+    .replace(/\s+([.,])/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "";
   const capped = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-  return /[.?!…]$/.test(capped) ? capped : `${capped}.`;
+  const terminal = /[.?!…]$/.test(capped) ? capped : `${capped}.`;
+  return isIntroductoryOrOrphanClause(terminal) ? "" : terminal;
+}
+
+function mergeIntroductoryPart(intro: string, nextPart: string): string {
+  const cleanIntro = intro.replace(/[.?!…\s]+$/g, "").replace(/[,;:\-–—]+$/g, "").trim();
+  const cleanNext = nextPart.trim();
+  if (!cleanIntro) return cleanNext;
+  if (!cleanNext) return "";
+  const firstWord = cleanNext.split(/\s+/)[0] || "";
+  const keepUpper =
+    /^[A-ZÀ-ÖØ-Þ]{2,}/.test(firstWord) ||
+    /^(?:France|Europe|Paris|Bruxelles|Washington|Londres|Berlin|Francfort|État|États-Unis|INSEE|BCE|SNCF|EDF|CRE|DARES|PLF|PLFSS|SMIC|APL|CAF|Sénat|Assemblée|Gouvernement|Élysée|Matignon|Bercy)\b/.test(
+      cleanNext
+    );
+  const adjustedNext = keepUpper
+    ? cleanNext
+    : cleanNext.charAt(0).toLowerCase() + cleanNext.slice(1);
+  return `${cleanIntro}, ${adjustedNext}`;
 }
 
 /**
  * Composes natural French spoken sentences tuned for oral clarity without mid-sentence word chopping.
- * Supports multi-sentence word budgets cleanly and never leaves dangling prepositions or category stubs.
+ * Preserves introductory clauses with their predicates and never emits standalone intro stubs.
  */
 export function composeNaturalSpokenBeat(
   candidates: string[],
@@ -226,9 +246,21 @@ export function composeNaturalSpokenBeat(
   let usedWords = 0;
 
   for (const candidate of candidates) {
-    const subParts = splitFrenchSentences(candidate || "")
+    const rawParts = splitFrenchSentences(candidate || "")
       .map((part) => cleanSpokenClause(part))
       .filter(Boolean);
+
+    const subParts: string[] = [];
+    for (let i = 0; i < rawParts.length; i++) {
+      const part = rawParts[i];
+      if (isIntroductoryOrOrphanClause(part)) {
+        if (i + 1 < rawParts.length) {
+          rawParts[i + 1] = mergeIntroductoryPart(part, rawParts[i + 1]);
+        }
+        continue;
+      }
+      subParts.push(part);
+    }
 
     for (const part of subParts) {
       const key = normalizeText(part).replace(/[^a-z0-9]/g, "").slice(0, 48);
@@ -242,6 +274,10 @@ export function composeNaturalSpokenBeat(
               minWords: 7,
             })
           : part;
+
+      if (!fittedSentence || isIntroductoryOrOrphanClause(fittedSentence)) {
+        continue;
+      }
 
       const sentenceWords = fittedSentence.split(/\s+/).filter(Boolean).length;
       if (sentences.length > 0 && usedWords + sentenceWords > maxWords + 4) {
@@ -444,7 +480,7 @@ export function buildTraceableResearchDossier(input: {
   }
 
   const directQuotes: Array<{ quote: string; speaker?: string; channelTitle?: string }> = [];
-  if (dossier) {
+  if (dossier && dossier.reviewed === true) {
     for (const q of dossier.directQuotes || []) {
       if (directQuotes.length >= 2) break;
       if (typeof q === "string") {
@@ -478,6 +514,7 @@ export function buildTraceableResearchDossier(input: {
     input.sourceArticle?.content || "",
     ...(input.externalSources || []).map((s) => `${s.title} ${s.excerpt || ""} ${s.content || ""}`),
     ...normalizedFacts.map((f) => `${f.fact} ${f.who || ""} ${f.where || ""} ${f.when || ""} ${f.number || ""}`),
+    ...directQuotes.map((q) => [q.speaker, q.channelTitle, q.quote].filter(Boolean).join(" ")),
   ]
     .filter(Boolean)
     .join(" ");
@@ -635,18 +672,29 @@ export function analyzeEditorialResearch(
   const causalLinks: EditorialCausalLink[] = [];
   const unknownOrDisputedCauses: string[] = [];
 
-  for (const f of facts) {
+  const sortedFactsForCausal = [...facts].sort((a, b) => {
+    const strongRe =
+      /\b(?:parce\s+que|en\s+raison\s+de|a\s+cause\s+de|decoule\s+d[eu']|decoulent\s+d[eu']|indexe[es]?\s+sur|repose\s+sur|reposent\s+sur|resulte\s+d[eu']|resultent\s+d[eu']|est\s+calcule[es]?\s+sur|sont\s+calcule[es]?\s+sur|explique\s+par|alimente\s+par|mecanisme|permet\s+de)\b/;
+    const aStrong = strongRe.test(normalizeText(a.fact)) ? 1 : 0;
+    const bStrong = strongRe.test(normalizeText(b.fact)) ? 1 : 0;
+    return bStrong - aStrong;
+  });
+
+  for (const f of sortedFactsForCausal) {
     const clean = normalizeText(f.fact);
-    const hasCausalCue =
-      /\b(?:parce\s+que|en\s+raison\s+de|a\s+cause\s+de|suite\s+a|sous\s+l['’]effet\s+de|provoque|entraine|explique\s+par|alimente\s+par|lie\s+a|mecanisme|fonctionne|permet\s+de|reduit|augmente|alourdit|compense)\b/.test(
+    const hasExplicitCausalCue =
+      /\b(?:parce\s+que|en\s+raison\s+de|a\s+cause\s+de|suite\s+a|sous\s+l['’]effet\s+de|provoque|entraine|explique\s+par|alimente\s+par|lie\s+a|mecanisme|fonctionne|permet\s+de|decoule\s+d[eu']|decoulent\s+d[eu']|indexe[es]?\s+sur|repose\s+sur|reposent\s+sur|resulte\s+d[eu']|resultent\s+d[eu']|est\s+calcule[es]?\s+sur|sont\s+calcule[es]?\s+sur|reduit|alourdit|compense)\b/.test(
         clean
       );
+    const hasQuantitativeIncrease =
+      /\b(?:augmente|augmentent)\b/.test(clean) && !/\baugmente\s+de\s+\d/.test(clean);
+    const hasCausalCue = hasExplicitCausalCue || hasQuantitativeIncrease;
     const hasCorrelationCue =
       /\b(?:coincide|en\s+parallele|simultanement|tandis\s+que|dans\s+le\s+meme\s+temps|correle)\b/.test(
         clean
       );
     const hasDisputedOrUnknownCue =
-      /\b(?:causes?\s+(?:[\w'’]+\s+){0,3}(?:restent?|sont|demeurent?)?\s*inconnues?|cause\s+indeterminee|origine\s+(?:du\s+sinistre\s+)?(?:inconnue|indeterminee)|enquete\s+(?:est\s+|serait\s+)?en\s+cours|a\s+determiner|conteste|contestent|diverge|divergent|sans\s+preuve|pas\s+encore\s+etabli|non\s+etabli|reste\s+a\s+expliquer)\b/.test(
+      /\b(?:causes?\s+(?:[\w'’]+\s+){0,3}(?:restent?|sont|demeurent?)?\s*inconnues?|cause\s+indeterminee|origine\s+(?:du\s+sinistre\s+)?(?:inconnue|indeterminee)|enquete\s+(?:est\s+|serait\s+)?en\s+cours|a\s+determiner|reste(?:nt)?\s+a\s+determiner|n['’]est\s+pas\s+encore\s+determinee?|ne\s+sont\s+pas\s+encore\s+determinee?s?|indeterminee?s?|conteste|contestent|diverge|divergent|sans\s+preuve|pas\s+encore\s+etabli|non\s+etabli|reste\s+a\s+expliquer)\b/.test(
         clean
       );
 
@@ -820,14 +868,14 @@ export function analyzeEditorialResearch(
   for (const f of facts) {
     const clean = normalizeText(f.fact);
     if (
-      /\b(?:a\s+confirmer|pas\s+encore|incertain|en\s+attente|enquete|provisoire|pourrait|devrait)\b/.test(
+      /\b(?:a\s+confirmer|pas\s+encore|incertain|en\s+attente|enquete|provisoire|pourrait|devrait|reste(?:nt)?\s+a\s+determiner|a\s+determiner|n['’]est\s+pas\s+encore\s+determinee?|ne\s+sont\s+pas\s+encore\s+determinee?s?|indeterminee?s?)\b/.test(
         clean
       )
     ) {
       unconfirmedPoints.push(f.fact);
     }
     if (
-      /\b(?:vote|audience|reunion|sommet|echeance|calendrier|prevu|attendu|d['’]ici|a\s+partir\s+du|des\s+(?:janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)|en\s+202[5-9])\b/.test(
+      /\b(?:vote|audience|reunion|sommet|echeance|calendrier|prevu|attendu|d['’]ici|a\s+partir\s+du|doit\s+avoir\s+lieu|doivent\s+avoir\s+lieu|doit\s+rendre\s+ses\s+conclusions|doivent\s+rendre\s+leurs?\s+conclusions|des\s+(?:janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)|en\s+202[5-9])\b/.test(
         clean
       )
     ) {
@@ -968,34 +1016,149 @@ export function analyzeEditorialResearch(
   const recommendedFormatHint: "DAILY_NEWS" | "EXPLAINER" =
     explanatorySignalScore >= 60 && facts.length >= 4 ? "EXPLAINER" : "DAILY_NEWS";
 
-  // Build deduplicated NarrativePlan following editorial progression
+  // Build deduplicated NarrativePlan following editorial progression:
+  // Priority order: HOOK -> WHAT_HAPPENED -> WHY_HOW -> CONCRETE_IMPACT -> WHAT_HAPPENS_NEXT
   const usedFactIds = new Set<string>();
-  const pickUnusedFact = (preferred?: PersistedExtractedFact): PersistedExtractedFact => {
-    if (preferred && (!preferred.id || !usedFactIds.has(preferred.id))) {
-      if (preferred.id) usedFactIds.add(preferred.id);
-      return preferred;
-    }
-    const unused = facts.find((f) => !f.id || !usedFactIds.has(f.id));
-    if (unused) {
-      if (unused.id) usedFactIds.add(unused.id);
-      return unused;
-    }
-    return preferred || centralFact;
+  const usedFactNorms = new Set<string>();
+
+  const markFactUsed = (f?: PersistedExtractedFact) => {
+    if (!f) return;
+    if (f.id) usedFactIds.add(f.id);
+    const n = normalizeText(f.fact);
+    if (n) usedFactNorms.add(n);
   };
 
+  const isFactUnused = (f?: PersistedExtractedFact): boolean => {
+    if (!f) return false;
+    if (f.id && usedFactIds.has(f.id)) return false;
+    const n = normalizeText(f.fact);
+    if (n && usedFactNorms.has(n)) return false;
+    return true;
+  };
+
+  const isTextUnused = (text?: string): boolean => {
+    const n = normalizeText(text || "");
+    return Boolean(n) && !usedFactNorms.has(n);
+  };
+
+  const pickUnusedFact = (
+    preferred?: PersistedExtractedFact | Array<PersistedExtractedFact | undefined>
+  ): PersistedExtractedFact => {
+    const candidates = Array.isArray(preferred) ? preferred : [preferred];
+    for (const cand of candidates) {
+      if (cand && isFactUnused(cand)) {
+        markFactUsed(cand);
+        return cand;
+      }
+    }
+    const unused = facts.find((f) => isFactUnused(f));
+    if (unused) {
+      markFactUsed(unused);
+      return unused;
+    }
+    return candidates.find(Boolean) || centralFact;
+  };
+
+  // 1) HOOK
   const hookFact = centralFact;
-  if (hookFact.id) usedFactIds.add(hookFact.id);
-  const whatHappenedFact = pickUnusedFact(facts[0] === hookFact ? facts[1] : facts[0]);
-  const contextFact = pickUnusedFact(
-    facts.find((f) => legalOrInstitutionalContext.includes(f.fact) || priorEventsOrDecisions.includes(f.fact))
+  markFactUsed(hookFact);
+
+  // 2) WHAT_HAPPENED (prefer non-causal, non-deadline fact distinct from HOOK when available)
+  const causalFactTextSet = new Set(causalLinks.map((c) => normalizeText(c.mechanism)));
+  const pendingFactTextSet = new Set(pendingDecisionsOrDeadlines.map((p) => normalizeText(p)));
+  const unknownCauseTextSet = new Set(unknownOrDisputedCauses.map((u) => normalizeText(u)));
+  const whatHappenedFact = pickUnusedFact([
+    facts.find(
+      (f) =>
+        isFactUnused(f) &&
+        !causalFactTextSet.has(normalizeText(f.fact)) &&
+        !pendingFactTextSet.has(normalizeText(f.fact)) &&
+        !unknownCauseTextSet.has(normalizeText(f.fact))
+    ),
+    facts.find(
+      (f) =>
+        isFactUnused(f) &&
+        !causalFactTextSet.has(normalizeText(f.fact)) &&
+        !pendingFactTextSet.has(normalizeText(f.fact))
+    ),
+    facts.find((f) => isFactUnused(f) && !pendingFactTextSet.has(normalizeText(f.fact))),
+    facts[0] === hookFact ? facts[1] : facts[0],
+  ]);
+
+  // 3) WHY_HOW (prefer unused causal link / mechanism or legal/historical context)
+  const unusedCausalLink = causalLinks.find((c) => isTextUnused(c.mechanism));
+  const causalUnusedFact = facts.find(
+    (f) => isFactUnused(f) && causalLinks.some((c) => c.mechanism === f.fact)
   );
-  const whyHowFact = pickUnusedFact(
-    facts.find((f) => causalLinks.some((c) => c.mechanism === f.fact))
+  const contextUnusedFact = facts.find(
+    (f) =>
+      isFactUnused(f) &&
+      (legalOrInstitutionalContext.includes(f.fact) || priorEventsOrDecisions.includes(f.fact))
   );
-  const impactFact = pickUnusedFact(impactFactCandidates[0]);
-  const nextFact = pickUnusedFact(
-    facts.find((f) => pendingDecisionsOrDeadlines.includes(f.fact) || f.fact === overlookedExplanation)
+  const unusedContextText =
+    legalOrInstitutionalContext.find((t) => isTextUnused(t)) ||
+    priorEventsOrDecisions.find((t) => isTextUnused(t)) ||
+    unknownOrDisputedCauses.find((u) => isTextUnused(u));
+  const whyHowHasUnused = Boolean(unusedCausalLink || causalUnusedFact || contextUnusedFact || unusedContextText);
+  const whyHowFact = pickUnusedFact([causalUnusedFact, contextUnusedFact]);
+  const whyHowSummary =
+    unusedCausalLink?.mechanism ||
+    unusedContextText ||
+    (whyHowHasUnused ? whyHowFact.fact : undefined) ||
+    (isTextUnused(whyHowFact.fact) ? whyHowFact.fact : undefined) ||
+    unknownOrDisputedCauses.find((u) => isTextUnused(u)) ||
+    (isTextUnused(contextRequiredForComprehension)
+      ? contextRequiredForComprehension
+      : "Contexte limité aux éléments immédiatement confirmés par la dépêche.");
+  if (whyHowSummary) usedFactNorms.add(normalizeText(whyHowSummary));
+
+  // 4) CONCRETE_IMPACT (prefer unused impact fact / affected group before falling back)
+  const unusedImpactCandidate = impactFactCandidates.find((f) => isFactUnused(f));
+  const unusedAffectedFact = facts.find(
+    (f) => isFactUnused(f) && affectedGroups.some((g) => g.description === f.fact)
   );
+  const impactFact = pickUnusedFact([unusedImpactCandidate, unusedAffectedFact]);
+  const impactSummary =
+    unusedImpactCandidate?.fact ||
+    unusedAffectedFact?.fact ||
+    (impactFact !== hookFact && impactFact !== whatHappenedFact && impactFact !== whyHowFact
+      ? impactFact.fact
+      : undefined) ||
+    (isTextUnused(mechanismToPublicImpact) ? mechanismToPublicImpact : undefined) ||
+    impactLimitationsNote ||
+    "Les sources disponibles ne précisent pas davantage d'impact concret à ce stade.";
+  if (impactSummary) usedFactNorms.add(normalizeText(impactSummary));
+
+  // 5) WHAT_HAPPENS_NEXT (prefer unused pending decision, unconfirmed point, or overlooked dimension)
+  const nextPendingFact = facts.find(
+    (f) => isFactUnused(f) && pendingDecisionsOrDeadlines.includes(f.fact)
+  );
+  const nextUnconfirmedFact = facts.find(
+    (f) => isFactUnused(f) && unconfirmedPoints.includes(f.fact)
+  );
+  const nextOverlookedFact = facts.find(
+    (f) => isFactUnused(f) && f.fact === overlookedExplanation
+  );
+  const unusedPendingText = pendingDecisionsOrDeadlines.find((p) => isTextUnused(p));
+  const unusedUnconfirmedText = unconfirmedPoints.find((u) => isTextUnused(u));
+  const unusedOverlookedText =
+    overlookedAngleType !== "none_grounded" && isTextUnused(overlookedExplanation)
+      ? overlookedExplanation
+      : undefined;
+  const nextFact = pickUnusedFact([nextPendingFact, nextUnconfirmedFact, nextOverlookedFact]);
+  const nextSummary =
+    unusedPendingText ||
+    unusedUnconfirmedText ||
+    unusedOverlookedText ||
+    (nextFact !== hookFact &&
+    nextFact !== whatHappenedFact &&
+    nextFact !== whyHowFact &&
+    nextFact !== impactFact
+      ? nextFact.fact
+      : undefined) ||
+    pendingDecisionsOrDeadlines[0] ||
+    (overlookedAngleType !== "none_grounded" ? overlookedExplanation : nextFact.fact);
+  if (nextSummary) usedFactNorms.add(normalizeText(nextSummary));
 
   // Build 3 distinct grounded hook angles
   const hookAngles: string[] = [];
@@ -1061,22 +1224,18 @@ export function analyzeEditorialResearch(
     {
       role: "WHY_HOW",
       label: "Contexte & mécanismes",
-      summary:
-        causalLinks[0]?.mechanism ||
-        contextRequiredForComprehension ||
-        whyHowFact.fact,
+      summary: whyHowSummary,
       targetWords: w(Math.max(20, preset.sectionsBudget.contexte)),
       factIds: Array.from(
         new Set([
-          ...(causalLinks[0]?.supportingFactIds || []),
-          ...(contextFact.id ? [contextFact.id] : []),
           ...(whyHowFact.id ? [whyHowFact.id] : []),
+          ...((causalLinks.find((c) => c.mechanism === whyHowSummary)?.supportingFactIds) || []),
         ])
       ),
       sourceIds: Array.from(
         new Set([
-          ...(causalLinks[0]?.sourceIds || []),
           ...(whyHowFact.sourceId ? [whyHowFact.sourceId] : []),
+          ...((causalLinks.find((c) => c.mechanism === whyHowSummary)?.sourceIds) || []),
         ])
       ),
       uncertaintyNote: unknownOrDisputedCauses[0],
@@ -1084,7 +1243,7 @@ export function analyzeEditorialResearch(
     {
       role: "CONCRETE_IMPACT",
       label: "Impact concret",
-      summary: impactFactCandidates[0]?.fact || mechanismToPublicImpact || impactFact.fact,
+      summary: impactSummary,
       targetWords: w(Math.max(18, preset.sectionsBudget.impact)),
       factIds: impactFact.id ? [impactFact.id] : [],
       sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
@@ -1093,9 +1252,7 @@ export function analyzeEditorialResearch(
     {
       role: "WHAT_HAPPENS_NEXT",
       label: dossier.isSensitive ? "Suivi & limites" : "Suite & enjeux",
-      summary:
-        pendingDecisionsOrDeadlines[0] ||
-        (overlookedAngleType !== "none_grounded" ? overlookedExplanation : nextFact.fact),
+      summary: nextSummary,
       targetWords: w(Math.max(14, preset.sectionsBudget.suite)),
       factIds: nextFact.id ? [nextFact.id] : [],
       sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
@@ -1207,16 +1364,34 @@ export function evaluateEditorialValue(params: {
   sourceArticle?: ArticleSourceData;
   scriptQuality?: ScriptQualityCheck;
   rejectedClaims?: DossierClaimEntry[];
+  directQuotes?: Array<{ quote: string; speaker?: string; channelTitle?: string }>;
 }): EditorialValueAssessment {
-  const { segments, reasoning, sourceArticle, scriptQuality, rejectedClaims = [] } = params;
+  const {
+    segments,
+    reasoning,
+    sourceArticle,
+    scriptQuality,
+    rejectedClaims = [],
+    directQuotes = [],
+  } = params;
   const segTexts = segments.map((s) => (s.text || s.texts?.[0]?.text || "").trim()).filter(Boolean);
   const fullScript = segTexts.join(" ");
   const fullClean = normalizeText(fullScript);
 
+  const quoteVerificationFacts: PersistedExtractedFact[] = [
+    ...reasoning.traceableFacts,
+    ...directQuotes.map((q, idx) => ({
+      id: `quote-ctx-${idx + 1}`,
+      fact: q.quote,
+      who: q.speaker || q.channelTitle,
+      quote: q.quote,
+    })),
+  ];
+
   const verificationReport = verifyScriptAgainstSource(
     segments,
     sourceArticle,
-    reasoning.traceableFacts
+    quoteVerificationFacts
   );
   const unsupportedAlerts = verificationReport.alerts.filter((a) => a.severity === "warning");
 
@@ -1499,7 +1674,9 @@ export function validateSynthesizedNarrative(params: {
     );
   if (
     hasOnlyNonConfirmedCausal &&
-    /\b(?:est\s+la\s+cause\s+directe|a\s+directement\s+provoque|prouve\s+que\s+.+\s+entraine)\b/.test(fullClean)
+    /\b(?:est\s+la\s+cause\s+directe|a\s+directement\s+provoque|provoque\s+directement|cause\s+directement|entraine\s+directement|demontre\s+un\s+lien\s+causal|prouve\s+que\s+.+\s+(?:entraine|provoque|cause))\b/.test(
+      fullClean
+    )
   ) {
     issues.push(
       "Le script transforme une corrélation ou une hypothèse en relation causale certaine."
@@ -1578,6 +1755,7 @@ export function buildEditorialIntelligenceBundle(params: {
     sourceArticle: params.sourceArticle,
     scriptQuality: params.scriptQuality,
     rejectedClaims: params.dossier.rejectedClaims,
+    directQuotes: params.dossier.directQuotes,
   });
 
   return {

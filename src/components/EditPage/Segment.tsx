@@ -37,6 +37,10 @@ import {
   evaluateSegmentMediaRights,
   replaceSegmentMainMedia,
 } from "@/lib/renderedMedia";
+import {
+  invalidateSegmentAudioDuration,
+  updateSegmentNarrationText,
+} from "@/lib/manuscriptProcessor";
 import { verifyCachedAiMediaSidecar } from "@/services/mediaService";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
 
@@ -243,6 +247,9 @@ export const Segment: FC<SegmentProps> = ({
             <Form.Item name={[position, "audioDuration"]} hidden>
               <Input />
             </Form.Item>
+            <Form.Item name={[position, "audioAlignment"]} hidden>
+              <div />
+            </Form.Item>
             <Form.Item name={[position, "start"]} hidden>
               <Input />
             </Form.Item>
@@ -309,7 +316,16 @@ export const Segment: FC<SegmentProps> = ({
                   rows={3}
                   placeholder={fr.editor.textPlaceholder}
                   className="font-medium"
-                  onChange={() => {
+                  onChange={(e) => {
+                    const nextText = e.target.value;
+                    const baseSegment =
+                      (form.getFieldValue([
+                        "tabs",
+                        manuscriptIndex,
+                        "manuscript",
+                        "segments",
+                        position,
+                      ]) as SegmentType | undefined) || watchedSegment;
                     form.setFieldValue(
                       [
                         "tabs",
@@ -321,6 +337,33 @@ export const Segment: FC<SegmentProps> = ({
                       ],
                       undefined
                     );
+                    form.setFieldValue(
+                      [
+                        "tabs",
+                        manuscriptIndex,
+                        "manuscript",
+                        "segments",
+                        position,
+                        "audioAlignment",
+                      ],
+                      undefined
+                    );
+                    if (baseSegment) {
+                      const updated = updateSegmentNarrationText(baseSegment, nextText);
+                      if (updated.texts) {
+                        form.setFieldValue(
+                          [
+                            "tabs",
+                            manuscriptIndex,
+                            "manuscript",
+                            "segments",
+                            position,
+                            "texts",
+                          ],
+                          updated.texts
+                        );
+                      }
+                    }
                   }}
                 />
               </Form.Item>
@@ -500,10 +543,12 @@ export const Segment: FC<SegmentProps> = ({
                     nextCustomAudio.duration > 0
                       ? Number(nextCustomAudio.duration.toFixed(3))
                       : undefined;
+                  const invalidated = invalidateSegmentAudioDuration(baseSegment);
                   syncSegmentUpdate({
-                    ...baseSegment,
+                    ...invalidated,
                     customAudio: hasCustom ? nextCustomAudio : undefined,
                     audioDuration: nextDuration,
+                    audioAlignment: undefined,
                   });
                 }}
               />

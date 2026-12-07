@@ -49,6 +49,10 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { applyEditorialStylePresetToConfig } from "@/lib/constants";
+import {
+  invalidateSegmentAudioDuration,
+  updateSegmentNarrationText,
+} from "@/lib/manuscriptProcessor";
 import { fr } from "@/lib/i18n";
 
 interface Props {
@@ -281,6 +285,12 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             seg.audioDuration
           );
         }
+        if (formSeg.audioAlignment !== seg.audioAlignment) {
+          form.setFieldValue(
+            ["tabs", tIdx, "manuscript", "segments", sIdx, "audioAlignment"],
+            seg.audioAlignment
+          );
+        }
         if (formSeg.start !== seg.start) {
           form.setFieldValue(
             ["tabs", tIdx, "manuscript", "segments", sIdx, "start"],
@@ -446,11 +456,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
 
     const nextTabs = currentTabs.map((tabItem, idx) => {
       if (idx !== targetIdx) return tabItem;
-      const nextSegments = !normalizedCustom
-        ? (tabItem.manuscript?.segments || []).map((seg) =>
-            seg.customAudio ? seg : { ...seg, audioDuration: undefined }
-          )
-        : tabItem.manuscript?.segments || [];
+      const nextSegments = (tabItem.manuscript?.segments || []).map((seg) =>
+        seg.customAudio ? seg : invalidateSegmentAudioDuration(seg)
+      );
 
       return {
         ...tabItem,
@@ -486,14 +494,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       if (segs.length === 0) return tabItem;
       const updatedSegs = segs.map((seg, sIdx) => {
         if (sIdx !== 0) return seg;
-        const nextTexts =
-          Array.isArray(seg.texts) && seg.texts.length > 0
-            ? seg.texts.map((t, tIdx) =>
-                tIdx === 0
-                  ? { ...t, text: variantText, displayText: variantText }
-                  : t
-              )
-            : seg.texts;
+        const withUpdatedText = updateSegmentNarrationText(seg, variantText);
         const nextScene =
           seg.scene?.type === "kinetic-type"
             ? {
@@ -503,11 +504,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
               }
             : seg.scene;
         return {
-          ...seg,
-          text: variantText,
-          texts: nextTexts,
+          ...withUpdatedText,
           scene: nextScene,
           audioDuration: seg.customAudio ? seg.audioDuration : undefined,
+          audioAlignment: undefined,
         };
       });
 
@@ -539,7 +539,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     const nextTabs = currentTabs.map((tabItem, idx) => {
       if (idx !== targetIdx) return tabItem;
       const updatedSegs = (tabItem.manuscript?.segments || []).map((seg) =>
-        seg.customAudio ? seg : { ...seg, audioDuration: undefined }
+        seg.customAudio ? seg : invalidateSegmentAudioDuration(seg)
       );
       return {
         ...tabItem,
@@ -808,7 +808,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                 if (
                   ch &&
                   (ch.text !== undefined || ch.texts !== undefined) &&
-                  seg.audioDuration !== undefined
+                  (seg.audioDuration !== undefined || seg.audioAlignment !== undefined)
                 ) {
                   cleared = true;
                   tabCleared = true;
@@ -816,7 +816,11 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                     ["tabs", tIdx, "manuscript", "segments", sIdx, "audioDuration"],
                     undefined
                   );
-                  return { ...seg, audioDuration: undefined };
+                  form.setFieldValue(
+                    ["tabs", tIdx, "manuscript", "segments", sIdx, "audioAlignment"],
+                    undefined
+                  );
+                  return invalidateSegmentAudioDuration(seg);
                 }
                 return seg;
               });

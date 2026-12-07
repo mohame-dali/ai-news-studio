@@ -160,6 +160,27 @@ function normalizeLexicalChars(raw: string): string {
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
 
+export function isTimedWordsCompatibleWithText(
+  words: Array<{ word?: string; text?: string }> | undefined | null,
+  text: string
+): boolean {
+  if (!Array.isArray(words) || words.length === 0) return false;
+  const captionLex = normalizeLexicalChars(text);
+  const wordsLex = normalizeLexicalChars(
+    words
+      .map((w) =>
+        typeof w?.text === "string"
+          ? w.text
+          : typeof w?.word === "string"
+          ? w.word
+          : ""
+      )
+      .join("")
+  );
+  if (!captionLex || !wordsLex) return false;
+  return captionLex === wordsLex;
+}
+
 /**
  * Reconciles Edge-TTS WordBoundary tokens (which may split French apostrophes like "L'" + "État")
  * onto whitespace-separated display tokens used by `drawKineticSubtitles`.

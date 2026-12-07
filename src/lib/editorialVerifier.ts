@@ -346,7 +346,7 @@ export function verifyScriptAgainstSource(
     // 5. Détection des citations entre guillemets
     const quoteMatches = segText.match(/(?:«([^»]+)»|"([^"]+)")/g) || [];
     for (const q of quoteMatches) {
-      const cleanQuote = cleanText(q.replace(/[«»"]/g, "").trim());
+      const cleanQuote = cleanText(q.replace(/[«»"]/g, "").trim()).replace(/[.,;:!?…]+$/g, "").trim();
       if (cleanQuote.length > 5 && !sourceFullClean.includes(cleanQuote)) {
         segmentHadAlert = true;
         alerts.push({
@@ -439,11 +439,12 @@ function cleanSpokenLine(raw: string, maxWords = 14): string {
     .trim()
     .replace(/^(?:voici\s+les\s+\d+\s+informations?[^:]*[:\-]\s*|bonjour(?:\s+à\s+tous)?[.,!\s-]*|bienvenue[.,!\s-]*|dans\s+cette\s+vidéo[.,!\s-]*)/i, "")
     .replace(/\b(?:en effet|par ailleurs|il est à noter que|à cet égard|de surcroît)\b[,:\s]*/gi, " ")
-    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/^[,;:\-–—\s]+/, "")
+    .replace(/\s+([.,])/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "";
-  return trimFrenchSentenceSafely(cleaned, maxWords, { softSlack: 6, minWords: 6 });
+  return trimFrenchSentenceSafely(cleaned, maxWords, { softSlack: 6, minWords: 7 });
 }
 
 export interface EvaluateScriptQualityOptions {

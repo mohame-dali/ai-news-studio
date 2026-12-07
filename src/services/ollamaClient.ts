@@ -8,7 +8,11 @@ import {
 } from "@/types";
 import { EDITORIAL_RULES_PROMPT } from "@/lib/constants";
 import { seoConfig } from "@/config/seoConfig";
-import { trimFrenchSentenceSafely } from "@/lib/frenchSentenceUtils";
+import {
+  isIntroductoryOrOrphanClause,
+  splitFrenchSentences,
+  trimFrenchSentenceSafely,
+} from "@/lib/frenchSentenceUtils";
 
 export interface OllamaConnectionStatus {
   reachable: boolean;
@@ -836,7 +840,8 @@ export const sectionScriptSchema = z.object({
 });
 
 /**
- * Splits lines into sentences of at most 12 words for voice actor readability.
+ * Normalizes broadcast lines to crisp French sentences without mid-clause comma/colon splitting
+ * or arbitrary word-index slicing.
  */
 export function enforceMaxWordsPerSentence(lines: string[], maxWords = 12): string[] {
   const result: string[] = [];
@@ -845,27 +850,19 @@ export function enforceMaxWordsPerSentence(lines: string[], maxWords = 12): stri
     const cleanLine = line.replace(/\s+/g, " ").trim();
     if (!cleanLine) continue;
 
-    const words = cleanLine.split(" ");
-    if (words.length <= maxWords) {
-      result.push(cleanLine);
-      continue;
-    }
-
-    // Split at punctuation or conjunction
-    const subClauses = cleanLine
-      .split(/(?<=[,;:\.\?!])\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    for (const clause of subClauses) {
-      const clauseWords = clause.split(" ");
-      if (clauseWords.length <= maxWords) {
-        result.push(clause);
+    const sentences = splitFrenchSentences(cleanLine);
+    for (const sentence of sentences) {
+      if (isIntroductoryOrOrphanClause(sentence)) continue;
+      const words = sentence.split(/\s+/).filter(Boolean);
+      if (words.length <= maxWords) {
+        result.push(sentence);
       } else {
-        // Hard cut at maxWords with ellipsis/continuation
-        for (let i = 0; i < clauseWords.length; i += maxWords) {
-          const chunk = clauseWords.slice(i, i + maxWords).join(" ");
-          if (chunk.trim()) result.push(chunk.trim());
+        const safe = trimFrenchSentenceSafely(sentence, maxWords, {
+          softSlack: 6,
+          minWords: 7,
+        });
+        if (safe && !isIntroductoryOrOrphanClause(safe)) {
+          result.push(safe);
         }
       }
     }
@@ -881,7 +878,7 @@ const ROBOTIC_GREETING_REGEX =
 
 /**
  * Cleans a French spoken broadcast sentence: removes robotic intros & filler transitions,
- * keeping 8 to 14 words for crisp Edge-TTS delivery.
+ * preserving complete grammatical sentences without orphan introductory stubs.
  */
 export function sanitizeSpokenFrenchSentence(raw: string, maxWords = 14): string {
   let cleaned = (raw || "")
@@ -890,13 +887,18 @@ export function sanitizeSpokenFrenchSentence(raw: string, maxWords = 14): string
     .trim()
     .replace(ROBOTIC_GREETING_REGEX, "")
     .replace(FILLER_TRANSITIONS_REGEX, " ")
-    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/^[,;:\-–—\s]+/, "")
+    .replace(/\s+([.,])/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
 
   if (!cleaned) return "";
   cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-  return trimFrenchSentenceSafely(cleaned, maxWords, { softSlack: 6, minWords: 6 });
+  const safe = trimFrenchSentenceSafely(cleaned, maxWords, { softSlack: 6, minWords: 7 });
+  if (!safe || isIntroductoryOrOrphanClause(safe)) {
+    return "";
+  }
+  return safe;
 }
 
 export interface ExtractFactsOptions {
@@ -981,12 +983,20 @@ Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description fac
 
   if (options.allowPartialFallback && sourceText.trim().length >= 80) {
     const fragments = sourceText
-      .split(/[,;:\n]+/)
+      .split(/(?<=[;:\n])\s*|\n+/)
       .map((f) => f.replace(/\s+/g, " ").trim())
-      .filter((f) => f.length >= 18);
+      .filter((f) => f.length >= 18 && !isIntroductoryOrOrphanClause(f));
     if (fragments.length >= 2) {
       return fragments.slice(0, 5).map((fragment) => ({
         fact: /[.?!]$/.test(fragment) ? fragment : `${fragment}.`,
+      }));
+    }
+    const cleanSentences = splitFrenchSentences(sourceText).filter(
+      (s) => s.length >= 18 && !isIntroductoryOrOrphanClause(s)
+    );
+    if (cleanSentences.length >= 1) {
+      return cleanSentences.slice(0, 5).map((s) => ({
+        fact: /[.?!]$/.test(s) ? s : `${s}.`,
       }));
     }
     return [{ fact: sourceText.trim() }];

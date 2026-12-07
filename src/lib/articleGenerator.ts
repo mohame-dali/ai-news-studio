@@ -45,7 +45,10 @@ import {
   type TraceableResearchDossier,
   validateSynthesizedNarrative,
 } from "@/lib/editorialIntelligence";
-import { trimAtWordBoundary } from "@/lib/frenchSentenceUtils";
+import {
+  trimAtWordBoundary,
+  trimFrenchSentenceSafely,
+} from "@/lib/frenchSentenceUtils";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
 import {
   evaluateScriptGenerationReadiness,
@@ -609,31 +612,134 @@ export function buildDeterministicHookVariants(params: {
   return candidates.slice(0, 3);
 }
 
+function normalizeBeatOverlapKey(text: string): string[] {
+  return (text || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 4);
+}
+
+function isNearDuplicateBeatText(candidate: string, existingTexts: string[], threshold = 0.72): boolean {
+  const candClean = (candidate || "").trim();
+  if (!candClean) return false;
+  const candNorm = candClean
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const candTokens = new Set(normalizeBeatOverlapKey(candClean));
+
+  for (const prev of existingTexts) {
+    const prevNorm = (prev || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+    if (!prevNorm) continue;
+    if (prevNorm === candNorm || prevNorm.includes(candNorm) || candNorm.includes(prevNorm)) {
+      return true;
+    }
+    const prevTokens = new Set(normalizeBeatOverlapKey(prev));
+    if (candTokens.size === 0 || prevTokens.size === 0) continue;
+    let shared = 0;
+    for (const tok of candTokens) {
+      if (prevTokens.has(tok)) shared += 1;
+    }
+    const denom = Math.min(candTokens.size, prevTokens.size);
+    if (denom > 0 && shared / denom >= threshold) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findSupportingFactIdsForText(
+  text: string,
+  facts: PersistedExtractedFact[],
+  maxIds = 2
+): string[] {
+  const cleanTokens = new Set(normalizeBeatOverlapKey(text));
+  if (cleanTokens.size === 0 || facts.length === 0) return [];
+  const rawNums = (text.match(/\b\d+(?:[.,]\d+)?\b/g) || []).map((n) => n.replace(",", "."));
+
+  const scored = facts
+    .map((f) => {
+      if (!f.id) return { id: "", score: 0 };
+      const factTokens = normalizeBeatOverlapKey(
+        [f.fact, f.who, f.where, f.quote].filter(Boolean).join(" ")
+      );
+      const tokenMatches = factTokens.filter((t) => cleanTokens.has(t)).length;
+      const factNums = ([f.fact, f.number, ...(f.numbers || [])]
+        .filter(Boolean)
+        .join(" ")
+        .match(/\b\d+(?:[.,]\d+)?\b/g) || []).map((n) => n.replace(",", "."));
+      const numMatches = rawNums.filter((n) => factNums.includes(n)).length;
+      const score = tokenMatches + numMatches * 2;
+      const qualifies = tokenMatches >= 2 || (numMatches >= 1 && tokenMatches >= 1);
+      return { id: f.id, score: qualifies ? score : 0 };
+    })
+    .filter((entry) => entry.id && entry.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  return scored.slice(0, maxIds).map((entry) => entry.id);
+}
+
 async function synthesizeTikTokStoryBeats(params: {
   title: string;
-  facts: ExtractedFact[];
+  facts: PersistedExtractedFact[];
   sourceArticle?: ArticleSourceData;
   isSensitive: boolean;
   broadcastCategory?: BroadcastNewsCategory;
   teaseStoryTitle?: string;
   reasoning?: EditorialReasoningAnalysis;
+  dossier?: TraceableResearchDossier;
 }): Promise<SynthesizedTikTokBeats> {
-  const { title, facts, sourceArticle, isSensitive, broadcastCategory, teaseStoryTitle, reasoning } = params;
+  const {
+    title,
+    facts,
+    sourceArticle,
+    isSensitive,
+    broadcastCategory,
+    teaseStoryTitle,
+    reasoning,
+    dossier,
+  } = params;
 
-  const factsSummary = (reasoning?.traceableFacts || facts)
+  const effectiveDossier =
+    dossier ||
+    buildTraceableResearchDossier({
+      title,
+      publisher: sourceArticle?.publisher,
+      pubdate: sourceArticle?.pubdate,
+      isSensitive,
+      sourceArticle,
+      facts,
+    });
+  const effectiveReasoning =
+    reasoning ||
+    analyzeEditorialResearch(effectiveDossier, {
+      editorialFormat: "LE_JOUR_EN_CLAIR",
+    });
+
+  const factsSummary = (effectiveReasoning.traceableFacts || facts)
     .map(
       (f, idx) =>
-        `[fact-${idx + 1}] ${f.fact}${f.number ? ` [Chiffre: ${f.number}]` : ""}${f.where ? ` [Lieu: ${f.where}]` : ""}${f.when ? ` [Date: ${f.when}]` : ""}`
+        `[${f.id || `fact-${idx + 1}`}] ${f.fact}${f.number ? ` [Chiffre: ${f.number}]` : ""}${f.where ? ` [Lieu: ${f.where}]` : ""}${f.when ? ` [Date: ${f.when}]` : ""}`
     )
     .join("\n");
 
-  const reasoningContext = reasoning
-    ? `\nRaisonnement éditorial vérifié :
-- Fait central : ${reasoning.centralStory.mostImportantFact}
-- Contexte & mécanisme : ${reasoning.causalAnalysis.plainMechanismSummary}
-- Impact public : ${reasoning.consequencesAndImpact.mechanismToPublicImpact}
-- Limites / suite : ${reasoning.uncertaintyAndNextSteps.nextStepsSummary}`
-    : "";
+  const causalLines = effectiveReasoning.causalAnalysis.links
+    .map((l) => `- [${l.status}] ${l.mechanism}`)
+    .join("\n");
+
+  const reasoningContext = `\nRaisonnement éditorial vérifié :
+- Fait central : ${effectiveReasoning.centralStory.mostImportantFact}
+- Contexte & mécanisme (respecte le statut corrélation/hypothèse/fait) : ${effectiveReasoning.causalAnalysis.plainMechanismSummary}
+${causalLines ? `- Liens causaux analysés :\n${causalLines}` : ""}
+- Impact public : ${effectiveReasoning.consequencesAndImpact.mechanismToPublicImpact}
+- Limites / suite : ${effectiveReasoning.uncertaintyAndNextSteps.nextStepsSummary}`;
 
   const teaseHint = teaseStoryTitle
     ? `Tu peux optionnellement évoquer en boucle ouverte ce sujet final : "${teaseStoryTitle}".`
@@ -719,28 +825,52 @@ Réponds UNIQUEMENT en JSON strict :
               (isSensitive
                 ? "Les autorités poursuivent le suivi de cette situation."
                 : "Quel point vous semble le plus décisif aujourd'hui ?");
+            const beatRoleOrder: EditorialNarrativeBeatRole[] = [
+              "HOOK",
+              "WHAT_HAPPENED",
+              "WHY_HOW",
+              "CONCRETE_IMPACT",
+              "WHAT_HAPPENS_NEXT",
+            ];
             const candidateSegments: SegmentType[] = [
               hook,
               quoi,
               pourquoi,
               pourLaFrance,
               finalClosing,
-            ].map((txt, idx) => ({
-              id: `cand-${idx}`,
-              type: "segment",
-              mood: "neutral",
-              style: "bottom",
-              cameraMovement: "zoom-in",
-              text: txt,
-              texts: [{ type: "text", line_id: idx + 1, text: txt }],
-            }));
+            ].map((txt, idx) => {
+              const role = beatRoleOrder[idx];
+              const plannedIds =
+                effectiveReasoning.narrativePlan.beats.find((b) => b.role === role)?.factIds || [];
+              const matchedIds =
+                plannedIds.length > 0
+                  ? plannedIds
+                  : findSupportingFactIdsForText(txt, effectiveReasoning.traceableFacts);
+              return {
+                id: `cand-${idx}`,
+                type: "segment",
+                mood: "neutral",
+                style: "bottom",
+                cameraMovement: "zoom-in",
+                text: txt,
+                narrativeRole: role,
+                ...(matchedIds.length > 0 ? { sourceFactIds: matchedIds } : {}),
+                texts: [{ type: "text", line_id: idx + 1, text: txt }],
+              };
+            });
             const qualityCheck = evaluateScriptQuality(
               candidateSegments,
               sourceArticle,
-              facts,
+              effectiveReasoning.traceableFacts,
               { isSensitive }
             );
+            const narrativeValidation = validateSynthesizedNarrative({
+              segments: candidateSegments,
+              dossier: effectiveDossier,
+              reasoning: effectiveReasoning,
+            });
             const isLowQuality =
+              !narrativeValidation.valid ||
               qualityCheck.unsupportedClaims > 0 ||
               qualityCheck.hookStrength < 45 ||
               qualityCheck.factualDensity < 35;
@@ -767,7 +897,7 @@ Réponds UNIQUEMENT en JSON strict :
               for (const candidate of [
                 hook,
                 ...rawVariants,
-                ...(reasoning?.narrativePlan.hookAngles || []),
+                ...(effectiveReasoning.narrativePlan.hookAngles || []),
                 ...fallbackVariants,
               ]) {
                 const cleanVar = sanitizeSpokenFrenchSentence(candidate, 15);
@@ -788,7 +918,9 @@ Réponds UNIQUEMENT en JSON strict :
                 fallbackUsed: false,
               };
             }
-            fallbackReason = "Sortie Ollama écartée par le contrôle factuel/qualité.";
+            fallbackReason =
+              narrativeValidation.issues[0] ||
+              "Sortie Ollama écartée par le contrôle factuel/qualité.";
           }
         }
       } else {
@@ -812,27 +944,49 @@ Réponds UNIQUEMENT en JSON strict :
     teaseStoryTitle,
   });
 
-  const plannedQuoi = reasoning?.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.summary;
-  const plannedPourquoi = reasoning?.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.summary;
-  const plannedFrance = reasoning?.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.summary;
-
-  const fallbackBeats: EditorialBeats = {
-    quoi: (plannedQuoi && composeNaturalSpokenBeat([plannedQuoi], 18, { maxSentenceWords: 16 })) || grounded.quoi,
-    pourquoi:
-      (plannedPourquoi && composeNaturalSpokenBeat([plannedPourquoi], 22, { maxSentenceWords: 17 })) ||
-      grounded.pourquoi,
-    pourLaFrance:
-      (plannedFrance && composeNaturalSpokenBeat([plannedFrance], 20, { maxSentenceWords: 16 })) ||
-      grounded.pourLaFrance,
-  };
+  const plannedHook = effectiveReasoning.narrativePlan.beats.find((b) => b.role === "HOOK")?.summary;
+  const plannedQuoi = effectiveReasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.summary;
+  const plannedPourquoi = effectiveReasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.summary;
+  const plannedFrance = effectiveReasoning.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.summary;
 
   const primaryHook =
-    (reasoning?.narrativePlan.hookAngles[0] &&
-      sanitizeSpokenFrenchSentence(reasoning.narrativePlan.hookAngles[0], 15)) ||
+    (plannedHook && sanitizeSpokenFrenchSentence(plannedHook, 15)) ||
+    (effectiveReasoning.narrativePlan.hookAngles[0] &&
+      sanitizeSpokenFrenchSentence(effectiveReasoning.narrativePlan.hookAngles[0], 15)) ||
     grounded.hook;
 
+  const chosenSoFar: string[] = [primaryHook];
+  const quoiCand = plannedQuoi
+    ? composeNaturalSpokenBeat([plannedQuoi], 18, { maxSentenceWords: 16 })
+    : "";
+  const quoi =
+    (quoiCand && !isNearDuplicateBeatText(quoiCand, chosenSoFar) ? quoiCand : "") ||
+    grounded.quoi;
+  chosenSoFar.push(quoi);
+
+  const pourquoiCand = plannedPourquoi
+    ? composeNaturalSpokenBeat([plannedPourquoi], 22, { maxSentenceWords: 17 })
+    : "";
+  const pourquoi =
+    (pourquoiCand && !isNearDuplicateBeatText(pourquoiCand, chosenSoFar) ? pourquoiCand : "") ||
+    grounded.pourquoi;
+  chosenSoFar.push(pourquoi);
+
+  const franceCand = plannedFrance
+    ? composeNaturalSpokenBeat([plannedFrance], 20, { maxSentenceWords: 16 })
+    : "";
+  const pourLaFrance =
+    (franceCand && !isNearDuplicateBeatText(franceCand, chosenSoFar) ? franceCand : "") ||
+    grounded.pourLaFrance;
+
+  const fallbackBeats: EditorialBeats = {
+    quoi,
+    pourquoi,
+    pourLaFrance,
+  };
+
   const variantsPool = [
-    ...(reasoning?.narrativePlan.hookAngles || []),
+    ...(effectiveReasoning.narrativePlan.hookAngles || []),
     ...buildDeterministicHookVariants({
       primaryHook,
       title,
@@ -1271,6 +1425,7 @@ export async function generateManuscriptFromInput(
       broadcastCategory,
       teaseStoryTitle: options.includeColdOpenHook ? options.teaseStoryTitle : undefined,
       reasoning,
+      dossier: traceableDossier,
     });
 
     const pacingMode =
@@ -1714,47 +1869,80 @@ export async function generateManuscriptFromInput(
 
     const hookText =
       (hookPlan?.summary && sanitizeSpokenFrenchSentence(hookPlan.summary, 15)) || grounded.hook;
+    const chosenStandardTexts: string[] = [hookText];
 
-    const whatText =
-      composeNaturalSpokenBeat(
-        [
-          whatPlan?.summary || "",
-          reasoning.centralStory.keyChangeVsPriorSituation !== reasoning.centralStory.mostImportantFact
-            ? reasoning.centralStory.keyChangeVsPriorSituation
-            : "",
-        ],
-        whatPlan?.targetWords || 28,
-        { maxSentenceWords: 18 }
-      ) || grounded.quoi;
+    const pickDistinctBeatText = (
+      candidates: Array<string | undefined>,
+      targetWords: number,
+      maxSentenceWords: number,
+      fallbackText: string
+    ): string => {
+      for (const rawCand of candidates) {
+        const cand = (rawCand || "").trim();
+        if (!cand || isNearDuplicateBeatText(cand, chosenStandardTexts)) continue;
+        const composed = composeNaturalSpokenBeat([cand], targetWords, {
+          maxSentenceWords,
+        });
+        if (composed && !isNearDuplicateBeatText(composed, chosenStandardTexts)) {
+          chosenStandardTexts.push(composed);
+          return composed;
+        }
+      }
+      const primaryCand = candidates.find((c) => Boolean(c && c.trim()));
+      const fallbackComposed =
+        (primaryCand &&
+          composeNaturalSpokenBeat([primaryCand], targetWords, { maxSentenceWords })) ||
+        fallbackText;
+      chosenStandardTexts.push(fallbackComposed);
+      return fallbackComposed;
+    };
 
-    const whyText =
-      composeNaturalSpokenBeat(
-        [
-          reasoning.causalAnalysis.plainMechanismSummary,
-          reasoning.background.contextRequiredForComprehension,
-        ],
-        whyPlan?.targetWords || 32,
-        { maxSentenceWords: 18 }
-      ) || grounded.pourquoi;
+    const whatText = pickDistinctBeatText(
+      [
+        whatPlan?.summary,
+        reasoning.centralStory.keyChangeVsPriorSituation !==
+        reasoning.centralStory.mostImportantFact
+          ? reasoning.centralStory.keyChangeVsPriorSituation
+          : undefined,
+      ],
+      whatPlan?.targetWords || 28,
+      18,
+      grounded.quoi
+    );
 
-    const impactText =
-      composeNaturalSpokenBeat(
-        [
-          reasoning.consequencesAndImpact.mechanismToPublicImpact,
-          reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : "",
-        ],
-        impactPlan?.targetWords || 28,
-        { maxSentenceWords: 18 }
-      ) || grounded.pourLaFrance;
+    const whyText = pickDistinctBeatText(
+      [
+        whyPlan?.summary,
+        reasoning.causalAnalysis.plainMechanismSummary,
+        reasoning.background.contextRequiredForComprehension,
+      ],
+      whyPlan?.targetWords || 32,
+      18,
+      grounded.pourquoi
+    );
 
-    const nextCandidate =
-      reasoning.uncertaintyAndNextSteps.pendingDecisionsOrDeadlines[0] ||
-      reasoning.uncertaintyAndNextSteps.unconfirmedPoints[0] ||
-      grounded.closing;
-    const nextText =
-      composeNaturalSpokenBeat([nextCandidate], nextPlan?.targetWords || 20, {
-        maxSentenceWords: 16,
-      }) || grounded.closing;
+    const impactText = pickDistinctBeatText(
+      [
+        impactPlan?.summary,
+        reasoning.consequencesAndImpact.mechanismToPublicImpact,
+        reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : undefined,
+      ],
+      impactPlan?.targetWords || 28,
+      18,
+      grounded.pourLaFrance
+    );
+
+    const nextText = pickDistinctBeatText(
+      [
+        nextPlan?.summary,
+        reasoning.uncertaintyAndNextSteps.pendingDecisionsOrDeadlines[0],
+        reasoning.uncertaintyAndNextSteps.unconfirmedPoints[0],
+        grounded.closing,
+      ],
+      nextPlan?.targetWords || 20,
+      16,
+      grounded.closing
+    );
 
     return [
       {
@@ -2071,8 +2259,15 @@ function formatAttributedQuoteLine(params: {
     channel && !speaker.toLowerCase().includes(channel.toLowerCase())
       ? `Selon ${speaker} (${channel}) : `
       : `Selon ${speaker} : `;
-  const words = cleanQuote.split(/\s+/).filter(Boolean).slice(0, 14).join(" ");
-  return `${prefix}« ${words} ».`;
+  const trimmedQuote = trimFrenchSentenceSafely(cleanQuote, 18, {
+    softSlack: 6,
+    minWords: 6,
+  });
+  if (/[?!…]$/.test(trimmedQuote)) {
+    return `${prefix}« ${trimmedQuote} »`;
+  }
+  const body = trimmedQuote.replace(/\.+$/g, "").trim();
+  return `${prefix}« ${body} ».`;
 }
 
 export async function generateScriptFromCombinedResearch(
@@ -2180,38 +2375,65 @@ export async function generateScriptFromCombinedResearch(
     sanitizeSpokenFrenchSentence(fallback.hook, 15) ||
     fallback.hook;
 
-  let factsEstablishedText =
-    composeNaturalSpokenBeat(
-      [
-        verifiedClaims[0]?.claimText || "",
-        plannedWhat?.summary || "",
-        combinedFacts[0]?.fact || "",
-      ],
-      24,
-      { maxSentenceWords: 18 }
-    ) || fallback.quoi;
+  const chosenCombinedTexts: string[] = [hookText];
+  const pickDistinctCombinedBeat = (
+    candidates: Array<string | undefined>,
+    budgetWords: number,
+    fallbackLine: string
+  ): string => {
+    for (const rawCand of candidates) {
+      const cand = (rawCand || "").trim();
+      if (!cand || isNearDuplicateBeatText(cand, chosenCombinedTexts)) continue;
+      const composed = composeNaturalSpokenBeat([cand], budgetWords, {
+        maxSentenceWords: 18,
+      });
+      if (composed && !isNearDuplicateBeatText(composed, chosenCombinedTexts)) {
+        chosenCombinedTexts.push(composed);
+        return composed;
+      }
+    }
+    const firstCand = candidates.find((c) => Boolean(c && c.trim()));
+    const result =
+      (firstCand &&
+        composeNaturalSpokenBeat([firstCand], budgetWords, { maxSentenceWords: 18 })) ||
+      fallbackLine;
+    chosenCombinedTexts.push(result);
+    return result;
+  };
 
-  let contextText =
-    composeNaturalSpokenBeat(
-      [
-        reasoning.causalAnalysis.plainMechanismSummary,
-        reasoning.background.contextRequiredForComprehension,
-        plannedWhy?.summary || "",
-      ],
-      28,
-      { maxSentenceWords: 18 }
-    ) || fallback.pourquoi;
+  let factsEstablishedText = pickDistinctCombinedBeat(
+    [
+      verifiedClaims[0]?.claimText,
+      plannedWhat?.summary,
+      combinedFacts[0]?.fact,
+    ],
+    24,
+    fallback.quoi
+  );
 
-  let impactText =
-    composeNaturalSpokenBeat(
-      [
-        reasoning.consequencesAndImpact.mechanismToPublicImpact,
-        plannedImpact?.summary || "",
-        reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : "",
-      ],
-      26,
-      { maxSentenceWords: 18 }
-    ) || fallback.pourLaFrance;
+  let contextText = pickDistinctCombinedBeat(
+    [
+      plannedWhy?.summary,
+      reasoning.causalAnalysis.plainMechanismSummary,
+      reasoning.background.contextRequiredForComprehension,
+    ],
+    28,
+    fallback.pourquoi
+  );
+
+  let impactText = pickDistinctCombinedBeat(
+    [
+      plannedImpact?.summary,
+      reasoning.consequencesAndImpact.mechanismToPublicImpact,
+      reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : undefined,
+      ...combinedFacts.map((f) => f.fact),
+      reasoning.uncertaintyAndNextSteps.unconfirmedPoints[0],
+      reasoning.consequencesAndImpact.impactLimitationsNote,
+      "Les sources disponibles ne précisent pas davantage d'impact concret à ce stade.",
+    ],
+    26,
+    fallback.pourLaFrance
+  );
 
   // Optional Ollama synthesis grounded in EditorialReasoningAnalysis (strictly validated)
   let generatorMode: "ollama" | "deterministic" = "deterministic";
@@ -2432,7 +2654,12 @@ export async function generateScriptFromCombinedResearch(
       slotType: "QUOI",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CITATIONS & POINTS DE VUE"),
       narrativeRole: "QUOTES",
-      factIds: [],
+      factIds: findSupportingFactIdsForText(
+        cappedQuotes.length > 0
+          ? cappedQuotes.map((q) => `${q.speaker || ""} ${q.quote}`).join(" ")
+          : quotesBeatText,
+        combinedFacts
+      ),
       text: quotesBeatText,
       mood: "mellow",
       cameraMovement: "pan-left",
@@ -2461,7 +2688,13 @@ export async function generateScriptFromCombinedResearch(
       slotType: "FRANCE",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "IMPACT CONCRET"),
       narrativeRole: "CONCRETE_IMPACT",
-      factIds: plannedImpact?.factIds || [],
+      factIds: (() => {
+        const matched = findSupportingFactIdsForText(impactText, combinedFacts);
+        if (matched.length > 0) return matched;
+        return plannedImpact?.summary && impactText.includes(plannedImpact.summary.slice(0, 24))
+          ? plannedImpact.factIds
+          : [];
+      })(),
       text: impactText,
       mood: isSensitive ? "neutral" : "hopeful",
       cameraMovement: "zoom-out",
@@ -2492,11 +2725,29 @@ export async function generateScriptFromCombinedResearch(
   ];
 
   if (needsVigilanceBeat && vigilanceText) {
+    const vigilanceSupportContext = [
+      vigilanceText,
+      ...traceableDossier.contradictions.map((c) => c.claimText),
+      ...opinionClaims.map((c) => c.claimText),
+      ...reasoning.uncertaintyAndNextSteps.unconfirmedPoints,
+    ].join(" ");
+    const matchedVigilanceFactIds = findSupportingFactIdsForText(
+      vigilanceSupportContext,
+      combinedFacts
+    );
+    const partialPrimaryIds =
+      matchedVigilanceFactIds.length === 0 && isPaywalledOrPartial
+        ? combinedFacts
+            .filter((f) => f.sourceId === "src-primary" && f.id)
+            .slice(0, 1)
+            .map((f) => f.id!)
+        : [];
     beatsSpec.push({
       slotType: "OUTRO",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POINT DE VIGILANCE"),
       narrativeRole: "VIGILANCE",
-      factIds: [],
+      factIds:
+        matchedVigilanceFactIds.length > 0 ? matchedVigilanceFactIds : partialPrimaryIds,
       text: vigilanceText,
       mood: "neutral",
       cameraMovement: "none",
@@ -2585,10 +2836,20 @@ export async function generateScriptFromCombinedResearch(
     };
   });
 
+  const quoteVerificationFacts: PersistedExtractedFact[] = [
+    ...combinedFacts,
+    ...cappedQuotes.map((q, idx) => ({
+      id: `quote-ctx-${idx + 1}`,
+      fact: q.quote,
+      who: q.speaker || q.channelTitle,
+      quote: q.quote,
+    })),
+  ];
+
   const scriptQuality = evaluateScriptQuality(
     segments,
     syntheticSourceArticle,
-    combinedFacts,
+    quoteVerificationFacts,
     { isSensitive }
   );
 
