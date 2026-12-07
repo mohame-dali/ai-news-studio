@@ -1539,81 +1539,83 @@ export async function generateManuscriptFromInput(
       });
 
       // 2. POURQUOI ? (6-8s) -> offline-map (geo) | d3-chart (>=2 numbers) | whiteboard
-      const geoTarget = resolveGeoFromText(
-        `${title} ${synthesized.beats.pourquoi} ${facts.map((f) => `${f.where || ""} ${f.fact}`).join(" ")}`,
-        broadcastCategory
-      );
-      const chartSpec = extractChartDataFromSpecs(
-        facts,
-        title,
-        synthesized.beats.pourquoi
-      );
+      if (synthesized.beats.pourquoi) {
+        const geoTarget = resolveGeoFromText(
+          `${title} ${synthesized.beats.pourquoi} ${facts.map((f) => `${f.where || ""} ${f.fact}`).join(" ")}`,
+          broadcastCategory
+        );
+        const chartSpec = extractChartDataFromSpecs(
+          facts,
+          title,
+          synthesized.beats.pourquoi
+        );
 
-      plannedSlots.push({
-        slotType: "POURQUOI",
-        slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POURQUOI"),
-        narrativeRole: "WHY_HOW",
-        text: synthesized.beats.pourquoi,
-        mood: "dramatic",
-        cameraMovement: "pan-right",
-        style: "bottom",
-        minSec: 6.0,
-        maxSec: 8.2,
-        preferArchivalMedia: false,
-        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.factIds || [],
-        sceneFactory: () => {
-          if (geoTarget) {
+        plannedSlots.push({
+          slotType: "POURQUOI",
+          slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POURQUOI"),
+          narrativeRole: "WHY_HOW",
+          text: synthesized.beats.pourquoi,
+          mood: "dramatic",
+          cameraMovement: "pan-right",
+          style: "bottom",
+          minSec: 6.0,
+          maxSec: 8.2,
+          preferArchivalMedia: false,
+          factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.factIds || [],
+          sceneFactory: () => {
+            if (geoTarget) {
+              return {
+                type: "offline-map",
+                provenance: "PUBLIC_DATA",
+                location: {
+                  lat: geoTarget.lat,
+                  lon: geoTarget.lon,
+                  zoomStart: geoTarget.zoomStart,
+                  zoomEnd: geoTarget.zoomStart + 1.2,
+                },
+                placeName: geoTarget.placeName,
+                countryCode: geoTarget.countryCode,
+                regionFocus: geoTarget.regionFocus,
+                title: "POURQUOI ?",
+              };
+            }
+            if (chartSpec) {
+              return chartSpec;
+            }
             return {
-              type: "offline-map",
-              provenance: "PUBLIC_DATA",
-              location: {
-                lat: geoTarget.lat,
-                lon: geoTarget.lon,
-                zoomStart: geoTarget.zoomStart,
-                zoomEnd: geoTarget.zoomStart + 1.2,
-              },
-              placeName: geoTarget.placeName,
-              countryCode: geoTarget.countryCode,
-              regionFocus: geoTarget.regionFocus,
-              title: "POURQUOI ?",
+              type: "whiteboard",
+              provenance: "ORIGINAL_GRAPHIC",
+              headline: "Comprendre les causes",
+              paperStyle: "grid",
+              elements: [
+                {
+                  kind: "box",
+                  label: `FAIT : ${trimAtWordBoundary(synthesized.beats.quoi, 52)}`,
+                  xNorm: 0.08,
+                  yNorm: 0.25,
+                  wNorm: 0.84,
+                  hNorm: 0.16,
+                },
+                {
+                  kind: "arrow",
+                  xNorm: 0.5,
+                  yNorm: 0.42,
+                  toXNorm: 0.5,
+                  toYNorm: 0.51,
+                },
+                {
+                  kind: "callout",
+                  label: `CAUSE : ${trimAtWordBoundary(synthesized.beats.pourquoi, 58)}`,
+                  xNorm: 0.08,
+                  yNorm: 0.53,
+                  wNorm: 0.84,
+                  hNorm: 0.18,
+                },
+              ],
             };
-          }
-          if (chartSpec) {
-            return chartSpec;
-          }
-          return {
-            type: "whiteboard",
-            provenance: "ORIGINAL_GRAPHIC",
-            headline: "Comprendre les causes",
-            paperStyle: "grid",
-            elements: [
-              {
-                kind: "box",
-                label: `FAIT : ${trimAtWordBoundary(synthesized.beats.quoi, 52)}`,
-                xNorm: 0.08,
-                yNorm: 0.25,
-                wNorm: 0.84,
-                hNorm: 0.16,
-              },
-              {
-                kind: "arrow",
-                xNorm: 0.5,
-                yNorm: 0.42,
-                toXNorm: 0.5,
-                toYNorm: 0.51,
-              },
-              {
-                kind: "callout",
-                label: `CAUSE : ${trimAtWordBoundary(synthesized.beats.pourquoi, 58)}`,
-                xNorm: 0.08,
-                yNorm: 0.53,
-                wNorm: 0.84,
-                hNorm: 0.18,
-              },
-            ],
-          };
-        },
-      });
+          },
+        });
+      }
 
       // 3. ET POUR LA FRANCE ? / PORTÉE & ENJEUX (5-7s) -> big-number or kinetic-type
       const pourLaFranceText = synthesized.beats.pourLaFrance || synthesized.beats.quoi;
@@ -2504,29 +2506,42 @@ export async function generateScriptFromCombinedResearch(
       fallback.quoi
     ) || fallback.quoi;
 
-  let contextText = plannedWhy
-    ? pickDistinctCombinedBeat(
-        [
-          plannedWhy.summary,
-          reasoning.causalAnalysis.plainMechanismSummary,
-          reasoning.background.contextRequiredForComprehension,
-        ],
-        28,
-        resolvedStoryFormat === "EXPLAINER" ? fallback.pourquoi : undefined
-      )
-    : "";
+  const hasReviewedDossierSynthesis = Boolean(dossier) && effectiveFormatMode !== "DAILY_NEWS";
 
-  let impactText = plannedImpact
-    ? pickDistinctCombinedBeat(
-        [
-          plannedImpact.summary,
-          reasoning.consequencesAndImpact.mechanismToPublicImpact,
-          reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : undefined,
-        ],
-        26,
-        resolvedStoryFormat === "EXPLAINER" ? fallback.pourLaFrance : undefined
-      )
-    : "";
+  let contextText =
+    plannedWhy || hasReviewedDossierSynthesis
+      ? pickDistinctCombinedBeat(
+          [
+            plannedWhy?.summary,
+            reasoning.causalAnalysis.plainMechanismSummary,
+            reasoning.background.contextRequiredForComprehension,
+            reasoning.centralStory.keyChangeVsPriorSituation,
+          ],
+          28,
+          resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis
+            ? fallback.pourquoi
+            : undefined
+        )
+      : "";
+
+  let impactText =
+    plannedImpact || resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis
+      ? pickDistinctCombinedBeat(
+          [
+            plannedImpact?.summary,
+            reasoning.consequencesAndImpact.mechanismToPublicImpact,
+            reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : undefined,
+            reasoning.uncertaintyAndNextSteps.nextStepsSummary,
+          ],
+          26,
+          resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis
+            ? fallback.pourLaFrance
+            : undefined
+        )
+      : "";
+  if (!impactText && hasReviewedDossierSynthesis) {
+    impactText = fallback.pourLaFrance;
+  }
 
   // Optional Ollama synthesis grounded in EditorialReasoningAnalysis (strictly validated)
   let generatorMode: "ollama" | "deterministic" = "deterministic";
@@ -2563,15 +2578,17 @@ export async function generateScriptFromCombinedResearch(
       ? composeNaturalSpokenBeat([llmImpact], 26, { maxSentenceWords: 18 })
       : impactText;
 
-    const testSegments: SegmentType[] = [candHook, candWhat, candWhy, candImpact].map((txt, idx) => ({
-      id: `comb-cand-${idx}`,
-      type: "segment",
-      mood: "neutral",
-      style: "bottom",
-      cameraMovement: "zoom-in",
-      text: txt,
-      texts: [{ type: "text", line_id: idx + 1, text: txt }],
-    }));
+    const testSegments: SegmentType[] = [candHook, candWhat, candWhy, candImpact]
+      .filter((txt): txt is string => Boolean(txt && txt.trim()))
+      .map((txt, idx) => ({
+        id: `comb-cand-${idx}`,
+        type: "segment",
+        mood: "neutral",
+        style: "bottom",
+        cameraMovement: "zoom-in",
+        text: txt,
+        texts: [{ type: "text", line_id: idx + 1, text: txt }],
+      }));
 
     const llmValidation = validateSynthesizedNarrative({
       segments: testSegments,
@@ -2579,10 +2596,15 @@ export async function generateScriptFromCombinedResearch(
       reasoning,
     });
 
-    if (llmValidation.valid && candHook && candWhat && candWhy && candImpact) {
+    const hasRequiredLlmBeats =
+      resolvedStoryFormat === "DAILY_NEWS"
+        ? Boolean(candHook && candWhat)
+        : Boolean(candHook && candWhat && candWhy && candImpact);
+
+    if (llmValidation.valid && hasRequiredLlmBeats) {
       hookText = candHook;
       factsEstablishedText = candWhat;
-      contextText = candWhy;
+      contextText = resolvedStoryFormat === "DAILY_NEWS" && !hasReviewedDossierSynthesis ? "" : candWhy;
       impactText = candImpact;
       generatorMode = "ollama";
       fallbackUsed = false;
@@ -2694,10 +2716,15 @@ export async function generateScriptFromCombinedResearch(
   ];
 
   if (contextText) {
+    const useWhyHowRole = resolvedStoryFormat === "EXPLAINER" || Boolean(plannedWhy);
     beatsSpec.push({
       slotType: "POURQUOI",
-      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CONTEXTE & MÉCANISMES"),
-      narrativeRole: "WHY_HOW",
+      slotLabel: makeSlotLabel(
+        storyNumber,
+        broadcastCategory,
+        useWhyHowRole ? "CONTEXTE & MÉCANISMES" : "CONTEXTE & REPÈRES"
+      ),
+      narrativeRole: useWhyHowRole ? "WHY_HOW" : "CONTEXT",
       factIds: plannedWhy?.factIds || [],
       text: contextText,
       mood: "dramatic",
@@ -2748,7 +2775,7 @@ export async function generateScriptFromCombinedResearch(
     });
   }
 
-  if (cappedQuotes.length > 0 || resolvedStoryFormat === "EXPLAINER") {
+  if (cappedQuotes.length > 0 || resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis) {
     beatsSpec.push({
       slotType: "QUOI",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CITATIONS & POINTS DE VUE"),

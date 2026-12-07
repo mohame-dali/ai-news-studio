@@ -51,6 +51,10 @@ export const AddFetchedArticle: FC<Props> = ({ open, setOpen, onChange }) => {
         ...(res.editorialIntelligence
           ? { editorialIntelligence: res.editorialIntelligence }
           : {}),
+        ...(res.storyFormatMode ? { storyFormatMode: res.storyFormatMode } : {}),
+        ...(res.appliedStoryFormat ? { appliedStoryFormat: res.appliedStoryFormat } : {}),
+        ...(res.broadcastCategory ? { broadcastCategory: res.broadcastCategory } : {}),
+        durationOption: "standard",
         originalScriptSnapshot: res.manuscript.segments.map((s) => s.text || ""),
         revisions: [
           {

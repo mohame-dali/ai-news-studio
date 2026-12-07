@@ -24,6 +24,7 @@ import {
 } from "@/services/ollamaClient";
 import {
   DurationOption,
+  HybridEditorialFormatMode,
   MediastackQuotaStatus,
   NewsGroupItem,
   ProjectOption,
@@ -50,6 +51,7 @@ type FormType = {
   prompt: string;
   inputs: Record<string, string>;
   durationOption: DurationOption;
+  storyFormatMode?: HybridEditorialFormatMode;
 };
 
 interface Props {
@@ -134,6 +136,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         prompt: defaultBrands[0].scriptPrompt,
         inputs: {},
         durationOption: "standard",
+        storyFormatMode: "AUTO",
       });
     }
   }, [form]);
@@ -466,6 +469,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         baseConfig,
         {
           durationOption: values.durationOption || "standard",
+          storyFormatMode: values.storyFormatMode || "AUTO",
           ...(category ? { newsCategory: category } : {}),
           ...(sourceNewsItem?.broadcastCategory
             ? { broadcastCategory: sourceNewsItem.broadcastCategory }
@@ -622,6 +626,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         prompt: form.getFieldValue("prompt") || defaultBrands[0].scriptPrompt,
         inputs: { url: item.link },
         durationOption: form.getFieldValue("durationOption") || "standard",
+        storyFormatMode: form.getFieldValue("storyFormatMode") || "AUTO",
       },
       item
     );
@@ -826,6 +831,21 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
                 { value: "court", label: "Court (15–30 s)" },
                 { value: "standard", label: "Standard (60 s)" },
                 { value: "long", label: "Long (120 s)" },
+              ]}
+            />
+          </Form.Item>
+
+          <Form.Item
+            name="storyFormatMode"
+            label="Format éditorial"
+            tooltip="En mode AUTO, le système choisit entre Actualité du jour (concis) et Sujet explicatif selon les faits disponibles."
+          >
+            <Select
+              size="large"
+              options={[
+                { value: "AUTO", label: "AUTO (décision éditoriale selon le sujet)" },
+                { value: "DAILY_NEWS", label: "Actualité du jour (concis, faits directs)" },
+                { value: "EXPLAINER", label: "Sujet explicatif (causes, mécanismes, enjeux)" },
               ]}
             />
           </Form.Item>
