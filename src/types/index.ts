@@ -226,6 +226,63 @@ export const mediaFitScoreSchema = z.object({
 
 export type MediaFitScore = z.infer<typeof mediaFitScoreSchema>;
 
+export const mediaCategoryEnum = z.enum([
+  "documentary_archival",
+  "thematic_stock",
+  "explanatory_illustration",
+  "map_or_data_viz",
+  "ai_reconstruction",
+]);
+export type MediaCategory = z.infer<typeof mediaCategoryEnum>;
+
+export const mediaEvidenceScoresSchema = z.object({
+  entityRelevance: z.number().min(0).max(100),
+  eventSubjectRelevance: z.number().min(0).max(100),
+  geographicRelevance: z.number().min(0).max(100),
+  temporalRelevance: z.number().min(0).max(100),
+  visualRequirementCompatibility: z.number().min(0).max(100),
+  documentarySuitability: z.number().min(0).max(100),
+  aspectRatioFit: z.number().min(0).max(100),
+  resolutionUsability: z.number().min(0).max(100),
+  rightsProvenanceScore: z.number().min(0).max(100),
+  deduplicationPenalty: z.number().min(0).max(100),
+});
+export type MediaEvidenceScores = z.infer<typeof mediaEvidenceScoresSchema>;
+
+export const mediaEvidenceEvaluationSchema = z.object({
+  overallScore: z.number().min(0).max(100),
+  accepted: z.boolean(),
+  mediaCategory: mediaCategoryEnum,
+  requiresDocumentaryProof: z.boolean(),
+  isThematicIllustrationOnly: z.boolean(),
+  editorialEligible: z.boolean(),
+  hasVerifiedRights: z.boolean(),
+  scores: mediaEvidenceScoresSchema,
+  matchedEntities: z.array(z.string()),
+  matchedLocation: z.string().optional(),
+  conflictingLocation: z.string().optional(),
+  matchedPeriod: z.string().optional(),
+  conflictingPeriod: z.string().optional(),
+  deduplicatedFromUrl: z.string().optional(),
+  isDuplicateWarning: z.boolean().optional(),
+  intentionalContinuity: z.boolean().optional(),
+  warnings: z.array(z.string()),
+  reasons: z.array(z.string()),
+  advisoryOnly: z.boolean().default(true),
+});
+export type MediaEvidenceEvaluation = z.infer<typeof mediaEvidenceEvaluationSchema>;
+
+export const editionMediaDeduplicationWarningSchema = z.object({
+  segmentId: z.string(),
+  storyId: z.string().optional(),
+  assetKey: z.string(),
+  mediaUrl: z.string(),
+  kind: z.enum(["exact_duplicate", "near_duplicate", "no_alternative_available", "intentional_continuity"]),
+  message: z.string(),
+  replacedWithAlternative: z.boolean(),
+});
+export type EditionMediaDeduplicationWarning = z.infer<typeof editionMediaDeduplicationWarningSchema>;
+
 export const editorialCausalLinkSchema = z.object({
   label: z.string(),
   status: editorialEpistemicStatusEnum,
@@ -479,6 +536,13 @@ export type MediaAsset = {
   disclosureLabel?: string;
   stylePreset?: "editorial_illustration" | "photorealistic_editorial_reconstruction";
   fitScore?: number;
+  publishedAt?: string;
+  capturedAt?: string;
+  retrievedAt?: string;
+  tags?: string[];
+  locationHint?: string;
+  mediaCategory?: MediaCategory;
+  mediaEvaluation?: MediaEvidenceEvaluation;
 };
 
 export const imageSchema = z.object({
@@ -516,6 +580,13 @@ export const imageSchema = z.object({
     .enum(["editorial_illustration", "photorealistic_editorial_reconstruction"])
     .optional(),
   fitScore: z.number().min(0).max(100).optional(),
+  publishedAt: z.string().optional(),
+  capturedAt: z.string().optional(),
+  retrievedAt: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  locationHint: z.string().optional(),
+  mediaCategory: mediaCategoryEnum.optional(),
+  mediaEvaluation: mediaEvidenceEvaluationSchema.optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -559,6 +630,13 @@ export const videoSchema = z.object({
     .enum(["editorial_illustration", "photorealistic_editorial_reconstruction"])
     .optional(),
   fitScore: z.number().min(0).max(100).optional(),
+  publishedAt: z.string().optional(),
+  capturedAt: z.string().optional(),
+  retrievedAt: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  locationHint: z.string().optional(),
+  mediaCategory: mediaCategoryEnum.optional(),
+  mediaEvaluation: mediaEvidenceEvaluationSchema.optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -1023,6 +1101,7 @@ export const storyVisualPlanSchema = z.object({
     consecutiveRepeatWarnings: z.array(z.string()),
     conflictsCount: z.number().int().nonnegative(),
   }),
+  editionMediaWarnings: z.array(editionMediaDeduplicationWarningSchema).optional(),
   generatedAt: z.string(),
 });
 export type StoryVisualPlan = z.infer<typeof storyVisualPlanSchema>;
@@ -1582,6 +1661,7 @@ export type Tab = {
   scriptQuality?: ScriptQualityCheck;
   editorialIntelligence?: EditorialIntelligenceBundle;
   visualPlan?: StoryVisualPlan;
+  editionMediaWarnings?: EditionMediaDeduplicationWarning[];
   storyFormatMode?: HybridEditorialFormatMode;
   appliedStoryFormat?: ResolvedStoryFormat;
   youtubeDossier?: TranscriptDossier;

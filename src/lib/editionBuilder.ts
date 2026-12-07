@@ -19,6 +19,7 @@ import {
   scrapeArticleViaApi,
   storyInvolvesFrance,
 } from "@/lib/articleGenerator";
+import { applyEditionMediaDeduplication } from "@/lib/mediaIntelligence";
 import { selectPreferredClusterArticle } from "@/lib/sourceIntelligence";
 
 export type SingleStoryGenerationResult = Awaited<ReturnType<typeof generateManuscriptFromInput>>;
@@ -243,6 +244,10 @@ export function buildStoryTabFromResult(
       ? { editorialIntelligence: result.editorialIntelligence }
       : {}),
     ...(result.visualPlan ? { visualPlan: result.visualPlan } : {}),
+    ...(result.visualPlan?.editionMediaWarnings &&
+    result.visualPlan.editionMediaWarnings.length > 0
+      ? { editionMediaWarnings: result.visualPlan.editionMediaWarnings }
+      : {}),
     extractionWarning,
     originalScriptSnapshot: cleanedManuscript.segments.map((s) => s.text || ""),
     revisions: [
@@ -298,6 +303,8 @@ export async function assembleDailyEdition(params: {
   const failedStories: FailedEditionStory[] = [];
   const selectedCategories: NewsCategory[] = [];
   let partialWarningCount = 0;
+  const usedExactKeys = new Set<string>();
+  const usedNearKeys = new Set<string>();
 
   const teaseStoryTitle = stories.length >= 2 ? stories[stories.length - 1]?.title : undefined;
 
@@ -433,6 +440,8 @@ export async function assembleDailyEdition(params: {
         includeColdOpenHook: i === 0,
         teaseStoryTitle: i === 0 ? teaseStoryTitle : undefined,
         includePunchyClosing: i === stories.length - 1,
+        usedExactKeys,
+        usedNearKeys,
         overrideArticle,
         onProgress: (stepMsg) => {
           onProgress?.(`Sujet ${storyNumber}/${stories.length} : ${stepMsg}`);
@@ -472,6 +481,9 @@ export async function assembleDailyEdition(params: {
     };
   }
 
+  const deduplicated = applyEditionMediaDeduplication(succeededTabs);
+  const finalTabs = deduplicated.tabs;
+
   const nowIso = new Date().toISOString();
   const formattedDate = new Date().toLocaleDateString("fr-FR");
   const finalTitle = editionTitle?.trim() || `Édition du ${formattedDate}`;
@@ -481,7 +493,7 @@ export async function assembleDailyEdition(params: {
     editionDate: nowIso,
     editionTitle: finalTitle,
     editorialFormat: "LE_JOUR_EN_CLAIR",
-    storyCount: succeededTabs.length,
+    storyCount: finalTabs.length,
     selectedCategories,
     createdAt: nowIso,
   };
@@ -493,22 +505,22 @@ export async function assembleDailyEdition(params: {
     config: baseConfig,
     project: {
       id: editionId,
-      name: `${finalTitle} (${succeededTabs.length} sujets)`,
+      name: `${finalTitle} (${finalTabs.length} sujets)`,
       isDailyEdition: true,
-      storyCount: succeededTabs.length,
+      storyCount: finalTabs.length,
       editionDate: nowIso,
     },
     edition: editionMeta,
-    data: succeededTabs,
+    data: finalTabs,
     editorialStatus: "script_generated",
-    originalArticle: succeededTabs[0]?.originalArticle,
+    originalArticle: finalTabs[0]?.originalArticle,
     createdDate: nowIso,
     updatedAt: nowIso,
   };
 
   return {
     generationRecord,
-    succeededCount: succeededTabs.length,
+    succeededCount: finalTabs.length,
     partialWarningCount,
     failedStories,
   };

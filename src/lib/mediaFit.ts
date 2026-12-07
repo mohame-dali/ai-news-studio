@@ -8,12 +8,15 @@ import type {
   ImageBriefMode,
   ImageFitCheck,
   ImageStylePreset,
+  MediaCategory,
+  MediaEvidenceEvaluation,
   MediaFitScore,
   MediaOrientation,
   NewsSceneSpec,
   PersistedExtractedFact,
   ResolvedStoryFormat,
   SegmentSlotType,
+  SegmentVisualRequirement,
 } from "@/types";
 import { trimAtWordBoundary } from "@/lib/frenchSentenceUtils";
 import {
@@ -26,17 +29,27 @@ import {
   resolveGeoPairFromText,
 } from "@/lib/visualExtractors";
 import {
+  evaluateMediaCandidateEvidence,
+  rankMediaCandidatesWithEvidence,
+  selectBestCandidateWithDeduplication,
+  type MediaEvidenceCandidateInput,
+  type MediaEvidenceContext,
+} from "@/lib/mediaIntelligence";
+import {
   buildAffectedGroupsLayeredScene,
   buildMultiStepCausalWhiteboardScene,
 } from "@/lib/visualDirector";
 
-export type { GeoPairMatch, GeoTargetMatch };
+export type { GeoPairMatch, GeoTargetMatch, MediaEvidenceCandidateInput, MediaEvidenceContext };
 export {
+  evaluateMediaCandidateEvidence,
   extractBigNumberFromText,
   extractVerifiedChartSpec,
   extractVerifiedTimelineSpec,
+  rankMediaCandidatesWithEvidence,
   resolveGeoContextFromText,
   resolveGeoPairFromText,
+  selectBestCandidateWithDeduplication,
 };
 
 const FIT_STOP_WORDS = new Set([
@@ -68,17 +81,32 @@ function tokenizeFitTerms(raw?: string | null): string[] {
 }
 
 export interface MediaFitCandidateInput {
+  id?: string | number;
+  mediaId?: string;
   url?: string;
+  sourceUrl?: string;
   title?: string;
   description?: string;
   attribution?: string;
+  author?: string;
   source?: string;
   width?: number;
   height?: number;
   editorialUseAllowed?: boolean;
-  type?: "image" | "video";
+  license?: string;
+  licenseUrl?: string;
+  type?: "image" | "video" | "map";
   mediaType?: "image" | "video";
   provider?: string;
+  provenance?: string;
+  generatedByAi?: boolean;
+  imageSha256?: string;
+  publishedAt?: string;
+  capturedAt?: string;
+  retrievedAt?: string;
+  tags?: string[];
+  locationHint?: string;
+  mediaCategory?: MediaCategory;
   stylePreset?: ImageStylePreset;
   visualIntent?: ImageBriefMode;
 }
@@ -94,6 +122,14 @@ export interface MediaFitContext {
   minScore?: number;
   stylePreset?: ImageStylePreset;
   visualIntent?: ImageBriefMode;
+  facts?: PersistedExtractedFact[];
+  visualRequirement?: SegmentVisualRequirement;
+  requireVerifiedLicense?: boolean;
+  requireDocumentaryProof?: boolean;
+  strictDocumentaryOnly?: boolean;
+  usedExactKeys?: ReadonlySet<string>;
+  usedNearKeys?: ReadonlySet<string>;
+  continuityEntities?: string[];
 }
 
 export function scoreMediaCandidateFit(
@@ -244,6 +280,46 @@ export function scoreMediaCandidateFit(
     !zeroKeywordMismatch &&
     totalScore >= minScore;
 
+  const hasEvidenceContext = Boolean(
+    context.visualRequirement ||
+      (context.facts && context.facts.length > 0) ||
+      context.requireVerifiedLicense ||
+      context.requireDocumentaryProof ||
+      context.strictDocumentaryOnly ||
+      context.usedExactKeys ||
+      context.usedNearKeys
+  );
+
+  if (hasEvidenceContext) {
+    const ev = evaluateMediaCandidateEvidence(candidate, {
+      queryTokens: context.queryTokens,
+      segmentText: context.segmentText,
+      articleTitle: context.articleTitle,
+      facts: context.facts,
+      visualRequirement: context.visualRequirement,
+      orientation: context.orientation,
+      aspectRatio: context.aspectRatio,
+      minWidth: context.minWidth,
+      minHeight: context.minHeight,
+      minScore: context.minScore,
+      requireVerifiedLicense: context.requireVerifiedLicense,
+      requireDocumentaryProof: context.requireDocumentaryProof,
+      strictDocumentaryOnly: context.strictDocumentaryOnly,
+      usedExactKeys: context.usedExactKeys,
+      usedNearKeys: context.usedNearKeys,
+      continuityEntities: context.continuityEntities,
+    });
+    return {
+      score: ev.overallScore,
+      accepted: accepted && ev.accepted,
+      keywordScore,
+      aspectScore,
+      resolutionScore,
+      editorialEligible: ev.editorialEligible,
+      reasons: Array.from(new Set([...reasons, ...ev.reasons])),
+    };
+  }
+
   return {
     score: totalScore,
     accepted,
@@ -258,7 +334,25 @@ export function scoreMediaCandidateFit(
 export function rankAndFilterMediaCandidates<T extends MediaFitCandidateInput>(
   candidates: T[],
   context: MediaFitContext = {}
-): Array<{ item: T; fit: MediaFitScore }> {
+): Array<{ item: T; fit: MediaFitScore; evaluation?: MediaEvidenceEvaluation }> {
+  const hasEvidenceContext = Boolean(
+    context.visualRequirement ||
+      (context.facts && context.facts.length > 0) ||
+      context.requireVerifiedLicense ||
+      context.requireDocumentaryProof ||
+      context.strictDocumentaryOnly ||
+      context.usedExactKeys ||
+      context.usedNearKeys
+  );
+
+  if (hasEvidenceContext) {
+    return rankMediaCandidatesWithEvidence(candidates, context).map((entry) => ({
+      item: entry.item,
+      fit: scoreMediaCandidateFit(entry.item, context),
+      evaluation: entry.evaluation,
+    }));
+  }
+
   return (candidates || [])
     .map((item) => ({ item, fit: scoreMediaCandidateFit(item, context) }))
     .filter((entry) => entry.fit.accepted)

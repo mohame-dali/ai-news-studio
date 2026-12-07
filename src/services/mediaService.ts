@@ -8,13 +8,22 @@ import {
   getCachedMediaSearch,
   setCachedMediaSearch,
 } from "@/lib/indexedDbStorage";
-import { rankAndFilterMediaCandidates } from "@/lib/mediaFit";
+import {
+  buildMediaCandidateDeduplicationKeys,
+  selectBestCandidateWithDeduplication,
+} from "@/lib/mediaIntelligence";
 import type {
   AiVisualStatus,
   AspectRatioPreset,
+  EditionMediaDeduplicationWarning,
   MediaAsset,
+  MediaCategory,
+  MediaEvidenceEvaluation,
   MediaOrientation,
   MediaProviderId,
+  PersistedExtractedFact,
+  SegmentVisualRequirement,
+  StoryVisualPlan,
 } from "@/types";
 
 export type { MediaAsset, MediaProviderId };
@@ -94,6 +103,13 @@ export interface MediaResult {
   aiGeneratorProvider?: string;
   seed?: number;
   fitScore?: number;
+  publishedAt?: string;
+  capturedAt?: string;
+  retrievedAt?: string;
+  tags?: string[];
+  locationHint?: string;
+  mediaCategory?: MediaCategory;
+  mediaEvaluation?: MediaEvidenceEvaluation;
 }
 
 const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
@@ -167,6 +183,13 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
     ...(item.promptSummary ? { promptSummary: item.promptSummary } : {}),
     ...(item.aiGeneratorProvider ? { aiGeneratorProvider: item.aiGeneratorProvider } : {}),
     ...(typeof item.fitScore === "number" ? { fitScore: item.fitScore } : {}),
+    ...(item.publishedAt ? { publishedAt: item.publishedAt } : {}),
+    ...(item.capturedAt ? { capturedAt: item.capturedAt } : {}),
+    ...(item.retrievedAt ? { retrievedAt: item.retrievedAt } : {}),
+    ...(Array.isArray(item.tags) && item.tags.length > 0 ? { tags: item.tags } : {}),
+    ...(item.locationHint ? { locationHint: item.locationHint } : {}),
+    ...(item.mediaCategory ? { mediaCategory: item.mediaCategory } : {}),
+    ...(item.mediaEvaluation ? { mediaEvaluation: item.mediaEvaluation } : {}),
   };
 }
 
@@ -224,6 +247,24 @@ function mapApiItemToMediaResult(
     ...(item.aiGeneratorProvider ? { aiGeneratorProvider: item.aiGeneratorProvider } : {}),
     ...(typeof item.seed === "number" ? { seed: item.seed } : {}),
     ...(typeof item.fitScore === "number" ? { fitScore: item.fitScore } : {}),
+    ...(typeof item.publishedAt === "string" && item.publishedAt.trim()
+      ? { publishedAt: item.publishedAt.trim() }
+      : {}),
+    ...(typeof item.capturedAt === "string" && item.capturedAt.trim()
+      ? { capturedAt: item.capturedAt.trim() }
+      : {}),
+    ...(typeof item.retrievedAt === "string" && item.retrievedAt.trim()
+      ? { retrievedAt: item.retrievedAt.trim() }
+      : {}),
+    ...(Array.isArray(item.tags) && item.tags.length > 0
+      ? { tags: item.tags.filter((t: unknown): t is string => typeof t === "string" && Boolean(t.trim())) }
+      : {}),
+    ...(typeof item.locationHint === "string" && item.locationHint.trim()
+      ? { locationHint: item.locationHint.trim() }
+      : {}),
+    ...(typeof item.mediaCategory === "string" && item.mediaCategory.trim()
+      ? { mediaCategory: item.mediaCategory as MediaCategory }
+      : {}),
   };
 }
 
@@ -825,79 +866,277 @@ export async function fetchMediaFromOpenverse(query: string): Promise<MediaResul
   }
 }
 
+const DEFAULT_AUTOMATED_PROVIDERS: MediaProviderId[] = [
+  "wikimedia",
+  "openverse",
+  "europeana",
+  "pixabay",
+  "unsplash",
+];
+
+function dedupeMediaCandidatePool(items: MediaResult[]): MediaResult[] {
+  const seenUrls = new Set<string>();
+  const out: MediaResult[] = [];
+  for (const item of items) {
+    if (!item?.url) continue;
+    // Never allow AI-generated media into automated documentary candidate pools
+    if (
+      item.provider === "generated" ||
+      item.provenance === "AI_RECONSTRUCTION" ||
+      item.generatedByAi === true
+    ) {
+      continue;
+    }
+    const key = item.url.trim().toLowerCase();
+    if (!key || seenUrls.has(key)) continue;
+    seenUrls.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+async function acquireMultiProviderMediaCandidates(
+  queries: string[],
+  options: {
+    providers?: MediaProviderId[];
+    type?: "image" | "video" | "all";
+    limit?: number;
+  } = {}
+): Promise<MediaResult[]> {
+  const cleanQueries = Array.from(
+    new Set(queries.map((q) => q.trim()).filter((q) => q.length >= 2))
+  ).slice(0, 3);
+  if (cleanQueries.length === 0) return [];
+
+  const providers =
+    options.providers && options.providers.length > 0
+      ? options.providers.filter((p) => p !== "generated")
+      : DEFAULT_AUTOMATED_PROVIDERS;
+  const limit = options.limit ?? 6;
+  const mediaType = options.type || "image";
+
+  const collected: MediaResult[] = [];
+
+  for (const q of cleanQueries) {
+    const unified = await searchUnifiedMedia(q, {
+      providers,
+      type: mediaType,
+      limit,
+    });
+    if (unified.items.length > 0) {
+      collected.push(...unified.items);
+      if (collected.length >= limit) break;
+    }
+  }
+
+  // Deterministic fallback to legacy Openverse route when unified search is unavailable
+  // or returns empty (preserves offline mocks & partial-provider resilience)
+  if (collected.length === 0) {
+    for (const q of cleanQueries) {
+      const ov = await fetchMediaFromOpenverse(q);
+      if (ov.length > 0) {
+        collected.push(...ov);
+        break;
+      }
+    }
+  }
+
+  return dedupeMediaCandidatePool(collected);
+}
+
+export interface AutomatedArticleMediaOptions {
+  orientation?: MediaOrientation;
+  aspectRatio?: AspectRatioPreset;
+  providers?: MediaProviderId[];
+  facts?: PersistedExtractedFact[];
+  visualRequirement?: SegmentVisualRequirement;
+  usedExactKeys?: ReadonlySet<string>;
+  usedNearKeys?: ReadonlySet<string>;
+  continuityEntities?: string[];
+  requireVerifiedLicense?: boolean;
+  requireDocumentaryProof?: boolean;
+  strictDocumentaryOnly?: boolean;
+}
+
 /**
- * Fetches the best matching Openverse image for an article based on its title and text.
+ * Fetches the best evidence-evaluated image for an article using multi-provider
+ * search (Wikimedia, Openverse, Europeana, Pixabay, Unsplash) with Openverse fallback.
  */
 export async function fetchMediaForArticle(
   title: string,
   text: string = "",
-  options: {
-    orientation?: MediaOrientation;
-    aspectRatio?: AspectRatioPreset;
-  } = {}
+  options: AutomatedArticleMediaOptions = {}
 ): Promise<MediaResult | null> {
   const keywords = extractKeywords(title, text);
-  const primaryQuery = keywords.join(" ");
+  const queryCandidates = [
+    ...(options.visualRequirement?.searchQueries || []),
+    keywords.join(" "),
+    keywords.length > 1 ? keywords[0] : "",
+  ];
 
-  let results = await fetchMediaFromOpenverse(primaryQuery);
+  const results = await acquireMultiProviderMediaCandidates(queryCandidates, {
+    providers: options.providers,
+    type: "image",
+    limit: 8,
+  });
+  if (results.length === 0) return null;
 
-  if (results.length === 0 && keywords.length > 1) {
-    results = await fetchMediaFromOpenverse(keywords[0]);
-  }
-
-  const { orientation } = resolveMediaOrientationOptions(options);
-  const ranked = rankAndFilterMediaCandidates(results, {
+  const { orientation, aspectRatio } = resolveMediaOrientationOptions(options);
+  const { selected } = selectBestCandidateWithDeduplication(results, {
     queryTokens: keywords,
     articleTitle: title,
     segmentText: text.slice(0, 300),
+    facts: options.facts,
+    visualRequirement: options.visualRequirement,
     orientation,
+    aspectRatio,
+    usedExactKeys: options.usedExactKeys,
+    usedNearKeys: options.usedNearKeys,
+    continuityEntities: options.continuityEntities,
+    requireVerifiedLicense: options.requireVerifiedLicense,
+    requireDocumentaryProof: options.requireDocumentaryProof,
+    strictDocumentaryOnly: options.strictDocumentaryOnly,
   });
-  if (ranked.length === 0) return null;
+  if (!selected) return null;
+
   return {
-    ...ranked[0].item,
-    fitScore: ranked[0].fit.score,
+    ...selected.item,
+    fitScore: selected.evaluation.overallScore,
+    mediaCategory: selected.evaluation.mediaCategory,
+    mediaEvaluation: selected.evaluation,
   };
 }
 
+export interface SegmentMediaAcquisitionOptions {
+  orientation?: MediaOrientation;
+  aspectRatio?: AspectRatioPreset;
+  providers?: MediaProviderId[];
+  facts?: PersistedExtractedFact[];
+  visualRequirements?: SegmentVisualRequirement[];
+  visualPlan?: StoryVisualPlan;
+  usedExactKeys?: Set<string>;
+  usedNearKeys?: Set<string>;
+  continuityEntities?: string[];
+  requireVerifiedLicense?: boolean;
+  requireDocumentaryProof?: boolean;
+  strictDocumentaryOnly?: boolean;
+  skipSegmentIndices?: ReadonlySet<number>;
+  fetchAllSegments?: boolean;
+  storyId?: string;
+  segmentIds?: string[];
+  deduplicationWarningsOut?: EditionMediaDeduplicationWarning[];
+}
+
+function shouldSkipSegmentMediaByRequirement(
+  req: SegmentVisualRequirement | undefined
+): boolean {
+  if (!req) return false;
+  if (req.visualIntent === "epistemic_caution") return true;
+  return (
+    req.preferredMedium === "vector_scene" ||
+    req.preferredMedium === "quote_card" ||
+    req.preferredMedium === "illustration_scene" ||
+    req.preferredMedium === "kinetic_typography"
+  );
+}
+
 /**
- * Fetches one Openverse image per script segment. Missing or low-fit results
- * stay null so the caller can render its semantic graphic scene instead of unrelated media.
+ * Fetches one evidence-scored, deduplicated visual asset per documentary script segment.
+ * Missing, low-fit, or vector-scene segments stay null so the caller renders its
+ * deterministic graphic scene instead of unrelated or shadowed stock imagery.
  */
 export async function fetchMediaCollectionForSegments(
   title: string,
   sentences: string[],
   articleText = "",
-  options: {
-    orientation?: MediaOrientation;
-    aspectRatio?: AspectRatioPreset;
-  } = {}
+  options: SegmentMediaAcquisitionOptions = {}
 ): Promise<(MediaResult | null)[]> {
   const results: (MediaResult | null)[] = [];
   const articleKeywords = extractKeywords(title, articleText);
-  const { orientation } = resolveMediaOrientationOptions(options);
+  const { orientation, aspectRatio } = resolveMediaOrientationOptions(options);
+  const usedExactKeys = options.usedExactKeys ?? new Set<string>();
+  const usedNearKeys = options.usedNearKeys ?? new Set<string>();
+
+  const defaultContinuity =
+    options.continuityEntities ||
+    (options.visualRequirements || [])
+      .flatMap((r) => r.requiredEntities || [])
+      .slice(0, 6);
 
   for (let i = 0; i < sentences.length; i++) {
+    if (options.skipSegmentIndices?.has(i)) {
+      results.push(null);
+      continue;
+    }
+
+    const req =
+      options.visualRequirements?.[i] || options.visualPlan?.requirements?.[i];
+    if (!options.fetchAllSegments && shouldSkipSegmentMediaByRequirement(req)) {
+      results.push(null);
+      continue;
+    }
+
     const sentence = sentences[i];
     const sentenceKeywords = extractKeywords(sentence);
-    const query = sentenceKeywords.length > 0
-      ? `${sentenceKeywords[0]} ${articleKeywords[0] || ""}`.trim()
-      : articleKeywords.join(" ");
+    const fallbackQuery =
+      sentenceKeywords.length > 0
+        ? `${sentenceKeywords[0]} ${articleKeywords[0] || ""}`.trim()
+        : articleKeywords.join(" ");
 
-    const mediaList = await fetchMediaFromOpenverse(query);
-    const ranked = rankAndFilterMediaCandidates(mediaList, {
+    const segmentQueries = [
+      ...(req?.searchQueries || []),
+      fallbackQuery,
+      ...(articleKeywords.length > 0 ? [articleKeywords.join(" ")] : []),
+    ];
+
+    const mediaList = await acquireMultiProviderMediaCandidates(segmentQueries, {
+      providers: options.providers,
+      type: "image",
+      limit: 6,
+    });
+
+    if (mediaList.length === 0) {
+      results.push(null);
+      continue;
+    }
+
+    const { selected, warning } = selectBestCandidateWithDeduplication(mediaList, {
       queryTokens: [...sentenceKeywords, ...articleKeywords],
       segmentText: sentence,
       articleTitle: title,
+      facts: options.facts,
+      visualRequirement: req,
       orientation,
+      aspectRatio,
+      usedExactKeys,
+      usedNearKeys,
+      continuityEntities: defaultContinuity,
+      requireVerifiedLicense: options.requireVerifiedLicense,
+      requireDocumentaryProof: options.requireDocumentaryProof,
+      strictDocumentaryOnly: options.strictDocumentaryOnly,
+      segmentId: options.segmentIds?.[i] || req?.segmentId || `seg-${i + 1}`,
+      storyId: options.storyId,
     });
-    if (ranked.length === 0) {
+
+    if (!selected) {
       results.push(null);
-    } else {
-      results.push({
-        ...ranked[0].item,
-        fitScore: ranked[0].fit.score,
-      });
+      continue;
     }
+
+    const chosenKeys = buildMediaCandidateDeduplicationKeys(selected.item);
+    chosenKeys.exactKeys.forEach((k) => usedExactKeys.add(k));
+    chosenKeys.nearKeys.forEach((k) => usedNearKeys.add(k));
+
+    if (warning && options.deduplicationWarningsOut) {
+      options.deduplicationWarningsOut.push(warning);
+    }
+
+    results.push({
+      ...selected.item,
+      fitScore: selected.evaluation.overallScore,
+      mediaCategory: selected.evaluation.mediaCategory,
+      mediaEvaluation: selected.evaluation,
+    });
   }
 
   return results;

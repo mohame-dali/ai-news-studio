@@ -63,6 +63,17 @@ export interface NormalizedMediaItem extends MediaAsset {
   promptSummary?: string;
   aiGeneratorProvider?: string;
   seed?: number;
+  publishedAt?: string;
+  capturedAt?: string;
+  retrievedAt?: string;
+  tags?: string[];
+  locationHint?: string;
+  mediaCategory?:
+    | 'documentary_archival'
+    | 'thematic_stock'
+    | 'explanatory_illustration'
+    | 'map_or_data_viz'
+    | 'ai_reconstruction';
 }
 
 export type OpenverseMediaItem = NormalizedMediaItem;
@@ -330,6 +341,7 @@ export async function searchOpenverseServer(
     };
   }
 
+  const retrievedAt = new Date().toISOString();
   const data = (await openverseRes.json()) as {
     results?: Array<{
       id?: string;
@@ -343,6 +355,9 @@ export async function searchOpenverseServer(
       title?: string;
       width?: number;
       height?: number;
+      source?: string;
+      category?: string;
+      tags?: Array<{ name?: string } | string>;
     }>;
   };
 
@@ -357,6 +372,17 @@ export async function searchOpenverseServer(
         (typeof item.foreign_landing_url === 'string' && /^https?:\/\//i.test(item.foreign_landing_url)
           ? item.foreign_landing_url
           : item.creator_url) || item.url!;
+      const rawTags = Array.isArray(item.tags)
+        ? item.tags
+            .map((t) => (typeof t === 'string' ? t.trim() : typeof t?.name === 'string' ? t.name.trim() : ''))
+            .filter(Boolean)
+        : [];
+      const inferredCategory =
+        item.category === 'illustration'
+          ? 'explanatory_illustration'
+          : item.source === 'wikimedia' || item.source === 'europeana'
+            ? 'documentary_archival'
+            : undefined;
 
       return {
         provider: 'openverse',
@@ -377,6 +403,9 @@ export async function searchOpenverseServer(
         height: item.height,
         title: item.title,
         source: 'Openverse',
+        retrievedAt,
+        ...(rawTags.length > 0 ? { tags: Array.from(new Set(rawTags)) } : {}),
+        ...(inferredCategory ? { mediaCategory: inferredCategory } : {}),
       };
     })
     .sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
@@ -414,6 +443,7 @@ export async function searchWikimediaServer(
     };
   }
 
+  const retrievedAt = new Date().toISOString();
   const data = (await wikiRes.json()) as { query?: { pages?: Record<string, any> } };
   const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
 
@@ -457,6 +487,18 @@ export async function searchWikimediaServer(
         (typeof info.descriptionurl === 'string' && /^https?:\/\//i.test(info.descriptionurl)
           ? info.descriptionurl
           : info.url) || info.url;
+      const capturedAt = cleanHtml(meta.DateTimeOriginal?.value || '') || undefined;
+      const publishedAt = cleanHtml(meta.DateTime?.value || '') || undefined;
+      const rawCategories = cleanHtml(meta.Categories?.value || '')
+        .split('|')
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const locationParts = [
+        cleanHtml(meta.Location?.value || ''),
+        cleanHtml(meta.City?.value || ''),
+        cleanHtml(meta.Country?.value || ''),
+      ].filter(Boolean);
+      const locationHint = locationParts.length > 0 ? Array.from(new Set(locationParts)).join(', ') : undefined;
 
       return {
         provider: 'wikimedia',
@@ -477,6 +519,12 @@ export async function searchWikimediaServer(
         width: info.width,
         height: info.height,
         source: 'Wikimedia Commons',
+        retrievedAt,
+        mediaCategory: 'documentary_archival',
+        ...(capturedAt ? { capturedAt } : {}),
+        ...(publishedAt ? { publishedAt } : {}),
+        ...(rawCategories.length > 0 ? { tags: rawCategories } : {}),
+        ...(locationHint ? { locationHint } : {}),
       };
     })
     .filter((item): item is NormalizedMediaItem => Boolean(item));
@@ -540,14 +588,22 @@ export async function searchPixabayServer(
         };
       }
 
+      const retrievedAt = new Date().toISOString();
       const data = (await res.json()) as { hits?: Array<Record<string, any>> };
       for (const hit of data.hits || []) {
         const url = hit.largeImageURL || hit.webformatURL;
         if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
         const author = (typeof hit.user === 'string' && hit.user.trim()) || 'Contributeur Pixabay';
         const mediaId = String(hit.id);
-        const title =
-          (typeof hit.tags === 'string' && hit.tags.trim()) || 'Photographie Pixabay';
+        const rawTagStr = typeof hit.tags === 'string' ? hit.tags.trim() : '';
+        const tags = rawTagStr
+          ? rawTagStr.split(',').map((t) => t.trim()).filter(Boolean)
+          : [];
+        const title = rawTagStr || 'Photographie Pixabay';
+        const pixCategory =
+          hit.type === 'illustration' || hit.type === 'vector/svg' || hit.type === 'vector'
+            ? 'explanatory_illustration'
+            : 'thematic_stock';
 
         collected.push({
           provider: 'pixabay',
@@ -571,6 +627,9 @@ export async function searchPixabayServer(
           title,
           description: title,
           source: 'Pixabay',
+          retrievedAt,
+          mediaCategory: pixCategory,
+          ...(tags.length > 0 ? { tags } : {}),
         });
       }
     }
@@ -589,6 +648,7 @@ export async function searchPixabayServer(
       });
 
       if (res.ok) {
+        const retrievedAt = new Date().toISOString();
         const data = (await res.json()) as { hits?: Array<Record<string, any>> };
         for (const hit of data.hits || []) {
           const videos = hit.videos || {};
@@ -597,7 +657,11 @@ export async function searchPixabayServer(
           if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
           const author = (typeof hit.user === 'string' && hit.user.trim()) || 'Contributeur Pixabay';
           const mediaId = String(hit.id);
-          const title = (typeof hit.tags === 'string' && hit.tags.trim()) || 'Vidéo Pixabay';
+          const rawTagStr = typeof hit.tags === 'string' ? hit.tags.trim() : '';
+          const tags = rawTagStr
+            ? rawTagStr.split(',').map((t) => t.trim()).filter(Boolean)
+            : [];
+          const title = rawTagStr || 'Vidéo Pixabay';
           const thumbnail =
             chosen?.thumbnail ||
             (typeof hit.picture_id === 'string'
@@ -627,6 +691,9 @@ export async function searchPixabayServer(
             title,
             description: title,
             source: 'Pixabay',
+            retrievedAt,
+            mediaCategory: 'thematic_stock',
+            ...(tags.length > 0 ? { tags } : {}),
           });
         }
       }
@@ -700,6 +767,7 @@ export async function searchUnsplashServer(
       };
     }
 
+    const retrievedAt = new Date().toISOString();
     const data = (await res.json()) as { results?: Array<Record<string, any>> };
     const items: NormalizedMediaItem[] = (data.results || [])
       .map((photo): NormalizedMediaItem | null => {
@@ -726,6 +794,24 @@ export async function searchUnsplashServer(
           (typeof photo.description === 'string' && photo.description.trim()) ||
           (typeof photo.alt_description === 'string' && photo.alt_description.trim()) ||
           `Photo Unsplash (${photo.id})`;
+        const publishedAt =
+          typeof photo.created_at === 'string' && photo.created_at.trim()
+            ? photo.created_at.trim()
+            : undefined;
+        const tags = Array.isArray(photo.tags)
+          ? photo.tags
+              .map((t: any) =>
+                typeof t === 'string' ? t.trim() : typeof t?.title === 'string' ? t.title.trim() : ''
+              )
+              .filter(Boolean)
+          : [];
+        const locationParts = [
+          typeof photo.location?.name === 'string' ? photo.location.name.trim() : '',
+          typeof photo.location?.city === 'string' ? photo.location.city.trim() : '',
+          typeof photo.location?.country === 'string' ? photo.location.country.trim() : '',
+        ].filter(Boolean);
+        const locationHint =
+          locationParts.length > 0 ? Array.from(new Set(locationParts)).join(', ') : undefined;
 
         return {
           provider: 'unsplash',
@@ -747,6 +833,11 @@ export async function searchUnsplashServer(
           title,
           description: title,
           source: 'Unsplash',
+          retrievedAt,
+          mediaCategory: 'thematic_stock',
+          ...(publishedAt ? { publishedAt } : {}),
+          ...(tags.length > 0 ? { tags: Array.from(new Set(tags)) } : {}),
+          ...(locationHint ? { locationHint } : {}),
           ...(downloadLocation ? { downloadLocation } : {}),
         };
       })
@@ -821,6 +912,7 @@ export async function searchEuropeanaServer(
       };
     }
 
+    const retrievedAt = new Date().toISOString();
     const data = (await res.json()) as { items?: Array<Record<string, any>> };
     const items: NormalizedMediaItem[] = (data.items || [])
       .map((item): NormalizedMediaItem | null => {
@@ -864,6 +956,33 @@ export async function searchEuropeanaServer(
         const thumbnail =
           typeof rawPreview === 'string' && /^https?:\/\//i.test(rawPreview) ? rawPreview : url;
         const mediaType = recordType === 'VIDEO' ? 'video' : 'image';
+        const rawYear = Array.isArray(item.year) ? item.year[0] : item.year;
+        const rawDcDate = Array.isArray(item.dcDate) ? item.dcDate[0] : item.dcDate;
+        const capturedAt =
+          (typeof rawDcDate === 'string' && rawDcDate.trim()) ||
+          (rawYear ? String(rawYear).trim() : '') ||
+          undefined;
+        const publishedAt =
+          typeof item.timestamp_created === 'string' && item.timestamp_created.trim()
+            ? item.timestamp_created.trim()
+            : undefined;
+        const rawCountries = Array.isArray(item.country) ? item.country : [];
+        const rawPlaces = Array.isArray(item.edmPlaceLabel)
+          ? item.edmPlaceLabel.map((p: any) => (typeof p === 'string' ? p : p?.def || ''))
+          : [];
+        const locationParts = [...rawPlaces, ...rawCountries]
+          .map((s) => (typeof s === 'string' ? s.trim() : ''))
+          .filter(Boolean);
+        const locationHint =
+          locationParts.length > 0 ? Array.from(new Set(locationParts)).join(', ') : undefined;
+        const rawTags = [
+          ...(Array.isArray(item.dcSubject) ? item.dcSubject : []),
+          ...(Array.isArray(item.edmConceptPrefLabel)
+            ? item.edmConceptPrefLabel.map((c: any) => (typeof c === 'string' ? c : c?.def || ''))
+            : []),
+        ]
+          .map((t) => (typeof t === 'string' ? t.trim() : ''))
+          .filter(Boolean);
 
         return {
           provider: 'europeana',
@@ -885,6 +1004,12 @@ export async function searchEuropeanaServer(
           title,
           description: title,
           source: 'Europeana',
+          retrievedAt,
+          mediaCategory: 'documentary_archival',
+          ...(capturedAt ? { capturedAt } : {}),
+          ...(publishedAt ? { publishedAt } : {}),
+          ...(rawTags.length > 0 ? { tags: Array.from(new Set(rawTags)) } : {}),
+          ...(locationHint ? { locationHint } : {}),
         };
       })
       .filter((item): item is NormalizedMediaItem => Boolean(item));

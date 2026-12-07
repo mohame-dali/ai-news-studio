@@ -3,6 +3,7 @@ import {
   BroadcastNewsCategory,
   CameraMovement,
   Config,
+  EditionMediaDeduplicationWarning,
   EditorialBeats,
   EditorialFormatId,
   EditorialIntelligenceBundle,
@@ -12,6 +13,7 @@ import {
   ManuscriptType,
   MediaAssetType,
   MediaOrientation,
+  MediaProviderId,
   Mood,
   NewsCategory,
   NewsSceneSpec,
@@ -272,6 +274,9 @@ export interface GenerateManuscriptOptions {
   teaseStoryTitle?: string;
   includePunchyClosing?: boolean;
   orientation?: MediaOrientation;
+  usedExactKeys?: Set<string>;
+  usedNearKeys?: Set<string>;
+  mediaProviders?: MediaProviderId[];
   overrideArticle?: {
     title: string;
     content: string;
@@ -967,6 +972,17 @@ function buildMainMediaFromOpenverse(
         : { editorialUseAllowed: true }),
       ...(typeof openverseItem.fitScore === "number"
         ? { fitScore: openverseItem.fitScore }
+        : {}),
+      ...(openverseItem.publishedAt ? { publishedAt: openverseItem.publishedAt } : {}),
+      ...(openverseItem.capturedAt ? { capturedAt: openverseItem.capturedAt } : {}),
+      ...(openverseItem.retrievedAt ? { retrievedAt: openverseItem.retrievedAt } : {}),
+      ...(Array.isArray(openverseItem.tags) && openverseItem.tags.length > 0
+        ? { tags: openverseItem.tags }
+        : {}),
+      ...(openverseItem.locationHint ? { locationHint: openverseItem.locationHint } : {}),
+      ...(openverseItem.mediaCategory ? { mediaCategory: openverseItem.mediaCategory } : {}),
+      ...(openverseItem.mediaEvaluation
+        ? { mediaEvaluation: openverseItem.mediaEvaluation }
         : {}),
       description: openverseItem.description || openverseItem.title || fallbackTitle,
       imageAsset: {
@@ -1714,13 +1730,51 @@ export async function generateManuscriptFromInput(
     }
 
     const sentences = plannedSlots.map((slot) => slot.text);
+    const draftSegmentsForPlan: SegmentType[] = plannedSlots.map((slot, index) => ({
+      id: `${storyNumber || 1}-${slot.slotType.toLowerCase()}-${index + 1}`,
+      type: "segment",
+      mood: slot.mood,
+      style: slot.style,
+      cameraMovement: slot.cameraMovement,
+      text: slot.text,
+      texts: [{ type: "text", line_id: index + 1, text: slot.text }],
+      category: broadcastCategory,
+      slotType: slot.slotType,
+      narrativeRole: slot.narrativeRole,
+      sourceFactIds: slot.factIds,
+    }));
+    const preliminaryVisualPlan = buildStoryVisualPlan({
+      segments: draftSegmentsForPlan,
+      title,
+      facts: normalizedFacts,
+      reasoning,
+      storyFormat: resolvedStoryFormat,
+      isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+      category: broadcastCategory,
+    });
+    const skipSlotIndices = new Set(
+      plannedSlots
+        .map((slot, idx) => (!slot.preferArchivalMedia ? idx : -1))
+        .filter((idx) => idx >= 0)
+    );
+    const dedupWarnings: EditionMediaDeduplicationWarning[] = [];
+
     let openverseMediaList: (MediaResult | null)[] = [];
     try {
       openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
         orientation: mediaOrientation,
+        providers: options.mediaProviders,
+        facts: normalizedFacts,
+        visualRequirements: preliminaryVisualPlan.requirements,
+        usedExactKeys: options.usedExactKeys,
+        usedNearKeys: options.usedNearKeys,
+        skipSegmentIndices: skipSlotIndices,
+        storyId: projectId,
+        segmentIds: draftSegmentsForPlan.map((s) => String(s.id)),
+        deduplicationWarningsOut: dedupWarnings,
       });
     } catch (mediaErr) {
-      console.warn("[ArticleGenerator] Échec de la recherche d’images Openverse :", mediaErr);
+      console.warn("[ArticleGenerator] Échec de la recherche média multi-fournisseurs :", mediaErr);
     }
 
     let currentTime = 0;
@@ -1772,7 +1826,7 @@ export async function generateManuscriptFromInput(
       };
     });
 
-    const visualPlan = buildStoryVisualPlan({
+    const builtPlan = buildStoryVisualPlan({
       segments,
       title,
       facts: normalizedFacts,
@@ -1781,6 +1835,10 @@ export async function generateManuscriptFromInput(
       isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
       category: broadcastCategory,
     });
+    const visualPlan: StoryVisualPlan =
+      dedupWarnings.length > 0
+        ? { ...builtPlan, editionMediaWarnings: dedupWarnings }
+        : builtPlan;
     const plannedSegments = attachAdvisoryVisualPlanToSegments(segments, visualPlan);
 
     const scriptQuality = evaluateScriptQuality(plannedSegments, sourceArticle, normalizedFacts, {
@@ -2132,13 +2190,45 @@ export async function generateManuscriptFromInput(
   }
 
   const sentences = chosenBeats.map((b) => b.text);
+  const draftStandardSegments: SegmentType[] = chosenBeats.map((beat, index) => ({
+    id: index + 1,
+    type: "segment",
+    mood: beat.mood,
+    style: beat.style,
+    cameraMovement: beat.camera,
+    text: beat.text,
+    texts: [{ type: "text", line_id: index + 1, text: beat.text }],
+    category: broadcastCategory,
+    slotType: beat.slotType,
+    narrativeRole: beat.role,
+    sourceFactIds: beat.factIds,
+  }));
+  const preliminaryVisualPlan = buildStoryVisualPlan({
+    segments: draftStandardSegments,
+    title,
+    facts: normalizedFacts,
+    reasoning,
+    storyFormat: resolvedStoryFormat,
+    isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+    category: broadcastCategory,
+  });
+  const standardDedupWarnings: EditionMediaDeduplicationWarning[] = [];
+
   let openverseMediaList: (MediaResult | null)[] = [];
   try {
     openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
       orientation: mediaOrientation,
+      providers: options.mediaProviders,
+      facts: normalizedFacts,
+      visualRequirements: preliminaryVisualPlan.requirements,
+      usedExactKeys: options.usedExactKeys,
+      usedNearKeys: options.usedNearKeys,
+      storyId: projectId,
+      segmentIds: draftStandardSegments.map((s) => String(s.id)),
+      deduplicationWarningsOut: standardDedupWarnings,
     });
   } catch (mediaErr) {
-    console.warn("[ArticleGenerator] Échec de la recherche d’images Openverse :", mediaErr);
+    console.warn("[ArticleGenerator] Échec de la recherche média multi-fournisseurs :", mediaErr);
   }
 
   const derivedBeats: EditorialBeats = {
@@ -2244,7 +2334,7 @@ export async function generateManuscriptFromInput(
     };
   });
 
-  const visualPlan = buildStoryVisualPlan({
+  const builtVisualPlan = buildStoryVisualPlan({
     segments,
     title,
     facts: normalizedFacts,
@@ -2253,6 +2343,10 @@ export async function generateManuscriptFromInput(
     isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
     category: broadcastCategory,
   });
+  const visualPlan: StoryVisualPlan =
+    standardDedupWarnings.length > 0
+      ? { ...builtVisualPlan, editionMediaWarnings: standardDedupWarnings }
+      : builtVisualPlan;
   const plannedSegments = attachAdvisoryVisualPlanToSegments(segments, visualPlan);
 
   const scriptQuality = evaluateScriptQuality(plannedSegments, sourceArticle, normalizedFacts, {
@@ -2364,6 +2458,9 @@ export async function generateScriptFromCombinedResearch(
     fetchMedia?: boolean;
     storyFormatMode?: HybridEditorialFormatMode;
     orientation?: MediaOrientation;
+    usedExactKeys?: Set<string>;
+    usedNearKeys?: Set<string>;
+    mediaProviders?: MediaProviderId[];
   } = {}
 ): Promise<CombinedResearchScriptResult> {
   const mediaOrientation: MediaOrientation = options.orientation || "portrait";
@@ -2930,14 +3027,57 @@ export async function generateScriptFromCombinedResearch(
     pourLaFrance: impactText,
   };
 
+  const combinedDedupWarnings: EditionMediaDeduplicationWarning[] = [];
   let openverseMediaList: (MediaResult | null)[] = [];
   if (options.fetchMedia) {
+    const draftCombinedSegments: SegmentType[] = beatsSpec.map((beat, index) => ({
+      id: `${storyNumber || 1}-research-${beat.slotType.toLowerCase()}-${index + 1}`,
+      type: "segment",
+      mood: beat.mood,
+      style: beat.style,
+      cameraMovement: beat.cameraMovement,
+      text: beat.text,
+      texts: [{ type: "text", line_id: index + 1, text: beat.text }],
+      category: broadcastCategory,
+      slotType: beat.slotType,
+      narrativeRole: beat.narrativeRole,
+      sourceFactIds: beat.factIds,
+    }));
+    const preliminaryCombinedPlan = buildStoryVisualPlan({
+      segments: draftCombinedSegments,
+      title,
+      facts: combinedFacts,
+      reasoning,
+      storyFormat: resolvedStoryFormat,
+      isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+      category: broadcastCategory,
+    });
+    const skipCombinedIndices = new Set(
+      beatsSpec
+        .map((beat, idx) =>
+          beat.scene && !(beat.slotType === "QUOI" && beat.narrativeRole === "WHAT_HAPPENED")
+            ? idx
+            : -1
+        )
+        .filter((idx) => idx >= 0)
+    );
     try {
       openverseMediaList = await fetchMediaCollectionForSegments(
         title,
         beatsSpec.map((b) => b.text),
         syntheticSourceArticle.content,
-        { orientation: mediaOrientation }
+        {
+          orientation: mediaOrientation,
+          providers: options.mediaProviders,
+          facts: combinedFacts,
+          visualRequirements: preliminaryCombinedPlan.requirements,
+          usedExactKeys: options.usedExactKeys,
+          usedNearKeys: options.usedNearKeys,
+          skipSegmentIndices: skipCombinedIndices,
+          storyId: tab.storyId,
+          segmentIds: draftCombinedSegments.map((s) => String(s.id)),
+          deduplicationWarningsOut: combinedDedupWarnings,
+        }
       );
     } catch {
       openverseMediaList = [];
@@ -3001,7 +3141,7 @@ export async function generateScriptFromCombinedResearch(
     };
   });
 
-  const visualPlan = buildStoryVisualPlan({
+  const builtCombinedPlan = buildStoryVisualPlan({
     segments,
     title,
     facts: combinedFacts,
@@ -3010,6 +3150,10 @@ export async function generateScriptFromCombinedResearch(
     isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
     category: broadcastCategory,
   });
+  const visualPlan: StoryVisualPlan =
+    combinedDedupWarnings.length > 0
+      ? { ...builtCombinedPlan, editionMediaWarnings: combinedDedupWarnings }
+      : builtCombinedPlan;
   const plannedSegments = attachAdvisoryVisualPlanToSegments(segments, visualPlan);
 
   const quoteVerificationFacts: PersistedExtractedFact[] = [
@@ -3087,6 +3231,9 @@ export async function generateScriptFromCombinedResearch(
     scriptQuality,
     editorialIntelligence,
     visualPlan,
+    ...(combinedDedupWarnings.length > 0
+      ? { editionMediaWarnings: combinedDedupWarnings }
+      : {}),
     scriptProvenance,
     originalScriptSnapshot: plannedSegments.map((s) => s.text || ""),
     researchState: {
