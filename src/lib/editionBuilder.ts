@@ -148,6 +148,11 @@ export function buildStoryTabFromResult(
           },
         ];
 
+  const resolvedStoryFormatMode =
+    result.storyFormatMode || result.manuscript.meta.storyFormatMode || "AUTO";
+  const resolvedAppliedFormat =
+    result.appliedStoryFormat || result.manuscript.meta.appliedStoryFormat;
+
   const uniqueId = `tab-${result.projectId}-${orderIndex}-${Date.now()}`;
   const cleanedManuscript = {
     ...result.manuscript,
@@ -155,6 +160,8 @@ export function buildStoryTabFromResult(
       ...result.manuscript.meta,
       articleUrl: result.projectId,
       uniqueId,
+      storyFormatMode: resolvedStoryFormatMode,
+      ...(resolvedAppliedFormat ? { appliedStoryFormat: resolvedAppliedFormat } : {}),
       sources: [
         ...(result.manuscript.meta.sources || []),
         ...clusterArticles
@@ -229,6 +236,8 @@ export function buildStoryTabFromResult(
     clusterArticles,
     ...(accessStatus ? { accessStatus } : {}),
     storyOrder: orderIndex + 1,
+    storyFormatMode: resolvedStoryFormatMode,
+    ...(resolvedAppliedFormat ? { appliedStoryFormat: resolvedAppliedFormat } : {}),
     editorialBeats: result.editorialBeats,
     ...(result.editorialIntelligence
       ? { editorialIntelligence: result.editorialIntelligence }
@@ -295,7 +304,6 @@ export async function assembleDailyEdition(params: {
     const story = stories[i];
     const storyNumber = i + 1;
     const broadcastCategory = broadcastCategories[i];
-    const pacingMode = i < 2 ? "deep-dive" : "flash";
 
     onProgress?.(`Sujet ${storyNumber}/${stories.length} (${broadcastCategory}) : ${story.title.slice(0, 52)}...`);
 
@@ -418,9 +426,9 @@ export async function assembleDailyEdition(params: {
       const storyOptions: GenerateManuscriptOptions = {
         durationOption,
         editorialFormat: "LE_JOUR_EN_CLAIR",
+        storyFormatMode: "AUTO",
         storyNumber,
         broadcastCategory,
-        pacingMode,
         includeColdOpenHook: i === 0,
         teaseStoryTitle: i === 0 ? teaseStoryTitle : undefined,
         includePunchyClosing: i === stories.length - 1,

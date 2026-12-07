@@ -15,6 +15,7 @@ import {
   CustomAudioType,
   EditorialBeats,
   EditorialStatus,
+  HybridEditorialFormatMode,
   NewsSceneSpec,
   TranscriptDossier,
 } from "@/types";
@@ -42,7 +43,11 @@ import {
   evaluateScriptGenerationReadiness,
   evaluateStoryReadiness,
 } from "@/lib/editorialGate";
-import { generateScriptFromCombinedResearch } from "@/lib/articleGenerator";
+import {
+  applyFormatModePreferenceOnly,
+  generateScriptFromCombinedResearch,
+  regenerateTabScriptForFormat,
+} from "@/lib/articleGenerator";
 import {
   editorialStylePresets,
   resolveEditorialStylePresetId,
@@ -679,6 +684,74 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     );
   };
 
+  const handleChangeStoryFormatMode = async (
+    targetStoryId: string,
+    targetMode: HybridEditorialFormatMode,
+    action: "preference_only" | "restructure"
+  ) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const targetTab = currentTabs[targetIdx];
+    let updatedTab: Tab;
+
+    if (action === "preference_only") {
+      updatedTab = applyFormatModePreferenceOnly(targetTab, targetMode);
+    } else {
+      const teaseStoryTitle =
+        edition?.isDailyEdition && targetIdx === 0 && currentTabs.length >= 2
+          ? currentTabs[currentTabs.length - 1]?.manuscript?.meta?.title
+          : undefined;
+      updatedTab = await regenerateTabScriptForFormat(targetTab, targetMode, {
+        confirmOverwriteManualEdits: true,
+        teaseStoryTitle,
+      });
+    }
+
+    const latestTabs = getLatestTabsSnapshot();
+    const latestIdx = findTabIndexByTarget(latestTabs, targetStoryId);
+    const applyIdx = latestIdx >= 0 ? latestIdx : targetIdx;
+    const nextTabs = latestTabs.map((tabItem, idx) =>
+      idx === applyIdx ? updatedTab : tabItem
+    );
+
+    if (generationId) {
+      if (action === "restructure") {
+        const existing = getGeneration(generationId);
+        if (existing) {
+          existing.data = nextTabs;
+          existing.editorialStatus = evaluateEditionGate(
+            nextTabs,
+            config?.config
+          ).derivedEditorialStatus;
+          saveGeneration(existing);
+        } else {
+          pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+          flushPendingSave();
+        }
+      } else {
+        pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+        flushPendingSave();
+      }
+    }
+
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+
+    const appliedLabel =
+      (updatedTab.appliedStoryFormat || updatedTab.manuscript?.meta?.appliedStoryFormat) === "EXPLAINER"
+        ? "Décryptage (EXPLAINER)"
+        : "Brève JT (DAILY_NEWS)";
+    if (action === "preference_only") {
+      message.success(`Mode éditorial défini sur ${targetMode} (script conservé).`);
+    } else {
+      message.success(
+        `Script restructuré en ${appliedLabel} (${updatedTab.manuscript.segments.length} séquences).`
+      );
+    }
+  };
+
   const handleChangeStylePreset = (nextPreset: EditorialStylePresetId) => {
     if (!config?.config) return;
     const tokens = editorialStylePresets[nextPreset];
@@ -1031,6 +1104,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 }
                                 onGenerateCombinedScript={() =>
                                   handleGenerateCombinedScript(uniqueId)
+                                }
+                                onChangeStoryFormatMode={(targetMode, action) =>
+                                  handleChangeStoryFormatMode(uniqueId, targetMode, action)
                                 }
                                 isSplitView={isSplitView}
                                 onToggleSplitView={() => setIsSplitView(!isSplitView)}

@@ -294,6 +294,37 @@ export const editorialNarrativeBeatPlanSchema = z.object({
 });
 export type EditorialNarrativeBeatPlan = z.infer<typeof editorialNarrativeBeatPlanSchema>;
 
+export const hybridEditorialFormatModeEnum = z.enum(["AUTO", "DAILY_NEWS", "EXPLAINER"]);
+export type HybridEditorialFormatMode = z.infer<typeof hybridEditorialFormatModeEnum>;
+
+export const resolvedStoryFormatEnum = z.enum(["DAILY_NEWS", "EXPLAINER"]);
+export type ResolvedStoryFormat = z.infer<typeof resolvedStoryFormatEnum>;
+
+export const storyFormatDecisionSignalsSchema = z.object({
+  storyImportance: z.number().min(0).max(100),
+  noveltyUrgency: z.number().min(0).max(100),
+  sourceDepthReliability: z.number().min(0).max(100),
+  independentFactCount: z.number().int().nonnegative(),
+  explanatoryComplexity: z.number().min(0).max(100),
+  verifiedCausalMechanisms: z.number().int().nonnegative(),
+  affectedGroupsCount: z.number().int().nonnegative(),
+  uncertaintyOrContradictions: z.number().min(0).max(100),
+  usefulContextScore: z.number().min(0).max(100),
+  editorialValueFit: z.number().min(0).max(100),
+});
+export type StoryFormatDecisionSignals = z.infer<typeof storyFormatDecisionSignalsSchema>;
+
+export const storyFormatDecisionSchema = z.object({
+  selectedMode: hybridEditorialFormatModeEnum,
+  recommendedFormat: resolvedStoryFormatEnum,
+  resolvedFormat: resolvedStoryFormatEnum,
+  reason: z.string(),
+  criteriaSummary: z.array(z.string()),
+  confidence: z.number().min(0).max(100),
+  signals: storyFormatDecisionSignalsSchema,
+});
+export type StoryFormatDecision = z.infer<typeof storyFormatDecisionSchema>;
+
 export const editorialReasoningAnalysisSchema = z.object({
   centralStory: z.object({
     mainEvent: z.string(),
@@ -349,6 +380,7 @@ export const editorialReasoningAnalysisSchema = z.object({
     recommendedFormatHint: z.enum(["DAILY_NEWS", "EXPLAINER"]),
     explanatoryPotential: z.number().min(0).max(100),
     isBreakingLimitedUpdate: z.boolean(),
+    formatDecision: storyFormatDecisionSchema.optional(),
     beats: z.array(editorialNarrativeBeatPlanSchema),
     hookAngles: z.array(z.string()),
   }),
@@ -963,6 +995,8 @@ export const manuscriptSchema = z.object({
     uniquId: z.string().optional(),
     durationOption: z.enum(["court", "standard", "long"]).optional(),
     editorialFormat: editorialFormatIdEnum.optional(),
+    storyFormatMode: hybridEditorialFormatModeEnum.optional(),
+    appliedStoryFormat: resolvedStoryFormatEnum.optional(),
     voice: z.string().optional(),
     isSensitive: z.boolean().optional(),
     scriptQuality: scriptQualityCheckSchema.optional(),
@@ -1459,6 +1493,8 @@ export type Tab = {
   accessStatus?: SourceAccessStatus;
   scriptQuality?: ScriptQualityCheck;
   editorialIntelligence?: EditorialIntelligenceBundle;
+  storyFormatMode?: HybridEditorialFormatMode;
+  appliedStoryFormat?: ResolvedStoryFormat;
   youtubeDossier?: TranscriptDossier;
   researchState?: StoryResearchState;
   scriptProvenance?: ScriptProvenance;

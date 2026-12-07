@@ -528,11 +528,15 @@ export function buildTabApprovalCanonicalPayload(
 
   const segments = tab?.manuscript?.segments || [];
 
+  const canonicalAppliedFormat =
+    tab?.appliedStoryFormat || tab?.manuscript?.meta?.appliedStoryFormat;
+
   return {
     v: 3,
     title: (tab?.manuscript?.meta?.title || "").trim(),
     voice: (tab?.voice || tab?.manuscript?.meta?.voice || "").trim(),
     editorialFormat: tab?.manuscript?.meta?.editorialFormat || null,
+    ...(canonicalAppliedFormat ? { appliedStoryFormat: canonicalAppliedFormat } : {}),
     durationOption: tab?.durationOption || tab?.manuscript?.meta?.durationOption || null,
     editorialBeats: tab?.editorialBeats
       ? {

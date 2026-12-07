@@ -1177,7 +1177,7 @@ export const explanatoryNarrativeResponseSchema = z.object({
         factIds: z.array(z.string()).optional(),
       })
     )
-    .min(3),
+    .min(2),
   hookVariants: z.array(z.string()).optional(),
   editorialBeats: z
     .object({
@@ -1197,8 +1197,9 @@ export interface ExplanatorySynthesisResult {
 }
 
 /**
- * P3.1 Editorial Intelligence Synthesis with Ollama.
- * Transforms structured EditorialReasoningAnalysis (with fact IDs & epistemic labels) into natural spoken French.
+ * P3.1/P3.2 Editorial Intelligence Synthesis with Ollama.
+ * Transforms structured EditorialReasoningAnalysis (with fact IDs & epistemic labels) into natural spoken French
+ * tailored to the resolved editorial format (DAILY_NEWS vs EXPLAINER).
  */
 export async function synthesizeExplanatoryNarrativeWithOllama(params: {
   title: string;
@@ -1218,6 +1219,10 @@ export async function synthesizeExplanatoryNarrativeWithOllama(params: {
     model = "jpacifico/chocolatine-2.1:q4_k_m",
     timeoutMs = 45000,
   } = params;
+
+  const resolvedFormat =
+    reasoning.narrativePlan.formatDecision?.resolvedFormat ||
+    reasoning.narrativePlan.recommendedFormatHint;
 
   const traceableLines = reasoning.traceableFacts
     .slice(0, 12)
@@ -1246,9 +1251,19 @@ export async function synthesizeExplanatoryNarrativeWithOllama(params: {
           .join("\n")
       : "Aucune citation directe requise.";
 
+  const formatInstruction =
+    resolvedFormat === "DAILY_NEWS"
+      ? "BRÈVE JT (DAILY_NEWS) : récit court, direct et factuel. Ne produis QUE les rôles listés dans le plan ci-dessous, sans ajouter de remplissage explicatif ni de développement artificiel."
+      : "DÉCRYPTAGE (EXPLAINER) : récit explicatif structuré (angle, faits établis, mécanisme/contexte, impact concret, suite si étayée), sans inventer ce qui manque.";
+
+  const beatsJsonPreview = reasoning.narrativePlan.beats
+    .map((b) => `    {"role": "${b.role}", "text": "...", "factIds": ${JSON.stringify(b.factIds.length > 0 ? b.factIds : ["fact-1"])}}`)
+    .join(",\n");
+
   const prompt = `${EDITORIAL_RULES_PROMPT}
-Tu rédiges un script journalistique explicatif oral pour AI News Studio.
+Tu rédiges un script journalistique oral pour AI News Studio.
 SUJET : ${title}
+FORMAT ÉDITORIAL : ${formatInstruction}
 SENSIBLE : ${isSensitive ? "OUI (ton sobre et neutre, zéro sensationnalisme, aucune question d'engagement)" : "NON"}
 ${angleDirective ? `ANGLE ÉDITORIAL DEMANDÉ (consigne rédactionnelle uniquement, aucun fait inventé) : ${angleDirective.slice(0, 220)}` : ""}
 
@@ -1262,7 +1277,7 @@ ${causalLines || "- Aucun mécanisme supplémentaire établi."}
 ${reasoning.overlookedDimension.grounded ? `- Dimension moins visible : ${reasoning.overlookedDimension.explanation}` : ""}
 - Limites / incertitudes / suite : ${reasoning.uncertaintyAndNextSteps.nextStepsSummary}
 
-PLAN NARRATIF À PRODUIRE (respecte chaque rôle sans répéter les faits d'une séquence à l'autre) :
+PLAN NARRATIF À PRODUIRE (respecte strictement ces ${reasoning.narrativePlan.beats.length} rôles sans répéter les faits d'une séquence à l'autre) :
 ${planLines}
 
 CITATIONS ATTRIBUÉES DISPONIBLES :
@@ -1274,11 +1289,7 @@ ${traceableLines}
 Réponds UNIQUEMENT en JSON strict :
 {
   "beats": [
-    {"role": "HOOK", "text": "...", "factIds": ["fact-1"]},
-    {"role": "WHAT_HAPPENED", "text": "...", "factIds": ["fact-2"]},
-    {"role": "WHY_HOW", "text": "...", "factIds": ["fact-3"]},
-    {"role": "CONCRETE_IMPACT", "text": "...", "factIds": ["fact-4"]},
-    {"role": "WHAT_HAPPENS_NEXT", "text": "...", "factIds": ["fact-5"]}
+${beatsJsonPreview}
   ],
   "hookVariants": ["Variante chiffre/fait", "Variante impact concret", "Variante enjeu/tension"],
   "editorialBeats": {"quoi": "...", "pourquoi": "...", "pourLaFrance": "..."}

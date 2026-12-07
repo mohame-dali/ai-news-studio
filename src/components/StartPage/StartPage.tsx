@@ -545,6 +545,8 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           ...(result.editorialIntelligence
             ? { editorialIntelligence: result.editorialIntelligence }
             : {}),
+          ...(result.storyFormatMode ? { storyFormatMode: result.storyFormatMode } : {}),
+          ...(result.appliedStoryFormat ? { appliedStoryFormat: result.appliedStoryFormat } : {}),
           durationOption: values.durationOption || "standard",
           isSensitive: cleanedManuscript.meta.isSensitive,
           sources: cleanedManuscript.meta.sources,

@@ -41,7 +41,9 @@ import {
   CustomAudioType,
   EditorialBeats,
   EditorialStatus,
+  HybridEditorialFormatMode,
   NewsSceneSpec,
+  ResolvedStoryFormat,
   SegmentType,
   Tab,
   TranscriptDossier,
@@ -57,7 +59,10 @@ import {
   verifyScriptAgainstSource,
 } from "@/lib/editorialVerifier";
 import { recomputeTabEditorialIntelligence } from "@/lib/editorialIntelligence";
-import { storyInvolvesFrance } from "@/lib/articleGenerator";
+import {
+  planTabFormatModeChange,
+  storyInvolvesFrance,
+} from "@/lib/articleGenerator";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import {
   evaluateScriptGenerationReadiness,
@@ -95,6 +100,10 @@ interface Props {
   onInsertGdeltChart?: (spec: NewsSceneSpec) => void;
   onSaveYoutubeDossier?: (dossier: TranscriptDossier | undefined) => void;
   onGenerateCombinedScript?: () => void;
+  onChangeStoryFormatMode?: (
+    targetMode: HybridEditorialFormatMode,
+    action: "preference_only" | "restructure"
+  ) => Promise<void> | void;
   isSplitView: boolean;
   onToggleSplitView: () => void;
 }
@@ -125,6 +134,7 @@ export const EditorialWorkspace: FC<Props> = ({
   onInsertGdeltChart,
   onSaveYoutubeDossier,
   onGenerateCombinedScript,
+  onChangeStoryFormatMode,
   isSplitView,
   onToggleSplitView,
 }) => {
@@ -138,6 +148,8 @@ export const EditorialWorkspace: FC<Props> = ({
   const [gdeltLoading, setGdeltLoading] = useState(false);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
   const [showIntelligenceDetails, setShowIntelligenceDetails] = useState(false);
+  const [pendingFormatPlan, setPendingFormatPlan] = useState<ReturnType<typeof planTabFormatModeChange> | null>(null);
+  const [formatApplying, setFormatApplying] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -199,6 +211,58 @@ export const EditorialWorkspace: FC<Props> = ({
   const editorialIntelligence = useMemo(() => {
     return recomputeTabEditorialIntelligence(tab, scriptQuality);
   }, [tab, scriptQuality]);
+
+  const formatDecision = editorialIntelligence?.reasoning?.narrativePlan?.formatDecision;
+  const selectedFormatMode: HybridEditorialFormatMode =
+    tab.storyFormatMode ||
+    tab.manuscript?.meta?.storyFormatMode ||
+    formatDecision?.selectedMode ||
+    "AUTO";
+  const recommendedFormat: ResolvedStoryFormat =
+    formatDecision?.recommendedFormat ||
+    editorialIntelligence?.reasoning?.narrativePlan?.recommendedFormatHint ||
+    "DAILY_NEWS";
+  const appliedStoryFormat: ResolvedStoryFormat =
+    tab.appliedStoryFormat ||
+    tab.manuscript?.meta?.appliedStoryFormat ||
+    formatDecision?.resolvedFormat ||
+    recommendedFormat;
+  const expectedTargetForMode: ResolvedStoryFormat =
+    selectedFormatMode === "AUTO" ? recommendedFormat : selectedFormatMode;
+  const formatDisplayLabel = (fmt: ResolvedStoryFormat) =>
+    fmt === "EXPLAINER" ? "Décryptage (EXPLAINER)" : "Brève JT (DAILY_NEWS)";
+  const formatShortLabel = (fmt: ResolvedStoryFormat) =>
+    fmt === "EXPLAINER" ? "Décryptage" : "Brève JT";
+
+  const handleRequestFormatModeChange = async (nextMode: HybridEditorialFormatMode) => {
+    if (!onChangeStoryFormatMode) return;
+    const plan = planTabFormatModeChange(tab, nextMode);
+    if (plan.requiresConfirmation || currentStatus === "approved") {
+      setPendingFormatPlan(plan);
+      return;
+    }
+    setFormatApplying(true);
+    try {
+      await onChangeStoryFormatMode(nextMode, "preference_only");
+    } finally {
+      setFormatApplying(false);
+    }
+  };
+
+  const handleExecuteFormatAction = async (action: "preference_only" | "restructure") => {
+    if (!onChangeStoryFormatMode || !pendingFormatPlan) return;
+    setFormatApplying(true);
+    try {
+      await onChangeStoryFormatMode(pendingFormatPlan.targetMode, action);
+      setPendingFormatPlan(null);
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Impossible d'appliquer le format éditorial."
+      );
+    } finally {
+      setFormatApplying(false);
+    }
+  };
 
   const researchReadiness = useMemo(() => {
     return evaluateScriptGenerationReadiness(tab);
@@ -562,7 +626,7 @@ export const EditorialWorkspace: FC<Props> = ({
         </div>
       )}
 
-      {/* P3.1 Editorial Intelligence & Editorial Value Summary */}
+      {/* P3.1 / P3.2 Editorial Intelligence & Hybrid Editorial Format */}
       {editorialIntelligence && (
         <div className="mt-3 p-2.5 rounded-lg border border-indigo-200/80 dark:border-indigo-900/70 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2">
           <Flex justify="space-between" align="center" wrap="wrap" gap="small">
@@ -583,11 +647,17 @@ export const EditorialWorkspace: FC<Props> = ({
               >
                 Valeur éditoriale : {editorialIntelligence.valueAssessment.overallScore}%
               </Tag>
-              <Tag color="geekblue" className="!mr-0 text-[11px]">
-                {editorialIntelligence.reasoning.narrativePlan.recommendedFormatHint === "EXPLAINER"
-                  ? "Format : Décryptage"
-                  : "Format : Brève JT"}{" "}
-                ({editorialIntelligence.reasoning.narrativePlan.explanatoryPotential}%)
+              <Tooltip title={formatDecision?.reason || "Recommandation éditoriale automatique"}>
+                <Tag color="geekblue" className="!mr-0 text-[11px]">
+                  Recommandation auto : {formatShortLabel(recommendedFormat)} (
+                  {editorialIntelligence.reasoning.narrativePlan.explanatoryPotential}%)
+                </Tag>
+              </Tooltip>
+              <Tag
+                color={appliedStoryFormat === "EXPLAINER" ? "purple" : "cyan"}
+                className="!mr-0 text-[11px] font-semibold"
+              >
+                Script actuel : {formatShortLabel(appliedStoryFormat)}
               </Tag>
               <Tooltip
                 title={
@@ -620,8 +690,104 @@ export const EditorialWorkspace: FC<Props> = ({
             </Button>
           </Flex>
 
+          {onChangeStoryFormatMode && (
+            <Flex
+              justify="space-between"
+              align="center"
+              wrap="wrap"
+              gap="small"
+              className="pt-2 border-t border-indigo-200/50 dark:border-indigo-800/40"
+            >
+              <Flex align="center" gap="small" wrap="wrap">
+                <Text strong className="text-[11px] uppercase tracking-wider text-gray-600 dark:text-gray-300">
+                  Mode éditorial :
+                </Text>
+                <Select
+                  size="small"
+                  className="min-w-[215px]"
+                  loading={formatApplying}
+                  value={selectedFormatMode}
+                  onChange={(val) => void handleRequestFormatModeChange(val as HybridEditorialFormatMode)}
+                  options={[
+                    {
+                      value: "AUTO",
+                      label: `AUTO (Reco : ${formatShortLabel(recommendedFormat)})`,
+                    },
+                    { value: "DAILY_NEWS", label: "Brève JT (DAILY_NEWS)" },
+                    { value: "EXPLAINER", label: "Décryptage (EXPLAINER)" },
+                  ]}
+                />
+                {selectedFormatMode !== "AUTO" && (
+                  <Button
+                    size="small"
+                    type="link"
+                    className="px-1 text-xs"
+                    disabled={formatApplying}
+                    onClick={() => void handleRequestFormatModeChange("AUTO")}
+                  >
+                    Revenir en AUTO
+                  </Button>
+                )}
+                {appliedStoryFormat !== expectedTargetForMode && (
+                  <Button
+                    size="small"
+                    type="default"
+                    disabled={formatApplying}
+                    onClick={() => setPendingFormatPlan(planTabFormatModeChange(tab, selectedFormatMode))}
+                  >
+                    Aligner le script ({formatShortLabel(expectedTargetForMode)})
+                  </Button>
+                )}
+              </Flex>
+              {formatDecision?.reason && (
+                <Text type="secondary" className="text-[11px] max-w-[520px]">
+                  {formatDecision.reason}
+                </Text>
+              )}
+            </Flex>
+          )}
+
           {showIntelligenceDetails && (
             <div className="pt-2 border-t border-indigo-200/60 dark:border-indigo-800/50 space-y-2 text-xs">
+              {formatDecision && (
+                <div className="p-2 rounded bg-white/80 dark:bg-gray-900/60 border border-indigo-100 dark:border-indigo-900/50 space-y-1.5">
+                  <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+                    <Text strong className="text-[11px] uppercase tracking-wider text-indigo-900 dark:text-indigo-200">
+                      Décision de format hybride · Confiance {formatDecision.confidence}%
+                    </Text>
+                    <Space size={4} wrap>
+                      <Tag color="default" className="!mr-0 text-[10px]">
+                        Mode : {selectedFormatMode}
+                      </Tag>
+                      <Tag color="geekblue" className="!mr-0 text-[10px]">
+                        Reco auto : {formatShortLabel(recommendedFormat)}
+                      </Tag>
+                      <Tag color={appliedStoryFormat === "EXPLAINER" ? "purple" : "cyan"} className="!mr-0 text-[10px]">
+                        Appliqué : {formatShortLabel(appliedStoryFormat)}
+                      </Tag>
+                    </Space>
+                  </Flex>
+                  <Paragraph className="mb-1 text-[11px] text-gray-800 dark:text-gray-200">
+                    {formatDecision.reason}
+                  </Paragraph>
+                  {formatDecision.criteriaSummary.length > 0 && (
+                    <ul className="list-disc list-inside mb-1 text-[11px] text-gray-600 dark:text-gray-300 space-y-0.5">
+                      {formatDecision.criteriaSummary.map((c, idx) => (
+                        <li key={`fd-crit-${idx}`}>{c}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <Flex wrap="wrap" gap={4}>
+                    <Tag className="!mr-0 text-[10px]">Importance : {formatDecision.signals.storyImportance}%</Tag>
+                    <Tag className="!mr-0 text-[10px]">Urgence : {formatDecision.signals.noveltyUrgency}%</Tag>
+                    <Tag className="!mr-0 text-[10px]">Sources : {formatDecision.signals.sourceDepthReliability}%</Tag>
+                    <Tag className="!mr-0 text-[10px]">Complexité : {formatDecision.signals.explanatoryComplexity}%</Tag>
+                    <Tag className="!mr-0 text-[10px]">Contexte : {formatDecision.signals.usefulContextScore}%</Tag>
+                    <Tag className="!mr-0 text-[10px]">Incertitude : {formatDecision.signals.uncertaintyOrContradictions}%</Tag>
+                  </Flex>
+                </div>
+              )}
+
               <Row gutter={[10, 8]}>
                 <Col xs={24} md={12}>
                   <Text strong className="block text-[11px] uppercase tracking-wider text-gray-500">
@@ -1347,6 +1513,94 @@ export const EditorialWorkspace: FC<Props> = ({
         onSaveDossier={onSaveYoutubeDossier}
         onGenerateCombinedScript={onGenerateCombinedScript}
       />
+
+      {/* Modal: Confirmation de changement de format éditorial & protection des retouches manuelles */}
+      <Modal
+        open={Boolean(pendingFormatPlan)}
+        onCancel={() => {
+          if (!formatApplying) setPendingFormatPlan(null);
+        }}
+        width={600}
+        title={
+          <Space>
+            <ExclamationCircleOutlined className="text-amber-600" />
+            <span>Changer le format éditorial du sujet</span>
+          </Space>
+        }
+        footer={
+          pendingFormatPlan
+            ? [
+                <Button
+                  key="cancel"
+                  disabled={formatApplying}
+                  onClick={() => setPendingFormatPlan(null)}
+                >
+                  Annuler
+                </Button>,
+                <Button
+                  key="keep"
+                  disabled={formatApplying}
+                  onClick={() => void handleExecuteFormatAction("preference_only")}
+                >
+                  {pendingFormatPlan.hasManualEdits
+                    ? "Conserver mes retouches (préférence uniquement)"
+                    : "Enregistrer le mode sans modifier le script"}
+                </Button>,
+                <Button
+                  key="restructure"
+                  type="primary"
+                  danger={pendingFormatPlan.hasManualEdits || currentStatus === "approved"}
+                  loading={formatApplying}
+                  onClick={() => void handleExecuteFormatAction("restructure")}
+                >
+                  Restructurer en {formatShortLabel(pendingFormatPlan.targetResolvedFormat)}
+                </Button>,
+              ]
+            : null
+        }
+      >
+        {pendingFormatPlan && (
+          <div className="space-y-3 py-1 text-xs">
+            {pendingFormatPlan.hasManualEdits && (
+              <Alert
+                type="warning"
+                showIcon
+                title="Retouches manuelles détectées sur le script"
+                description="La restructuration réécrira les séquences et réinitialisera les durées audio calculées. Choisissez « Conserver mes retouches » pour modifier uniquement le mode sans écraser votre texte."
+              />
+            )}
+            {currentStatus === "approved" && (
+              <Alert
+                type="info"
+                showIcon
+                title="Sujet actuellement validé"
+                description="Enregistrer la préférence conserve la validation actuelle ; restructurer le script repassera le sujet en révision éditoriale."
+              />
+            )}
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 space-y-1.5">
+              <div>
+                <Text strong>Mode demandé :</Text>{" "}
+                <Tag color="blue" className="text-[11px]">
+                  {pendingFormatPlan.targetMode}
+                </Tag>{" "}
+                &rarr;{" "}
+                <Text strong>{formatDisplayLabel(pendingFormatPlan.targetResolvedFormat)}</Text>
+              </div>
+              <div>
+                <Text strong>Structure actuelle :</Text>{" "}
+                {formatDisplayLabel(pendingFormatPlan.currentAppliedFormat)}
+              </div>
+              <div>
+                <Text strong>Recommandation automatique :</Text>{" "}
+                {formatDisplayLabel(pendingFormatPlan.recommendedFormat)}
+              </div>
+              <Text type="secondary" className="block pt-1">
+                {pendingFormatPlan.reason}
+              </Text>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };
