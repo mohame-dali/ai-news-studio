@@ -454,6 +454,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
       }
       baseConfig.manuscript.script_prompt = prompt || baseConfig.manuscript.script_prompt;
 
+      const category = sourceNewsItem
+        ? normalizeNewsCategory(sourceNewsItem.category || sourceNewsItem.region)
+        : undefined;
+
       setLoadingMessage(fr.start.generatingManuscript);
       const preloadedFullText = sourceNewsItem?.text?.trim();
       const result = await generateManuscriptFromInput(
@@ -462,6 +466,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         baseConfig,
         {
           durationOption: values.durationOption || "standard",
+          ...(category ? { newsCategory: category } : {}),
+          ...(sourceNewsItem?.broadcastCategory
+            ? { broadcastCategory: sourceNewsItem.broadcastCategory }
+            : {}),
           onProgress: setLoadingMessage,
           ...(preloadedFullText && preloadedFullText.length >= 250 && sourceNewsItem
             ? {
@@ -484,10 +492,6 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             : {}),
         }
       );
-
-      const category = sourceNewsItem
-        ? normalizeNewsCategory(sourceNewsItem.category || sourceNewsItem.region)
-        : undefined;
       const clusterArticles = sourceNewsItem?.clusterArticles;
       const eventDate = sourceNewsItem?.eventDate;
       const resolvedAccessStatus = result.sourceArticle?.accessStatus ?? sourceNewsItem?.accessStatus;
@@ -545,6 +549,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           isSensitive: cleanedManuscript.meta.isSensitive,
           sources: cleanedManuscript.meta.sources,
           ...(category ? { category } : {}),
+          ...(result.broadcastCategory ? { broadcastCategory: result.broadcastCategory } : {}),
           ...(eventDate ? { eventDate } : {}),
           ...(clusterArticles ? { clusterArticles } : {}),
           ...(resolvedAccessStatus ? { accessStatus: resolvedAccessStatus } : {}),

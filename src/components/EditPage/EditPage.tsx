@@ -496,7 +496,11 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             : seg.texts;
         const nextScene =
           seg.scene?.type === "kinetic-type"
-            ? { ...seg.scene, headline: variantText }
+            ? {
+                ...seg.scene,
+                kicker: seg.scene.kicker || "LE JOUR EN CLAIR",
+                headline: "",
+              }
             : seg.scene;
         return {
           ...seg,

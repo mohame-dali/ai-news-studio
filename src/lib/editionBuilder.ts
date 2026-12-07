@@ -15,7 +15,9 @@ import {
   generateManuscriptFromInput,
   GenerateManuscriptOptions,
   PAYWALL_PARTIAL_WARNING,
+  resolveEffectiveBroadcastCategory,
   scrapeArticleViaApi,
+  storyInvolvesFrance,
 } from "@/lib/articleGenerator";
 import { selectPreferredClusterArticle } from "@/lib/sourceIntelligence";
 
@@ -62,30 +64,53 @@ function mapNewsCategoryToBroadcast(cat: NewsCategory): BroadcastNewsCategory {
 export function assignBroadcastCategories(stories: RankedNewsItem[]): BroadcastNewsCategory[] {
   const used = new Set<BroadcastNewsCategory>();
   const assigned: Array<BroadcastNewsCategory | null> = stories.map(() => null);
+  const storyInvolvesFr = stories.map((story) =>
+    storyInvolvesFrance({
+      title: story.title,
+      content: story.text || story.summary || story.contentSnippet || story.description,
+      category: normalizeNewsCategory(story.category || story.region),
+      broadcastCategory: story.broadcastCategory,
+    })
+  );
 
   // First pass: assign stories whose natural category maps to an unused broadcast slot
   stories.forEach((story, idx) => {
-    const preferred =
+    const rawCat = normalizeNewsCategory(story.category || story.region);
+    const natural =
       story.broadcastCategory ||
-      mapNewsCategoryToBroadcast(normalizeNewsCategory(story.category || story.region));
+      mapNewsCategoryToBroadcast(rawCat);
+    const preferred =
+      natural === "France" && !storyInvolvesFr[idx] ? "International" : natural;
     if (!used.has(preferred)) {
       assigned[idx] = preferred;
       used.add(preferred);
     }
   });
 
-  // Second pass: fill remaining stories from the 5 canonical broadcast categories
+  // Second pass: fill remaining stories without ever forcing a non-France story into "France"
   const remaining = BROADCAST_CATEGORIES.filter((c) => !used.has(c));
   stories.forEach((story, idx) => {
     if (assigned[idx] !== null) return;
-    const nextCat =
-      remaining.shift() ||
-      BROADCAST_CATEGORIES[idx % BROADCAST_CATEGORIES.length] ||
-      mapNewsCategoryToBroadcast(normalizeNewsCategory(story.category || story.region));
+    const allowsFrance = storyInvolvesFr[idx];
+    const candidateIdx = remaining.findIndex((c) => allowsFrance || c !== "France");
+    let nextCat: BroadcastNewsCategory;
+    if (candidateIdx >= 0) {
+      nextCat = remaining.splice(candidateIdx, 1)[0];
+    } else {
+      const natural = mapNewsCategoryToBroadcast(normalizeNewsCategory(story.category || story.region));
+      if (natural === "France" && !allowsFrance) {
+        nextCat = "International";
+      } else {
+        const fallbackPool = allowsFrance
+          ? BROADCAST_CATEGORIES
+          : BROADCAST_CATEGORIES.filter((c) => c !== "France");
+        nextCat = fallbackPool[idx % fallbackPool.length] || "International";
+      }
+    }
     assigned[idx] = nextCat;
   });
 
-  return assigned.map((c, idx) => c || BROADCAST_CATEGORIES[idx % BROADCAST_CATEGORIES.length]);
+  return assigned.map((c, idx) => c || (storyInvolvesFr[idx] ? "France" : "International"));
 }
 
 export function buildStoryTabFromResult(
@@ -96,7 +121,16 @@ export function buildStoryTabFromResult(
   broadcastCategory?: BroadcastNewsCategory
 ): Tab {
   const category = normalizeNewsCategory(story.category || story.region);
-  const resolvedBroadcastCategory = broadcastCategory || result.broadcastCategory;
+  const resolvedBroadcastCategory = resolveEffectiveBroadcastCategory({
+    requestedBroadcastCategory:
+      result.broadcastCategory === "International" && broadcastCategory === "France"
+        ? "International"
+        : broadcastCategory || result.broadcastCategory,
+    newsCategory: category,
+    title: result.sourceArticle?.title || story.title,
+    content: result.sourceArticle?.content || story.text || story.summary || story.description,
+    facts: result.facts,
+  });
   const eventDate = story.eventDate;
   const clusterArticles =
     story.clusterArticles && story.clusterArticles.length > 0

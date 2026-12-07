@@ -21,6 +21,10 @@ import {
 } from "@/types";
 import { DURATION_PRESETS } from "./constants";
 import { verifyScriptAgainstSource } from "./editorialVerifier";
+import {
+  splitFrenchSentences,
+  trimFrenchSentenceSafely,
+} from "./frenchSentenceUtils";
 
 export interface TraceableSourceEntry {
   sourceId: string;
@@ -209,7 +213,7 @@ function cleanSpokenClause(raw: string): string {
 
 /**
  * Composes natural French spoken sentences tuned for oral clarity without mid-sentence word chopping.
- * Supports multi-sentence word budgets cleanly.
+ * Supports multi-sentence word budgets cleanly and never leaves dangling prepositions or category stubs.
  */
 export function composeNaturalSpokenBeat(
   candidates: string[],
@@ -222,8 +226,7 @@ export function composeNaturalSpokenBeat(
   let usedWords = 0;
 
   for (const candidate of candidates) {
-    const subParts = (candidate || "")
-      .split(/(?<=[.!?])\s+/)
+    const subParts = splitFrenchSentences(candidate || "")
       .map((part) => cleanSpokenClause(part))
       .filter(Boolean);
 
@@ -232,42 +235,22 @@ export function composeNaturalSpokenBeat(
       if (!key || seenKeys.has(key)) continue;
 
       const words = part.split(/\s+/).filter(Boolean);
-      let fittedSentence = part;
-
-      if (words.length > maxPerSentence) {
-        // Prefer splitting at natural clause comma/conjunction rather than cutting abruptly
-        const clauses = part.split(/(?<=[,;:])\s+/);
-        let built = "";
-        for (const clause of clauses) {
-          const next = built ? `${built} ${clause}` : clause;
-          if (next.split(/\s+/).length <= maxPerSentence) {
-            built = next;
-          } else {
-            break;
-          }
-        }
-        fittedSentence = built
-          ? cleanSpokenClause(built.replace(/[,;:\-]+$/, ""))
-          : cleanSpokenClause(words.slice(0, maxPerSentence).join(" ").replace(/[,;:\-]+$/, ""));
-      }
+      const fittedSentence =
+        words.length > maxPerSentence
+          ? trimFrenchSentenceSafely(part, maxPerSentence, {
+              softSlack: 6,
+              minWords: 7,
+            })
+          : part;
 
       const sentenceWords = fittedSentence.split(/\s+/).filter(Boolean).length;
-      if (sentences.length > 0 && usedWords + sentenceWords > maxWords) {
+      if (sentences.length > 0 && usedWords + sentenceWords > maxWords + 4) {
         continue;
-      }
-      if (sentences.length === 0 && sentenceWords > Math.max(maxWords, maxPerSentence)) {
-        const trimmedWords = fittedSentence
-          .split(/\s+/)
-          .filter(Boolean)
-          .slice(0, Math.max(8, maxWords))
-          .join(" ")
-          .replace(/[,;:\-]+$/, "");
-        fittedSentence = cleanSpokenClause(trimmedWords);
       }
 
       seenKeys.add(key);
       sentences.push(fittedSentence);
-      usedWords += fittedSentence.split(/\s+/).filter(Boolean).length;
+      usedWords += sentenceWords;
       if (usedWords >= Math.max(8, maxWords - 3)) break;
     }
     if (usedWords >= Math.max(8, maxWords - 3)) break;
@@ -1025,9 +1008,13 @@ export function analyzeEditorialResearch(
   };
   // Angle 1: Key fact / figure
   pushHookAngle(hookFact.fact);
-  // Angle 2: Direct impact or affected group
-  if (affectedGroups.length > 0 && impactFact) {
-    pushHookAngle(`${affectedGroups[0].group} : ${impactFact.fact}`);
+  // Angle 2: Direct factual impact (grounded sentence without raw category label prefixes)
+  if (impactFact && impactFact.id !== hookFact.id) {
+    pushHookAngle(impactFact.fact);
+  } else if (impactFactCandidates[1]) {
+    pushHookAngle(impactFactCandidates[1].fact);
+  } else if (affectedGroups[0]?.description) {
+    pushHookAngle(affectedGroups[0].description);
   } else if (impactFactCandidates[0]) {
     pushHookAngle(impactFactCandidates[0].fact);
   }

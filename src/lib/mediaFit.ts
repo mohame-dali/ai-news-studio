@@ -10,6 +10,7 @@ import type {
   PersistedExtractedFact,
   SegmentSlotType,
 } from "@/types";
+import { trimAtWordBoundary } from "@/lib/frenchSentenceUtils";
 
 const FIT_STOP_WORDS = new Set([
   "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux",
@@ -409,7 +410,7 @@ export function routeSemanticSceneForSegment(
     return null;
   }
 
-  // Hooks & closings without fitted media always use high-clarity kinetic typography
+  // Hooks & closings without fitted media use concise kicker badge only (spoken sentence lives in bottom subtitles)
   if (params.slotType === "HOOK" || params.slotType === "OUTRO") {
     const words = caption
       .split(/\s+/)
@@ -420,7 +421,7 @@ export function routeSemanticSceneForSegment(
       type: "kinetic-type",
       provenance: "ORIGINAL_GRAPHIC",
       kicker: params.slotType === "HOOK" ? "LE JOUR EN CLAIR" : "À RETENIR",
-      headline: caption,
+      headline: "",
       highlightWords: words,
       alignment: "center",
     };
@@ -461,8 +462,7 @@ export function routeSemanticSceneForSegment(
       placeName: geoTarget.placeName,
       countryCode: geoTarget.countryCode,
       regionFocus: geoTarget.regionFocus,
-      title: headline.slice(0, 54),
-      subtitle: caption,
+      title: trimAtWordBoundary(headline, 54),
     };
   }
 
@@ -474,7 +474,6 @@ export function routeSemanticSceneForSegment(
       provenance: "ORIGINAL_GRAPHIC",
       formattedValue: `${singleNum[1]} ${singleNum[2] === "pour cent" ? "%" : singleNum[2]}`.trim(),
       unit: singleNum[2] === "pour cent" ? "%" : singleNum[2],
-      contextText: caption,
     };
   }
 
@@ -488,7 +487,7 @@ export function routeSemanticSceneForSegment(
       elements: [
         {
           kind: "box",
-          label: headline.slice(0, 54),
+          label: trimAtWordBoundary(headline, 54),
           xNorm: 0.08,
           yNorm: 0.25,
           wNorm: 0.84,
@@ -503,7 +502,7 @@ export function routeSemanticSceneForSegment(
         },
         {
           kind: "callout",
-          label: caption.slice(0, 64),
+          label: trimAtWordBoundary(caption, 64),
           xNorm: 0.08,
           yNorm: 0.53,
           wNorm: 0.84,
@@ -513,7 +512,7 @@ export function routeSemanticSceneForSegment(
     };
   }
 
-  // 6. Fallback without well-fitting documentary media -> kinetic-type
+  // 6. Fallback without well-fitting documentary media -> concise kicker only (avoid duplicating bottom caption)
   const highlightWords = caption
     .split(/\s+/)
     .map((w) => w.replace(/[.,!?;:«»"()]/g, ""))
@@ -522,7 +521,8 @@ export function routeSemanticSceneForSegment(
   return {
     type: "kinetic-type",
     provenance: "ORIGINAL_GRAPHIC",
-    headline: caption,
+    kicker: params.category ? params.category.toUpperCase() : "À RETENIR",
+    headline: "",
     highlightWords,
     alignment: "center",
   };

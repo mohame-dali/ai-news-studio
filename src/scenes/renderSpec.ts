@@ -15,6 +15,7 @@ import type {
   EditorialStylePresetId,
   Hotspot,
   MediaAssetType,
+  NewsSceneSpec,
   ProcessedManuscript,
   RenderSpec,
   SegmentTimeline,
@@ -30,6 +31,153 @@ export type {
   SegmentTimeline,
   TimelineSpec,
 };
+
+export function normalizeOverlayComparisonText(raw?: string | null): string {
+  return (raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[«»"'’`“”]/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function isDuplicateOrPrefixOverlay(
+  overlay?: string | null,
+  spokenText?: string | null
+): boolean {
+  const normOverlay = normalizeOverlayComparisonText(overlay);
+  const normSpoken = normalizeOverlayComparisonText(spokenText);
+  if (!normOverlay || !normSpoken) return false;
+  if (normOverlay === normSpoken) return true;
+
+  const overlayWords = normOverlay.split(" ").filter(Boolean);
+  const spokenWords = normSpoken.split(" ").filter(Boolean);
+  if (
+    overlayWords.length >= 4 &&
+    (normSpoken.startsWith(normOverlay) || normOverlay.startsWith(normSpoken))
+  ) {
+    return true;
+  }
+  if (
+    overlayWords.length >= 5 &&
+    (normSpoken.includes(normOverlay) || normOverlay.includes(normSpoken))
+  ) {
+    return true;
+  }
+  if (overlayWords.length >= 5 && spokenWords.length >= 5) {
+    const minLen = Math.min(overlayWords.length, spokenWords.length);
+    let samePrefix = 0;
+    for (let i = 0; i < minLen; i++) {
+      if (overlayWords[i] === spokenWords[i]) samePrefix += 1;
+      else break;
+    }
+    if (samePrefix >= Math.max(4, Math.floor(minLen * 0.75))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function clampConciseKickerWords(
+  raw?: string | null,
+  maxWords = 6
+): string | undefined {
+  const cleaned = (raw || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+  const words = cleaned.split(" ").filter(Boolean);
+  if (words.length <= maxWords) return cleaned;
+  return words.slice(0, maxWords).join(" ");
+}
+
+/**
+ * Ensures the active visual scene overlay never duplicates or prefixes the bottom spoken subtitle.
+ * Keeps concise <= 6 word kickers, badges, and key numeric metrics intact.
+ */
+export function sanitizeSceneForCaptionParity(
+  scene: NewsSceneSpec,
+  spokenText?: string | null
+): NewsSceneSpec {
+  if (!spokenText || !spokenText.trim()) return scene;
+
+  switch (scene.type) {
+    case "kinetic-type": {
+      const duplicateHeadline = isDuplicateOrPrefixOverlay(scene.headline, spokenText);
+      const conciseKicker = clampConciseKickerWords(scene.kicker, 6);
+      if (duplicateHeadline) {
+        return {
+          ...scene,
+          kicker: conciseKicker,
+          headline: "",
+        };
+      }
+      if (conciseKicker !== scene.kicker) {
+        return {
+          ...scene,
+          kicker: conciseKicker,
+        };
+      }
+      return scene;
+    }
+    case "big-number": {
+      const nextContext =
+        scene.contextText && !isDuplicateOrPrefixOverlay(scene.contextText, spokenText)
+          ? scene.contextText
+          : undefined;
+      const nextSubtitle =
+        scene.subtitle && !isDuplicateOrPrefixOverlay(scene.subtitle, spokenText)
+          ? scene.subtitle
+          : undefined;
+      if (nextContext !== scene.contextText || nextSubtitle !== scene.subtitle) {
+        return {
+          ...scene,
+          contextText: nextContext,
+          subtitle: nextSubtitle,
+        };
+      }
+      return scene;
+    }
+    case "d3-chart": {
+      const nextSubtitle =
+        scene.subtitle && !isDuplicateOrPrefixOverlay(scene.subtitle, spokenText)
+          ? scene.subtitle
+          : undefined;
+      const nextTitle =
+        scene.title && isDuplicateOrPrefixOverlay(scene.title, spokenText)
+          ? clampConciseKickerWords(scene.title, 6)
+          : scene.title;
+      if (nextSubtitle !== scene.subtitle || nextTitle !== scene.title) {
+        return {
+          ...scene,
+          title: nextTitle,
+          subtitle: nextSubtitle,
+        };
+      }
+      return scene;
+    }
+    case "offline-map": {
+      const nextSubtitle =
+        scene.subtitle && !isDuplicateOrPrefixOverlay(scene.subtitle, spokenText)
+          ? scene.subtitle
+          : undefined;
+      const nextTitle =
+        scene.title && isDuplicateOrPrefixOverlay(scene.title, spokenText)
+          ? undefined
+          : scene.title;
+      if (nextSubtitle !== scene.subtitle || nextTitle !== scene.title) {
+        return {
+          ...scene,
+          title: nextTitle,
+          subtitle: nextSubtitle,
+        };
+      }
+      return scene;
+    }
+    default:
+      return scene;
+  }
+}
 
 export const DEFAULT_RENDER_FPS = 30;
 export const DEFAULT_HOTSPOT: Hotspot = { x: 0.5, y: 0.5, scale: 1 };

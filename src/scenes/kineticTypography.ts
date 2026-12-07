@@ -16,6 +16,10 @@ import {
 } from "@/lib/wordHighlight";
 import type { SceneProvenance } from "@/types";
 import type { KineticTypeSceneSpec, SceneRenderContext } from "./types";
+import {
+  clampConciseKickerWords,
+  isDuplicateOrPrefixOverlay,
+} from "./renderSpec";
 
 export interface SubtitleRenderOptions {
   text: string;
@@ -112,28 +116,56 @@ export function drawKineticSubtitles(
 
   if (sub.layoutMode === "per-line-pills") {
     const safeZone = getSafeZoneRect(canvasWidth, canvasHeight);
-    const padX = Math.round(fontSize * sub.pillPadXRatio);
-    const padY = Math.round(fontSize * sub.pillPadYRatio);
-    const pillH = Math.round(fontSize * 1.15 + padY * 2);
-    const lineGap = Math.max(4, Math.round(fontSize * sub.lineGapRatio));
+    const maxSafeBoxHeight = safeZone.height * (isVertical ? 0.44 : 0.48);
+    const displayText = sub.uppercase ? trimmed.toUpperCase() : trimmed;
+    const maxCandidateWidth = Math.min(safeZone.width * 0.94, canvasWidth * 0.78);
 
     ctx.save();
-    ctx.font = `${sub.fontWeight} ${fontSize}px ${sub.fontFamily}`;
+    let effectiveFontSize = fontSize;
+    let padX = Math.round(effectiveFontSize * sub.pillPadXRatio);
+    let padY = Math.round(effectiveFontSize * sub.pillPadYRatio);
+    let pillH = Math.round(effectiveFontSize * 1.15 + padY * 2);
+    let lineGap = Math.max(4, Math.round(effectiveFontSize * sub.lineGapRatio));
+    let allLines: string[] = [];
+
+    for (const scaleFactor of [1, 0.9, 0.82, 0.74]) {
+      effectiveFontSize = Math.max(18, Math.round(fontSize * scaleFactor));
+      padX = Math.round(effectiveFontSize * sub.pillPadXRatio);
+      padY = Math.round(effectiveFontSize * sub.pillPadYRatio);
+      pillH = Math.round(effectiveFontSize * 1.15 + padY * 2);
+      lineGap = Math.max(4, Math.round(effectiveFontSize * sub.lineGapRatio));
+      ctx.font = `${sub.fontWeight} ${effectiveFontSize}px ${sub.fontFamily}`;
+      const effectiveMaxChars =
+        scaleFactor < 1
+          ? Math.round(sub.maxCharsPerLine / scaleFactor)
+          : sub.maxCharsPerLine;
+      allLines = wrapCanvasLines(
+        ctx,
+        displayText,
+        Math.max(120, maxCandidateWidth - padX * 2),
+        effectiveMaxChars
+      );
+      const totalH =
+        allLines.length * pillH + Math.max(0, allLines.length - 1) * lineGap;
+      if (
+        (allLines.length <= sub.maxLines || totalH <= maxSafeBoxHeight) &&
+        allLines.length <= Math.max(sub.maxLines, 6)
+      ) {
+        break;
+      }
+    }
+
     ctx.textBaseline = "middle";
 
-    const maxCandidateWidth = Math.min(safeZone.width * 0.94, canvasWidth * 0.78);
-    const allLines = wrapCanvasLines(
-      ctx,
-      sub.uppercase ? trimmed.toUpperCase() : trimmed,
-      Math.max(120, maxCandidateWidth - padX * 2),
-      sub.maxCharsPerLine
+    const maxFitLinesByHeight = Math.max(
+      sub.maxLines,
+      Math.floor((maxSafeBoxHeight + lineGap) / Math.max(1, pillH + lineGap))
     );
-
-    const maxLines = sub.maxLines;
+    const maxDisplayLines = Math.min(Math.max(sub.maxLines, 6), maxFitLinesByHeight);
     let visibleLines = allLines;
     let wordOffsetBeforeWindow = 0;
 
-    if (allLines.length > maxLines) {
+    if (allLines.length > maxDisplayLines) {
       let activeLineIdx = 0;
       if (highlightState.wordIndex >= 0) {
         let runningWords = 0;
@@ -147,13 +179,13 @@ export function drawKineticSubtitles(
         }
       }
       const windowStart = Math.min(
-        Math.max(0, activeLineIdx - (maxLines - 1)),
-        allLines.length - maxLines
+        Math.max(0, activeLineIdx - (maxDisplayLines - 1)),
+        allLines.length - maxDisplayLines
       );
       for (let i = 0; i < windowStart; i++) {
         wordOffsetBeforeWindow += allLines[i].split(/\s+/u).filter(Boolean).length;
       }
-      visibleLines = allLines.slice(windowStart, windowStart + maxLines);
+      visibleLines = allLines.slice(windowStart, windowStart + maxDisplayLines);
     }
 
     const pillWidths = visibleLines.map((line) =>
@@ -243,28 +275,51 @@ export function drawKineticSubtitles(
   }
 
   // Default "cartouche" layout ("Le Jour en Clair")
-  const lineHeight = fontSize * sub.lineHeightRatio;
-  const padY = fontSize * sub.pillPadYRatio;
-  const padX = fontSize * sub.pillPadXRatio;
+  const safeZone = getSafeZoneRect(canvasWidth, canvasHeight);
+  const maxSafeBoxHeight = safeZone.height * (isVertical ? 0.44 : 0.48);
 
   ctx.save();
-  ctx.font = `${sub.fontWeight} ${fontSize}px ${sub.fontFamily}`;
+  let effectiveFontSize = fontSize;
+  let lineHeight = effectiveFontSize * sub.lineHeightRatio;
+  let padY = effectiveFontSize * sub.pillPadYRatio;
+  let padX = effectiveFontSize * sub.pillPadXRatio;
+  let allLines: string[] = [];
+
+  for (const scaleFactor of [1, 0.9, 0.82, 0.74]) {
+    effectiveFontSize = Math.max(18, Math.round(fontSize * scaleFactor));
+    lineHeight = effectiveFontSize * sub.lineHeightRatio;
+    padY = effectiveFontSize * sub.pillPadYRatio;
+    padX = effectiveFontSize * sub.pillPadXRatio;
+    ctx.font = `${sub.fontWeight} ${effectiveFontSize}px ${sub.fontFamily}`;
+    const maxCandidateWidth = Math.max(
+      140,
+      Math.min(safeZone.width - padX * 2, canvasWidth * 0.85 - padX * 2)
+    );
+    const effectiveMaxChars =
+      scaleFactor < 1
+        ? Math.round(sub.maxCharsPerLine / scaleFactor)
+        : sub.maxCharsPerLine;
+    allLines = wrapCanvasLines(ctx, trimmed, maxCandidateWidth, effectiveMaxChars);
+    const totalH = allLines.length * lineHeight + padY * 2;
+    if (
+      (allLines.length <= sub.maxLines || totalH <= maxSafeBoxHeight) &&
+      allLines.length <= Math.max(sub.maxLines, 6)
+    ) {
+      break;
+    }
+  }
+
   ctx.textBaseline = "middle";
 
-  const maxCandidateWidth = canvasWidth * 0.85;
-  const allLines = wrapCanvasLines(
-    ctx,
-    trimmed,
-    maxCandidateWidth,
-    sub.maxCharsPerLine
+  const maxFitLinesByHeight = Math.max(
+    sub.maxLines,
+    Math.floor((maxSafeBoxHeight - padY * 2) / Math.max(1, lineHeight))
   );
-
-  // If a sentence exceeds maxLines, window around the currently active line
-  const maxLines = sub.maxLines;
+  const maxDisplayLines = Math.min(Math.max(sub.maxLines, 6), maxFitLinesByHeight);
   let visibleLines = allLines;
   let wordOffsetBeforeWindow = 0;
 
-  if (allLines.length > maxLines) {
+  if (allLines.length > maxDisplayLines) {
     let activeLineIdx = 0;
     if (highlightState.wordIndex >= 0) {
       let runningWords = 0;
@@ -278,13 +333,13 @@ export function drawKineticSubtitles(
       }
     }
     const windowStart = Math.min(
-      Math.max(0, activeLineIdx - (maxLines - 1)),
-      allLines.length - maxLines
+      Math.max(0, activeLineIdx - (maxDisplayLines - 1)),
+      allLines.length - maxDisplayLines
     );
     for (let i = 0; i < windowStart; i++) {
       wordOffsetBeforeWindow += allLines[i].split(/\s+/u).filter(Boolean).length;
     }
-    visibleLines = allLines.slice(windowStart, windowStart + maxLines);
+    visibleLines = allLines.slice(windowStart, windowStart + maxDisplayLines);
   }
 
   let widestLine = 0;
@@ -292,7 +347,7 @@ export function drawKineticSubtitles(
     widestLine = Math.max(widestLine, ctx.measureText(line).width);
   }
 
-  const desiredBoxWidth = Math.min(canvasWidth * 0.9, widestLine + padX * 2);
+  const desiredBoxWidth = Math.min(safeZone.width, canvasWidth * 0.9, widestLine + padX * 2);
   const desiredBoxHeight = visibleLines.length * lineHeight + padY * 2;
   const rawX = (canvasWidth - desiredBoxWidth) / 2;
   let rawY = canvasHeight * sub.bottomAnchorRatio - desiredBoxHeight;
@@ -1138,7 +1193,7 @@ export function drawKineticHeadlineStage(
   spec: KineticTypeSceneSpec,
   context: SceneRenderContext
 ): void {
-  const { width, height, safeZone, progress, isDramatic, cache, segmentId, stylePreset } = context;
+  const { width, height, safeZone, progress, isDramatic, cache, segmentId, stylePreset, cleanCaption } = context;
   const styleTokens = getEditorialStyleTokens(stylePreset);
   const theme = styleTokens.theme;
 
@@ -1150,19 +1205,69 @@ export function drawKineticHeadlineStage(
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, width, height);
 
-  const fontSize = Math.round(
+  const align = spec.alignment ?? "center";
+  const conciseKicker = clampConciseKickerWords(spec.kicker, 6);
+  const cleanHeadline = (spec.headline || "").trim();
+  const suppressHeadline =
+    !cleanHeadline || isDuplicateOrPrefixOverlay(cleanHeadline, cleanCaption);
+
+  const baseFontSize = Math.round(
     safeZone.width * (context.isVertical ? 0.088 : 0.056)
   );
-  const kickerSize = Math.round(fontSize * 0.34);
+  const kickerSize = Math.max(22, Math.round(baseFontSize * 0.34));
 
   ctx.save();
-  ctx.font = `900 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
 
-  const cachedLines = cache.get(
-    segmentId,
-    `kinetic-type:${stylePreset}:${spec.headline}:${width}x${height}`,
-    () => wrapCanvasLines(ctx, spec.headline, safeZone.width * 0.94)
-  );
+  if (suppressHeadline) {
+    if (conciseKicker) {
+      const kickerLabel = conciseKicker.toUpperCase();
+      ctx.font = `800 ${kickerSize}px ${styleTokens.subtitle.fontFamily}`;
+      const padX = Math.round(kickerSize * 0.72);
+      const padY = Math.round(kickerSize * 0.38);
+      const textW = Math.min(safeZone.width * 0.9, ctx.measureText(kickerLabel).width);
+      const pillW = textW + padX * 2;
+      const pillH = kickerSize + padY * 2;
+      const pillX =
+        align === "left"
+          ? safeZone.left
+          : safeZone.left + (safeZone.width - pillW) / 2;
+      const pillY = safeZone.top + safeZone.height * 0.36 - pillH / 2;
+
+      ctx.fillStyle = theme.tvChrome.pillBg || "rgba(15, 23, 42, 0.84)";
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, Math.round(pillH * 0.28));
+      ctx.fill();
+
+      ctx.strokeStyle = spec.accentColor || theme.accent.brightBlue;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = theme.text.primary;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(kickerLabel, pillX + pillW / 2, pillY + pillH / 2, safeZone.width * 0.88);
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Fit headline inside upper/center 62% of safeZone so it never collides with bottom subtitles
+  const maxHeadlineHeight = safeZone.height * 0.62;
+  let fontSize = baseFontSize;
+  let cachedLines: string[] = [];
+
+  for (const scale of [1, 0.88, 0.78, 0.68]) {
+    fontSize = Math.round(baseFontSize * scale);
+    ctx.font = `900 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
+    cachedLines = cache.get(
+      segmentId,
+      `kinetic-type:${stylePreset}:${cleanHeadline}:${width}x${height}:s${scale}`,
+      () => wrapCanvasLines(ctx, cleanHeadline, safeZone.width * 0.94)
+    );
+    if (cachedLines.length * (fontSize * 1.18) <= maxHeadlineHeight) {
+      break;
+    }
+  }
 
   const highlightSet = new Set(
     (spec.highlightWords || []).map((w) => w.toLowerCase().trim())
@@ -1170,16 +1275,15 @@ export function drawKineticHeadlineStage(
 
   const lineHeight = fontSize * 1.18;
   const blockHeight = cachedLines.length * lineHeight;
-  const startY = safeZone.top + Math.max(0, (safeZone.height - blockHeight) * 0.44);
-  const align = spec.alignment ?? "center";
+  const startY = safeZone.top + Math.max(kickerSize * 1.6, (maxHeadlineHeight - blockHeight) * 0.52);
 
-  if (spec.kicker) {
+  if (conciseKicker) {
     ctx.font = `800 ${kickerSize}px ${styleTokens.subtitle.fontFamily}`;
     ctx.fillStyle = spec.accentColor || theme.accent.brightBlue;
     ctx.textAlign = align === "left" ? "left" : "center";
     ctx.textBaseline = "bottom";
     const kx = align === "left" ? safeZone.left : safeZone.left + safeZone.width / 2;
-    ctx.fillText(spec.kicker.toUpperCase(), kx, startY - kickerSize * 0.6);
+    ctx.fillText(conciseKicker.toUpperCase(), kx, startY - kickerSize * 0.55);
   }
 
   ctx.font = `900 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;

@@ -13,6 +13,10 @@ import {
   drawProvenanceDisclosureBadge,
   wrapCanvasLines,
 } from "./kineticTypography";
+import {
+  isDuplicateOrPrefixOverlay,
+  sanitizeSceneForCaptionParity,
+} from "./renderSpec";
 import { offlineMapRenderer } from "./templates/OfflineMapScene";
 import { d3ChartRenderer } from "./templates/D3ChartScene";
 import { whiteboardRenderer } from "./templates/WhiteboardScene";
@@ -182,7 +186,11 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
     ctx.fillText(formattedNumber, 0, 0);
     ctx.restore();
 
-    const contextBody = spec.contextText || spec.subtitle || cleanCaption;
+    const rawContextBody = spec.contextText || spec.subtitle || "";
+    const contextBody =
+      rawContextBody && !isDuplicateOrPrefixOverlay(rawContextBody, cleanCaption)
+        ? rawContextBody
+        : "";
     if (contextBody) {
       ctx.save();
       const ctxFontSize = Math.round(isVertical ? width * 0.04 : width * 0.024);
@@ -386,7 +394,6 @@ export function resolveSceneFromSegment(
       type: "big-number",
       provenance: "ORIGINAL_GRAPHIC",
       formattedValue: match ? match[1] : "100 %",
-      contextText: cleanCaption,
     };
   }
 
@@ -476,7 +483,7 @@ export function buildSceneRenderContext(params: {
     segmentTime,
     segmentDuration,
     progress,
-    cleanCaption: params.cleanCaption,
+    cleanCaption: params.cleanCaption || params.segment.text || "",
     words: params.words || [],
     motionPreset: params.motionPreset || "Actu",
     stylePreset,
@@ -531,19 +538,20 @@ export function renderVisualSceneFrame(
   spec: NewsSceneSpec,
   context: SceneRenderContext
 ): void {
-  const renderer = sceneRegistry.get(spec.type) as
+  const sanitizedSpec = sanitizeSceneForCaptionParity(spec, context.cleanCaption);
+  const renderer = sceneRegistry.get(sanitizedSpec.type) as
     | SceneTemplateRenderer<NewsSceneSpec>
     | undefined;
 
   if (renderer) {
-    renderer.render(ctx, spec, context);
+    renderer.render(ctx, sanitizedSpec, context);
   } else {
     actuDirectRenderer.render(
       ctx,
       {
         type: "actu-direct",
-        provenance: spec.provenance,
-        sourceLabel: spec.sourceLabel,
+        provenance: sanitizedSpec.provenance,
+        sourceLabel: sanitizedSpec.sourceLabel,
       },
       context
     );

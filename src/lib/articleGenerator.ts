@@ -11,6 +11,7 @@ import {
   ManuscriptType,
   MediaAssetType,
   Mood,
+  NewsCategory,
   NewsSceneSpec,
   PersistedExtractedFact,
   ScriptProvenance,
@@ -44,6 +45,7 @@ import {
   type TraceableResearchDossier,
   validateSynthesizedNarrative,
 } from "@/lib/editorialIntelligence";
+import { trimAtWordBoundary } from "@/lib/frenchSentenceUtils";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
 import {
   evaluateScriptGenerationReadiness,
@@ -240,6 +242,7 @@ export interface GenerateManuscriptOptions {
   onProgress?: (message: string) => void;
   editorialFormat?: EditorialFormatId;
   storyNumber?: number;
+  newsCategory?: NewsCategory;
   broadcastCategory?: BroadcastNewsCategory;
   pacingMode?: "deep-dive" | "flash" | "standard";
   includeColdOpenHook?: boolean;
@@ -262,6 +265,87 @@ export interface GenerateManuscriptOptions {
     canonicalPublisher?: string;
     sourceTier?: SourceTier;
   };
+}
+
+const WIRE_OR_BRAND_FRANCE_RE =
+  /\b(?:agence\s+france[-\s]?presse|afp|france\s*24|france\s*info|franceinfo|france\s*inter|france\s*tv|france\s*t[ée]l[ée]visions|rfi)\b/gi;
+
+const FRANCE_MENTION_RE =
+  /\b(?:france|fran[çc]ais(?:e|es)?|paris|[ée]lys[ée]e|matignon|assembl[ée]e\s+nationale|s[ée]nat|hexagone|lyon|marseille|toulouse|bordeaux|lille|nantes|strasbourg|rennes|nice|montpellier|normandie|bretagne|occitanie|[îi]le-de-france|bpi\s*france|sncf|edf|insee|banque\s+de\s+france|arcom|cnil)\b/i;
+
+const INTERNATIONAL_GEO_RE =
+  /\b(?:[ée]tats-unis|washington|maison\s+blanche|new\s+york|trump|chine|p[ée]kin|beijing|ta[ïi]wan|japon|tokyo|cor[ée]e|ukraine|kyiv|kiev|russie|moscou|kremlin|iran|t[ée]h[ée]ran|isra[ëe]l|gaza|liban|beyrouth|syrie|moyen-orient|proche-orient|afrique|asie|am[ée]rique|br[ée]sil|inde|australie|canada|royaume-uni|londres|allemagne|berlin|espagne|madrid|italie|rome|bruxelles|union\s+europ[ée]enne|otan|onu)\b/i;
+
+export function storyInvolvesFrance(params: {
+  title?: string;
+  content?: string;
+  facts?: Array<Pick<ExtractedFact, "fact" | "where">>;
+  category?: NewsCategory | string;
+  broadcastCategory?: BroadcastNewsCategory;
+}): boolean {
+  if (params.category === "france") return true;
+  const parts = [
+    params.title || "",
+    params.content || "",
+    ...(params.facts || []).map((f) => `${f.fact || ""} ${f.where || ""}`),
+  ]
+    .join(" ")
+    .replace(WIRE_OR_BRAND_FRANCE_RE, " ");
+  if (FRANCE_MENTION_RE.test(parts)) return true;
+  if (
+    params.broadcastCategory === "France" &&
+    !INTERNATIONAL_GEO_RE.test(parts) &&
+    params.category !== "international" &&
+    params.category !== "europe"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveEffectiveBroadcastCategory(params: {
+  requestedBroadcastCategory?: BroadcastNewsCategory;
+  newsCategory?: NewsCategory;
+  title?: string;
+  content?: string;
+  facts?: Array<Pick<ExtractedFact, "fact" | "where">>;
+}): BroadcastNewsCategory | undefined {
+  const involvesFrance = storyInvolvesFrance({
+    title: params.title,
+    content: params.content,
+    facts: params.facts,
+    category: params.newsCategory,
+    broadcastCategory: params.requestedBroadcastCategory,
+  });
+
+  if (params.requestedBroadcastCategory) {
+    if (params.requestedBroadcastCategory === "France" && !involvesFrance) {
+      return "International";
+    }
+    return params.requestedBroadcastCategory;
+  }
+
+  if (params.newsCategory === "france") return involvesFrance ? "France" : "International";
+  if (params.newsCategory === "europe") return "Europe";
+  if (params.newsCategory === "international") return "International";
+  if (params.newsCategory === "economie") return "Économie";
+
+  if (!involvesFrance) {
+    const corpus = [
+      params.title || "",
+      params.content || "",
+      ...(params.facts || []).map((f) => `${f.fact || ""} ${f.where || ""}`),
+    ]
+      .join(" ")
+      .replace(WIRE_OR_BRAND_FRANCE_RE, " ");
+    if (INTERNATIONAL_GEO_RE.test(corpus)) {
+      return "International";
+    }
+  } else if (params.title || params.content) {
+    return "France";
+  }
+
+  return undefined;
 }
 
 const GEO_LOOKUP: Array<{
@@ -376,8 +460,7 @@ function extractVerifiedChartSpec(
     type: "d3-chart",
     provenance: "PUBLIC_DATA",
     chartKind: topData.length === 2 ? "comparison" : "bar",
-    title: headline.slice(0, 64),
-    subtitle: pourquoiText,
+    title: trimAtWordBoundary(headline, 64),
     unit: topData[0]?.unit || "",
     data: topData.map((d, idx) => ({
       label: d.label,
@@ -467,8 +550,9 @@ export function buildDeterministicHookVariants(params: {
   facts: ExtractedFact[];
   beats?: Partial<EditorialBeats>;
   teaseStoryTitle?: string;
+  involvesFrance?: boolean;
 }): string[] {
-  const { primaryHook, title, facts, beats, teaseStoryTitle } = params;
+  const { primaryHook, title, facts, beats, teaseStoryTitle, involvesFrance = true } = params;
   const candidates: string[] = [];
   const seen = new Set<string>();
 
@@ -486,11 +570,7 @@ export function buildDeterministicHookVariants(params: {
 
   const numberFact = facts.find((f) => f.number) || facts[0];
   if (numberFact?.number) {
-    const cleanTopic = title
-      .replace(/[:\-–|].*$/, "")
-      .split(/\s+/)
-      .slice(0, 6)
-      .join(" ");
+    const cleanTopic = trimAtWordBoundary(title.replace(/(?:\s+[-–|]\s+|[:–|]).*$/, ""), 48);
     pushUnique(`${numberFact.number} : ${cleanTopic || numberFact.fact}`);
   }
 
@@ -500,25 +580,27 @@ export function buildDeterministicHookVariants(params: {
   }
 
   if (beats?.pourLaFrance) {
-    pushUnique(`En France : ${beats.pourLaFrance}`);
+    pushUnique(
+      involvesFrance
+        ? `En France : ${beats.pourLaFrance}`
+        : beats.pourLaFrance
+    );
   }
   if (beats?.pourquoi) {
     pushUnique(`Pourquoi maintenant ? ${beats.pourquoi}`);
   }
 
   if (teaseStoryTitle) {
-    const shortTopic = teaseStoryTitle
-      .replace(/[:\-–|].*$/, "")
-      .split(/\s+/)
-      .slice(0, 5)
-      .join(" ");
+    const shortTopic = trimAtWordBoundary(teaseStoryTitle.replace(/(?:\s+[-–|]\s+|[:–|]).*$/, ""), 42);
     if (shortTopic) {
-      const base = (facts[0]?.fact || title).replace(/[.?!]+$/, "");
-      pushUnique(`${base.split(/\s+/).slice(0, 7).join(" ")} — et à suivre : ${shortTopic}.`);
+      const base = sanitizeSpokenFrenchSentence(facts[0]?.fact || title, 9).replace(/[.?!]+$/, "");
+      if (base) {
+        pushUnique(`${base} — et à suivre : ${shortTopic}.`);
+      }
     }
   }
 
-  const shortTitle = title.replace(/[:\-–|].*$/, "").trim();
+  const shortTitle = trimAtWordBoundary(title.replace(/(?:\s+[-–|]\s+|[:–|]).*$/, "").trim(), 54);
   if (shortTitle) {
     pushUnique(`${shortTitle} : ce qui change dès aujourd'hui.`);
     pushUnique(`Ce que révèle l'actualité sur ${shortTitle}.`);
@@ -673,6 +755,12 @@ Réponds UNIQUEMENT en JSON strict :
                 facts,
                 beats: { quoi, pourquoi, pourLaFrance },
                 teaseStoryTitle,
+                involvesFrance: storyInvolvesFrance({
+                  title,
+                  content: sourceArticle?.content,
+                  facts,
+                  broadcastCategory,
+                }),
               });
               const mergedVariants: string[] = [];
               const seenKeys = new Set<string>();
@@ -751,6 +839,12 @@ Réponds UNIQUEMENT en JSON strict :
       facts,
       beats: fallbackBeats,
       teaseStoryTitle,
+      involvesFrance: storyInvolvesFrance({
+        title,
+        content: sourceArticle?.content,
+        facts,
+        broadcastCategory,
+      }),
     }),
   ];
   const dedupedVariants: string[] = [];
@@ -1148,7 +1242,20 @@ export async function generateManuscriptFromInput(
   });
 
   const formattedSourceDate = formatFrenchSourceDate(eventDate || pubdate);
-  const broadcastCategory = options.broadcastCategory;
+  const broadcastCategory = resolveEffectiveBroadcastCategory({
+    requestedBroadcastCategory: options.broadcastCategory,
+    newsCategory: options.newsCategory,
+    title,
+    content,
+    facts: normalizedFacts,
+  });
+  const involvesFrance = storyInvolvesFrance({
+    title,
+    content,
+    facts: normalizedFacts,
+    category: options.newsCategory,
+    broadcastCategory,
+  });
   const storyNumber = options.storyNumber;
 
   // ============================================================================
@@ -1204,7 +1311,7 @@ export async function generateManuscriptFromInput(
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
           kicker: broadcastCategory ? `LE JOUR EN CLAIR · ${broadcastCategory.toUpperCase()}` : "LE JOUR EN CLAIR",
-          headline: synthesized.hook,
+          headline: "",
           highlightWords: pickHighlightWords(synthesized.hook),
           alignment: "center",
         }),
@@ -1239,7 +1346,7 @@ export async function generateManuscriptFromInput(
                 type: "kinetic-type",
                 provenance: "ORIGINAL_GRAPHIC",
                 kicker: "QUOI ?",
-                headline: synthesized.beats.quoi,
+                headline: "",
                 highlightWords: pickHighlightWords(synthesized.beats.quoi),
                 alignment: "left",
               },
@@ -1283,7 +1390,6 @@ export async function generateManuscriptFromInput(
               countryCode: geoTarget.countryCode,
               regionFocus: geoTarget.regionFocus,
               title: "POURQUOI ?",
-              subtitle: synthesized.beats.pourquoi,
             };
           }
           if (chartSpec) {
@@ -1297,7 +1403,7 @@ export async function generateManuscriptFromInput(
             elements: [
               {
                 kind: "box",
-                label: `FAIT : ${synthesized.beats.quoi.slice(0, 56)}`,
+                label: `FAIT : ${trimAtWordBoundary(synthesized.beats.quoi, 52)}`,
                 xNorm: 0.08,
                 yNorm: 0.25,
                 wNorm: 0.84,
@@ -1312,7 +1418,7 @@ export async function generateManuscriptFromInput(
               },
               {
                 kind: "callout",
-                label: `CAUSE : ${synthesized.beats.pourquoi.slice(0, 62)}`,
+                label: `CAUSE : ${trimAtWordBoundary(synthesized.beats.pourquoi, 58)}`,
                 xNorm: 0.08,
                 yNorm: 0.53,
                 wNorm: 0.84,
@@ -1323,12 +1429,14 @@ export async function generateManuscriptFromInput(
         },
       });
 
-      // 3. ET POUR LA FRANCE ? (5-7s) -> big-number or kinetic-type
+      // 3. ET POUR LA FRANCE ? / PORTÉE & ENJEUX (5-7s) -> big-number or kinetic-type
       const pourLaFranceText = synthesized.beats.pourLaFrance || synthesized.beats.quoi;
       const franceNum = extractBigNumberFromText(pourLaFranceText, facts);
+      const impactSlotName = involvesFrance ? "ET POUR LA FRANCE ?" : "PORTÉE & ENJEUX";
+      const impactBadge = involvesFrance ? "🇫🇷 ET POUR LA FRANCE ?" : "🌍 PORTÉE & ENJEUX";
       plannedSlots.push({
         slotType: "FRANCE",
-        slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ET POUR LA FRANCE ?"),
+        slotLabel: makeSlotLabel(storyNumber, broadcastCategory, impactSlotName),
         narrativeRole: "CONCRETE_IMPACT",
         text: pourLaFranceText,
         mood: "hopeful",
@@ -1345,14 +1453,13 @@ export async function generateManuscriptFromInput(
                 provenance: "ORIGINAL_GRAPHIC",
                 formattedValue: franceNum.formattedValue,
                 unit: franceNum.unit,
-                badgeLabel: "🇫🇷 ET POUR LA FRANCE ?",
-                contextText: pourLaFranceText,
+                badgeLabel: impactBadge,
               }
             : {
                 type: "kinetic-type",
                 provenance: "ORIGINAL_GRAPHIC",
-                kicker: "ET POUR LA FRANCE ?",
-                headline: pourLaFranceText,
+                kicker: impactSlotName,
+                headline: "",
                 highlightWords: pickHighlightWords(pourLaFranceText),
                 alignment: "center",
               },
@@ -1395,7 +1502,6 @@ export async function generateManuscriptFromInput(
               formattedValue: flashNum.formattedValue,
               unit: flashNum.unit,
               badgeLabel: `FLASH · ${formatCategoryBadge(broadcastCategory)}`,
-              contextText: synthesized.flashLines[0],
             };
           }
           if (flashGeo) {
@@ -1410,14 +1516,13 @@ export async function generateManuscriptFromInput(
               placeName: flashGeo.placeName,
               countryCode: flashGeo.countryCode,
               regionFocus: flashGeo.regionFocus,
-              subtitle: synthesized.flashLines[0],
             };
           }
           return {
             type: "kinetic-type",
             provenance: "ORIGINAL_GRAPHIC",
             kicker: formatCategoryBadge(broadcastCategory),
-            headline: synthesized.flashLines[0],
+            headline: "",
             highlightWords: pickHighlightWords(synthesized.flashLines[0]),
             alignment: "center",
           };
@@ -1442,7 +1547,7 @@ export async function generateManuscriptFromInput(
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
           kicker: isSensitive ? "À RETENIR" : "VOTRE AVIS",
-          headline: synthesized.closing,
+          headline: "",
           highlightWords: pickHighlightWords(synthesized.closing),
           alignment: "center",
         }),
@@ -1806,6 +1911,7 @@ export async function generateManuscriptFromInput(
       title,
       facts: normalizedFacts,
       beats: derivedBeats,
+      involvesFrance,
     }),
   ]) {
     const cleanVar = sanitizeSpokenFrenchSentence(cand, 15);
@@ -2001,7 +2107,13 @@ export async function generateScriptFromCombinedResearch(
     tab.manuscript?.meta?.pubdate ||
     new Date().toISOString();
   const formattedSourceDate = formatFrenchSourceDate(tab.eventDate || pubdate);
-  const broadcastCategory = tab.broadcastCategory;
+  const broadcastCategory = resolveEffectiveBroadcastCategory({
+    requestedBroadcastCategory: tab.broadcastCategory,
+    newsCategory: tab.category,
+    title,
+    content: tab.originalArticle?.content,
+    facts: tab.sourceMetadata?.facts,
+  });
   const storyNumber = tab.storyOrder;
   const durationOption = tab.durationOption || tab.manuscript?.meta?.durationOption || "standard";
   const isSensitive = Boolean(
@@ -2231,7 +2343,7 @@ export async function generateScriptFromCombinedResearch(
         type: "kinetic-type",
         provenance: "ORIGINAL_GRAPHIC",
         kicker: "LE JOUR EN CLAIR",
-        headline: hookText,
+        headline: "",
         highlightWords: pickHighlightWords(hookText),
         alignment: "center",
       },
@@ -2259,7 +2371,7 @@ export async function generateScriptFromCombinedResearch(
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
           kicker: "FAITS ÉTABLIS",
-          headline: factsEstablishedText,
+          headline: "",
           highlightWords: pickHighlightWords(factsEstablishedText),
           alignment: "left",
         },
@@ -2292,7 +2404,7 @@ export async function generateScriptFromCombinedResearch(
           elements: [
             {
               kind: "box",
-              label: factsEstablishedText.slice(0, 56),
+              label: trimAtWordBoundary(factsEstablishedText, 56),
               xNorm: 0.08,
               yNorm: 0.25,
               wNorm: 0.84,
@@ -2307,7 +2419,7 @@ export async function generateScriptFromCombinedResearch(
             },
             {
               kind: "callout",
-              label: contextText.slice(0, 62),
+              label: trimAtWordBoundary(contextText, 62),
               xNorm: 0.08,
               yNorm: 0.53,
               wNorm: 0.84,
@@ -2340,7 +2452,7 @@ export async function generateScriptFromCombinedResearch(
               type: "kinetic-type",
               provenance: "ORIGINAL_GRAPHIC",
               kicker: "POINTS DE VUE",
-              headline: quotesBeatText,
+              headline: "",
               highlightWords: pickHighlightWords(quotesBeatText),
               alignment: "left",
             },
@@ -2365,14 +2477,13 @@ export async function generateScriptFromCombinedResearch(
             formattedValue: num.formattedValue,
             unit: num.unit,
             badgeLabel: "IMPACT CONCRET",
-            contextText: impactText,
           };
         }
         return {
           type: "kinetic-type" as const,
           provenance: "ORIGINAL_GRAPHIC" as const,
           kicker: "IMPACT CONCRET",
-          headline: impactText,
+          headline: "",
           highlightWords: pickHighlightWords(impactText),
           alignment: "center" as const,
         };
@@ -2396,7 +2507,7 @@ export async function generateScriptFromCombinedResearch(
         type: "kinetic-type",
         provenance: "ORIGINAL_GRAPHIC",
         kicker: "POINT DE VIGILANCE",
-        headline: vigilanceText,
+        headline: "",
         highlightWords: pickHighlightWords(vigilanceText),
         alignment: "center",
       },

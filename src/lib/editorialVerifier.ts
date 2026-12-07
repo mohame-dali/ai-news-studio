@@ -5,6 +5,10 @@ import {
   SegmentType,
 } from "@/types";
 import { fr } from "./i18n";
+import {
+  endsWithDanglingFrenchWord,
+  trimFrenchSentenceSafely,
+} from "./frenchSentenceUtils";
 
 export interface VerificationAlert {
   id: string;
@@ -439,13 +443,7 @@ function cleanSpokenLine(raw: string, maxWords = 14): string {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "";
-  const capped = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-  const words = capped.split(/\s+/).filter(Boolean);
-  if (words.length <= maxWords) {
-    return /[.?!…]$/.test(capped) ? capped : `${capped}.`;
-  }
-  const truncated = words.slice(0, maxWords).join(" ").replace(/[,;:\-]+$/, "").trim();
-  return /[.?!…]$/.test(truncated) ? truncated : `${truncated}.`;
+  return trimFrenchSentenceSafely(cleaned, maxWords, { softSlack: 6, minWords: 6 });
 }
 
 export interface EvaluateScriptQualityOptions {
@@ -744,15 +742,24 @@ export function buildFactGroundedFallbackScript(params: {
     return cleanSpokenLine(enriched, maxWords) || cleanSpokenLine(baseFact, maxWords);
   };
 
+  const buildSafeTopicSnippet = (rawTitle: string, maxTokens: number): string => {
+    const tokens = rawTitle
+      .replace(/(?:\s+[-–|]\s+|[:–|]).*$/, "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, maxTokens);
+    while (tokens.length > 2 && endsWithDanglingFrenchWord(tokens.join(" "))) {
+      tokens.pop();
+    }
+    return tokens.join(" ");
+  };
+
   const primaryFact = safeFacts.find((f) => Boolean(f.number)) || safeFacts[0];
   let hook = formatGroundedSentence(primaryFact, title, 15);
   if (teaseStoryTitle) {
     const hookWords = hook.split(/\s+/).filter(Boolean);
-    const shortTopic = teaseStoryTitle
-      .replace(/[:\-–|].*$/, "")
-      .split(/\s+/)
-      .slice(0, 4)
-      .join(" ");
+    const shortTopic = buildSafeTopicSnippet(teaseStoryTitle, 4);
     if (hookWords.length <= 9 && shortTopic) {
       const candidate = cleanSpokenLine(
         `${hook.replace(/[.?!]+$/, "")} — et à suivre : ${shortTopic}.`,
@@ -770,11 +777,7 @@ export function buildFactGroundedFallbackScript(params: {
     14
   );
 
-  const storyTopicSnippet = title
-    .replace(/[:\-–|].*$/, "")
-    .split(/\s+/)
-    .slice(0, 5)
-    .join(" ");
+  const storyTopicSnippet = buildSafeTopicSnippet(title, 5);
 
   const closing = isSensitive
     ? formatGroundedSentence(
@@ -783,7 +786,7 @@ export function buildFactGroundedFallbackScript(params: {
         14
       )
     : cleanSpokenLine(
-        storyTopicSnippet
+        storyTopicSnippet && !endsWithDanglingFrenchWord(storyTopicSnippet)
           ? `Sur ${storyTopicSnippet}, quel impact vous concerne le plus ?`
           : "Quel impact concret retenez-vous de cette décision ?",
         14

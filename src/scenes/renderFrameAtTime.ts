@@ -37,6 +37,7 @@ import {
 import {
   buildSegmentRenderSpec,
   DEFAULT_RENDER_FPS,
+  sanitizeSceneForCaptionParity,
   type RenderSpec,
   type TimelineSpec,
 } from "@/scenes/renderSpec";
@@ -335,10 +336,13 @@ export function renderFrameAtTime(
       (imgElem && imgElem.naturalWidth > 0)
   );
 
-  const resolvedScene = resolveSceneFromSegment(seg, {
+  const rawResolvedScene = resolveSceneFromSegment(seg, {
     cleanCaption,
     hasRealExternalMedia,
   });
+  const resolvedScene = rawResolvedScene
+    ? sanitizeSceneForCaptionParity(rawResolvedScene, cleanCaption)
+    : null;
 
   const scopedKey = `${slot.tabIndex}:${slot.segmentId}`;
   const runtimeWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);

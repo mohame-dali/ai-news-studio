@@ -8,6 +8,7 @@ import {
 } from "@/types";
 import { EDITORIAL_RULES_PROMPT } from "@/lib/constants";
 import { seoConfig } from "@/config/seoConfig";
+import { trimFrenchSentenceSafely } from "@/lib/frenchSentenceUtils";
 
 export interface OllamaConnectionStatus {
   reachable: boolean;
@@ -895,13 +896,7 @@ export function sanitizeSpokenFrenchSentence(raw: string, maxWords = 14): string
 
   if (!cleaned) return "";
   cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-
-  const words = cleaned.split(/\s+/).filter(Boolean);
-  if (words.length > maxWords) {
-    const truncated = words.slice(0, maxWords).join(" ").replace(/[,;:\-]+$/, "").trim();
-    return /[.?!…]$/.test(truncated) ? truncated : `${truncated}.`;
-  }
-  return /[.?!…]$/.test(cleaned) ? cleaned : `${cleaned}.`;
+  return trimFrenchSentenceSafely(cleaned, maxWords, { softSlack: 6, minWords: 6 });
 }
 
 export interface ExtractFactsOptions {

@@ -57,6 +57,7 @@ import {
   verifyScriptAgainstSource,
 } from "@/lib/editorialVerifier";
 import { recomputeTabEditorialIntelligence } from "@/lib/editorialIntelligence";
+import { storyInvolvesFrance } from "@/lib/articleGenerator";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import {
   evaluateScriptGenerationReadiness,
@@ -804,22 +805,42 @@ export const EditorialWorkspace: FC<Props> = ({
             />
           </Col>
           <Col xs={24} md={8}>
-            <Text strong className="text-[11px] uppercase tracking-wider text-gray-500 block mb-1">
-              ET POUR LA FRANCE ?
-            </Text>
-            <Input.TextArea
-              rows={2}
-              size="small"
-              value={activeBeats.pourLaFrance || ""}
-              placeholder="Impact direct pour les Français ou l'économie"
-              disabled={currentStatus === "approved"}
-              onChange={(e) =>
-                onUpdateEditorialBeats?.({
-                  ...activeBeats,
-                  pourLaFrance: e.target.value,
-                })
-              }
-            />
+            {(() => {
+              const showFranceLabel =
+                tab.broadcastCategory !== "International" &&
+                tab.broadcastCategory !== "Europe" &&
+                storyInvolvesFrance({
+                  title: source?.title || tab.manuscript?.meta?.title,
+                  content: source?.content,
+                  facts: tab.sourceMetadata?.facts,
+                  category: tab.category,
+                  broadcastCategory: tab.broadcastCategory,
+                });
+              return (
+                <>
+                  <Text strong className="text-[11px] uppercase tracking-wider text-gray-500 block mb-1">
+                    {showFranceLabel ? "ET POUR LA FRANCE ?" : "PORTÉE & ENJEUX"}
+                  </Text>
+                  <Input.TextArea
+                    rows={2}
+                    size="small"
+                    value={activeBeats.pourLaFrance || ""}
+                    placeholder={
+                      showFranceLabel
+                        ? "Impact direct pour les Français ou l'économie"
+                        : "Conséquences concrètes et portée internationale"
+                    }
+                    disabled={currentStatus === "approved"}
+                    onChange={(e) =>
+                      onUpdateEditorialBeats?.({
+                        ...activeBeats,
+                        pourLaFrance: e.target.value,
+                      })
+                    }
+                  />
+                </>
+              );
+            })()}
           </Col>
         </Row>
 
