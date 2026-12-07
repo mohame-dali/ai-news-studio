@@ -925,7 +925,7 @@ export const d3ChartRenderer: SceneTemplateRenderer<D3ChartSceneSpec> = {
         );
 
         const valLabel =
-          nodeEase >= 0.96 && node.formattedValue
+          node.formattedValue
             ? node.formattedValue
             : formatChartValue(node.rawValue * nodeEase, spec.unit);
         ctx.font = `800 ${geom.valueFontSize}px sans-serif`;

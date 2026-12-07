@@ -1431,6 +1431,10 @@ export async function handleMediaRequest(
           typeof parsed.negativePrompt === 'string' ? parsed.negativePrompt : undefined,
         width: typeof parsed.width === 'number' ? parsed.width : undefined,
         height: typeof parsed.height === 'number' ? parsed.height : undefined,
+        aspectRatio:
+          typeof parsed.aspectRatio === 'string' ? parsed.aspectRatio : undefined,
+        orientation:
+          typeof parsed.orientation === 'string' ? parsed.orientation : undefined,
         steps: typeof parsed.steps === 'number' ? parsed.steps : undefined,
         seed: typeof parsed.seed === 'number' ? parsed.seed : undefined,
         checkpoint: typeof parsed.checkpoint === 'string' ? parsed.checkpoint : undefined,
@@ -1952,6 +1956,8 @@ export async function generateComfyUiImageServer(options: {
   negativePrompt?: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
   steps?: number;
   seed?: number;
   checkpoint?: string;
@@ -1977,17 +1983,20 @@ export async function generateComfyUiImageServer(options: {
     return { ok: false, statusCode: 400, error: 'Prompt vide.' };
   }
 
-  const align8 = (n: number, def: number) =>
-    Math.min(1344, Math.max(512, Math.round((Number.isFinite(n) ? n : def) / 8) * 8));
-  const useVramSafe916 =
-    (options.width === undefined && options.height === undefined) ||
-    (options.width === 1080 && options.height === 1920);
-  const width = useVramSafe916
-    ? COMFYUI_DEFAULT_WIDTH
-    : align8(options.width ?? COMFYUI_DEFAULT_WIDTH, COMFYUI_DEFAULT_WIDTH);
-  const height = useVramSafe916
-    ? COMFYUI_DEFAULT_HEIGHT
-    : align8(options.height ?? COMFYUI_DEFAULT_HEIGHT, COMFYUI_DEFAULT_HEIGHT);
+  const resolvedGeo = resolveAiProviderGeometry({
+    width: options.width,
+    height: options.height,
+    aspectRatio: options.aspectRatio,
+    orientation: options.orientation,
+    maxWidth: 1344,
+    maxHeight: 1344,
+    minDim: 512,
+    alignMultiple: 8,
+    standardVertical: { width: COMFYUI_DEFAULT_WIDTH, height: COMFYUI_DEFAULT_HEIGHT },
+    standardLandscape: { width: 1280, height: 720 },
+  });
+  const width = resolvedGeo.width;
+  const height = resolvedGeo.height;
   const steps = Math.min(40, Math.max(4, Math.round(options.steps ?? 20)));
   const seed =
     typeof options.seed === 'number' && Number.isFinite(options.seed)
@@ -2404,11 +2413,182 @@ export function cloudflareModelSupportsSeed(model: string): boolean {
   return true;
 }
 
+export type SupportedAiAspectRatio =
+  | '9:16'
+  | '16:9'
+  | '1:1'
+  | '4:3'
+  | '3:4'
+  | '3:2'
+  | '2:3';
+
+const SUPPORTED_AI_ASPECT_RATIOS = new Set<SupportedAiAspectRatio>([
+  '9:16',
+  '16:9',
+  '1:1',
+  '4:3',
+  '3:4',
+  '3:2',
+  '2:3',
+]);
+
+function inferAspectRatioFromDimensions(
+  width: number,
+  height: number
+): SupportedAiAspectRatio {
+  const ratio = width / Math.max(1, height);
+  if (Math.abs(ratio - 16 / 9) <= 0.16) return '16:9';
+  if (Math.abs(ratio - 9 / 16) <= 0.12) return '9:16';
+  if (Math.abs(ratio - 4 / 3) <= 0.12) return '4:3';
+  if (Math.abs(ratio - 3 / 4) <= 0.12) return '3:4';
+  if (Math.abs(ratio - 3 / 2) <= 0.12) return '3:2';
+  if (Math.abs(ratio - 2 / 3) <= 0.12) return '2:3';
+  if (Math.abs(ratio - 1) <= 0.12) return '1:1';
+  return width > height ? '16:9' : '9:16';
+}
+
+function defaultDimsForAspectRatio(ratio: SupportedAiAspectRatio): {
+  width: number;
+  height: number;
+} {
+  switch (ratio) {
+    case '16:9':
+      return { width: 1920, height: 1080 };
+    case '1:1':
+      return { width: 1024, height: 1024 };
+    case '4:3':
+      return { width: 1200, height: 900 };
+    case '3:4':
+      return { width: 900, height: 1200 };
+    case '3:2':
+      return { width: 1200, height: 800 };
+    case '2:3':
+      return { width: 800, height: 1200 };
+    case '9:16':
+    default:
+      return { width: 1080, height: 1920 };
+  }
+}
+
+export function resolveAiProviderGeometry(options: {
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  orientation?: string;
+  maxWidth: number;
+  maxHeight: number;
+  minDim?: number;
+  alignMultiple?: number;
+  standardVertical?: { width: number; height: number };
+  standardLandscape?: { width: number; height: number };
+}): {
+  aspectRatio: SupportedAiAspectRatio;
+  orientation: 'portrait' | 'landscape';
+  width: number;
+  height: number;
+  targetWidth: number;
+  targetHeight: number;
+} {
+  const minDim = options.minDim ?? 256;
+  const alignMultiple = options.alignMultiple ?? 1;
+  const hasWidth =
+    typeof options.width === 'number' && Number.isFinite(options.width) && options.width > 0;
+  const hasHeight =
+    typeof options.height === 'number' && Number.isFinite(options.height) && options.height > 0;
+
+  const rawRatio = (options.aspectRatio || '').trim() as SupportedAiAspectRatio;
+  const rawOrientation = (options.orientation || '').trim().toLowerCase();
+
+  let aspectRatio: SupportedAiAspectRatio;
+  if (SUPPORTED_AI_ASPECT_RATIOS.has(rawRatio)) {
+    aspectRatio = rawRatio;
+  } else if (rawOrientation === 'landscape') {
+    aspectRatio = '16:9';
+  } else if (rawOrientation === 'portrait') {
+    aspectRatio = '9:16';
+  } else if (hasWidth && hasHeight) {
+    aspectRatio = inferAspectRatioFromDimensions(options.width!, options.height!);
+  } else {
+    aspectRatio = '9:16';
+  }
+
+  const orientation: 'portrait' | 'landscape' =
+    aspectRatio === '16:9' || aspectRatio === '4:3' || aspectRatio === '3:2'
+      ? 'landscape'
+      : rawOrientation === 'landscape' && aspectRatio === '1:1'
+        ? 'landscape'
+        : 'portrait';
+
+  const defaults = defaultDimsForAspectRatio(aspectRatio);
+  const targetWidth = hasWidth ? Math.round(options.width!) : defaults.width;
+  const targetHeight = hasHeight ? Math.round(options.height!) : defaults.height;
+
+  const isStandard916 =
+    aspectRatio === '9:16' &&
+    ((!hasWidth && !hasHeight) || (targetWidth === 1080 && targetHeight === 1920));
+  const isStandard169 =
+    aspectRatio === '16:9' &&
+    ((!hasWidth && !hasHeight) || (targetWidth === 1920 && targetHeight === 1080));
+
+  if (isStandard916 && options.standardVertical) {
+    return {
+      aspectRatio,
+      orientation: 'portrait',
+      width: options.standardVertical.width,
+      height: options.standardVertical.height,
+      targetWidth: 1080,
+      targetHeight: 1920,
+    };
+  }
+  if (isStandard169 && options.standardLandscape) {
+    return {
+      aspectRatio,
+      orientation: 'landscape',
+      width: options.standardLandscape.width,
+      height: options.standardLandscape.height,
+      targetWidth: 1920,
+      targetHeight: 1080,
+    };
+  }
+
+  let scaledW = targetWidth;
+  let scaledH = targetHeight;
+  if (scaledW > options.maxWidth || scaledH > options.maxHeight) {
+    const downScale = Math.min(options.maxWidth / scaledW, options.maxHeight / scaledH);
+    scaledW = scaledW * downScale;
+    scaledH = scaledH * downScale;
+  }
+  if (scaledW < minDim || scaledH < minDim) {
+    const upScale = Math.max(minDim / Math.max(1, scaledW), minDim / Math.max(1, scaledH));
+    scaledW = Math.min(options.maxWidth, scaledW * upScale);
+    scaledH = Math.min(options.maxHeight, scaledH * upScale);
+  }
+
+  const snap = (val: number, maxVal: number) => {
+    const stepped = Math.round(val / alignMultiple) * alignMultiple;
+    return Math.min(
+      Math.floor(maxVal / alignMultiple) * alignMultiple,
+      Math.max(Math.ceil(minDim / alignMultiple) * alignMultiple, stepped)
+    );
+  };
+
+  return {
+    aspectRatio,
+    orientation,
+    width: snap(scaledW, options.maxWidth),
+    height: snap(scaledH, options.maxHeight),
+    targetWidth,
+    targetHeight,
+  };
+}
+
 export function buildCloudflareImagePayload(options: {
   prompt: string;
   model?: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
   seed?: number;
 }): Record<string, unknown> {
   const model = resolveCloudflareImageModel(options.model);
@@ -2416,16 +2596,17 @@ export function buildCloudflareImagePayload(options: {
   const payload: Record<string, unknown> = { prompt };
 
   if (cloudflareModelSupportsDimensions(model)) {
-    const width =
-      typeof options.width === 'number' && Number.isFinite(options.width)
-        ? Math.min(1344, Math.max(256, Math.round(options.width)))
-        : 1080;
-    const height =
-      typeof options.height === 'number' && Number.isFinite(options.height)
-        ? Math.min(1920, Math.max(256, Math.round(options.height)))
-        : 1920;
-    payload.width = width;
-    payload.height = height;
+    const resolved = resolveAiProviderGeometry({
+      width: options.width,
+      height: options.height,
+      aspectRatio: options.aspectRatio,
+      orientation: options.orientation,
+      maxWidth: 1344,
+      maxHeight: 1920,
+      minDim: 256,
+    });
+    payload.width = resolved.width;
+    payload.height = resolved.height;
   }
 
   if (
@@ -2568,6 +2749,8 @@ export async function generateCloudflareAiImageServer(options: {
   model?: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
   seed?: number;
   fetchImpl?: typeof fetch;
   mediaDir?: string;
@@ -2616,6 +2799,8 @@ export async function generateCloudflareAiImageServer(options: {
       model,
       width: options.width,
       height: options.height,
+      aspectRatio: options.aspectRatio,
+      orientation: options.orientation,
       seed: options.seed,
     });
 
@@ -2725,6 +2910,8 @@ export async function generatePollinationsImageServer(options: {
   prompt: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
   seed?: number;
   fetchImpl?: typeof fetch;
   mediaDir?: string;
@@ -2739,14 +2926,17 @@ export async function generatePollinationsImageServer(options: {
     };
   }
 
-  const width =
-    typeof options.width === 'number' && Number.isFinite(options.width)
-      ? Math.min(1344, Math.max(256, Math.round(options.width)))
-      : 1080;
-  const height =
-    typeof options.height === 'number' && Number.isFinite(options.height)
-      ? Math.min(1920, Math.max(256, Math.round(options.height)))
-      : 1920;
+  const resolvedGeo = resolveAiProviderGeometry({
+    width: options.width,
+    height: options.height,
+    aspectRatio: options.aspectRatio,
+    orientation: options.orientation,
+    maxWidth: 1344,
+    maxHeight: 1920,
+    minDim: 256,
+  });
+  const width = resolvedGeo.width;
+  const height = resolvedGeo.height;
 
   const fetchFn = options.fetchImpl || fetch;
   const seedParam =
@@ -2853,6 +3043,8 @@ export async function generateGoogleAiStudioImageServer(options: {
   prompt: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
   seed?: number;
   fetchImpl?: typeof fetch;
   mediaDir?: string;
@@ -2878,14 +3070,17 @@ export async function generateGoogleAiStudioImageServer(options: {
     return { ok: false, configured: true, statusCode: 400, error: 'Prompt vide.' };
   }
 
-  const width =
-    typeof options.width === 'number' && Number.isFinite(options.width)
-      ? Math.min(1344, Math.max(256, Math.round(options.width)))
-      : 1080;
-  const height =
-    typeof options.height === 'number' && Number.isFinite(options.height)
-      ? Math.min(1920, Math.max(256, Math.round(options.height)))
-      : 1920;
+  const resolvedGeo = resolveAiProviderGeometry({
+    width: options.width,
+    height: options.height,
+    aspectRatio: options.aspectRatio,
+    orientation: options.orientation,
+    maxWidth: 1920,
+    maxHeight: 1920,
+    minDim: 256,
+  });
+  const width = resolvedGeo.targetWidth;
+  const height = resolvedGeo.targetHeight;
 
   const fetchFn = options.fetchImpl || fetch;
   const endpoint =
@@ -2903,7 +3098,7 @@ export async function generateGoogleAiStudioImageServer(options: {
         generationConfig: {
           responseModalities: ['IMAGE'],
           imageConfig: {
-            aspectRatio: '9:16',
+            aspectRatio: resolvedGeo.aspectRatio,
           },
         },
       }),
@@ -3081,23 +3276,28 @@ export function buildAzureMaiImagePayload(options: {
   model?: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
 }): { model: string; prompt: string; width: number; height: number } {
   const prompt = options.prompt.replace(/\s+/g, ' ').trim();
   const model = options.model?.trim() || resolveAiProviderKeys().azureMaiModel;
-  const normalizeDim = (val: number | undefined, def: number, max: number) =>
-    typeof val === 'number' && Number.isFinite(val)
-      ? Math.min(max, Math.max(256, Math.round(val / 8) * 8))
-      : def;
-  const useStandardVertical =
-    (options.width === undefined && options.height === undefined) ||
-    (options.width === 1080 && options.height === 1920);
-  const width = useStandardVertical ? 768 : normalizeDim(options.width, 768, 1536);
-  const height = useStandardVertical ? 1344 : normalizeDim(options.height, 1344, 1536);
+  const resolvedGeo = resolveAiProviderGeometry({
+    width: options.width,
+    height: options.height,
+    aspectRatio: options.aspectRatio,
+    orientation: options.orientation,
+    maxWidth: 1536,
+    maxHeight: 1536,
+    minDim: 256,
+    alignMultiple: 8,
+    standardVertical: { width: 768, height: 1344 },
+    standardLandscape: { width: 1280, height: 720 },
+  });
   return {
     model,
     prompt,
-    width,
-    height,
+    width: resolvedGeo.width,
+    height: resolvedGeo.height,
   };
 }
 
@@ -3159,6 +3359,8 @@ export async function generateAzureMaiImageServer(options: {
   prompt: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
   seed?: number;
   model?: string;
   fetchImpl?: typeof fetch;
@@ -3204,6 +3406,8 @@ export async function generateAzureMaiImageServer(options: {
     model: activeModel,
     width: options.width,
     height: options.height,
+    aspectRatio: options.aspectRatio,
+    orientation: options.orientation,
   });
 
   const fetchFn = options.fetchImpl || fetch;
@@ -3322,6 +3526,8 @@ export async function generateAiImageServer(options: {
   negativePrompt?: string;
   width?: number;
   height?: number;
+  aspectRatio?: string;
+  orientation?: string;
   steps?: number;
   seed?: number;
   checkpoint?: string;
@@ -3340,6 +3546,8 @@ export async function generateAiImageServer(options: {
       prompt: options.prompt,
       width: options.width,
       height: options.height,
+      aspectRatio: options.aspectRatio,
+      orientation: options.orientation,
       seed: options.seed,
       fetchImpl: options.fetchImpl,
       mediaDir: options.mediaDir,
@@ -3350,6 +3558,8 @@ export async function generateAiImageServer(options: {
       prompt: options.prompt,
       width: options.width,
       height: options.height,
+      aspectRatio: options.aspectRatio,
+      orientation: options.orientation,
       seed: options.seed,
       fetchImpl: options.fetchImpl,
       mediaDir: options.mediaDir,
@@ -3360,6 +3570,8 @@ export async function generateAiImageServer(options: {
       prompt: options.prompt,
       width: options.width,
       height: options.height,
+      aspectRatio: options.aspectRatio,
+      orientation: options.orientation,
       seed: options.seed,
       fetchImpl: options.fetchImpl,
       mediaDir: options.mediaDir,
@@ -3370,6 +3582,8 @@ export async function generateAiImageServer(options: {
       prompt: options.prompt,
       width: options.width,
       height: options.height,
+      aspectRatio: options.aspectRatio,
+      orientation: options.orientation,
       seed: options.seed,
       fetchImpl: options.fetchImpl,
       mediaDir: options.mediaDir,
@@ -3380,6 +3594,8 @@ export async function generateAiImageServer(options: {
     negativePrompt: options.negativePrompt,
     width: options.width,
     height: options.height,
+    aspectRatio: options.aspectRatio,
+    orientation: options.orientation,
     steps: options.steps,
     seed: options.seed,
     checkpoint: options.checkpoint,

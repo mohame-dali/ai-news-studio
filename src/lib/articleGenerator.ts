@@ -11,6 +11,7 @@ import {
   HybridEditorialFormatMode,
   ManuscriptType,
   MediaAssetType,
+  MediaOrientation,
   Mood,
   NewsCategory,
   NewsSceneSpec,
@@ -55,6 +56,12 @@ import {
   trimFrenchSentenceSafely,
 } from "@/lib/frenchSentenceUtils";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
+import {
+  extractBigNumberFromText,
+  extractVerifiedChartSpec,
+  extractVerifiedTimelineSpec,
+  resolveGeoPairFromText,
+} from "@/lib/visualExtractors";
 import {
   evaluateScriptGenerationReadiness,
   type ScriptGenerationReadiness,
@@ -258,6 +265,7 @@ export interface GenerateManuscriptOptions {
   includeColdOpenHook?: boolean;
   teaseStoryTitle?: string;
   includePunchyClosing?: boolean;
+  orientation?: MediaOrientation;
   overrideArticle?: {
     title: string;
     content: string;
@@ -356,129 +364,6 @@ export function resolveEffectiveBroadcastCategory(params: {
   }
 
   return undefined;
-}
-
-const GEO_LOOKUP: Array<{
-  keys: string[];
-  placeName: string;
-  countryCode: string;
-  regionFocus: "france" | "europe" | "world";
-  lat: number;
-  lon: number;
-  zoomStart: number;
-}> = [
-  { keys: ["paris", "elysee", "élysée", "matignon", "assemblee nationale", "assemblée nationale", "senat", "sénat"], placeName: "Paris", countryCode: "FR", regionFocus: "france", lat: 48.8566, lon: 2.3522, zoomStart: 6 },
-  { keys: ["lyon", "rhone", "rhône"], placeName: "Lyon", countryCode: "FR", regionFocus: "france", lat: 45.764, lon: 4.8357, zoomStart: 6 },
-  { keys: ["marseille", "bouches-du-rhone"], placeName: "Marseille", countryCode: "FR", regionFocus: "france", lat: 43.2965, lon: 5.3698, zoomStart: 6 },
-  { keys: ["toulouse", "occitanie"], placeName: "Toulouse", countryCode: "FR", regionFocus: "france", lat: 43.6047, lon: 1.4442, zoomStart: 6 },
-  { keys: ["bordeaux", "nouvelle-aquitaine"], placeName: "Bordeaux", countryCode: "FR", regionFocus: "france", lat: 44.8378, lon: -0.5792, zoomStart: 6 },
-  { keys: ["lille", "hauts-de-france"], placeName: "Lille", countryCode: "FR", regionFocus: "france", lat: 50.6292, lon: 3.0573, zoomStart: 6 },
-  { keys: ["nantes", "loire-atlantique"], placeName: "Nantes", countryCode: "FR", regionFocus: "france", lat: 47.2184, lon: -1.5536, zoomStart: 6 },
-  { keys: ["strasbourg", "alsace"], placeName: "Strasbourg", countryCode: "FR", regionFocus: "europe", lat: 48.5734, lon: 7.7521, zoomStart: 5.5 },
-  { keys: ["france", "francais", "français", "francaise", "française", "hexagone"], placeName: "France", countryCode: "FR", regionFocus: "france", lat: 46.6034, lon: 1.8883, zoomStart: 5 },
-  { keys: ["bruxelles", "union europeenne", "union européenne", "commission europeenne", "ue"], placeName: "Bruxelles · UE", countryCode: "BE", regionFocus: "europe", lat: 50.8503, lon: 4.3517, zoomStart: 5 },
-  { keys: ["allemagne", "berlin", "francfort", "bce"], placeName: "Berlin · Allemagne", countryCode: "DE", regionFocus: "europe", lat: 52.52, lon: 13.405, zoomStart: 4.5 },
-  { keys: ["londres", "royaume-uni", "angleterre", "britannique"], placeName: "Londres · Royaume-Uni", countryCode: "GB", regionFocus: "europe", lat: 51.5072, lon: -0.1276, zoomStart: 4.5 },
-  { keys: ["madrid", "espagne", "espagnol"], placeName: "Madrid · Espagne", countryCode: "ES", regionFocus: "europe", lat: 40.4168, lon: -3.7038, zoomStart: 4.5 },
-  { keys: ["rome", "italie", "italien"], placeName: "Rome · Italie", countryCode: "IT", regionFocus: "europe", lat: 41.9028, lon: 12.4964, zoomStart: 4.5 },
-  { keys: ["ukraine", "kyiv", "kiev", "ukrainien"], placeName: "Kyiv · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 50.4501, lon: 30.5234, zoomStart: 4.2 },
-  { keys: ["russie", "moscou", "kremlin", "russe"], placeName: "Moscou · Russie", countryCode: "RU", regionFocus: "europe", lat: 55.7558, lon: 37.6173, zoomStart: 4 },
-  { keys: ["etats-unis", "états-unis", "washington", "new york", "americain", "américain", "trump", "fed"], placeName: "Washington · États-Unis", countryCode: "US", regionFocus: "world", lat: 38.9072, lon: -77.0369, zoomStart: 3.5 },
-  { keys: ["chine", "pekin", "pékin", "beijing", "chinois"], placeName: "Pékin · Chine", countryCode: "CN", regionFocus: "world", lat: 39.9042, lon: 116.4074, zoomStart: 3.5 },
-  { keys: ["israel", "israël", "gaza", "jerusalem", "jérusalem", "proche-orient"], placeName: "Proche-Orient", countryCode: "IL", regionFocus: "world", lat: 31.7683, lon: 35.2137, zoomStart: 5 },
-  { keys: ["liban", "beyrouth"], placeName: "Beyrouth · Liban", countryCode: "LB", regionFocus: "world", lat: 33.8938, lon: 35.5018, zoomStart: 5 },
-  { keys: ["iran", "teheran", "téhéran"], placeName: "Téhéran · Iran", countryCode: "IR", regionFocus: "world", lat: 35.6892, lon: 51.389, zoomStart: 4.5 },
-  { keys: ["japon", "tokyo"], placeName: "Tokyo · Japon", countryCode: "JP", regionFocus: "world", lat: 35.6762, lon: 139.6503, zoomStart: 4 },
-  { keys: ["europe", "europeen", "européen"], placeName: "Europe", countryCode: "EU", regionFocus: "europe", lat: 48.85, lon: 9.0, zoomStart: 4 },
-];
-
-function resolveGeoFromText(text: string, category?: BroadcastNewsCategory) {
-  const normalized = text
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
-
-  for (const entry of GEO_LOOKUP) {
-    if (entry.keys.some((k) => {
-      const cleanK = k.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      return new RegExp(`(^|[^a-z0-9])${cleanK}([^a-z0-9]|$)`, "i").test(normalized);
-    })) {
-      return entry;
-    }
-  }
-
-  if (category === "Europe") {
-    return GEO_LOOKUP.find((g) => g.placeName.includes("Bruxelles")) || null;
-  }
-  return null;
-}
-
-function extractBigNumberFromText(text: string, facts: ExtractedFact[]): {
-  formattedValue: string;
-  unit?: string;
-} | null {
-  const corpus = [text, ...facts.map((f) => `${f.number || ""} ${f.fact}`)].join(" ");
-  const match = corpus.match(
-    /\b(\d+(?:[.,]\d+)?)\s*(%|pour cent|€|euros?|Md€|M€|milliards?|millions?|ans?|jours?|heures?)\b/i
-  );
-  if (!match) return null;
-  const rawNum = match[1];
-  const rawUnit = match[2];
-  return {
-    formattedValue: `${rawNum} ${rawUnit === "pour cent" ? "%" : rawUnit}`.trim(),
-    unit: rawUnit === "pour cent" ? "%" : rawUnit,
-  };
-}
-
-function extractVerifiedChartSpec(
-  facts: ExtractedFact[],
-  headline: string,
-  pourquoiText: string
-): NewsSceneSpec | null {
-  const candidates: Array<{ label: string; value: number; formattedValue: string; unit?: string }> = [];
-
-  for (const fact of facts) {
-    const src = `${fact.number || ""} ${fact.fact}`;
-    const m = src.match(/\b(\d+(?:[.,]\d+)?)\s*(%|€|Md€|M€|milliards?|millions?|pts|points)\b/i);
-    if (!m) continue;
-    const val = Number(m[1].replace(",", "."));
-    if (!Number.isFinite(val) || val <= 0) continue;
-
-    const unit = m[2];
-    const cleanLabel = (fact.who || fact.where || fact.when || fact.fact)
-      .split(/\s+/)
-      .slice(0, 3)
-      .join(" ")
-      .replace(/[.,;:]+$/, "");
-
-    if (!candidates.some((c) => c.value === val && c.label === cleanLabel)) {
-      candidates.push({
-        label: cleanLabel || `Fait ${candidates.length + 1}`,
-        value: val,
-        formattedValue: `${m[1]} ${unit}`,
-        unit,
-      });
-    }
-  }
-
-  if (candidates.length < 2) {
-    return null;
-  }
-
-  const topData = candidates.slice(0, 4);
-  return {
-    type: "d3-chart",
-    provenance: "PUBLIC_DATA",
-    chartKind: topData.length === 2 ? "comparison" : "bar",
-    title: trimAtWordBoundary(headline, 64),
-    unit: topData[0]?.unit || "",
-    data: topData.map((d, idx) => ({
-      label: d.label,
-      value: d.value,
-      formattedValue: d.formattedValue,
-      highlight: idx === 0,
-    })),
-  };
 }
 
 function formatFrenchSourceDate(raw?: string): string | undefined {
@@ -1055,7 +940,8 @@ Réponds UNIQUEMENT en JSON strict :
 function buildMainMediaFromOpenverse(
   openverseItem: MediaResult | null | undefined,
   index: number,
-  fallbackTitle: string
+  fallbackTitle: string,
+  orientation: MediaOrientation = "portrait"
 ): MediaAssetType {
   if (openverseItem?.url) {
     return {
@@ -1094,14 +980,16 @@ function buildMainMediaFromOpenverse(
     };
   }
 
+  const fbW = orientation === "landscape" ? 1920 : 1080;
+  const fbH = orientation === "landscape" ? 1080 : 1920;
   return {
     type: "image",
-    url: "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='1080' height='1920'><rect width='100%' height='100%' fill='%230f172a'/></svg>",
+    url: `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='${fbW}' height='${fbH}'><rect width='100%' height='100%' fill='%230f172a'/></svg>`,
     byline: "Rédaction AI News Studio",
     description: fallbackTitle,
     imageAsset: {
       id: `img-fallback-${index}`,
-      size: { width: 1080, height: 1920 },
+      size: { width: fbW, height: fbH },
     },
   };
 }
@@ -1441,6 +1329,9 @@ export async function generateManuscriptFromInput(
     broadcastCategory,
   });
   const storyNumber = options.storyNumber;
+  const mediaOrientation: MediaOrientation =
+    options.orientation ||
+    (config?.exportDefaults?.exportType === "Horizontal" ? "landscape" : "portrait");
 
   // ============================================================================
   // LE JOUR EN CLAIR — High-Retention TikTok Script & Multi-Segment Pacing
@@ -1538,14 +1429,20 @@ export async function generateManuscriptFromInput(
               },
       });
 
-      // 2. POURQUOI ? (6-8s) -> offline-map (geo) | d3-chart (>=2 numbers) | whiteboard
+      // 2. POURQUOI ? (6-8s) -> offline-map (geo) | d3-chart (comparable numbers or timeline) | whiteboard
       if (synthesized.beats.pourquoi) {
-        const geoTarget = resolveGeoFromText(
-          `${title} ${synthesized.beats.pourquoi} ${facts.map((f) => `${f.where || ""} ${f.fact}`).join(" ")}`,
-          broadcastCategory
+        const geoPair = resolveGeoPairFromText({
+          text: `${title} ${synthesized.beats.pourquoi}`,
+          facts: normalizedFacts,
+          category: broadcastCategory,
+        });
+        const chartSpec = extractVerifiedChartSpec(
+          normalizedFacts,
+          title,
+          synthesized.beats.pourquoi
         );
-        const chartSpec = extractChartDataFromSpecs(
-          facts,
+        const timelineSpec = extractVerifiedTimelineSpec(
+          normalizedFacts,
           title,
           synthesized.beats.pourquoi
         );
@@ -1563,24 +1460,41 @@ export async function generateManuscriptFromInput(
           preferArchivalMedia: false,
           factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.factIds || [],
           sceneFactory: () => {
-            if (geoTarget) {
+            if (geoPair) {
+              const primary = geoPair.primary;
+              const secondary = geoPair.secondary;
               return {
                 type: "offline-map",
                 provenance: "PUBLIC_DATA",
                 location: {
-                  lat: geoTarget.lat,
-                  lon: geoTarget.lon,
-                  zoomStart: geoTarget.zoomStart,
-                  zoomEnd: geoTarget.zoomStart + 1.2,
+                  lat: primary.lat,
+                  lon: primary.lon,
+                  zoomStart: geoPair.zoomStart,
+                  zoomEnd: geoPair.zoomStart + 1.2,
                 },
-                placeName: geoTarget.placeName,
-                countryCode: geoTarget.countryCode,
-                regionFocus: geoTarget.regionFocus,
+                placeName: primary.placeName,
+                countryCode: primary.countryCode,
+                regionFocus: geoPair.regionFocus,
+                ...(secondary
+                  ? {
+                      secondaryLocation: {
+                        lat: secondary.lat,
+                        lon: secondary.lon,
+                      },
+                      secondaryLabel: secondary.placeName,
+                    }
+                  : {}),
+                ...(geoPair.sourceFactIds.length > 0
+                  ? { sourceFactIds: geoPair.sourceFactIds }
+                  : {}),
                 title: "POURQUOI ?",
               };
             }
             if (chartSpec) {
               return chartSpec;
+            }
+            if (timelineSpec) {
+              return timelineSpec;
             }
             return {
               type: "whiteboard",
@@ -1619,7 +1533,7 @@ export async function generateManuscriptFromInput(
 
       // 3. ET POUR LA FRANCE ? / PORTÉE & ENJEUX (5-7s) -> big-number or kinetic-type
       const pourLaFranceText = synthesized.beats.pourLaFrance || synthesized.beats.quoi;
-      const franceNum = extractBigNumberFromText(pourLaFranceText, facts);
+      const franceNum = extractBigNumberFromText(pourLaFranceText, normalizedFacts);
       const impactSlotName = involvesFrance ? "ET POUR LA FRANCE ?" : "PORTÉE & ENJEUX";
       const impactBadge = involvesFrance ? "🇫🇷 ET POUR LA FRANCE ?" : "🌍 PORTÉE & ENJEUX";
       plannedSlots.push({
@@ -1641,6 +1555,9 @@ export async function generateManuscriptFromInput(
                 provenance: "ORIGINAL_GRAPHIC",
                 formattedValue: franceNum.formattedValue,
                 unit: franceNum.unit,
+                ...(franceNum.sourceFactIds.length > 0
+                  ? { sourceFactIds: franceNum.sourceFactIds }
+                  : {}),
                 badgeLabel: impactBadge,
               }
             : {
@@ -1655,8 +1572,12 @@ export async function generateManuscriptFromInput(
     } else {
       // Rapid-Fire Flash (Stories 3, 4 & 5 — 1 Segment, ~8-10s)
       const flashText = `${synthesized.flashLines[0]} ${synthesized.flashLines[1]}`.trim();
-      const flashNum = extractBigNumberFromText(flashText, facts);
-      const flashGeo = resolveGeoFromText(`${title} ${flashText}`, broadcastCategory);
+      const flashNum = extractBigNumberFromText(flashText, normalizedFacts);
+      const flashGeo = resolveGeoPairFromText({
+        text: `${title} ${flashText}`,
+        facts: normalizedFacts,
+        category: broadcastCategory,
+      });
 
       plannedSlots.push({
         slotType: "FLASH",
@@ -1674,7 +1595,7 @@ export async function generateManuscriptFromInput(
           if (hasArchival) return undefined;
           const semanticFlash = routeSemanticSceneForSegment({
             caption: flashText,
-            facts,
+            facts: normalizedFacts,
             category: broadcastCategory,
             slotType: "FLASH",
             hasFittedExternalMedia: false,
@@ -1689,6 +1610,9 @@ export async function generateManuscriptFromInput(
               provenance: "ORIGINAL_GRAPHIC",
               formattedValue: flashNum.formattedValue,
               unit: flashNum.unit,
+              ...(flashNum.sourceFactIds.length > 0
+                ? { sourceFactIds: flashNum.sourceFactIds }
+                : {}),
               badgeLabel: `FLASH · ${formatCategoryBadge(broadcastCategory)}`,
             };
           }
@@ -1697,13 +1621,25 @@ export async function generateManuscriptFromInput(
               type: "offline-map",
               provenance: "PUBLIC_DATA",
               location: {
-                lat: flashGeo.lat,
-                lon: flashGeo.lon,
+                lat: flashGeo.primary.lat,
+                lon: flashGeo.primary.lon,
                 zoomStart: flashGeo.zoomStart,
               },
-              placeName: flashGeo.placeName,
-              countryCode: flashGeo.countryCode,
+              placeName: flashGeo.primary.placeName,
+              countryCode: flashGeo.primary.countryCode,
               regionFocus: flashGeo.regionFocus,
+              ...(flashGeo.secondary
+                ? {
+                    secondaryLocation: {
+                      lat: flashGeo.secondary.lat,
+                      lon: flashGeo.secondary.lon,
+                    },
+                    secondaryLabel: flashGeo.secondary.placeName,
+                  }
+                : {}),
+              ...(flashGeo.sourceFactIds.length > 0
+                ? { sourceFactIds: flashGeo.sourceFactIds }
+                : {}),
             };
           }
           return {
@@ -1745,7 +1681,9 @@ export async function generateManuscriptFromInput(
     const sentences = plannedSlots.map((slot) => slot.text);
     let openverseMediaList: (MediaResult | null)[] = [];
     try {
-      openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content);
+      openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
+        orientation: mediaOrientation,
+      });
     } catch (mediaErr) {
       console.warn("[ArticleGenerator] Échec de la recherche d’images Openverse :", mediaErr);
     }
@@ -1759,7 +1697,7 @@ export async function generateManuscriptFromInput(
 
       const openverseItem = slot.preferArchivalMedia ? openverseMediaList[index] : null;
       const hasArchival = Boolean(openverseItem?.url);
-      const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title);
+      const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title, mediaOrientation);
       const scene = slot.sceneFactory(hasArchival);
 
       return {
@@ -2148,7 +2086,9 @@ export async function generateManuscriptFromInput(
   const sentences = chosenBeats.map((b) => b.text);
   let openverseMediaList: (MediaResult | null)[] = [];
   try {
-    openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content);
+    openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
+      orientation: mediaOrientation,
+    });
   } catch (mediaErr) {
     console.warn("[ArticleGenerator] Échec de la recherche d’images Openverse :", mediaErr);
   }
@@ -2204,7 +2144,7 @@ export async function generateManuscriptFromInput(
 
     const openverseItem = openverseMediaList[index];
     const hasArchival = Boolean(openverseItem?.url);
-    const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title);
+    const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title, mediaOrientation);
     const semanticScene = !hasArchival
       ? routeSemanticSceneForSegment({
           caption: beat.text,
@@ -2314,13 +2254,7 @@ export async function generateManuscriptFromInput(
   };
 }
 
-function extractChartDataFromSpecs(
-  facts: ExtractedFact[],
-  headline: string,
-  pourquoiText: string
-): NewsSceneSpec | null {
-  return extractVerifiedChartSpec(facts, headline, pourquoiText);
-}
+
 
 export interface CombinedResearchScriptResult {
   tab: Tab;
@@ -2362,8 +2296,10 @@ export async function generateScriptFromCombinedResearch(
     includeOpinionQuotes?: boolean;
     fetchMedia?: boolean;
     storyFormatMode?: HybridEditorialFormatMode;
+    orientation?: MediaOrientation;
   } = {}
 ): Promise<CombinedResearchScriptResult> {
+  const mediaOrientation: MediaOrientation = options.orientation || "portrait";
   const readiness = evaluateScriptGenerationReadiness(tab);
   if (!readiness.canGenerate) {
     throw new Error(
@@ -2734,6 +2670,7 @@ export async function generateScriptFromCombinedResearch(
       maxSec: 8.5,
       scene:
         extractVerifiedChartSpec(combinedFacts, title, contextText) ||
+        extractVerifiedTimelineSpec(combinedFacts, title, contextText) ||
         routeSemanticSceneForSegment({
           caption: contextText,
           facts: combinedFacts,
@@ -2838,6 +2775,7 @@ export async function generateScriptFromCombinedResearch(
             provenance: "ORIGINAL_GRAPHIC" as const,
             formattedValue: num.formattedValue,
             unit: num.unit,
+            ...(num.sourceFactIds.length > 0 ? { sourceFactIds: num.sourceFactIds } : {}),
             badgeLabel: "IMPACT CONCRET",
           };
         }
@@ -2906,7 +2844,8 @@ export async function generateScriptFromCombinedResearch(
       openverseMediaList = await fetchMediaCollectionForSegments(
         title,
         beatsSpec.map((b) => b.text),
-        syntheticSourceArticle.content
+        syntheticSourceArticle.content,
+        { orientation: mediaOrientation }
       );
     } catch {
       openverseMediaList = [];
@@ -2925,7 +2864,8 @@ export async function generateScriptFromCombinedResearch(
     const mainMedia = buildMainMediaFromOpenverse(
       openverseMediaList[index] || null,
       index,
-      title
+      title,
+      mediaOrientation
     );
 
     return {

@@ -9,7 +9,13 @@ import {
   setCachedMediaSearch,
 } from "@/lib/indexedDbStorage";
 import { rankAndFilterMediaCandidates } from "@/lib/mediaFit";
-import type { AiVisualStatus, MediaAsset, MediaProviderId } from "@/types";
+import type {
+  AiVisualStatus,
+  AspectRatioPreset,
+  MediaAsset,
+  MediaOrientation,
+  MediaProviderId,
+} from "@/types";
 
 export type { MediaAsset, MediaProviderId };
 
@@ -264,12 +270,54 @@ export async function getAiProvidersStatus(): Promise<AiProvidersStatus> {
   }
 }
 
+export function resolveMediaOrientationOptions(params: {
+  orientation?: MediaOrientation;
+  aspectRatio?: AspectRatioPreset;
+  width?: number;
+  height?: number;
+} = {}): {
+  orientation: MediaOrientation;
+  aspectRatio: AspectRatioPreset;
+  width: number;
+  height: number;
+} {
+  const orientation: MediaOrientation =
+    params.orientation ||
+    (params.aspectRatio === "16:9"
+      ? "landscape"
+      : params.aspectRatio === "9:16"
+        ? "portrait"
+        : typeof params.width === "number" &&
+            typeof params.height === "number" &&
+            params.width > params.height
+          ? "landscape"
+          : "portrait");
+  const aspectRatio: AspectRatioPreset =
+    params.aspectRatio || (orientation === "landscape" ? "16:9" : "9:16");
+  const width =
+    typeof params.width === "number" && Number.isFinite(params.width)
+      ? params.width
+      : orientation === "landscape"
+        ? 1920
+        : 1080;
+  const height =
+    typeof params.height === "number" && Number.isFinite(params.height)
+      ? params.height
+      : orientation === "landscape"
+        ? 1080
+        : 1920;
+
+  return { orientation, aspectRatio, width, height };
+}
+
 export async function generateAiReconstruction(params: {
   prompt: string;
   provider?: AiGeneratorId;
   negativePrompt?: string;
   width?: number;
   height?: number;
+  aspectRatio?: AspectRatioPreset;
+  orientation?: MediaOrientation;
   steps?: number;
   seed?: number;
 }): Promise<{ ok: boolean; item?: MediaResult; error?: string }> {
@@ -278,6 +326,12 @@ export async function generateAiReconstruction(params: {
     return { ok: false, error: "Veuillez saisir une description visuelle." };
   }
   const provider: AiGeneratorId = params.provider || "comfyui";
+  const resolvedGeo = resolveMediaOrientationOptions({
+    orientation: params.orientation,
+    aspectRatio: params.aspectRatio,
+    width: params.width,
+    height: params.height,
+  });
   try {
     const res = await fetch("/api/media/ai/generate", {
       method: "POST",
@@ -285,8 +339,10 @@ export async function generateAiReconstruction(params: {
       body: JSON.stringify({
         ...params,
         provider,
-        width: params.width ?? 1080,
-        height: params.height ?? 1920,
+        width: resolvedGeo.width,
+        height: resolvedGeo.height,
+        aspectRatio: resolvedGeo.aspectRatio,
+        orientation: resolvedGeo.orientation,
       }),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -774,7 +830,11 @@ export async function fetchMediaFromOpenverse(query: string): Promise<MediaResul
  */
 export async function fetchMediaForArticle(
   title: string,
-  text: string = ""
+  text: string = "",
+  options: {
+    orientation?: MediaOrientation;
+    aspectRatio?: AspectRatioPreset;
+  } = {}
 ): Promise<MediaResult | null> {
   const keywords = extractKeywords(title, text);
   const primaryQuery = keywords.join(" ");
@@ -785,11 +845,12 @@ export async function fetchMediaForArticle(
     results = await fetchMediaFromOpenverse(keywords[0]);
   }
 
+  const { orientation } = resolveMediaOrientationOptions(options);
   const ranked = rankAndFilterMediaCandidates(results, {
     queryTokens: keywords,
     articleTitle: title,
     segmentText: text.slice(0, 300),
-    orientation: "portrait",
+    orientation,
   });
   if (ranked.length === 0) return null;
   return {
@@ -805,10 +866,15 @@ export async function fetchMediaForArticle(
 export async function fetchMediaCollectionForSegments(
   title: string,
   sentences: string[],
-  articleText = ""
+  articleText = "",
+  options: {
+    orientation?: MediaOrientation;
+    aspectRatio?: AspectRatioPreset;
+  } = {}
 ): Promise<(MediaResult | null)[]> {
   const results: (MediaResult | null)[] = [];
   const articleKeywords = extractKeywords(title, articleText);
+  const { orientation } = resolveMediaOrientationOptions(options);
 
   for (let i = 0; i < sentences.length; i++) {
     const sentence = sentences[i];
@@ -822,7 +888,7 @@ export async function fetchMediaCollectionForSegments(
       queryTokens: [...sentenceKeywords, ...articleKeywords],
       segmentText: sentence,
       articleTitle: title,
-      orientation: "portrait",
+      orientation,
     });
     if (ranked.length === 0) {
       results.push(null);

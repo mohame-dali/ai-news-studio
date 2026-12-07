@@ -1,8 +1,10 @@
 import type {
   AiVisualStatus,
+  AspectRatioPreset,
   ImageBrief,
   ImageBriefMode,
   ImageStylePreset,
+  MediaOrientation,
   PersistedExtractedFact,
   SegmentType,
   Tab,
@@ -23,7 +25,7 @@ export interface ImageStylePresetDefinition {
   labelFr: string;
   requiresVisualIntent?: VisualIntent;
   disclosureLabel: string;
-  aspectRatio: "9:16";
+  aspectRatio: AspectRatioPreset;
   bottomSafeAreaRatio: number;
   negativeConstraints: string[];
 }
@@ -184,19 +186,33 @@ export interface GenerateImageBriefParams {
   customFocus?: string;
   visualIntent?: VisualIntent;
   stylePreset?: ImageStylePreset;
+  aspectRatio?: AspectRatioPreset;
+  orientation?: MediaOrientation;
 }
 
 export interface TransformPhotorealisticBriefOptions {
   visualIntent?: VisualIntent;
+  aspectRatio?: AspectRatioPreset;
+  orientation?: MediaOrientation;
+}
+
+function resolveBriefAspectRatio(params: {
+  aspectRatio?: string;
+  orientation?: MediaOrientation;
+}): AspectRatioPreset {
+  if (params.aspectRatio === "16:9" || params.orientation === "landscape") {
+    return "16:9";
+  }
+  return "9:16";
 }
 
 /**
- * Transform an ImageBrief into a vertical 9:16 Photorealistic Editorial Reconstruction
+ * Transform an ImageBrief into a vertical 9:16 or horizontal 16:9 Photorealistic Editorial Reconstruction
  * prompt when `visualIntent === "reconstitution"` is explicitly selected.
  *
  * Preserves the brief's exact `subject`, `context`, `requiredElements`, and `sourceFactIds`
- * without introducing unverified factual claims, enforces upper-two-thirds framing + ~25%
- * bottom safe area for subtitles/lower-thirds, and rejects named-person photorealistic likenesses.
+ * without introducing unverified factual claims, enforces orientation-appropriate framing + bottom safe area
+ * for subtitles/lower-thirds, and rejects named-person photorealistic likenesses.
  */
 export function applyPhotorealisticEditorialReconstructionPreset(
   brief: ImageBrief,
@@ -246,14 +262,24 @@ export function applyPhotorealisticEditorialReconstructionPreset(
     );
   }
 
+  const targetRatio = resolveBriefAspectRatio({
+    aspectRatio: options.aspectRatio ?? brief.aspectRatio,
+    orientation: options.orientation,
+  });
+  const isLandscape = targetRatio === "16:9";
+
   const promptSections = [
-    `${PHOTOREALISTIC_EDITORIAL_RECONSTRUCTION_PRESET.name} in vertical 9:16 mobile editorial format`,
+    isLandscape
+      ? `${PHOTOREALISTIC_EDITORIAL_RECONSTRUCTION_PRESET.name} in horizontal 16:9 widescreen editorial format`
+      : `${PHOTOREALISTIC_EDITORIAL_RECONSTRUCTION_PRESET.name} in vertical 9:16 mobile editorial format`,
     `Subject: ${preservedSubject}`,
     preservedContext ? `Context: ${preservedContext}` : "",
     preservedRequiredElements.length > 0
       ? `Required elements: ${preservedRequiredElements.join(", ")}`
       : "",
-    "Composition: vertical 9:16 frame with the primary focal subject positioned in the upper two-thirds, natural editorial lighting, authentic environmental textures, shallow depth of field, and an uncluttered, low-contrast bottom ~25% safe area reserved for subtitles and lower-third banners",
+    isLandscape
+      ? "Composition: horizontal 16:9 widescreen frame with the primary focal subject clearly framed across the upper and center two-thirds, natural editorial lighting, authentic environmental textures, shallow depth of field, and an uncluttered, low-contrast bottom lower-third safe area (~20%) reserved for subtitles and news chyrons"
+      : "Composition: vertical 9:16 frame with the primary focal subject positioned in the upper two-thirds, natural editorial lighting, authentic environmental textures, shallow depth of field, and an uncluttered, low-contrast bottom ~25% safe area reserved for subtitles and lower-third banners",
     `Negative constraints: ${PHOTOREALISTIC_EDITORIAL_RECONSTRUCTION_PRESET.negativeConstraints.join(", ")}`,
   ].filter(Boolean);
 
@@ -267,16 +293,23 @@ export function applyPhotorealisticEditorialReconstructionPreset(
     context: preservedContext,
     requiredElements: preservedRequiredElements,
     sourceFactIds: preservedSourceFactIds,
-    aspectRatio: "9:16",
+    aspectRatio: targetRatio,
     bottomSafeAreaReserved: true,
     disclosureLabel: MANDATORY_RECONSTRUCTION_DISCLOSURE,
     scenePrompt: `${promptSections.join(". ")}.`,
-    styleDirectives: [
-      "Format vertical mobile 9:16 avec sujet focal principal dans les deux tiers supérieurs",
-      "Zone de sécurité inférieure (~25% du bas du cadre) épurée et peu contrastée réservée aux sous-titres et bandeaux",
-      "Reconstitution photographique éditoriale sobre, lumière naturelle réaliste et grain documentaire maîtrisé",
-      `Mention obligatoire associée : ${MANDATORY_RECONSTRUCTION_DISCLOSURE}`,
-    ],
+    styleDirectives: isLandscape
+      ? [
+          "Format horizontal 16:9 grand écran avec sujet focal principal cadré dans les deux tiers supérieurs et centraux",
+          "Zone de sécurité inférieure (tiers inférieur ~20% du bas du cadre) épurée et peu contrastée réservée aux sous-titres et bandeaux",
+          "Reconstitution photographique éditoriale sobre, lumière naturelle réaliste et grain documentaire maîtrisé",
+          `Mention obligatoire associée : ${MANDATORY_RECONSTRUCTION_DISCLOSURE}`,
+        ]
+      : [
+          "Format vertical mobile 9:16 avec sujet focal principal dans les deux tiers supérieurs",
+          "Zone de sécurité inférieure (~25% du bas du cadre) épurée et peu contrastée réservée aux sous-titres et bandeaux",
+          "Reconstitution photographique éditoriale sobre, lumière naturelle réaliste et grain documentaire maîtrisé",
+          `Mention obligatoire associée : ${MANDATORY_RECONSTRUCTION_DISCLOSURE}`,
+        ],
     forbiddenElements: [
       ...PHOTOREALISTIC_EDITORIAL_RECONSTRUCTION_PRESET.negativeConstraints,
     ],
@@ -337,7 +370,15 @@ export function generateImageBriefFromSegment(
     customFocus,
     visualIntent,
     stylePreset = "editorial_illustration",
+    aspectRatio,
+    orientation,
   } = params;
+
+  const targetRatio = resolveBriefAspectRatio({
+    aspectRatio,
+    orientation,
+  });
+  const isLandscape = targetRatio === "16:9";
 
   if (requireReadyDossier && tab?.youtubeDossier) {
     const readiness = evaluateScriptGenerationReadiness(tab);
@@ -370,22 +411,40 @@ export function generateImageBriefFromSegment(
 
   const styleDirectives =
     resolvedVisualMode === "data_visual"
-      ? [
-          "Composition verticale 9:16 claire et sobre",
-          "Esthétique de schéma éditorial sans texte ni chiffres générés",
-          "Palette bleu nuit, ardoise et accents or/ambre contrastés",
-        ]
-      : resolvedVisualMode === "reconstitution"
+      ? isLandscape
         ? [
-            "Reconstitution conceptuelle en format vertical 9:16",
-            "Lumière journalistique réaliste mais stylisée, sans effet caméra de presse",
-            "Aucun texte, panneau lisible, visage identifiable ou logo",
+            "Composition horizontale 16:9 claire et sobre",
+            "Esthétique de schéma éditorial sans texte ni chiffres générés",
+            "Palette bleu nuit, ardoise et accents or/ambre contrastés",
           ]
         : [
-            "Illustration éditoriale moderne en format vertical 9:16",
-            "Sujet centré avec espace libre en bas pour les sous-titres",
-            "Style sobre et informatif, sans texte ni filigrane",
-          ];
+            "Composition verticale 9:16 claire et sobre",
+            "Esthétique de schéma éditorial sans texte ni chiffres générés",
+            "Palette bleu nuit, ardoise et accents or/ambre contrastés",
+          ]
+      : resolvedVisualMode === "reconstitution"
+        ? isLandscape
+          ? [
+              "Reconstitution conceptuelle en format horizontal 16:9",
+              "Lumière journalistique réaliste mais stylisée, sans effet caméra de presse",
+              "Aucun texte, panneau lisible, visage identifiable ou logo",
+            ]
+          : [
+              "Reconstitution conceptuelle en format vertical 9:16",
+              "Lumière journalistique réaliste mais stylisée, sans effet caméra de presse",
+              "Aucun texte, panneau lisible, visage identifiable ou logo",
+            ]
+        : isLandscape
+          ? [
+              "Illustration éditoriale moderne en format horizontal 16:9",
+              "Sujet équilibré en plans larges avec zone épurée en tiers inférieur pour les sous-titres",
+              "Style sobre et informatif, sans texte ni filigrane",
+            ]
+          : [
+              "Illustration éditoriale moderne en format vertical 9:16",
+              "Sujet centré avec espace libre en bas pour les sous-titres",
+              "Style sobre et informatif, sans texte ni filigrane",
+            ];
 
   const beatHint =
     segment.slotLabel ||
@@ -406,11 +465,15 @@ export function generateImageBriefFromSegment(
       : [`segment:${String(segment.id)}`];
 
   const scenePrompt = [
-    `Illustration éditoriale verticale 9:16 pour un sujet d'actualité (${beatHint})`,
+    isLandscape
+      ? `Illustration éditoriale horizontale 16:9 pour un sujet d'actualité (${beatHint})`
+      : `Illustration éditoriale verticale 9:16 pour un sujet d'actualité (${beatHint})`,
     `Thème : ${subjectSummary}`,
     resolvedVisualMode === "reconstitution"
       ? "Reconstitution conceptuelle sobre, angle large cinématographique"
-      : "Composition épurée et lisible sur mobile, espace négatif en bas de cadre",
+      : isLandscape
+        ? "Composition large et lisible sur écran 16:9, espace négatif dans le tiers inférieur"
+        : "Composition épurée et lisible sur mobile, espace négatif en bas de cadre",
     "Sans texte, sans lettres, sans chiffres, sans logo, sans filigrane, sans visages identifiables.",
   ].join(". ");
 
@@ -429,7 +492,7 @@ export function generateImageBriefFromSegment(
     context: contextValue,
     requiredElements,
     sourceFactIds,
-    aspectRatio: "9:16",
+    aspectRatio: targetRatio,
     bottomSafeAreaReserved: true,
     disclosureLabel:
       resolvedVisualMode === "reconstitution"
@@ -447,6 +510,8 @@ export function generateImageBriefFromSegment(
   if (stylePreset === "photorealistic_editorial_reconstruction") {
     return applyPhotorealisticEditorialReconstructionPreset(baseBrief, {
       visualIntent,
+      aspectRatio: targetRatio,
+      orientation: isLandscape ? "landscape" : "portrait",
     });
   }
 

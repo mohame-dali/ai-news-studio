@@ -1,4 +1,5 @@
 import type {
+  AspectRatioPreset,
   BroadcastNewsCategory,
   GraphicMode,
   ImageBrief,
@@ -6,11 +7,30 @@ import type {
   ImageFitCheck,
   ImageStylePreset,
   MediaFitScore,
+  MediaOrientation,
   NewsSceneSpec,
   PersistedExtractedFact,
   SegmentSlotType,
 } from "@/types";
 import { trimAtWordBoundary } from "@/lib/frenchSentenceUtils";
+import {
+  extractBigNumberFromText,
+  extractVerifiedChartSpec,
+  extractVerifiedTimelineSpec,
+  type GeoPairMatch,
+  type GeoTargetMatch,
+  resolveGeoContextFromText,
+  resolveGeoPairFromText,
+} from "@/lib/visualExtractors";
+
+export type { GeoPairMatch, GeoTargetMatch };
+export {
+  extractBigNumberFromText,
+  extractVerifiedChartSpec,
+  extractVerifiedTimelineSpec,
+  resolveGeoContextFromText,
+  resolveGeoPairFromText,
+};
 
 const FIT_STOP_WORDS = new Set([
   "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux",
@@ -60,7 +80,8 @@ export interface MediaFitContext {
   queryTokens?: string[];
   segmentText?: string;
   articleTitle?: string;
-  orientation?: "portrait" | "landscape";
+  orientation?: MediaOrientation;
+  aspectRatio?: AspectRatioPreset;
   minWidth?: number;
   minHeight?: number;
   minScore?: number;
@@ -170,7 +191,9 @@ export function scoreMediaCandidateFit(
   }
 
   // Aspect ratio fit
-  const orientation = context.orientation || "portrait";
+  const orientation: MediaOrientation =
+    context.orientation ||
+    (context.aspectRatio === "16:9" ? "landscape" : "portrait");
   let aspectScore = 68;
   let extremeBanner = false;
   if (hasWidth && hasHeight) {
@@ -185,7 +208,8 @@ export function scoreMediaCandidateFit(
       } else if (ratio > 0.85 && ratio <= 1.55) {
         aspectScore = 76;
       } else {
-        aspectScore = 58;
+        aspectScore = 54;
+        reasons.push("Cadrage paysage moins adapté au format vertical 9:16.");
       }
     } else {
       if (ratio >= 1.25 && ratio <= 2.15) {
@@ -193,7 +217,8 @@ export function scoreMediaCandidateFit(
       } else if (ratio >= 0.85 && ratio < 1.25) {
         aspectScore = 74;
       } else {
-        aspectScore = 48;
+        aspectScore = 44;
+        reasons.push("Cadrage vertical moins adapté au format horizontal 16:9.");
       }
     }
   }
@@ -234,134 +259,16 @@ export function rankAndFilterMediaCandidates<T extends MediaFitCandidateInput>(
 }
 
 // ============================================================================
-// P1-D: Semantic Scene Routing
+// P1-D + P3.3-A: Semantic Scene Routing
 // ============================================================================
-
-export interface GeoTargetMatch {
-  placeName: string;
-  countryCode: string;
-  regionFocus: "france" | "europe" | "world";
-  lat: number;
-  lon: number;
-  zoomStart: number;
-}
-
-const SEMANTIC_GEO_LOOKUP: Array<GeoTargetMatch & { keys: string[] }> = [
-  { keys: ["paris", "elysee", "matignon", "assemblee nationale", "senat"], placeName: "Paris", countryCode: "FR", regionFocus: "france", lat: 48.8566, lon: 2.3522, zoomStart: 6 },
-  { keys: ["lyon", "rhone"], placeName: "Lyon", countryCode: "FR", regionFocus: "france", lat: 45.764, lon: 4.8357, zoomStart: 6 },
-  { keys: ["marseille", "bouches-du-rhone"], placeName: "Marseille", countryCode: "FR", regionFocus: "france", lat: 43.2965, lon: 5.3698, zoomStart: 6 },
-  { keys: ["toulouse", "occitanie"], placeName: "Toulouse", countryCode: "FR", regionFocus: "france", lat: 43.6047, lon: 1.4442, zoomStart: 6 },
-  { keys: ["bordeaux", "nouvelle-aquitaine"], placeName: "Bordeaux", countryCode: "FR", regionFocus: "france", lat: 44.8378, lon: -0.5792, zoomStart: 6 },
-  { keys: ["lille", "hauts-de-france"], placeName: "Lille", countryCode: "FR", regionFocus: "france", lat: 50.6292, lon: 3.0573, zoomStart: 6 },
-  { keys: ["nantes", "loire-atlantique"], placeName: "Nantes", countryCode: "FR", regionFocus: "france", lat: 47.2184, lon: -1.5536, zoomStart: 6 },
-  { keys: ["strasbourg", "alsace"], placeName: "Strasbourg", countryCode: "FR", regionFocus: "europe", lat: 48.5734, lon: 7.7521, zoomStart: 5.5 },
-  { keys: ["france", "francais", "francaise", "hexagone"], placeName: "France", countryCode: "FR", regionFocus: "france", lat: 46.6034, lon: 1.8883, zoomStart: 5 },
-  { keys: ["bruxelles", "union europeenne", "commission europeenne", "ue"], placeName: "Bruxelles · UE", countryCode: "BE", regionFocus: "europe", lat: 50.8503, lon: 4.3517, zoomStart: 5 },
-  { keys: ["allemagne", "berlin", "francfort", "bce"], placeName: "Berlin · Allemagne", countryCode: "DE", regionFocus: "europe", lat: 52.52, lon: 13.405, zoomStart: 4.5 },
-  { keys: ["londres", "royaume-uni", "angleterre", "britannique"], placeName: "Londres · Royaume-Uni", countryCode: "GB", regionFocus: "europe", lat: 51.5072, lon: -0.1276, zoomStart: 4.5 },
-  { keys: ["madrid", "espagne", "espagnol"], placeName: "Madrid · Espagne", countryCode: "ES", regionFocus: "europe", lat: 40.4168, lon: -3.7038, zoomStart: 4.5 },
-  { keys: ["rome", "italie", "italien"], placeName: "Rome · Italie", countryCode: "IT", regionFocus: "europe", lat: 41.9028, lon: 12.4964, zoomStart: 4.5 },
-  { keys: ["ukraine", "kyiv", "kiev", "ukrainien"], placeName: "Kyiv · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 50.4501, lon: 30.5234, zoomStart: 4.2 },
-  { keys: ["russie", "moscou", "kremlin", "russe"], placeName: "Moscou · Russie", countryCode: "RU", regionFocus: "europe", lat: 55.7558, lon: 37.6173, zoomStart: 4 },
-  { keys: ["etats-unis", "washington", "new york", "americain", "fed"], placeName: "Washington · États-Unis", countryCode: "US", regionFocus: "world", lat: 38.9072, lon: -77.0369, zoomStart: 3.5 },
-  { keys: ["chine", "pekin", "beijing", "chinois"], placeName: "Pékin · Chine", countryCode: "CN", regionFocus: "world", lat: 39.9042, lon: 116.4074, zoomStart: 3.5 },
-  { keys: ["israel", "gaza", "jerusalem", "proche-orient"], placeName: "Proche-Orient", countryCode: "IL", regionFocus: "world", lat: 31.7683, lon: 35.2137, zoomStart: 5 },
-  { keys: ["liban", "beyrouth"], placeName: "Beyrouth · Liban", countryCode: "LB", regionFocus: "world", lat: 33.8938, lon: 35.5018, zoomStart: 5 },
-  { keys: ["iran", "teheran"], placeName: "Téhéran · Iran", countryCode: "IR", regionFocus: "world", lat: 35.6892, lon: 51.389, zoomStart: 4.5 },
-  { keys: ["japon", "tokyo"], placeName: "Tokyo · Japon", countryCode: "JP", regionFocus: "world", lat: 35.6762, lon: 139.6503, zoomStart: 4 },
-  { keys: ["europe", "europeen"], placeName: "Europe", countryCode: "EU", regionFocus: "europe", lat: 48.85, lon: 9.0, zoomStart: 4 },
-];
-
-export function resolveGeoContextFromText(
-  text: string,
-  category?: BroadcastNewsCategory
-): GeoTargetMatch | null {
-  const normalized = normalizeFitText(text);
-  for (const entry of SEMANTIC_GEO_LOOKUP) {
-    if (
-      entry.keys.some((k) =>
-        new RegExp(`(^|[^a-z0-9])${k}([^a-z0-9]|$)`, "i").test(normalized)
-      )
-    ) {
-      return entry;
-    }
-  }
-  if (category === "Europe") {
-    return SEMANTIC_GEO_LOOKUP.find((g) => g.placeName.includes("Bruxelles")) || null;
-  }
-  return null;
-}
-
-const SINGLE_NUMBER_UNIT_RE =
-  /\b(\d+(?:[.,]\d+)?)\s*(%|pour cent|€|euros?|Md€|M€|milliards?|millions?|pts|points|ans?|jours?|heures?)\b/i;
 
 const QUOTE_WITH_MARKS_RE = /[«"“]([^»"”]{8,})[»"”]/;
 
 const CAUSAL_MECHANISM_RE =
   /\b(?:parce que|pourquoi|en raison de|a cause de|mecanisme|consequence|entraine|provoque|explique|etape|comment|fonctionnement|sous l['’]effet)\b/i;
 
-function extractComparativeChartSpec(
-  caption: string,
-  facts: PersistedExtractedFact[],
-  headline: string
-): NewsSceneSpec | null {
-  const candidates: Array<{ label: string; value: number; formattedValue: string; unit?: string }> = [];
-  const sources = [
-    ...facts.map((f) => ({
-      text: `${f.number || ""} ${f.fact}`,
-      label: f.who || f.where || f.when || f.fact,
-    })),
-    ...Array.from(caption.matchAll(/\b(\d+(?:[.,]\d+)?)\s*(%|€|Md€|M€|milliards?|millions?|pts|points)\b/gi)).map(
-      (m, idx) => ({
-        text: m[0],
-        label: `Indicateur ${idx + 1}`,
-      })
-    ),
-  ];
-
-  for (const src of sources) {
-    const m = src.text.match(
-      /\b(\d+(?:[.,]\d+)?)\s*(%|€|Md€|M€|milliards?|millions?|pts|points)\b/i
-    );
-    if (!m) continue;
-    const val = Number(m[1].replace(",", "."));
-    if (!Number.isFinite(val) || val <= 0) continue;
-    const unit = m[2];
-    const cleanLabel = src.label
-      .split(/\s+/)
-      .slice(0, 3)
-      .join(" ")
-      .replace(/[.,;:]+$/, "");
-    if (!candidates.some((c) => c.value === val && c.label === cleanLabel)) {
-      candidates.push({
-        label: cleanLabel || `Donnée ${candidates.length + 1}`,
-        value: val,
-        formattedValue: `${m[1]} ${unit}`,
-        unit,
-      });
-    }
-  }
-
-  if (candidates.length < 2) {
-    return null;
-  }
-
-  const topData = candidates.slice(0, 4);
-  return {
-    type: "d3-chart",
-    provenance: "PUBLIC_DATA",
-    chartKind: topData.length === 2 ? "comparison" : "bar",
-    title: (headline || caption).slice(0, 64),
-    subtitle: caption,
-    unit: topData[0]?.unit || "",
-    data: topData.map((d, idx) => ({
-      label: d.label,
-      value: d.value,
-      formattedValue: d.formattedValue,
-      highlight: idx === 0,
-    })),
-  };
-}
+const TIMELINE_HINT_RE =
+  /\b(?:chronologie|etape|calendrier|depuis\s+(?:19|20)\d{2}|entre\s+(?:19|20)\d{2}\s+et\s+(?:19|20)\d{2}|d'ici\s+(?:19|20)\d{2}|en\s+(?:janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre))\b/i;
 
 function extractSpeakerFromQuoteCaption(caption: string): string | undefined {
   const m = caption.match(
@@ -427,13 +334,22 @@ export function routeSemanticSceneForSegment(
     };
   }
 
-  // 1. Comparative numerical figures -> d3-chart
-  const chartSpec = extractComparativeChartSpec(caption, facts, headline);
+  // 1. Verified comparable numerical figures (strict single canonical unit family) -> d3-chart
+  const chartSpec = extractVerifiedChartSpec(facts, headline, caption);
   if (chartSpec && (params.slotType === "POURQUOI" || /\d/.test(caption))) {
     return chartSpec;
   }
 
-  // 2. Attributed direct speech -> quote
+  // 2. Verified chronological timeline from dated facts -> d3-chart (timeline)
+  const timelineSpec = extractVerifiedTimelineSpec(facts, headline, caption);
+  if (
+    timelineSpec &&
+    (params.slotType === "POURQUOI" || TIMELINE_HINT_RE.test(normalizeFitText(caption)))
+  ) {
+    return timelineSpec;
+  }
+
+  // 3. Attributed direct speech -> quote
   const quoteMatch = caption.match(QUOTE_WITH_MARKS_RE);
   if (quoteMatch) {
     return {
@@ -444,36 +360,54 @@ export function routeSemanticSceneForSegment(
     };
   }
 
-  // 3. Geographic / spatial context -> offline-map
-  const geoTarget = resolveGeoContextFromText(
-    `${headline} ${caption}`,
-    params.category
-  );
-  if (geoTarget) {
+  // 4. Geographic / spatial context (plus verified bilateral secondary location if supported) -> offline-map
+  const geoPair = resolveGeoPairFromText({
+    text: `${headline} ${caption}`,
+    facts,
+    category: params.category,
+  });
+  if (geoPair) {
+    const primary = geoPair.primary;
+    const secondary = geoPair.secondary;
     return {
       type: "offline-map",
       provenance: "PUBLIC_DATA",
       location: {
-        lat: geoTarget.lat,
-        lon: geoTarget.lon,
-        zoomStart: geoTarget.zoomStart,
-        zoomEnd: geoTarget.zoomStart + 1.1,
+        lat: primary.lat,
+        lon: primary.lon,
+        zoomStart: geoPair.zoomStart,
+        zoomEnd: geoPair.zoomStart + 1.1,
       },
-      placeName: geoTarget.placeName,
-      countryCode: geoTarget.countryCode,
-      regionFocus: geoTarget.regionFocus,
+      placeName: primary.placeName,
+      countryCode: primary.countryCode,
+      regionFocus: geoPair.regionFocus,
+      ...(secondary
+        ? {
+            secondaryLocation: {
+              lat: secondary.lat,
+              lon: secondary.lon,
+            },
+            secondaryLabel: secondary.placeName,
+          }
+        : {}),
+      ...(geoPair.sourceFactIds.length > 0
+        ? { sourceFactIds: geoPair.sourceFactIds }
+        : {}),
       title: trimAtWordBoundary(headline, 54),
     };
   }
 
-  // 4. Single prominent metric -> big-number
-  const singleNum = caption.match(SINGLE_NUMBER_UNIT_RE);
+  // 5. Single prominent metric -> big-number
+  const singleNum = extractBigNumberFromText(caption, facts);
   if (singleNum) {
     return {
       type: "big-number",
       provenance: "ORIGINAL_GRAPHIC",
-      formattedValue: `${singleNum[1]} ${singleNum[2] === "pour cent" ? "%" : singleNum[2]}`.trim(),
-      unit: singleNum[2] === "pour cent" ? "%" : singleNum[2],
+      formattedValue: singleNum.formattedValue,
+      unit: singleNum.unit,
+      ...(singleNum.sourceFactIds.length > 0
+        ? { sourceFactIds: singleNum.sourceFactIds }
+        : {}),
     };
   }
 
@@ -793,6 +727,22 @@ export function evaluateImageFit(
   context: MediaFitContext = {}
 ): ImageFitCheck {
   if (isImageBriefLike(input)) {
+    const briefOrientation: MediaOrientation =
+      input.aspectRatio === "16:9"
+        ? "landscape"
+        : input.aspectRatio === "9:16"
+          ? "portrait"
+          : context.orientation ||
+            (context.aspectRatio === "16:9" ? "landscape" : "portrait");
+
+    const targetOrientation: MediaOrientation =
+      context.orientation ||
+      (context.aspectRatio === "16:9"
+        ? "landscape"
+        : context.aspectRatio === "9:16"
+          ? "portrait"
+          : briefOrientation);
+
     const briefCandidate: MediaFitCandidateInput & {
       prompt?: string;
       isAiGenerated?: boolean;
@@ -807,8 +757,8 @@ export function evaluateImageFit(
       ]
         .filter(Boolean)
         .join(" "),
-      width: context.orientation === "landscape" ? 1920 : 1080,
-      height: context.orientation === "landscape" ? 1080 : 1920,
+      width: briefOrientation === "landscape" ? 1920 : 1080,
+      height: briefOrientation === "landscape" ? 1080 : 1920,
       isAiGenerated: true,
       stylePreset: input.stylePreset || context.stylePreset,
       visualIntent: input.visualIntent || input.visualMode || context.visualIntent,
@@ -822,6 +772,7 @@ export function evaluateImageFit(
 
     return evaluateImageFitAndRisk(briefCandidate, {
       ...context,
+      orientation: targetOrientation,
       segmentText: inferredSegmentText,
       stylePreset: briefCandidate.stylePreset,
       visualIntent: briefCandidate.visualIntent,

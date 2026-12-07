@@ -653,6 +653,7 @@ const baseSceneFields = {
   subtitle: z.string().optional(),
   accentColor: z.string().optional(),
   seed: z.number().optional(),
+  sourceFactIds: z.array(z.string()).optional(),
 };
 
 export const bigNumberSceneSchema = z.object({
@@ -691,6 +692,7 @@ export const d3ChartDatumSchema = z.object({
   formattedValue: z.string().optional(),
   highlight: z.boolean().optional(),
   color: z.string().optional(),
+  sourceFactId: z.string().optional(),
 });
 
 export const sceneCalloutSchema = z.object({
@@ -871,6 +873,12 @@ export const imageBriefModeEnum = z.enum([
 ]);
 export type ImageBriefMode = z.infer<typeof imageBriefModeEnum>;
 export type VisualIntent = ImageBriefMode;
+
+export const mediaOrientationEnum = z.enum(["portrait", "landscape"]);
+export type MediaOrientation = z.infer<typeof mediaOrientationEnum>;
+
+export const aspectRatioPresetEnum = z.enum(["9:16", "16:9"]);
+export type AspectRatioPreset = z.infer<typeof aspectRatioPresetEnum>;
 
 export const imageStylePresetEnum = z.enum([
   "editorial_illustration",

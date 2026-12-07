@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   AiImageCandidate,
+  AspectRatioPreset,
   ImageBrief,
   ImageFitCheck,
   ImageStylePreset,
   MediaAssetType,
+  MediaOrientation,
   SegmentType,
   Tab,
 } from "@/types";
+import { useGlobalState } from "@/state/globalState";
 import {
   Alert,
   Button,
@@ -94,6 +97,8 @@ interface Props {
   segment?: SegmentType;
   tab?: Tab;
   onUpdateAiCandidates?: (candidates: AiImageCandidate[]) => void;
+  defaultOrientation?: MediaOrientation;
+  defaultAspectRatio?: AspectRatioPreset;
 }
 
 export const ReplaceMedia: React.FC<Props> = ({
@@ -104,7 +109,10 @@ export const ReplaceMedia: React.FC<Props> = ({
   segment,
   tab,
   onUpdateAiCandidates,
+  defaultOrientation,
+  defaultAspectRatio,
 }) => {
+  const globalExportType = useGlobalState((s) => s.config?.config?.exportDefaults?.exportType);
   const currentIsAiReconstruction = isAiReconstructionMedia(currentMedia);
   const [activeTab, setActiveTab] = useState<AcquisitionTab>(
     currentIsAiReconstruction ? "ai" : "stock"
@@ -179,6 +187,17 @@ export const ReplaceMedia: React.FC<Props> = ({
   const [aiBrief, setAiBrief] = useState<ImageBrief | null>(
     () => segment?.imageBrief || null
   );
+  const [aiAspectRatio, setAiAspectRatio] = useState<AspectRatioPreset>(() => {
+    if (defaultAspectRatio === "16:9" || defaultOrientation === "landscape") return "16:9";
+    if (defaultAspectRatio === "9:16" || defaultOrientation === "portrait") return "9:16";
+    if (segment?.imageBrief?.aspectRatio === "16:9") return "16:9";
+    if (globalExportType === "Horizontal") return "16:9";
+    return "9:16";
+  });
+  const aiOrientation: MediaOrientation = aiAspectRatio === "16:9" ? "landscape" : "portrait";
+  const targetWidth = aiAspectRatio === "16:9" ? 1920 : 1080;
+  const targetHeight = aiAspectRatio === "16:9" ? 1080 : 1920;
+
   const [briefBlocker, setBriefBlocker] = useState<string | null>(null);
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiSeed, setAiSeed] = useState<number>(() =>
@@ -248,13 +267,15 @@ export const ReplaceMedia: React.FC<Props> = ({
         requireReadyDossier: false,
         visualIntent: presetPair.visualIntent,
         stylePreset: presetPair.stylePreset,
+        aspectRatio: aiAspectRatio,
+        orientation: aiOrientation,
       });
       setAiBrief(brief);
       setAiPrompt(brief.scenePrompt);
     } catch {
       // narration may be empty initially or rejected under strict likeness rules
     }
-  }, [segment, tab, aiPrompt, presetPair.visualIntent, presetPair.stylePreset]);
+  }, [segment, tab, aiPrompt, presetPair.visualIntent, presetPair.stylePreset, aiAspectRatio, aiOrientation]);
 
   const activeCandidate = useMemo(() => {
     if (candidates.length === 0) return null;
@@ -271,8 +292,11 @@ export const ReplaceMedia: React.FC<Props> = ({
 
   const applyPresetToCurrentBrief = (
     nextLabel: AiTypeLabel,
-    nextStylePreset: ImageStylePreset
+    nextStylePreset: ImageStylePreset,
+    overrideRatio?: AspectRatioPreset
   ) => {
+    const ratioToUse = overrideRatio || aiAspectRatio;
+    const orientationToUse: MediaOrientation = ratioToUse === "16:9" ? "landscape" : "portrait";
     const resolved = resolveReconstructionPresetPair({
       aiTypeLabel: nextLabel,
       requestedStylePreset: nextStylePreset,
@@ -290,11 +314,15 @@ export const ReplaceMedia: React.FC<Props> = ({
                 tab,
                 requireReadyDossier: false,
                 visualIntent: "reconstitution",
+                aspectRatio: ratioToUse,
+                orientation: orientationToUse,
               })
             : null);
         if (sourceBrief) {
           nextBrief = applyPhotorealisticEditorialReconstructionPreset(sourceBrief, {
             visualIntent: "reconstitution",
+            aspectRatio: ratioToUse,
+            orientation: orientationToUse,
           });
         }
       } else if (segment) {
@@ -304,6 +332,8 @@ export const ReplaceMedia: React.FC<Props> = ({
           requireReadyDossier: false,
           visualIntent: resolved.visualIntent,
           stylePreset: "editorial_illustration",
+          aspectRatio: ratioToUse,
+          orientation: orientationToUse,
         });
       }
 
@@ -334,14 +364,16 @@ export const ReplaceMedia: React.FC<Props> = ({
         requireReadyDossier: Boolean(tab?.youtubeDossier),
         visualIntent: presetPair.visualIntent,
         stylePreset: presetPair.stylePreset,
+        aspectRatio: aiAspectRatio,
+        orientation: aiOrientation,
       });
       setBriefBlocker(null);
       setAiBrief(brief);
       setAiPrompt(brief.scenePrompt);
       message.success(
         presetPair.stylePreset === "photorealistic_editorial_reconstruction"
-          ? `Brief photoréaliste 9:16 généré avec mention « ${MANDATORY_RECONSTRUCTION_DISCLOSURE} ».`
-          : "Brief visuel généré à partir du script et des faits vérifiés."
+          ? `Brief photoréaliste ${aiAspectRatio} généré avec mention « ${MANDATORY_RECONSTRUCTION_DISCLOSURE} ».`
+          : `Brief visuel ${aiAspectRatio} généré à partir du script et des faits vérifiés.`
       );
     } catch (err) {
       const reason =
@@ -560,8 +592,10 @@ export const ReplaceMedia: React.FC<Props> = ({
       const res = await generateAiReconstruction({
         prompt: promptToUse,
         provider: aiGenerator,
-        width: 1080,
-        height: 1920,
+        width: targetWidth,
+        height: targetHeight,
+        aspectRatio: aiAspectRatio,
+        orientation: aiOrientation,
         seed: seedToUse,
       });
       if (!res.ok || !res.item) {
@@ -579,8 +613,8 @@ export const ReplaceMedia: React.FC<Props> = ({
           description: res.item.description,
           attribution: res.item.attribution,
           url: res.item.url,
-          width: res.item.width || 1080,
-          height: res.item.height || 1920,
+          width: res.item.width || targetWidth,
+          height: res.item.height || targetHeight,
           isAiGenerated: true,
           stylePreset: presetPair.stylePreset,
           visualIntent: presetPair.visualIntent,
@@ -588,7 +622,8 @@ export const ReplaceMedia: React.FC<Props> = ({
         {
           segmentText: activeNarrationText || segment?.text,
           articleTitle: tab?.manuscript?.meta?.title || tab?.originalArticle?.title,
-          orientation: "portrait",
+          orientation: aiOrientation,
+          aspectRatio: aiAspectRatio,
           stylePreset: presetPair.stylePreset,
           visualIntent: presetPair.visualIntent,
         }
@@ -605,8 +640,8 @@ export const ReplaceMedia: React.FC<Props> = ({
         provider: res.item.aiGeneratorProvider || aiGenerator,
         prompt: promptToUse,
         seed: res.item.seed ?? seedToUse,
-        width: res.item.width || 1080,
-        height: res.item.height || 1920,
+        width: res.item.width || targetWidth,
+        height: res.item.height || targetHeight,
         aiTypeLabel: presetPair.aiTypeLabel,
         stylePreset: presetPair.stylePreset,
         disclosureLabel: presetPair.disclosureLabel,
@@ -1172,9 +1207,24 @@ export const ReplaceMedia: React.FC<Props> = ({
           {/* Provider availability & AI Type Selector */}
           <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 space-y-2.5">
             <Flex justify="space-between" align="center" wrap="wrap" gap="small">
-              <Typography.Text strong className="text-xs text-amber-900 dark:text-amber-200">
-                Atelier de génération IA éditoriale (9:16)
-              </Typography.Text>
+              <Flex align="center" gap="small" wrap="wrap">
+                <Typography.Text strong className="text-xs text-amber-900 dark:text-amber-200">
+                  Atelier de génération IA éditoriale ({aiAspectRatio})
+                </Typography.Text>
+                <Segmented
+                  size="small"
+                  value={aiAspectRatio}
+                  onChange={(val) => {
+                    const nextRatio = val as AspectRatioPreset;
+                    setAiAspectRatio(nextRatio);
+                    applyPresetToCurrentBrief(aiTypeLabel, presetPair.stylePreset, nextRatio);
+                  }}
+                  options={[
+                    { label: "9:16 Vertical", value: "9:16" },
+                    { label: "16:9 Horizontal", value: "16:9" },
+                  ]}
+                />
+              </Flex>
               <Flex gap={4} wrap="wrap">
                 {(
                   [
@@ -1307,7 +1357,7 @@ export const ReplaceMedia: React.FC<Props> = ({
                     showIcon
                     className="text-[11px]"
                     title={`Mention obligatoire associée : « ${MANDATORY_RECONSTRUCTION_DISCLOSURE} »`}
-                    description="Cadrage 9:16 avec zone de sécurité inférieure (25 %) pour sous-titres. Le visuel reste en attente de validation humaine (pending_review) jusqu'au clic sur « Valider ce visuel IA »."
+                    description={`Cadrage ${aiAspectRatio} avec zone de sécurité inférieure (${aiAspectRatio === "16:9" ? "20 %" : "25 %"}) pour sous-titres. Le visuel reste en attente de validation humaine (pending_review) jusqu'au clic sur « Valider ce visuel IA ».`}
                   />
                 )}
               </div>
@@ -1368,7 +1418,16 @@ export const ReplaceMedia: React.FC<Props> = ({
           {activeCandidate && (
             <div className="p-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 space-y-3">
               <Flex gap="middle" align="start" wrap="wrap">
-                <div className="relative w-28 aspect-[9/16] rounded overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 shrink-0">
+                <div
+                  className={`relative rounded overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 shrink-0 ${
+                    (activeCandidate.width &&
+                    activeCandidate.height &&
+                    activeCandidate.width > activeCandidate.height) ||
+                    (!activeCandidate.width && aiAspectRatio === "16:9")
+                      ? "w-44 aspect-video"
+                      : "w-28 aspect-[9/16]"
+                  }`}
+                >
                   <img
                     src={activeCandidate.url}
                     alt="Aperçu candidat IA"
