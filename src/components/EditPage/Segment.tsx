@@ -1,14 +1,17 @@
-import React, { FC } from "react";
+import React, { FC, useState } from "react";
 import { Bars3Icon } from "@heroicons/react/20/solid";
 import {
+  Alert,
   Button,
   Card,
   Col,
   Flex,
   Form,
   Input,
+  Modal,
   Row,
   Select,
+  Space,
   Switch,
   Tag,
   Tooltip,
@@ -19,6 +22,7 @@ import {
   CloseCircleOutlined,
   CopyOutlined,
   DeleteOutlined,
+  ExclamationCircleOutlined,
   PlusOutlined,
   SafetyCertificateOutlined,
 } from "@ant-design/icons";
@@ -27,16 +31,20 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import MediaAsset from "./MediaAsset";
 import SceneConfigPanel from "./SceneConfigPanel";
+import SegmentVisualIntelligencePanel from "./SegmentVisualIntelligencePanel";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
 import { fr } from "@/lib/i18n";
-import { AiImageCandidate, AiVisualStatus, SegmentType, Tab } from "@/types";
+import { AiImageCandidate, AiVisualStatus, MediaAssetType, SegmentType, Tab } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import {
   applySegmentAiVisualReview,
   applySegmentLicenseCertification,
   evaluateSegmentMediaRights,
-  replaceSegmentMainMedia,
 } from "@/lib/renderedMedia";
+import {
+  applyValidatedReplacementMediaToSegment,
+  planVisualControlActionConfirmation,
+} from "@/lib/editorialVisualControl";
 import {
   invalidateSegmentAudioDuration,
   updateSegmentNarrationText,
@@ -52,6 +60,8 @@ interface SegmentProps {
   onAdd: () => void;
   manuscriptIndex: number;
 }
+
+const HiddenFormField: FC = () => null;
 
 export const Segment: FC<SegmentProps> = ({
   id,
@@ -91,6 +101,13 @@ export const Segment: FC<SegmentProps> = ({
   const watchedText = watchedSegment?.text;
   const watchedGraphicMode = watchedSegment?.graphicMode;
   const watchedScene = watchedSegment?.scene;
+
+  const [mediaModalOpen, setMediaModalOpen] = useState(false);
+  const [replaceInitialQuery, setReplaceInitialQuery] = useState<string | undefined>(undefined);
+  const [pendingMediaChange, setPendingMediaChange] = useState<{
+    nextMedia: MediaAssetType | undefined;
+    reasons: string[];
+  } | null>(null);
 
   const syncSegmentUpdate = (nextSegment: SegmentType) => {
     form.setFieldValue(
@@ -241,6 +258,9 @@ export const Segment: FC<SegmentProps> = ({
 
           {/* Media Thumbnail & Picker */}
           <div className="w-[140px] sm:w-[170px] shrink-0">
+            <Form.Item name={[position, "id"]} hidden>
+              <HiddenFormField />
+            </Form.Item>
             <Form.Item name={[position, "mainMedia"]} hidden>
               <Input />
             </Form.Item>
@@ -248,7 +268,7 @@ export const Segment: FC<SegmentProps> = ({
               <Input />
             </Form.Item>
             <Form.Item name={[position, "audioAlignment"]} hidden>
-              <div />
+              <HiddenFormField />
             </Form.Item>
             <Form.Item name={[position, "start"]} hidden>
               <Input />
@@ -257,13 +277,34 @@ export const Segment: FC<SegmentProps> = ({
               <Input />
             </Form.Item>
             <Form.Item name={[position, "customAudio"]} hidden>
-              <Input />
+              <HiddenFormField />
             </Form.Item>
             <Form.Item name={[position, "aiCandidates"]} hidden>
-              <Input />
+              <HiddenFormField />
             </Form.Item>
             <Form.Item name={[position, "imageBrief"]} hidden>
-              <Input />
+              <HiddenFormField />
+            </Form.Item>
+            <Form.Item name={[position, "visualRequirement"]} hidden>
+              <HiddenFormField />
+            </Form.Item>
+            <Form.Item name={[position, "visualControl"]} hidden>
+              <HiddenFormField />
+            </Form.Item>
+            <Form.Item name={[position, "rightsAudit"]} hidden>
+              <HiddenFormField />
+            </Form.Item>
+            <Form.Item name={[position, "rightsAuditHistory"]} hidden>
+              <HiddenFormField />
+            </Form.Item>
+            <Form.Item name={[position, "blurRegions"]} hidden>
+              <HiddenFormField />
+            </Form.Item>
+            <Form.Item name={[position, "texts"]} hidden>
+              <HiddenFormField />
+            </Form.Item>
+            <Form.Item name={[position, "sourceFactIds"]} hidden>
+              <HiddenFormField />
             </Form.Item>
             <Form.Item
               name={[position, "licenseValidated"]}
@@ -277,6 +318,12 @@ export const Segment: FC<SegmentProps> = ({
               allMedia={allMedia}
               segment={watchedSegment}
               tab={watchedTab}
+              externalOpen={mediaModalOpen}
+              onExternalOpenChange={(open) => {
+                setMediaModalOpen(open);
+                if (!open) setReplaceInitialQuery(undefined);
+              }}
+              initialSearchQuery={replaceInitialQuery}
               onUpdateAiCandidates={(nextCandidates: AiImageCandidate[]) => {
                 const baseSegment =
                   (form.getFieldValue([
@@ -293,6 +340,8 @@ export const Segment: FC<SegmentProps> = ({
                 });
               }}
               onChange={(nextMedia) => {
+                const currentTab =
+                  (form.getFieldValue(["tabs", manuscriptIndex]) as Tab | undefined) || watchedTab;
                 const baseSegment =
                   (form.getFieldValue([
                     "tabs",
@@ -302,8 +351,25 @@ export const Segment: FC<SegmentProps> = ({
                     position,
                   ]) as SegmentType | undefined) || watchedSegment;
                 if (!baseSegment) return;
-                const nextSegment = replaceSegmentMainMedia(baseSegment, nextMedia);
-                syncSegmentUpdate(nextSegment);
+                const plan = planVisualControlActionConfirmation({
+                  tab: currentTab,
+                  segment: baseSegment,
+                  action: "select_alternative_media",
+                });
+                if (plan.approvalWillReset) {
+                  setPendingMediaChange({
+                    nextMedia,
+                    reasons: plan.reasons,
+                  });
+                  return;
+                }
+                const applied = applyValidatedReplacementMediaToSegment(
+                  baseSegment,
+                  currentTab,
+                  nextMedia,
+                  { confirmed: true }
+                );
+                syncSegmentUpdate(applied.segment);
               }}
             />
           </div>
@@ -431,10 +497,10 @@ export const Segment: FC<SegmentProps> = ({
                     </Flex>
                   }
                   name={[position, "graphicMode"]}
+                  initialValue="auto"
                   className="mb-2"
                 >
                   <Select
-                    defaultValue="auto"
                     options={[
                       { value: "auto", label: "Auto (Chiffre / Citation / Média)" },
                       { value: "none", label: "Média plein écran uniquement" },
@@ -516,6 +582,62 @@ export const Segment: FC<SegmentProps> = ({
                 legacyGraphicMode={watchedGraphicMode}
               />
             </Form.Item>
+
+            {watchedSegment && (
+              <SegmentVisualIntelligencePanel
+                segment={watchedSegment}
+                tab={watchedTab}
+                segmentIndex={position}
+                onSyncSegment={syncSegmentUpdate}
+                onOpenReplaceMedia={(initialQuery) => {
+                  setReplaceInitialQuery(initialQuery);
+                  setMediaModalOpen(true);
+                }}
+              />
+            )}
+
+            <Modal
+              open={Boolean(pendingMediaChange)}
+              onCancel={() => setPendingMediaChange(null)}
+              onOk={() => {
+                if (!pendingMediaChange) return;
+                const currentTab =
+                  (form.getFieldValue(["tabs", manuscriptIndex]) as Tab | undefined) || watchedTab;
+                const baseSegment =
+                  (form.getFieldValue([
+                    "tabs",
+                    manuscriptIndex,
+                    "manuscript",
+                    "segments",
+                    position,
+                  ]) as SegmentType | undefined) || watchedSegment;
+                if (baseSegment) {
+                  const applied = applyValidatedReplacementMediaToSegment(
+                    baseSegment,
+                    currentTab,
+                    pendingMediaChange.nextMedia,
+                    { confirmed: true }
+                  );
+                  syncSegmentUpdate(applied.segment);
+                }
+                setPendingMediaChange(null);
+              }}
+              okText="Confirmer le remplacement"
+              cancelText={fr.editor.cancel}
+              okButtonProps={{ danger: true }}
+              title={
+                <Space>
+                  <ExclamationCircleOutlined className="text-amber-600" />
+                  <span>Modifier un sujet validé</span>
+                </Space>
+              }
+            >
+              <div className="space-y-2 py-1 text-xs">
+                {(pendingMediaChange?.reasons || []).map((r, i) => (
+                  <Alert key={`pmc-${i}`} type="warning" showIcon title={r} />
+                ))}
+              </div>
+            </Modal>
 
             <Flex
               justify="space-between"

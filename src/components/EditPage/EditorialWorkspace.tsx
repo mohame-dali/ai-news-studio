@@ -212,6 +212,19 @@ export const EditorialWorkspace: FC<Props> = ({
     return recomputeTabEditorialIntelligence(tab, scriptQuality);
   }, [tab, scriptQuality]);
 
+  const visualPlanSummary = useMemo(() => {
+    const vp = tab.manuscript?.meta?.visualPlan;
+    if (!vp) return null;
+    const dedupWarnings = vp.editionMediaWarnings || [];
+    return {
+      uniqueVisualTypes: vp.diversitySummary?.uniqueVisualTypes ?? 0,
+      conflictsCount: vp.diversitySummary?.conflictsCount ?? 0,
+      repeatWarnings: vp.diversitySummary?.consecutiveRepeatWarnings || [],
+      dedupWarnings,
+      dedupCount: dedupWarnings.length,
+    };
+  }, [tab.manuscript?.meta?.visualPlan]);
+
   const formatDecision = editorialIntelligence?.reasoning?.narrativePlan?.formatDecision;
   const selectedFormatMode: HybridEditorialFormatMode =
     tab.storyFormatMode ||
@@ -679,6 +692,11 @@ export const EditorialWorkspace: FC<Props> = ({
                   {editorialIntelligence.valueAssessment.warnings.length} point(s) d&apos;attention
                 </Tag>
               )}
+              {visualPlanSummary && (visualPlanSummary.dedupCount > 0 || visualPlanSummary.conflictsCount > 0) && (
+                <Tag color="orange" className="!mr-0 text-[11px]">
+                  Visuels P3.3 : {visualPlanSummary.dedupCount} doublon(s) · {visualPlanSummary.conflictsCount} conflit(s)
+                </Tag>
+              )}
             </Flex>
             <Button
               size="small"
@@ -881,6 +899,42 @@ export const EditorialWorkspace: FC<Props> = ({
                     </ul>
                   }
                 />
+              )}
+
+              {visualPlanSummary && (
+                <div className="p-2 rounded bg-white/80 dark:bg-gray-900/60 border border-slate-200 dark:border-slate-700 space-y-1 text-[11px]">
+                  <Flex justify="space-between" align="center" wrap="wrap" gap={6}>
+                    <Text strong className="text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                      Planification visuelle & déduplication d&apos;édition (P3.3)
+                    </Text>
+                    <Space size={4} wrap>
+                      <Tag className="!mr-0 text-[10px]">
+                        Types visuels uniques : {visualPlanSummary.uniqueVisualTypes}
+                      </Tag>
+                      <Tag
+                        color={visualPlanSummary.conflictsCount > 0 ? "warning" : "success"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        Conflits : {visualPlanSummary.conflictsCount}
+                      </Tag>
+                      <Tag
+                        color={visualPlanSummary.dedupCount > 0 ? "orange" : "default"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        Alertes déduplication : {visualPlanSummary.dedupCount}
+                      </Tag>
+                    </Space>
+                  </Flex>
+                  {visualPlanSummary.dedupWarnings.length > 0 && (
+                    <ul className="list-disc list-inside mb-0 text-gray-700 dark:text-gray-300">
+                      {visualPlanSummary.dedupWarnings.slice(0, 4).map((dw, idx) => (
+                        <li key={`vp-dw-${idx}`}>
+                          [{dw.kind}] Segment {dw.segmentId} : {dw.message}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               )}
             </div>
           )}

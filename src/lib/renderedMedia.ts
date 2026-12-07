@@ -149,6 +149,227 @@ export function isFreeEditorialProviderLicense(license?: string | null): boolean
   return /^(pixabay content license|unsplash license)/i.test(normalized);
 }
 
+export interface MediaLicenseRightsClassification {
+  state: "verified_permitted" | "requires_review" | "rejected" | "missing_license";
+  commercialUseRestricted: boolean;
+  noDerivativesRestriction: boolean;
+  shareAlikeRequired: boolean;
+  attributionRequired: boolean;
+  editorialUseAllowed: boolean;
+  hasKnownLicense: boolean;
+  isOpenCommons: boolean;
+  isFreeEditorialProvider: boolean;
+  reason: string;
+  restrictionDetails: string[];
+}
+
+export function classifyMediaLicenseRights(
+  license?: string | null,
+  options: {
+    editorialUseAllowed?: boolean;
+    licenseValidated?: boolean;
+    isAiReconstruction?: boolean;
+    aiVisualStatus?: AiVisualStatus;
+    requireManualCertification?: boolean;
+  } = {}
+): MediaLicenseRightsClassification {
+  if (options.isAiReconstruction) {
+    const status = options.aiVisualStatus || "pending_review";
+    if (status === "rejected") {
+      return {
+        state: "rejected",
+        commercialUseRestricted: false,
+        noDerivativesRestriction: false,
+        shareAlikeRequired: false,
+        attributionRequired: true,
+        editorialUseAllowed: false,
+        hasKnownLicense: true,
+        isOpenCommons: false,
+        isFreeEditorialProvider: false,
+        reason: "Visuel IA refusé par la rédaction (non publiable).",
+        restrictionDetails: ["Reconstitution IA refusée · ne constitue pas une preuve documentaire."],
+      };
+    }
+    if (status === "approved") {
+      return {
+        state: "verified_permitted",
+        commercialUseRestricted: false,
+        noDerivativesRestriction: false,
+        shareAlikeRequired: false,
+        attributionRequired: true,
+        editorialUseAllowed: true,
+        hasKnownLicense: true,
+        isOpenCommons: false,
+        isFreeEditorialProvider: false,
+        reason: "Reconstitution IA approuvée avec mention obligatoire incrustée.",
+        restrictionDetails: ["Mention obligatoire « Reconstitution visuelle » · non documentaire."],
+      };
+    }
+    return {
+      state: "requires_review",
+      commercialUseRestricted: false,
+      noDerivativesRestriction: false,
+      shareAlikeRequired: false,
+      attributionRequired: true,
+      editorialUseAllowed: true,
+      hasKnownLicense: true,
+      isOpenCommons: false,
+      isFreeEditorialProvider: false,
+      reason: "Visuel IA en attente de validation éditoriale humaine.",
+      restrictionDetails: ["Validation humaine requise avant export."],
+    };
+  }
+
+  const rawLicense = (license || "").trim();
+  const normalized = normalizeLicenseText(rawLicense);
+  const hasKnownLicense = hasKnownVerifiedLicense(rawLicense);
+  const isOpenCommons = isOpenCommonsLicense(rawLicense);
+  const isFreeEditorialProvider = isFreeEditorialProviderLicense(rawLicense);
+  const rawEditorialAllowed = options.editorialUseAllowed !== false;
+
+  if (!rawLicense || UNKNOWN_LICENSE_PATTERNS.has(normalized) || /\b(unknown|inconnue?|unverified|non verifiee?|non specifiee?|unspecified)\b/i.test(normalized)) {
+    return {
+      state: "missing_license",
+      commercialUseRestricted: false,
+      noDerivativesRestriction: false,
+      shareAlikeRequired: false,
+      attributionRequired: false,
+      editorialUseAllowed: rawEditorialAllowed,
+      hasKnownLicense: false,
+      isOpenCommons: false,
+      isFreeEditorialProvider: false,
+      reason: "Licence manquante ou non spécifiée : vérification requise avant usage éditorial.",
+      restrictionDetails: ["Aucune licence exploitable renseignée."],
+    };
+  }
+
+  const explicitCopyrightBlock =
+    /\b(in copyright|copyright not evaluated|all rights reserved|tous droits reserves|rights reserved|restricted)\b/i.test(
+      normalized
+    );
+
+  // Strictly separate commercial-use restrictions (NC / In Copyright) from no-derivatives (ND).
+  // CC-BY-ND permits commercial usage; it only restricts derivative adaptations/modifications.
+  const commercialUseRestricted =
+    explicitCopyrightBlock ||
+    /\b(?:nc|non-?commercial)\b|(?:^|[\s-])(?:by-nc|cc-by-nc|by-nc-sa|by-nc-nd)\b/i.test(normalized);
+  const noDerivativesRestriction =
+    /\b(?:nd|no-?derivatives?|sans modification)\b|(?:^|[\s-])(?:by-nd|cc-by-nd|by-nc-nd)\b/i.test(
+      normalized
+    );
+  const shareAlikeRequired =
+    /\b(?:sa|share-?alike)\b|(?:^|[\s-])(?:by-sa|cc-by-sa|by-nc-sa)\b/i.test(normalized);
+  const attributionRequired =
+    !/^(cc[\s-]?0|public domain|domaine public|pdm)\b/i.test(normalized);
+
+  const restrictionDetails: string[] = [];
+  if (explicitCopyrightBlock) {
+    restrictionDetails.push("Droits réservés / copyright complet : utilisation éditoriale non autorisée.");
+  }
+  if (commercialUseRestricted && !explicitCopyrightBlock) {
+    restrictionDetails.push("Clause NC (Non-Commercial) : usage commercial interdit.");
+  }
+  if (noDerivativesRestriction) {
+    restrictionDetails.push(
+      "Clause ND (No-Derivatives / Sans modification) : usage commercial autorisé, mais recadrage ou transformation dérivée restreinte."
+    );
+  }
+  if (shareAlikeRequired) {
+    restrictionDetails.push("Clause SA (Share-Alike) : partage à l'identique requis.");
+  }
+  if (attributionRequired && restrictionDetails.length === 0) {
+    restrictionDetails.push("Mention de l'auteur et de la source requise.");
+  }
+
+  if (!rawEditorialAllowed || explicitCopyrightBlock) {
+    return {
+      state: "rejected",
+      commercialUseRestricted,
+      noDerivativesRestriction,
+      shareAlikeRequired,
+      attributionRequired,
+      editorialUseAllowed: false,
+      hasKnownLicense,
+      isOpenCommons,
+      isFreeEditorialProvider,
+      reason: explicitCopyrightBlock
+        ? `Licence restreinte (${rawLicense}) : droits réservés ou non évalués.`
+        : noDerivativesRestriction && !commercialUseRestricted
+          ? `Usage éditorial bloqué (${rawLicense}) en raison de la clause sans modification (ND) incompatible avec le montage dérivé (usage commercial non restreint).`
+          : commercialUseRestricted
+            ? `Usage éditorial bloqué (${rawLicense}) : restriction non commerciale (NC).`
+            : `Usage éditorial non autorisé (${rawLicense || "droits restreints"}).`,
+      restrictionDetails,
+    };
+  }
+
+  if (commercialUseRestricted || noDerivativesRestriction) {
+    return {
+      state: "requires_review",
+      commercialUseRestricted,
+      noDerivativesRestriction,
+      shareAlikeRequired,
+      attributionRequired,
+      editorialUseAllowed: true,
+      hasKnownLicense,
+      isOpenCommons: false,
+      isFreeEditorialProvider: false,
+      reason: noDerivativesRestriction && !commercialUseRestricted
+        ? `Licence sans modification (${rawLicense}) : usage commercial autorisé, vérification éditoriale requise pour tout recadrage/montage.`
+        : commercialUseRestricted && !noDerivativesRestriction
+          ? `Licence non commerciale (${rawLicense}) : vérification des droits requise.`
+          : `Licence mixte (${rawLicense}) comportant des restrictions NC et ND.`,
+      restrictionDetails,
+    };
+  }
+
+  if (options.requireManualCertification && !options.licenseValidated) {
+    return {
+      state: "requires_review",
+      commercialUseRestricted: false,
+      noDerivativesRestriction: false,
+      shareAlikeRequired,
+      attributionRequired,
+      editorialUseAllowed: true,
+      hasKnownLicense,
+      isOpenCommons,
+      isFreeEditorialProvider,
+      reason: `Licence connue (${rawLicense}), en attente de certification éditoriale manuelle.`,
+      restrictionDetails,
+    };
+  }
+
+  if (isOpenCommons || isFreeEditorialProvider || options.licenseValidated) {
+    return {
+      state: "verified_permitted",
+      commercialUseRestricted: false,
+      noDerivativesRestriction: false,
+      shareAlikeRequired,
+      attributionRequired,
+      editorialUseAllowed: true,
+      hasKnownLicense: true,
+      isOpenCommons,
+      isFreeEditorialProvider,
+      reason: `Licence autorisée et vérifiée (${rawLicense}).`,
+      restrictionDetails,
+    };
+  }
+
+  return {
+    state: "requires_review",
+    commercialUseRestricted: false,
+    noDerivativesRestriction: false,
+    shareAlikeRequired,
+    attributionRequired,
+    editorialUseAllowed: true,
+    hasKnownLicense,
+    isOpenCommons,
+    isFreeEditorialProvider,
+    reason: `Licence (${rawLicense}) à confirmer manuellement par la rédaction.`,
+    restrictionDetails,
+  };
+}
+
 export function isVectorOrDataScene(segment: SegmentType): boolean {
   if (segment.scene) {
     return true;

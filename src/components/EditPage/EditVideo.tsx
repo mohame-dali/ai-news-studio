@@ -1,5 +1,5 @@
 import React, { FC, useMemo, useRef, useState } from "react";
-import { MediaAssetType, VideoType } from "@/types";
+import { MediaAssetType, SegmentType, Tab, VideoType } from "@/types";
 import { Button, Form, Input, InputNumber, Modal, Space } from "antd";
 import ReplaceMedia from "./ReplaceMedia";
 import { fr } from "@/lib/i18n";
@@ -9,6 +9,9 @@ interface Props {
   onClose: () => void;
   onSave: (asset: MediaAssetType) => void;
   alternativeMedia?: MediaAssetType[];
+  segment?: SegmentType;
+  tab?: Tab;
+  initialSearchQuery?: string;
 }
 
 export const EditVideo: FC<Props> = ({
@@ -16,6 +19,9 @@ export const EditVideo: FC<Props> = ({
   onClose,
   onSave,
   alternativeMedia = [],
+  segment,
+  tab,
+  initialSearchQuery,
 }) => {
   const [form] = Form.useForm();
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -40,6 +46,13 @@ export const EditVideo: FC<Props> = ({
     editorialUseAllowed?: boolean;
     rightsAudit?: VideoType["rightsAudit"];
     blurRegions?: VideoType["blurRegions"];
+    publishedAt?: string;
+    capturedAt?: string;
+    retrievedAt?: string;
+    tags?: string[];
+    locationHint?: string;
+    mediaCategory?: VideoType["mediaCategory"];
+    mediaEvaluation?: VideoType["mediaEvaluation"];
     originalUrl?: string;
     originalSource?: string;
     originalLicense?: string;
@@ -58,6 +71,13 @@ export const EditVideo: FC<Props> = ({
     editorialUseAllowed: video?.editorialUseAllowed,
     rightsAudit: video?.rightsAudit,
     blurRegions: video?.blurRegions,
+    publishedAt: video?.publishedAt,
+    capturedAt: video?.capturedAt,
+    retrievedAt: video?.retrievedAt,
+    tags: video?.tags,
+    locationHint: video?.locationHint,
+    mediaCategory: video?.mediaCategory,
+    mediaEvaluation: video?.mediaEvaluation,
     originalUrl: video?.url,
     originalSource: video?.source,
     originalLicense: video?.license,
@@ -117,6 +137,15 @@ export const EditVideo: FC<Props> = ({
       ...(assetMeta.localPath && !identityOrRightsChanged ? { localPath: assetMeta.localPath } : {}),
       ...(typeof assetMeta.editorialUseAllowed === "boolean" && !identityOrRightsChanged
         ? { editorialUseAllowed: assetMeta.editorialUseAllowed }
+        : {}),
+      ...(assetMeta.publishedAt && !identityOrRightsChanged ? { publishedAt: assetMeta.publishedAt } : {}),
+      ...(assetMeta.capturedAt && !identityOrRightsChanged ? { capturedAt: assetMeta.capturedAt } : {}),
+      ...(assetMeta.retrievedAt && !identityOrRightsChanged ? { retrievedAt: assetMeta.retrievedAt } : {}),
+      ...(assetMeta.tags && !identityOrRightsChanged ? { tags: assetMeta.tags } : {}),
+      ...(assetMeta.locationHint && !identityOrRightsChanged ? { locationHint: assetMeta.locationHint } : {}),
+      ...(assetMeta.mediaCategory && !identityOrRightsChanged ? { mediaCategory: assetMeta.mediaCategory } : {}),
+      ...(assetMeta.mediaEvaluation && !identityOrRightsChanged
+        ? { mediaEvaluation: assetMeta.mediaEvaluation }
         : {}),
       rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: assetMeta.blurRegions,
@@ -219,6 +248,9 @@ export const EditVideo: FC<Props> = ({
 
         <ReplaceMedia
           alternativeMedia={alternativeMedia}
+          segment={segment}
+          tab={tab}
+          initialSearchQuery={initialSearchQuery}
           currentMedia={{
             type: "video",
             url: videoUrl,
@@ -233,6 +265,13 @@ export const EditVideo: FC<Props> = ({
             sourceUrl: assetMeta.sourceUrl,
             localPath: assetMeta.localPath,
             editorialUseAllowed: assetMeta.editorialUseAllowed,
+            publishedAt: assetMeta.publishedAt,
+            capturedAt: assetMeta.capturedAt,
+            retrievedAt: assetMeta.retrievedAt,
+            tags: assetMeta.tags,
+            locationHint: assetMeta.locationHint,
+            mediaCategory: assetMeta.mediaCategory,
+            mediaEvaluation: assetMeta.mediaEvaluation,
             rightsAudit: assetMeta.rightsAudit,
             videoAsset: {
               id: assetMeta.id || "video-current",
@@ -259,6 +298,13 @@ export const EditVideo: FC<Props> = ({
                 sourceUrl: selected.sourceUrl,
                 localPath: selected.localPath,
                 editorialUseAllowed: selected.editorialUseAllowed,
+                publishedAt: selected.publishedAt,
+                capturedAt: selected.capturedAt,
+                retrievedAt: selected.retrievedAt,
+                tags: selected.tags,
+                locationHint: selected.locationHint,
+                mediaCategory: selected.mediaCategory,
+                mediaEvaluation: selected.mediaEvaluation,
                 rightsAudit: selected.rightsAudit,
                 blurRegions: selected.blurRegions,
                 originalUrl: selected.url,

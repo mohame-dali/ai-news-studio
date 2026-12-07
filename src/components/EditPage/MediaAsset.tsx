@@ -23,6 +23,9 @@ interface Props {
   segment?: SegmentType;
   tab?: Tab;
   onUpdateAiCandidates?: (candidates: AiImageCandidate[]) => void;
+  externalOpen?: boolean;
+  onExternalOpenChange?: (open: boolean) => void;
+  initialSearchQuery?: string;
 }
 
 export const MediaAsset: FC<Props> = ({
@@ -33,9 +36,18 @@ export const MediaAsset: FC<Props> = ({
   segment,
   tab,
   onUpdateAiCandidates,
+  externalOpen = false,
+  onExternalOpenChange,
+  initialSearchQuery,
 }) => {
   const [isEditAssetOpen, setIsEditAssetOpen] = useState(false);
   const [addType, setAddType] = useState<string | null>(null);
+  const modalOpen = Boolean(isEditAssetOpen || externalOpen);
+  const closeEditModal = () => {
+    setIsEditAssetOpen(false);
+    setAddType(null);
+    onExternalOpenChange?.(false);
+  };
 
   const mediaMenu: MenuProps["items"] = [
     {
@@ -68,7 +80,7 @@ export const MediaAsset: FC<Props> = ({
     }
   };
 
-  const currentType = value?.type || addType;
+  const currentType = value?.type || addType || (externalOpen ? "image" : null);
 
   return (
     <div className="relative w-full aspect-square rounded-lg overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800 flex items-center justify-center group">
@@ -143,52 +155,44 @@ export const MediaAsset: FC<Props> = ({
       )}
 
       {/* Edit modals */}
-      {isEditAssetOpen && currentType === "image" && (
+      {modalOpen && currentType === "image" && (
         <EditImage
           image={value?.type === "image" ? value : undefined}
           segment={segment}
           tab={tab}
           onUpdateAiCandidates={onUpdateAiCandidates}
-          onClose={() => {
-            setIsEditAssetOpen(false);
-            setAddType(null);
-          }}
+          initialSearchQuery={initialSearchQuery}
+          onClose={closeEditModal}
           onSave={(asset) => {
             onChange(asset);
-            setIsEditAssetOpen(false);
-            setAddType(null);
+            closeEditModal();
           }}
           alternativeMedia={allMedia}
         />
       )}
 
-      {isEditAssetOpen && currentType === "video" && (
+      {modalOpen && currentType === "video" && (
         <EditVideo
           video={value?.type === "video" ? value : undefined}
-          onClose={() => {
-            setIsEditAssetOpen(false);
-            setAddType(null);
-          }}
+          segment={segment}
+          tab={tab}
+          initialSearchQuery={initialSearchQuery}
+          onClose={closeEditModal}
           onSave={(asset) => {
             onChange(asset);
-            setIsEditAssetOpen(false);
-            setAddType(null);
+            closeEditModal();
           }}
           alternativeMedia={allMedia}
         />
       )}
 
-      {isEditAssetOpen && currentType === "map" && (
+      {modalOpen && currentType === "map" && (
         <EditMap
           map={value?.type === "map" ? value : undefined}
-          onClose={() => {
-            setIsEditAssetOpen(false);
-            setAddType(null);
-          }}
+          onClose={closeEditModal}
           onSave={(asset) => {
             onChange(asset);
-            setIsEditAssetOpen(false);
-            setAddType(null);
+            closeEditModal();
           }}
           alternativeMedia={allMedia}
         />

@@ -74,6 +74,15 @@ import {
 } from "@/lib/imageFitScoring";
 import { fr } from "@/lib/i18n";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
+import {
+  collectSiblingUsedMediaKeys,
+  evaluateCandidateForSegmentReplacement,
+  extractMediaProvenanceSummary,
+  getEffectiveSegmentVisualRequirement,
+  MEDIA_CATEGORY_LABELS_FR,
+  RIGHTS_UI_STATE_META,
+  type ReplacementCandidateReview,
+} from "@/lib/editorialVisualControl";
 
 type ProviderFilter = "all" | Exclude<MediaProviderId, "generated">;
 type MediaTypeFilter = "all" | "image" | "video";
@@ -99,6 +108,7 @@ interface Props {
   onUpdateAiCandidates?: (candidates: AiImageCandidate[]) => void;
   defaultOrientation?: MediaOrientation;
   defaultAspectRatio?: AspectRatioPreset;
+  initialSearchQuery?: string;
 }
 
 export const ReplaceMedia: React.FC<Props> = ({
@@ -111,6 +121,7 @@ export const ReplaceMedia: React.FC<Props> = ({
   onUpdateAiCandidates,
   defaultOrientation,
   defaultAspectRatio,
+  initialSearchQuery,
 }) => {
   const globalExportType = useGlobalState((s) => s.config?.config?.exportDefaults?.exportType);
   const currentIsAiReconstruction = isAiReconstructionMedia(currentMedia);
@@ -118,8 +129,15 @@ export const ReplaceMedia: React.FC<Props> = ({
     currentIsAiReconstruction ? "ai" : "stock"
   );
 
+  const effectiveRequirement = useMemo(
+    () => (segment ? getEffectiveSegmentVisualRequirement(segment, tab) : undefined),
+    [segment, tab]
+  );
+
   // Stock media state
-  const [searchQuery, setSearchQuery] = useState("");
+  const [searchQuery, setSearchQuery] = useState(
+    () => initialSearchQuery || effectiveRequirement?.searchQueries?.[0] || ""
+  );
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>("all");
   const [mediaTypeFilter, setMediaTypeFilter] = useState<MediaTypeFilter>("all");
   const [providerStatus, setProviderStatus] = useState<MediaProviderStatus>({
@@ -132,6 +150,13 @@ export const ReplaceMedia: React.FC<Props> = ({
   const [isSearching, setIsSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<MediaResult[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
+  const [inspectedCandidateKey, setInspectedCandidateKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialSearchQuery && initialSearchQuery.trim()) {
+      setSearchQuery(initialSearchQuery.trim());
+    }
+  }, [initialSearchQuery]);
 
   // AI generation & preview state
   const [aiProviders, setAiProviders] = useState<AiProvidersStatus>({
@@ -385,8 +410,11 @@ export const ReplaceMedia: React.FC<Props> = ({
     }
   };
 
-  const handleSearch = async () => {
-    const cleanQuery = searchQuery.trim();
+  const handleSearch = async (overrideQuery?: string) => {
+    const cleanQuery = (overrideQuery ?? searchQuery).trim();
+    if (overrideQuery !== undefined) {
+      setSearchQuery(overrideQuery);
+    }
     if (!cleanQuery) {
       message.warning("Entrez un terme de recherche (ex: Paris, économie, Parlement européen...)");
       return;
@@ -443,6 +471,72 @@ export const ReplaceMedia: React.FC<Props> = ({
       setIsSearching(false);
     }
   };
+
+  const siblingDedupKeys = useMemo(() => {
+    const segs = tab?.manuscript?.segments || [];
+    const currentIdx = segment ? segs.findIndex((s) => s.id === segment.id) : -1;
+    return collectSiblingUsedMediaKeys(segs, currentIdx);
+  }, [tab?.manuscript?.segments, segment]);
+
+  const evaluatedSearchResults = useMemo<
+    Array<{ item: MediaResult; review: ReplacementCandidateReview }>
+  >(() => {
+    return searchResults.map((item) => {
+      const review = evaluateCandidateForSegmentReplacement(
+        {
+          id: item.id,
+          mediaId: item.mediaId,
+          url: item.url,
+          sourceUrl: item.sourceUrl,
+          title: item.title,
+          description: item.description,
+          attribution: item.attribution,
+          author: item.author,
+          source: item.source,
+          width: item.width,
+          height: item.height,
+          editorialUseAllowed: item.editorialUseAllowed,
+          license: item.license,
+          licenseUrl: item.licenseUrl,
+          type: item.type,
+          mediaType: item.mediaType,
+          provider: item.provider,
+          provenance: item.provenance,
+          generatedByAi: item.generatedByAi,
+          visualStatus: item.visualStatus,
+          publishedAt: item.publishedAt,
+          capturedAt: item.capturedAt,
+          retrievedAt: item.retrievedAt,
+          tags: item.tags,
+          locationHint: item.locationHint,
+          mediaCategory: item.mediaCategory,
+        },
+        {
+          queryTokens: searchQuery.trim().split(/\s+/).filter(Boolean),
+          segmentText: segment?.text,
+          articleTitle: tab?.manuscript?.meta?.title || tab?.originalArticle?.title,
+          facts: tab?.sourceMetadata?.facts,
+          visualRequirement: effectiveRequirement,
+          orientation: aiOrientation,
+          aspectRatio: aiAspectRatio,
+          usedExactKeys: siblingDedupKeys.usedExactKeys,
+          usedNearKeys: siblingDedupKeys.usedNearKeys,
+        }
+      );
+      return { item, review };
+    });
+  }, [
+    searchResults,
+    searchQuery,
+    segment?.text,
+    tab?.manuscript?.meta?.title,
+    tab?.originalArticle?.title,
+    tab?.sourceMetadata?.facts,
+    effectiveRequirement,
+    aiOrientation,
+    aiAspectRatio,
+    siblingDedupKeys,
+  ]);
 
   const buildAssetFromMediaResult = (
     item: MediaResult,
@@ -568,15 +662,35 @@ export const ReplaceMedia: React.FC<Props> = ({
     return imgAsset;
   };
 
-  const handleSelectMediaResult = (item: MediaResult) => {
-    const asset = buildAssetFromMediaResult(item);
-    const provider: MediaProviderId = item.provider || "wikimedia";
-    const providerDisplay = PROVIDER_LABELS[provider]?.label || item.source || "Média libre";
-    const editorialUseAllowed = item.editorialUseAllowed !== false;
-    const isAiRec = provider === "generated" || item.provenance === "AI_RECONSTRUCTION";
+  const handleSelectMediaResult = (
+    item: MediaResult,
+    review?: ReplacementCandidateReview
+  ) => {
+    if (review && !review.isSelectableAsReplacement) {
+      message.warning(
+        review.blockReason ||
+          "Ce média ne peut pas être utilisé comme remplacement pour cette séquence."
+      );
+      return;
+    }
 
-    if (provider === "unsplash" && item.downloadLocation) {
-      void trackUnsplashDownload(item.downloadLocation);
+    const enrichedItem: MediaResult = review
+      ? {
+          ...item,
+          mediaCategory: review.evaluation.mediaCategory,
+          mediaEvaluation: review.evaluation,
+          fitScore: review.evaluation.overallScore,
+        }
+      : item;
+
+    const asset = buildAssetFromMediaResult(enrichedItem);
+    const provider: MediaProviderId = enrichedItem.provider || "wikimedia";
+    const providerDisplay = PROVIDER_LABELS[provider]?.label || enrichedItem.source || "Média libre";
+    const editorialUseAllowed = enrichedItem.editorialUseAllowed !== false;
+    const isAiRec = provider === "generated" || enrichedItem.provenance === "AI_RECONSTRUCTION";
+
+    if (provider === "unsplash" && enrichedItem.downloadLocation) {
+      void trackUnsplashDownload(enrichedItem.downloadLocation);
     }
 
     onSelectMedia(asset);
@@ -588,10 +702,10 @@ export const ReplaceMedia: React.FC<Props> = ({
       );
     } else if (!editorialUseAllowed) {
       message.warning(
-        `Ce média (${providerDisplay}) comporte une restriction éditoriale (${item.license || "droits réservés"}) : export bloqué.`
+        `Ce média (${providerDisplay}) comporte une restriction éditoriale (${enrichedItem.license || "droits réservés"}) : export bloqué.`
       );
     } else if (asset.licenseValidated) {
-      message.success(`Média ${providerDisplay} sélectionné (${item.license})`);
+      message.success(`Média ${providerDisplay} sélectionné (${enrichedItem.license})`);
     } else {
       message.warning(
         "Média sélectionné, mais sa licence est absente ou non vérifiée : validation manuelle requise."
@@ -873,6 +987,11 @@ export const ReplaceMedia: React.FC<Props> = ({
       !currentEditorialDisallowed
   );
 
+  const currentProvenance = useMemo(
+    () => extractMediaProvenanceSummary(currentMedia, segment),
+    [currentMedia, segment]
+  );
+
   return (
     <div className="mt-4 pt-4 border-t border-gray-200 dark:border-gray-700 space-y-4">
       <Alert
@@ -885,64 +1004,103 @@ export const ReplaceMedia: React.FC<Props> = ({
       />
 
       {currentMedia && (
-        <div className="p-3 bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg">
+        <div className="p-3 bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg space-y-2">
           <Flex justify="space-between" align="center" className="mb-1" wrap="wrap" gap={6}>
             <Typography.Text
               strong
               className="text-xs uppercase tracking-wider text-blue-900 dark:text-blue-300 flex items-center gap-1"
             >
-              <SafetyCertificateOutlined /> Carte de Droits d&apos;Auteur
+              <SafetyCertificateOutlined /> Carte de Droits & Provenance
             </Typography.Text>
-            {currentIsAiReconstruction ? (
-              <Tag
-                color={
-                  "visualStatus" in currentMedia && currentMedia.visualStatus === "approved"
-                    ? "success"
-                    : "visualStatus" in currentMedia && currentMedia.visualStatus === "rejected"
-                      ? "error"
-                      : "warning"
-                }
-                className="text-[11px] font-semibold"
-              >
-                ⓘ{" "}
-                {"aiTypeLabel" in currentMedia && currentMedia.aiTypeLabel
-                  ? currentMedia.aiTypeLabel
-                  : "Reconstitution visuelle"}{" "}
-                ·{" "}
-                {"visualStatus" in currentMedia && currentMedia.visualStatus
-                  ? fr.editorial.aiVisualStatus[currentMedia.visualStatus]
-                  : fr.editorial.aiVisualStatus.pending_review}
-              </Tag>
-            ) : isCurrentCertified ? (
-              <Tag color="success" className="text-[11px] font-semibold">
-                <CheckCircleOutlined /> Licence Validée
-              </Tag>
-            ) : currentEditorialDisallowed ? (
-              <Tag color="error" className="text-[11px] font-semibold">
-                ⛔ Usage éditorial restreint
-              </Tag>
-            ) : (
-              <Tag
-                color={currentLicenseKnown ? "warning" : "error"}
-                className="text-[11px] font-semibold"
-              >
-                {currentLicenseKnown ? "⚠️ Validation Requise" : "⛔ Licence Inconnue"}
-              </Tag>
-            )}
+            <Flex gap={6} wrap="wrap" align="center">
+              {currentProvenance?.mediaCategory && (
+                <Tag
+                  color={MEDIA_CATEGORY_LABELS_FR[currentProvenance.mediaCategory].color}
+                  className="text-[10px] !mr-0"
+                >
+                  {MEDIA_CATEGORY_LABELS_FR[currentProvenance.mediaCategory].label}
+                </Tag>
+              )}
+              {currentIsAiReconstruction ? (
+                <Tag
+                  color={
+                    "visualStatus" in currentMedia && currentMedia.visualStatus === "approved"
+                      ? "success"
+                      : "visualStatus" in currentMedia && currentMedia.visualStatus === "rejected"
+                        ? "error"
+                        : "warning"
+                  }
+                  className="text-[11px] font-semibold !mr-0"
+                >
+                  ⓘ{" "}
+                  {"aiTypeLabel" in currentMedia && currentMedia.aiTypeLabel
+                    ? currentMedia.aiTypeLabel
+                    : "Reconstitution visuelle"}{" "}
+                  ·{" "}
+                  {"visualStatus" in currentMedia && currentMedia.visualStatus
+                    ? fr.editorial.aiVisualStatus[currentMedia.visualStatus]
+                    : fr.editorial.aiVisualStatus.pending_review}
+                </Tag>
+              ) : currentProvenance ? (
+                <Tag
+                  color={RIGHTS_UI_STATE_META[currentProvenance.rightsClassification.state].color}
+                  className="text-[11px] font-semibold !mr-0"
+                >
+                  {currentProvenance.rightsClassification.state === "verified_permitted" && (
+                    <CheckCircleOutlined className="mr-1" />
+                  )}
+                  {RIGHTS_UI_STATE_META[currentProvenance.rightsClassification.state].label}
+                </Tag>
+              ) : isCurrentCertified ? (
+                <Tag color="success" className="text-[11px] font-semibold !mr-0">
+                  <CheckCircleOutlined /> Licence Validée
+                </Tag>
+              ) : currentEditorialDisallowed ? (
+                <Tag color="error" className="text-[11px] font-semibold !mr-0">
+                  ⛔ Usage éditorial restreint
+                </Tag>
+              ) : (
+                <Tag
+                  color={currentLicenseKnown ? "warning" : "error"}
+                  className="text-[11px] font-semibold !mr-0"
+                >
+                  {currentLicenseKnown ? "⚠️ Validation Requise" : "⛔ Licence Inconnue"}
+                </Tag>
+              )}
+            </Flex>
           </Flex>
 
-          <div className="grid grid-cols-2 gap-2 text-[11px] text-gray-700 dark:text-gray-300 mt-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] text-gray-700 dark:text-gray-300">
             <div>
-              <span className="text-gray-500 block">Source :</span>
-              <span className="font-semibold">{currentMedia.source || "Article source"}</span>
+              <span className="text-gray-500 block">Fournisseur / Source :</span>
+              {currentProvenance?.sourceUrl ? (
+                <a
+                  href={currentProvenance.sourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-semibold text-blue-600 hover:underline"
+                >
+                  {currentProvenance.source || currentProvenance.providerLabel}
+                </a>
+              ) : (
+                <span className="font-semibold">
+                  {currentProvenance?.source || currentMedia.source || "Non renseignée"}
+                </span>
+              )}
             </div>
             <div>
               <span className="text-gray-500 block">Auteur / Crédit :</span>
               <span className="font-semibold truncate block" title={currentMedia.byline}>
-                {currentMedia.byline || currentMedia.author || "Non spécifié"}
+                {currentProvenance?.author || "Non renseigné"}
               </span>
             </div>
-            <div className="col-span-2">
+            <div>
+              <span className="text-gray-500 block">Localisation :</span>
+              <span className="font-semibold">
+                {currentProvenance?.locationHint || "Non renseignée"}
+              </span>
+            </div>
+            <div>
               <span className="text-gray-500 block">Licence d&apos;exploitation :</span>
               {currentLicenseKnown && currentMedia.licenseUrl ? (
                 <a
@@ -961,11 +1119,59 @@ export const ReplaceMedia: React.FC<Props> = ({
                       : "text-red-600 dark:text-red-400"
                   }`}
                 >
-                  {currentMedia.license || "Licence inconnue / non vérifiée"}
+                  {currentMedia.license || "Non renseignée"}
                 </span>
               )}
             </div>
+            <div>
+              <span className="text-gray-500 block">Date publication / capture :</span>
+              <span className="font-semibold">
+                {currentProvenance?.capturedAt ||
+                  currentProvenance?.publishedAt ||
+                  "Non renseignée"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">Date de récupération :</span>
+              <span className="font-semibold">
+                {currentProvenance?.retrievedAt || "Non renseignée"}
+              </span>
+            </div>
           </div>
+
+          {currentProvenance && (
+            <Flex gap={6} wrap="wrap" align="center">
+              <Tag
+                color={
+                  currentProvenance.rightsClassification.commercialUseRestricted
+                    ? "error"
+                    : "success"
+                }
+                className="!mr-0 text-[10px]"
+              >
+                Usage commercial :{" "}
+                {currentProvenance.rightsClassification.commercialUseRestricted
+                  ? "Restreint (NC)"
+                  : "Non restreint"}
+              </Tag>
+              <Tag
+                color={
+                  currentProvenance.rightsClassification.noDerivativesRestriction
+                    ? "warning"
+                    : "default"
+                }
+                className="!mr-0 text-[10px]"
+              >
+                Dérivés / recadrage (ND) :{" "}
+                {currentProvenance.rightsClassification.noDerivativesRestriction
+                  ? "Interdits (ND)"
+                  : "Autorisés"}
+              </Tag>
+              <span className="text-[11px] text-gray-600 dark:text-gray-300">
+                {currentProvenance.rightsClassification.reason}
+              </span>
+            </Flex>
+          )}
         </div>
       )}
 
@@ -1046,6 +1252,25 @@ export const ReplaceMedia: React.FC<Props> = ({
               />
             )}
 
+            {effectiveRequirement && effectiveRequirement.searchQueries.length > 0 && (
+              <Flex gap={6} wrap="wrap" align="center">
+                <Typography.Text type="secondary" className="text-[11px]">
+                  Requêtes P3.3 :
+                </Typography.Text>
+                {effectiveRequirement.searchQueries.map((q, qIdx) => (
+                  <Button
+                    key={`rm-sq-${qIdx}`}
+                    size="small"
+                    type="dashed"
+                    onClick={() => void handleSearch(q)}
+                    className="text-[11px]"
+                  >
+                    {q}
+                  </Button>
+                ))}
+              </Flex>
+            )}
+
             <Flex gap="small">
               <Input
                 placeholder="Ex : Tour Eiffel, Parlement européen, transition énergétique..."
@@ -1075,36 +1300,38 @@ export const ReplaceMedia: React.FC<Props> = ({
             />
           )}
 
-          {!isSearching && searchResults.length > 0 && (
-            <div>
+          {!isSearching && evaluatedSearchResults.length > 0 && (
+            <div className="space-y-2">
               <Typography.Text
                 strong
-                className="block mb-2 text-xs text-gray-500 uppercase tracking-wider"
+                className="block text-xs text-gray-500 uppercase tracking-wider"
               >
-                Résultats ({searchResults.length}) :
+                Résultats évalués ({evaluatedSearchResults.length}) :
               </Typography.Text>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-64 overflow-y-auto p-1 bg-gray-50 dark:bg-gray-800/50 rounded-lg">
-                {searchResults.map((item, index) => {
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-80 overflow-y-auto p-1.5 bg-gray-50 dark:bg-gray-800/50 rounded-lg">
+                {evaluatedSearchResults.map(({ item, review }, index) => {
                   const prov = item.provider || "wikimedia";
                   const provMeta = PROVIDER_LABELS[prov] || PROVIDER_LABELS.wikimedia;
-                  const editorialOk = item.editorialUseAllowed !== false;
                   const linkUrl = item.sourceUrl || item.url;
+                  const candKey = `${prov}-${item.mediaId || item.id || index}`;
+                  const catMeta = MEDIA_CATEGORY_LABELS_FR[review.evaluation.mediaCategory];
+                  const rightsMeta = RIGHTS_UI_STATE_META[review.rightsClassification.state];
+                  const isExpandedInspect = inspectedCandidateKey === candKey;
 
                   return (
                     <div
-                      key={`${prov}-${item.mediaId || item.id || index}`}
-                      onClick={() => handleSelectMediaResult(item)}
-                      className={`group relative cursor-pointer rounded overflow-hidden border transition-all shadow-2xs hover:shadow-sm bg-white dark:bg-gray-900 ${
-                        editorialOk
-                          ? "border-gray-200 dark:border-gray-700 hover:border-blue-500"
-                          : "border-red-300 dark:border-red-800 hover:border-red-500"
+                      key={candKey}
+                      className={`rounded overflow-hidden border transition-all shadow-2xs bg-white dark:bg-gray-900 ${
+                        !review.isSelectableAsReplacement
+                          ? "border-amber-300 dark:border-amber-800 opacity-90"
+                          : "border-gray-200 dark:border-gray-700 hover:border-blue-500"
                       }`}
                     >
                       <div className="relative">
                         <img
                           src={item.thumbnail}
                           alt={item.title || item.description || "Média"}
-                          className="w-full h-24 object-cover group-hover:scale-105 transition-transform duration-150"
+                          className="w-full h-24 object-cover"
                           loading="lazy"
                         />
                         <Tag
@@ -1112,6 +1339,12 @@ export const ReplaceMedia: React.FC<Props> = ({
                           className="absolute top-1 left-1 text-[9px] px-1 py-0 leading-tight m-0"
                         >
                           {provMeta.label}
+                        </Tag>
+                        <Tag
+                          color={review.evaluation.accepted ? "success" : "warning"}
+                          className="absolute bottom-1 right-1 text-[9px] px-1 py-0 leading-tight m-0 tabular-nums"
+                        >
+                          Score {review.evaluation.overallScore}/100
                         </Tag>
                         {item.type === "video" && (
                           <Tag
@@ -1122,39 +1355,111 @@ export const ReplaceMedia: React.FC<Props> = ({
                           </Tag>
                         )}
                       </div>
-                      <div className="p-1.5 space-y-1">
+                      <div className="p-2 space-y-1.5">
                         <div
-                          className="text-[10px] font-semibold truncate text-gray-800 dark:text-gray-200"
+                          className="text-[11px] font-semibold truncate text-gray-800 dark:text-gray-200"
                           title={item.title || item.description}
                         >
                           {item.title || item.description || "Média"}
                         </div>
                         <div
-                          className="text-[9px] text-gray-500 truncate"
+                          className="text-[10px] text-gray-500 truncate"
                           title={item.attribution}
                         >
-                          {item.attribution}
+                          {item.attribution || "Attribution non renseignée"}
                         </div>
-                        <Flex justify="space-between" align="center" gap={4}>
-                          <Tag
-                            color={editorialOk ? "blue" : "error"}
-                            className="text-[9px] px-1 py-0 leading-tight m-0 max-w-[115px] truncate"
-                          >
-                            {editorialOk ? item.license || "Libre" : `⚠️ ${item.license || "Restreint"}`}
+                        <Flex wrap="wrap" gap={4}>
+                          <Tag color={catMeta.color} className="text-[9px] px-1 py-0 leading-tight m-0">
+                            {catMeta.label}
                           </Tag>
-                          {linkUrl && (
-                            <a
-                              href={linkUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              title="Voir la source d'origine"
-                              className="text-[10px] text-blue-600 hover:underline inline-flex items-center"
-                            >
-                              <LinkOutlined />
-                            </a>
+                          <Tag color={rightsMeta.color} className="text-[9px] px-1 py-0 leading-tight m-0">
+                            {item.license || rightsMeta.label}
+                          </Tag>
+                          {review.isThematicBlockedForDocumentaryProof && (
+                            <Tag color="error" className="text-[9px] px-1 py-0 leading-tight m-0">
+                              Illustration ≠ preuve documentaire
+                            </Tag>
+                          )}
+                          {review.evaluation.scores.deduplicationPenalty > 0 && (
+                            <Tag color="warning" className="text-[9px] px-1 py-0 leading-tight m-0">
+                              Doublon édition
+                            </Tag>
                           )}
                         </Flex>
+
+                        <Flex justify="space-between" align="center" gap={6}>
+                          <Button
+                            size="small"
+                            type="primary"
+                            disabled={!review.isSelectableAsReplacement}
+                            onClick={() => handleSelectMediaResult(item, review)}
+                            className="text-[11px]"
+                          >
+                            {review.isThematicBlockedForDocumentaryProof
+                              ? "Non probant (bloqué)"
+                              : !review.isSelectableAsReplacement
+                                ? "Droits restreints"
+                                : "Sélectionner"}
+                          </Button>
+                          <Flex gap={6} align="center">
+                            <Button
+                              size="small"
+                              type="link"
+                              onClick={() =>
+                                setInspectedCandidateKey(isExpandedInspect ? null : candKey)
+                              }
+                              aria-expanded={isExpandedInspect}
+                              className="p-0 h-auto text-[11px]"
+                            >
+                              {isExpandedInspect ? "Masquer" : "Inspecter"}
+                            </Button>
+                            {linkUrl && (
+                              <a
+                                href={linkUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                title="Voir la source d'origine"
+                                className="text-[10px] text-blue-600 hover:underline inline-flex items-center"
+                              >
+                                <LinkOutlined />
+                              </a>
+                            )}
+                          </Flex>
+                        </Flex>
+
+                        {isExpandedInspect && (
+                          <div className="pt-1.5 border-t border-gray-100 dark:border-gray-800 text-[10px] text-gray-600 dark:text-gray-300 space-y-1">
+                            <div>
+                              <strong>Auteur :</strong> {item.author || "Non renseigné"} ·{" "}
+                              <strong>Lieu :</strong> {item.locationHint || "Non renseigné"}
+                            </div>
+                            <div>
+                              <strong>Dates :</strong>{" "}
+                              {item.capturedAt || item.publishedAt || "Non renseignée"} (récup.{" "}
+                              {item.retrievedAt ? item.retrievedAt.slice(0, 10) : "non renseignée"})
+                            </div>
+                            <div>
+                              <strong>Droits :</strong>{" "}
+                              {review.rightsClassification.commercialUseRestricted
+                                ? "Commercial restreint (NC)"
+                                : "Commercial autorisé"}{" "}
+                              ·{" "}
+                              {review.rightsClassification.noDerivativesRestriction
+                                ? "Sans modification (ND)"
+                                : "Modifications permises"}
+                            </div>
+                            <div>
+                              <strong>Scores :</strong> Sujet {review.evaluation.scores.eventSubjectRelevance} · Entités{" "}
+                              {review.evaluation.scores.entityRelevance} · Géo {review.evaluation.scores.geographicRelevance} · Temps{" "}
+                              {review.evaluation.scores.temporalRelevance} · Doc {review.evaluation.scores.documentarySuitability}
+                            </div>
+                            {review.blockReason && (
+                              <div className="text-red-600 dark:text-red-400 font-medium">
+                                {review.blockReason}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );

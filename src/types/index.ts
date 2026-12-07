@@ -235,6 +235,35 @@ export const mediaCategoryEnum = z.enum([
 ]);
 export type MediaCategory = z.infer<typeof mediaCategoryEnum>;
 
+export const mediaRightsUiStateEnum = z.enum([
+  "verified_permitted",
+  "requires_review",
+  "rejected",
+  "missing_license",
+]);
+export type MediaRightsUiState = z.infer<typeof mediaRightsUiStateEnum>;
+
+export const visualRecommendationStatusEnum = z.enum([
+  "pending",
+  "accepted",
+  "rejected",
+  "manual_override",
+  "restored",
+]);
+export type VisualRecommendationStatus = z.infer<typeof visualRecommendationStatusEnum>;
+
+export const segmentVisualControlSchema = z.object({
+  recommendationStatus: visualRecommendationStatusEnum.default("pending"),
+  rejectionReason: z.string().optional(),
+  updatedAt: z.string().optional(),
+  manualSceneProtected: z.boolean().optional(),
+  manualMediaProtected: z.boolean().optional(),
+  retainedMediaUrl: z.string().optional(),
+  retainedSceneType: z.string().optional(),
+  appliedSceneType: z.string().optional(),
+});
+export type SegmentVisualControlState = z.infer<typeof segmentVisualControlSchema>;
+
 export const mediaEvidenceScoresSchema = z.object({
   entityRelevance: z.number().min(0).max(100),
   eventSubjectRelevance: z.number().min(0).max(100),
@@ -1147,6 +1176,7 @@ export const segmentSchema = z.object({
   imageBrief: imageBriefSchema.optional(),
   aiCandidates: z.array(aiImageCandidateSchema).optional(),
   visualRequirement: segmentVisualRequirementSchema.optional(),
+  visualControl: segmentVisualControlSchema.optional(),
 });
 
 export type SegmentType = z.infer<typeof segmentSchema>;

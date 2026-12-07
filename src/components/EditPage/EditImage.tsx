@@ -28,6 +28,7 @@ interface Props {
   segment?: SegmentType;
   tab?: Tab;
   onUpdateAiCandidates?: (candidates: AiImageCandidate[]) => void;
+  initialSearchQuery?: string;
 }
 
 export const EditImage: React.FC<Props> = ({
@@ -38,6 +39,7 @@ export const EditImage: React.FC<Props> = ({
   segment,
   tab,
   onUpdateAiCandidates,
+  initialSearchQuery,
 }) => {
   const [form] = Form.useForm();
   const [activeTool, setActiveTool] = useState<"crop" | "blur">("crop");
@@ -82,6 +84,13 @@ export const EditImage: React.FC<Props> = ({
     sidecarImageSha256?: string;
     aiTypeLabel?: ImageType["aiTypeLabel"];
     rightsAudit?: ImageType["rightsAudit"];
+    publishedAt?: string;
+    capturedAt?: string;
+    retrievedAt?: string;
+    tags?: string[];
+    locationHint?: string;
+    mediaCategory?: ImageType["mediaCategory"];
+    mediaEvaluation?: ImageType["mediaEvaluation"];
     originalUrl?: string;
     originalSource?: string;
     originalLicense?: string;
@@ -110,6 +119,13 @@ export const EditImage: React.FC<Props> = ({
     sidecarImageSha256: image?.sidecarImageSha256,
     aiTypeLabel: image?.aiTypeLabel,
     rightsAudit: image?.rightsAudit,
+    publishedAt: image?.publishedAt,
+    capturedAt: image?.capturedAt,
+    retrievedAt: image?.retrievedAt,
+    tags: image?.tags,
+    locationHint: image?.locationHint,
+    mediaCategory: image?.mediaCategory,
+    mediaEvaluation: image?.mediaEvaluation,
     originalUrl: image?.url,
     originalSource: image?.source,
     originalLicense: image?.license,
@@ -243,6 +259,15 @@ export const EditImage: React.FC<Props> = ({
         : {}),
       ...(assetMeta.aiTypeLabel && !identityOrRightsChanged
         ? { aiTypeLabel: assetMeta.aiTypeLabel }
+        : {}),
+      ...(assetMeta.publishedAt && !identityOrRightsChanged ? { publishedAt: assetMeta.publishedAt } : {}),
+      ...(assetMeta.capturedAt && !identityOrRightsChanged ? { capturedAt: assetMeta.capturedAt } : {}),
+      ...(assetMeta.retrievedAt && !identityOrRightsChanged ? { retrievedAt: assetMeta.retrievedAt } : {}),
+      ...(assetMeta.tags && !identityOrRightsChanged ? { tags: assetMeta.tags } : {}),
+      ...(assetMeta.locationHint && !identityOrRightsChanged ? { locationHint: assetMeta.locationHint } : {}),
+      ...(assetMeta.mediaCategory && !identityOrRightsChanged ? { mediaCategory: assetMeta.mediaCategory } : {}),
+      ...(assetMeta.mediaEvaluation && !identityOrRightsChanged
+        ? { mediaEvaluation: assetMeta.mediaEvaluation }
         : {}),
       rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: blurRegions.length > 0 ? blurRegions : undefined,
@@ -485,6 +510,7 @@ export const EditImage: React.FC<Props> = ({
           segment={segment}
           tab={tab}
           onUpdateAiCandidates={onUpdateAiCandidates}
+          initialSearchQuery={initialSearchQuery}
           currentMedia={{
             type: "image",
             url: imageUrl,
@@ -510,6 +536,13 @@ export const EditImage: React.FC<Props> = ({
             imageSha256: assetMeta.imageSha256,
             sidecarImageSha256: assetMeta.sidecarImageSha256,
             aiTypeLabel: assetMeta.aiTypeLabel,
+            publishedAt: assetMeta.publishedAt,
+            capturedAt: assetMeta.capturedAt,
+            retrievedAt: assetMeta.retrievedAt,
+            tags: assetMeta.tags,
+            locationHint: assetMeta.locationHint,
+            mediaCategory: assetMeta.mediaCategory,
+            mediaEvaluation: assetMeta.mediaEvaluation,
             rightsAudit: assetMeta.rightsAudit,
             imageAsset: {
               id: assetMeta.id || "img-current",
@@ -544,6 +577,13 @@ export const EditImage: React.FC<Props> = ({
                 imageSha256: selected.imageSha256,
                 sidecarImageSha256: selected.sidecarImageSha256,
                 aiTypeLabel: selected.aiTypeLabel,
+                publishedAt: selected.publishedAt,
+                capturedAt: selected.capturedAt,
+                retrievedAt: selected.retrievedAt,
+                tags: selected.tags,
+                locationHint: selected.locationHint,
+                mediaCategory: selected.mediaCategory,
+                mediaEvaluation: selected.mediaEvaluation,
                 rightsAudit: selected.rightsAudit,
                 originalUrl: selected.url,
                 originalSource: selected.source,

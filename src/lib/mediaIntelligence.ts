@@ -11,6 +11,7 @@ import type {
   Tab,
 } from "@/types";
 import {
+  classifyMediaLicenseRights,
   hasKnownVerifiedLicense,
   isAiReconstructionMedia,
   isFreeEditorialProviderLicense,
@@ -78,6 +79,7 @@ export interface MediaEvidenceCandidateInput {
   mediaCategory?: MediaCategory;
   stylePreset?: string;
   visualIntent?: string;
+  visualStatus?: "pending_review" | "approved" | "rejected";
 }
 
 export interface MediaEvidenceContext {
@@ -376,13 +378,15 @@ export function evaluateMediaCandidateEvidence(
   const licenseText = (candidate.license || "").trim();
   const hasExplicitLicense = licenseText.length > 0;
   const normLicense = normalizeExtractorText(licenseText);
-  const hasNonCommercialOrNoDeriv =
-    /\b(?:nc|nd|non-?commercial|no-?derivatives)\b|(?:^|[\s-])(?:by-nc|by-nd|cc-by-nc|cc-by-nd)\b/i.test(
-      normLicense
-    );
+  const licenseRights = classifyMediaLicenseRights(licenseText, {
+    editorialUseAllowed: rawEditorialAllowed,
+    isAiReconstruction: isAi,
+    aiVisualStatus: candidate.visualStatus,
+  });
   const verifiedRights = hasExplicitLicense
     ? hasKnownVerifiedLicense(licenseText) &&
-      !hasNonCommercialOrNoDeriv &&
+      !licenseRights.commercialUseRestricted &&
+      !licenseRights.noDerivativesRestriction &&
       (isFreeEditorialProviderLicense(licenseText) ||
         /^creative commons\s+(?:cc0|by(?:\s|$|-sa)|attribution(?:\s|$))/i.test(
           normLicense
@@ -392,6 +396,16 @@ export function evaluateMediaCandidateEvidence(
     !rawEditorialAllowed ||
     (hasExplicitLicense && !hasKnownVerifiedLicense(licenseText)) ||
     (Boolean(context.requireVerifiedLicense) && !verifiedRights);
+
+  if (
+    !rightsRejected &&
+    licenseRights.noDerivativesRestriction &&
+    !licenseRights.commercialUseRestricted
+  ) {
+    warnings.push(
+      `Licence sans modification (${licenseText}) : usage commercial autorisé, mais recadrage/transformation dérivée soumis à vérification.`
+    );
+  }
 
   if (!cleanUrl || cleanUrl.startsWith("data:image/svg+xml")) {
     return {
@@ -424,7 +438,7 @@ export function evaluateMediaCandidateEvidence(
   if (rightsRejected) {
     reasons.push(
       !rawEditorialAllowed
-        ? "Droits éditoriaux restreints (editorialUseAllowed = false)."
+        ? licenseRights.reason
         : `Licence absente, restreinte ou non vérifiée (${licenseText || "non renseignée"}).`
     );
     return {
