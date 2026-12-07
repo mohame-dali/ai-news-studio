@@ -5,7 +5,14 @@ import {
   resolveEditorialStylePresetId,
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
-import type { NewsSceneSpec, SegmentType } from "@/types";
+import type {
+  EditorialCausalLink,
+  EditorialImpactedGroup,
+  NewsSceneSpec,
+  PersistedExtractedFact,
+  ResolvedStoryFormat,
+  SegmentType,
+} from "@/types";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
 import {
   drawBroadcastTvChrome,
@@ -357,6 +364,13 @@ export function getSceneTemplateRenderer<T extends SceneTemplateType>(
 export interface ResolveSceneOptions {
   cleanCaption: string;
   hasRealExternalMedia: boolean;
+  title?: string;
+  facts?: PersistedExtractedFact[];
+  storyFormat?: ResolvedStoryFormat;
+  isBreakingLimitedUpdate?: boolean;
+  causalLinks?: EditorialCausalLink[];
+  affectedGroups?: EditorialImpactedGroup[];
+  unknownOrDisputedCauses?: string[];
 }
 
 /**
@@ -381,10 +395,15 @@ export function resolveSceneFromSegment(
   } else if (!hasRealExternalMedia) {
     if (media?.type === "map") {
       effectiveMode = "map";
-    } else if (NUMBER_UNIT_REGEX.test(cleanCaption)) {
-      effectiveMode = "number";
-    } else if (QUOTE_REGEX.test(cleanCaption)) {
-      effectiveMode = "quote";
+    } else if (
+      (!options.facts || options.facts.length === 0) &&
+      !options.storyFormat
+    ) {
+      if (NUMBER_UNIT_REGEX.test(cleanCaption)) {
+        effectiveMode = "number";
+      } else if (QUOTE_REGEX.test(cleanCaption)) {
+        effectiveMode = "quote";
+      }
     }
   }
 
@@ -422,10 +441,17 @@ export function resolveSceneFromSegment(
     if (explicitMode !== "none" && cleanCaption.trim().length > 0) {
       const semanticScene = routeSemanticSceneForSegment({
         caption: cleanCaption,
+        facts: options.facts,
+        title: options.title,
         category: segment.category as any,
         slotType: segment.slotType,
         hasFittedExternalMedia: false,
         explicitGraphicMode: segment.graphicMode,
+        storyFormat: options.storyFormat,
+        isBreakingLimitedUpdate: options.isBreakingLimitedUpdate,
+        causalLinks: options.causalLinks,
+        affectedGroups: options.affectedGroups,
+        unknownOrDisputedCauses: options.unknownOrDisputedCauses,
       });
       if (semanticScene) {
         return semanticScene;

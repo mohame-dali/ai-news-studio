@@ -949,6 +949,84 @@ export const aiImageCandidateSchema = z.object({
 });
 export type AiImageCandidate = z.infer<typeof aiImageCandidateSchema>;
 
+export const visualRequirementIntentEnum = z.enum([
+  "documentary_proof",
+  "location_context",
+  "causal_diagram",
+  "quantitative_chart",
+  "impact_kpi",
+  "verified_quote",
+  "conceptual_illustration",
+  "epistemic_caution",
+]);
+export type VisualRequirementIntent = z.infer<typeof visualRequirementIntentEnum>;
+
+export const visualPreferredMediumEnum = z.enum([
+  "documentary_media",
+  "archival_media",
+  "vector_scene",
+  "quote_card",
+  "kinetic_typography",
+  "illustration_scene",
+]);
+export type VisualPreferredMedium = z.infer<typeof visualPreferredMediumEnum>;
+
+export const visualConflictRecordSchema = z.object({
+  kind: z.enum([
+    "media_shadowed_by_scene",
+    "manual_scene_differs",
+    "manual_media_differs",
+    "breaking_evidence_caution",
+  ]),
+  message: z.string(),
+  existingSceneType: z.string().optional(),
+  suggestedSceneType: z.string().optional(),
+});
+export type VisualConflictRecord = z.infer<typeof visualConflictRecordSchema>;
+
+export const segmentVisualRequirementSchema = z.object({
+  segmentId: z.string(),
+  visualIntent: visualRequirementIntentEnum,
+  preferredMedium: visualPreferredMediumEnum,
+  requiredEntities: z.array(z.string()),
+  relevantLocation: z.string().optional(),
+  relevantPeriodOrDate: z.string().optional(),
+  epistemicStatus: editorialEpistemicStatusEnum.optional(),
+  suggestedSceneType: z
+    .enum([
+      "big-number",
+      "quote",
+      "offline-map",
+      "d3-chart",
+      "whiteboard",
+      "layered-illustration",
+      "kinetic-type",
+      "actu-direct",
+    ])
+    .optional(),
+  recommendedScene: newsSceneSpecSchema.optional(),
+  searchQueries: z.array(z.string()),
+  editorialRationale: z.string(),
+  confidenceOrLimitations: z.string().optional(),
+  conflict: visualConflictRecordSchema.optional(),
+  advisoryOnly: z.boolean().default(true),
+});
+export type SegmentVisualRequirement = z.infer<typeof segmentVisualRequirementSchema>;
+
+export const storyVisualPlanSchema = z.object({
+  resolvedFormat: resolvedStoryFormatEnum,
+  isBreakingLimitedUpdate: z.boolean(),
+  requirements: z.array(segmentVisualRequirementSchema),
+  templateSequence: z.array(z.string()),
+  diversitySummary: z.object({
+    uniqueVisualTypes: z.number().int().nonnegative(),
+    consecutiveRepeatWarnings: z.array(z.string()),
+    conflictsCount: z.number().int().nonnegative(),
+  }),
+  generatedAt: z.string(),
+});
+export type StoryVisualPlan = z.infer<typeof storyVisualPlanSchema>;
+
 export const segmentSchema = z.object({
   id: z.union([z.number(), z.string()]),
   mood: moodEnum,
@@ -989,6 +1067,7 @@ export const segmentSchema = z.object({
   rightsAuditHistory: z.array(mediaRightsAuditSchema).optional(),
   imageBrief: imageBriefSchema.optional(),
   aiCandidates: z.array(aiImageCandidateSchema).optional(),
+  visualRequirement: segmentVisualRequirementSchema.optional(),
 });
 
 export type SegmentType = z.infer<typeof segmentSchema>;
@@ -1009,6 +1088,7 @@ export const manuscriptSchema = z.object({
     isSensitive: z.boolean().optional(),
     scriptQuality: scriptQualityCheckSchema.optional(),
     editorialIntelligence: editorialIntelligenceBundleSchema.optional(),
+    visualPlan: storyVisualPlanSchema.optional(),
     sources: z.array(z.object({ name: z.string(), url: z.string().optional() })).optional(),
     prompt: z.array(z.any()).optional(),
     generatedSegments: z.array(segmentSchema).optional(),
@@ -1501,6 +1581,7 @@ export type Tab = {
   accessStatus?: SourceAccessStatus;
   scriptQuality?: ScriptQualityCheck;
   editorialIntelligence?: EditorialIntelligenceBundle;
+  visualPlan?: StoryVisualPlan;
   storyFormatMode?: HybridEditorialFormatMode;
   appliedStoryFormat?: ResolvedStoryFormat;
   youtubeDossier?: TranscriptDossier;

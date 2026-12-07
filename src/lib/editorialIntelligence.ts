@@ -623,9 +623,10 @@ export function evaluateStoryFormatDecision(params: {
   const hasStructuralCue = STRUCTURAL_EXPLAINER_CUE_REGEX.test(corpus);
   const isBreakingLimitedUpdate =
     facts.length <= 2 &&
-    causalLinks.length === 0 &&
+    verifiedCausalLinks.length === 0 &&
     legalOrInstitutionalContext.length === 0 &&
-    affectedGroups.length === 0;
+    (affectedGroups.length === 0 ||
+      (hasUrgentCue && affectedGroups.length <= 1 && !hasStructuralCue));
 
   const noveltyUrgency = clampScore(
     (hasUrgentCue ? 48 : 18) +

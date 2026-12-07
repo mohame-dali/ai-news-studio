@@ -24,6 +24,7 @@ import {
   SourceAccessStatus,
   SourceTier,
   StoryFormatDecision,
+  StoryVisualPlan,
   Tab,
   TabSourceMetadata,
   TextPlacement,
@@ -56,6 +57,11 @@ import {
   trimFrenchSentenceSafely,
 } from "@/lib/frenchSentenceUtils";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
+import {
+  attachAdvisoryVisualPlanToSegments,
+  buildMultiStepCausalWhiteboardScene,
+  buildStoryVisualPlan,
+} from "@/lib/visualDirector";
 import {
   extractBigNumberFromText,
   extractVerifiedChartSpec,
@@ -1007,6 +1013,7 @@ export async function generateManuscriptFromInput(
   sourceMetadata?: TabSourceMetadata;
   editorialBeats?: EditorialBeats;
   editorialIntelligence?: EditorialIntelligenceBundle;
+  visualPlan?: StoryVisualPlan;
   broadcastCategory?: BroadcastNewsCategory;
   storyFormatMode?: HybridEditorialFormatMode;
   appliedStoryFormat?: ResolvedStoryFormat;
@@ -1414,11 +1421,16 @@ export async function generateManuscriptFromInput(
             ? undefined
             : routeSemanticSceneForSegment({
                 caption: synthesized.beats.quoi,
-                facts,
+                facts: normalizedFacts,
                 category: broadcastCategory,
                 slotType: "QUOI",
                 hasFittedExternalMedia: false,
                 title,
+                storyFormat: resolvedStoryFormat,
+                isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+                causalLinks: reasoning.causalAnalysis.links,
+                affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+                unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
               }) || {
                 type: "kinetic-type",
                 provenance: "ORIGINAL_GRAPHIC",
@@ -1495,6 +1507,24 @@ export async function generateManuscriptFromInput(
             }
             if (timelineSpec) {
               return timelineSpec;
+            }
+            if (reasoning.narrativePlan.isBreakingLimitedUpdate) {
+              return {
+                type: "kinetic-type",
+                provenance: "ORIGINAL_GRAPHIC",
+                kicker: "POINT DE VIGILANCE",
+                headline: "",
+                highlightWords: pickHighlightWords(synthesized.beats.pourquoi),
+                alignment: "left",
+              };
+            }
+            if (resolvedStoryFormat === "EXPLAINER") {
+              const causalBoard = buildMultiStepCausalWhiteboardScene({
+                title: "Comprendre les causes",
+                causalLinks: reasoning.causalAnalysis.links,
+                unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+              });
+              if (causalBoard) return causalBoard;
             }
             return {
               type: "whiteboard",
@@ -1600,6 +1630,11 @@ export async function generateManuscriptFromInput(
             slotType: "FLASH",
             hasFittedExternalMedia: false,
             title,
+            storyFormat: resolvedStoryFormat,
+            isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+            causalLinks: reasoning.causalAnalysis.links,
+            affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+            unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
           });
           if (semanticFlash && semanticFlash.type !== "kinetic-type") {
             return semanticFlash;
@@ -1737,12 +1772,23 @@ export async function generateManuscriptFromInput(
       };
     });
 
-    const scriptQuality = evaluateScriptQuality(segments, sourceArticle, normalizedFacts, {
+    const visualPlan = buildStoryVisualPlan({
+      segments,
+      title,
+      facts: normalizedFacts,
+      reasoning,
+      storyFormat: resolvedStoryFormat,
+      isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+      category: broadcastCategory,
+    });
+    const plannedSegments = attachAdvisoryVisualPlanToSegments(segments, visualPlan);
+
+    const scriptQuality = evaluateScriptQuality(plannedSegments, sourceArticle, normalizedFacts, {
       isSensitive,
     });
     const editorialIntelligence = buildEditorialIntelligenceBundle({
       dossier: traceableDossier,
-      segments,
+      segments: plannedSegments,
       reasoning,
       generatorMode: synthesized.generatorMode,
       fallbackUsed: synthesized.fallbackUsed,
@@ -1766,13 +1812,14 @@ export async function generateManuscriptFromInput(
         isSensitive,
         scriptQuality,
         editorialIntelligence,
+        visualPlan,
         sources: sourceUrl ? [{ name: publisher || "Source originale", url: sourceUrl }] : [],
         audio: {
           src: "/assets/voice-sample.wav",
         },
       },
-      segments,
-      media: segments.map((s) => s.mainMedia!).filter(Boolean),
+      segments: plannedSegments,
+      media: plannedSegments.map((s) => s.mainMedia!).filter(Boolean),
     };
 
     const sourceMetadata: TabSourceMetadata = {
@@ -1794,6 +1841,7 @@ export async function generateManuscriptFromInput(
       sourceMetadata,
       editorialBeats: synthesized.beats,
       editorialIntelligence,
+      visualPlan,
       broadcastCategory,
       storyFormatMode,
       appliedStoryFormat: resolvedStoryFormat,
@@ -2153,6 +2201,11 @@ export async function generateManuscriptFromInput(
           slotType: beat.slotType,
           hasFittedExternalMedia: false,
           title,
+          storyFormat: resolvedStoryFormat,
+          isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+          causalLinks: reasoning.causalAnalysis.links,
+          affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+          unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
         })
       : null;
 
@@ -2191,12 +2244,23 @@ export async function generateManuscriptFromInput(
     };
   });
 
-  const scriptQuality = evaluateScriptQuality(segments, sourceArticle, normalizedFacts, {
+  const visualPlan = buildStoryVisualPlan({
+    segments,
+    title,
+    facts: normalizedFacts,
+    reasoning,
+    storyFormat: resolvedStoryFormat,
+    isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+    category: broadcastCategory,
+  });
+  const plannedSegments = attachAdvisoryVisualPlanToSegments(segments, visualPlan);
+
+  const scriptQuality = evaluateScriptQuality(plannedSegments, sourceArticle, normalizedFacts, {
     isSensitive,
   });
   const editorialIntelligence = buildEditorialIntelligenceBundle({
     dossier: traceableDossier,
-    segments,
+    segments: plannedSegments,
     reasoning,
     generatorMode,
     fallbackUsed,
@@ -2220,13 +2284,14 @@ export async function generateManuscriptFromInput(
       isSensitive,
       scriptQuality,
       editorialIntelligence,
+      visualPlan,
       sources: sourceUrl ? [{ name: publisher || "Source originale", url: sourceUrl }] : [],
       audio: {
         src: "/assets/voice-sample.wav",
       },
     },
-    segments,
-    media: segments.map((s) => s.mainMedia!).filter(Boolean),
+    segments: plannedSegments,
+    media: plannedSegments.map((s) => s.mainMedia!).filter(Boolean),
   };
 
   const sourceMetadata: TabSourceMetadata = {
@@ -2248,6 +2313,7 @@ export async function generateManuscriptFromInput(
     sourceMetadata,
     editorialBeats: derivedBeats,
     editorialIntelligence,
+    visualPlan,
     broadcastCategory,
     storyFormatMode,
     appliedStoryFormat: resolvedStoryFormat,
@@ -2262,6 +2328,7 @@ export interface CombinedResearchScriptResult {
   segments: SegmentType[];
   editorialBeats: EditorialBeats;
   editorialIntelligence: EditorialIntelligenceBundle;
+  visualPlan?: StoryVisualPlan;
   scriptProvenance: ScriptProvenance;
   scriptQuality: ScriptQualityCheck;
 }
@@ -2640,6 +2707,11 @@ export async function generateScriptFromCombinedResearch(
           slotType: "QUOI",
           hasFittedExternalMedia: false,
           title,
+          storyFormat: resolvedStoryFormat,
+          isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+          causalLinks: reasoning.causalAnalysis.links,
+          affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+          unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
         }) || {
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
@@ -2678,37 +2750,57 @@ export async function generateScriptFromCombinedResearch(
           slotType: "POURQUOI",
           hasFittedExternalMedia: false,
           title,
-        }) || {
-          type: "whiteboard",
-          provenance: "ORIGINAL_GRAPHIC",
-          headline: "Contexte et mécanismes",
-          paperStyle: "grid",
-          elements: [
-            {
-              kind: "box",
-              label: trimAtWordBoundary(factsEstablishedText, 56),
-              xNorm: 0.08,
-              yNorm: 0.25,
-              wNorm: 0.84,
-              hNorm: 0.16,
-            },
-            {
-              kind: "arrow",
-              xNorm: 0.5,
-              yNorm: 0.42,
-              toXNorm: 0.5,
-              toYNorm: 0.51,
-            },
-            {
-              kind: "callout",
-              label: trimAtWordBoundary(contextText, 62),
-              xNorm: 0.08,
-              yNorm: 0.53,
-              wNorm: 0.84,
-              hNorm: 0.18,
-            },
-          ],
-        },
+          storyFormat: resolvedStoryFormat,
+          isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+          causalLinks: reasoning.causalAnalysis.links,
+          affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+          unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+        }) ||
+        (reasoning.narrativePlan.isBreakingLimitedUpdate
+          ? {
+              type: "kinetic-type",
+              provenance: "ORIGINAL_GRAPHIC",
+              kicker: "POINT DE VIGILANCE",
+              headline: "",
+              highlightWords: pickHighlightWords(contextText),
+              alignment: "left",
+            }
+          : (resolvedStoryFormat === "EXPLAINER" &&
+              buildMultiStepCausalWhiteboardScene({
+                title: "Contexte et mécanismes",
+                causalLinks: reasoning.causalAnalysis.links,
+                unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+              })) || {
+              type: "whiteboard",
+              provenance: "ORIGINAL_GRAPHIC",
+              headline: "Contexte et mécanismes",
+              paperStyle: "grid",
+              elements: [
+                {
+                  kind: "box",
+                  label: trimAtWordBoundary(factsEstablishedText, 56),
+                  xNorm: 0.08,
+                  yNorm: 0.25,
+                  wNorm: 0.84,
+                  hNorm: 0.16,
+                },
+                {
+                  kind: "arrow",
+                  xNorm: 0.5,
+                  yNorm: 0.42,
+                  toXNorm: 0.5,
+                  toYNorm: 0.51,
+                },
+                {
+                  kind: "callout",
+                  label: trimAtWordBoundary(contextText, 62),
+                  xNorm: 0.08,
+                  yNorm: 0.53,
+                  wNorm: 0.84,
+                  hNorm: 0.18,
+                },
+              ],
+            }),
     });
   }
 
@@ -2861,12 +2953,16 @@ export async function generateScriptFromCombinedResearch(
     const end = Math.round((currentTime + segDuration) * 10) / 10;
     currentTime = end;
 
+    const openverseItem = openverseMediaList[index] || null;
+    const hasArchival = Boolean(openverseItem?.url);
     const mainMedia = buildMainMediaFromOpenverse(
-      openverseMediaList[index] || null,
+      openverseItem,
       index,
       title,
       mediaOrientation
     );
+    const shouldOmitShadowingScene =
+      hasArchival && beat.slotType === "QUOI" && beat.narrativeRole === "WHAT_HAPPENED";
 
     return {
       id: `${storyNumber || 1}-research-${beat.slotType.toLowerCase()}-${index + 1}`,
@@ -2888,7 +2984,7 @@ export async function generateScriptFromCombinedResearch(
       ],
       mainMedia,
       images: [mainMedia],
-      scene: beat.scene,
+      ...(!shouldOmitShadowingScene && beat.scene ? { scene: beat.scene } : {}),
       category: broadcastCategory,
       storyNumber,
       sourceDate: formattedSourceDate,
@@ -2905,6 +3001,17 @@ export async function generateScriptFromCombinedResearch(
     };
   });
 
+  const visualPlan = buildStoryVisualPlan({
+    segments,
+    title,
+    facts: combinedFacts,
+    reasoning,
+    storyFormat: resolvedStoryFormat,
+    isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+    category: broadcastCategory,
+  });
+  const plannedSegments = attachAdvisoryVisualPlanToSegments(segments, visualPlan);
+
   const quoteVerificationFacts: PersistedExtractedFact[] = [
     ...combinedFacts,
     ...cappedQuotes.map((q, idx) => ({
@@ -2916,7 +3023,7 @@ export async function generateScriptFromCombinedResearch(
   ];
 
   const scriptQuality = evaluateScriptQuality(
-    segments,
+    plannedSegments,
     syntheticSourceArticle,
     quoteVerificationFacts,
     { isSensitive }
@@ -2924,7 +3031,7 @@ export async function generateScriptFromCombinedResearch(
 
   const editorialIntelligence = buildEditorialIntelligenceBundle({
     dossier: traceableDossier,
-    segments,
+    segments: plannedSegments,
     reasoning,
     generatorMode,
     fallbackUsed,
@@ -2935,13 +3042,13 @@ export async function generateScriptFromCombinedResearch(
   });
 
   const finalValidation = validateSynthesizedNarrative({
-    segments,
+    segments: plannedSegments,
     dossier: traceableDossier,
     reasoning,
   });
 
   const allSegmentFactIds = Array.from(
-    new Set(segments.flatMap((s) => s.sourceFactIds || []))
+    new Set(plannedSegments.flatMap((s) => s.sourceFactIds || []))
   );
 
   const generatedAt = new Date().toISOString();
@@ -2979,8 +3086,9 @@ export async function generateScriptFromCombinedResearch(
     editorialBeats: derivedBeats,
     scriptQuality,
     editorialIntelligence,
+    visualPlan,
     scriptProvenance,
-    originalScriptSnapshot: segments.map((s) => s.text || ""),
+    originalScriptSnapshot: plannedSegments.map((s) => s.text || ""),
     researchState: {
       ...tab.researchState,
       dossierReviewed: readiness.dossierReviewed,
@@ -3009,18 +3117,20 @@ export async function generateScriptFromCombinedResearch(
         isSensitive,
         scriptQuality,
         editorialIntelligence,
+        visualPlan,
       },
-      segments,
-      media: segments.map((s) => s.mainMedia!).filter(Boolean),
+      segments: plannedSegments,
+      media: plannedSegments.map((s) => s.mainMedia!).filter(Boolean),
     },
   };
 
   return {
     tab: nextTab,
     readiness,
-    segments,
+    segments: plannedSegments,
     editorialBeats: derivedBeats,
     editorialIntelligence,
+    visualPlan,
     scriptProvenance,
     scriptQuality,
   };
@@ -3256,6 +3366,7 @@ export async function regenerateTabScriptForFormat(
     appliedStoryFormat: appliedFmt,
     editorialBeats: rebuilt.editorialBeats,
     editorialIntelligence: rebuilt.editorialIntelligence,
+    ...(rebuilt.visualPlan ? { visualPlan: rebuilt.visualPlan } : {}),
     scriptQuality: rebuilt.manuscript.meta.scriptQuality,
     sourceMetadata: {
       ...tab.sourceMetadata,
@@ -3286,6 +3397,7 @@ export async function regenerateTabScriptForFormat(
         appliedStoryFormat: appliedFmt,
         scriptQuality: rebuilt.manuscript.meta.scriptQuality,
         editorialIntelligence: rebuilt.editorialIntelligence,
+        ...(rebuilt.visualPlan ? { visualPlan: rebuilt.visualPlan } : {}),
       },
       segments: cleanedSegs,
       media: cleanedSegs.map((s) => s.mainMedia!).filter(Boolean),

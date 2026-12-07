@@ -337,9 +337,18 @@ export function renderFrameAtTime(
       (imgElem && imgElem.naturalWidth > 0)
   );
 
+  const parentManuscript = manuscripts[slot.tabIndex];
+  const parentReasoning = parentManuscript?.meta?.editorialIntelligence?.reasoning;
   const rawResolvedScene = resolveSceneFromSegment(seg, {
     cleanCaption,
     hasRealExternalMedia,
+    title: parentManuscript?.meta?.title,
+    facts: parentReasoning?.traceableFacts,
+    storyFormat: parentManuscript?.meta?.appliedStoryFormat,
+    isBreakingLimitedUpdate: parentReasoning?.narrativePlan?.isBreakingLimitedUpdate,
+    causalLinks: parentReasoning?.causalAnalysis?.links,
+    affectedGroups: parentReasoning?.consequencesAndImpact?.affectedGroups,
+    unknownOrDisputedCauses: parentReasoning?.causalAnalysis?.unknownOrDisputedCauses,
   });
   const resolvedScene = rawResolvedScene
     ? sanitizeSceneForCaptionParity(rawResolvedScene, cleanCaption)

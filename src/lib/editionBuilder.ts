@@ -242,6 +242,7 @@ export function buildStoryTabFromResult(
     ...(result.editorialIntelligence
       ? { editorialIntelligence: result.editorialIntelligence }
       : {}),
+    ...(result.visualPlan ? { visualPlan: result.visualPlan } : {}),
     extractionWarning,
     originalScriptSnapshot: cleanedManuscript.segments.map((s) => s.text || ""),
     revisions: [

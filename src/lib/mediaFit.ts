@@ -1,6 +1,8 @@
 import type {
   AspectRatioPreset,
   BroadcastNewsCategory,
+  EditorialCausalLink,
+  EditorialImpactedGroup,
   GraphicMode,
   ImageBrief,
   ImageBriefMode,
@@ -10,6 +12,7 @@ import type {
   MediaOrientation,
   NewsSceneSpec,
   PersistedExtractedFact,
+  ResolvedStoryFormat,
   SegmentSlotType,
 } from "@/types";
 import { trimAtWordBoundary } from "@/lib/frenchSentenceUtils";
@@ -22,6 +25,10 @@ import {
   resolveGeoContextFromText,
   resolveGeoPairFromText,
 } from "@/lib/visualExtractors";
+import {
+  buildAffectedGroupsLayeredScene,
+  buildMultiStepCausalWhiteboardScene,
+} from "@/lib/visualDirector";
 
 export type { GeoPairMatch, GeoTargetMatch };
 export {
@@ -286,6 +293,11 @@ export interface RouteSemanticSceneParams {
   existingScene?: NewsSceneSpec;
   explicitGraphicMode?: GraphicMode;
   title?: string;
+  storyFormat?: ResolvedStoryFormat;
+  isBreakingLimitedUpdate?: boolean;
+  causalLinks?: EditorialCausalLink[];
+  affectedGroups?: EditorialImpactedGroup[];
+  unknownOrDisputedCauses?: string[];
 }
 
 /**
@@ -411,39 +423,70 @@ export function routeSemanticSceneForSegment(
     };
   }
 
-  // 5. Mechanism / cause-effect explanation -> whiteboard
-  if (params.slotType === "POURQUOI" || CAUSAL_MECHANISM_RE.test(normalizeFitText(caption))) {
-    return {
-      type: "whiteboard",
-      provenance: "ORIGINAL_GRAPHIC",
-      headline: "Mécanisme et causes",
-      paperStyle: "grid",
-      elements: [
-        {
-          kind: "box",
-          label: trimAtWordBoundary(headline, 54),
-          xNorm: 0.08,
-          yNorm: 0.25,
-          wNorm: 0.84,
-          hNorm: 0.16,
-        },
-        {
-          kind: "arrow",
-          xNorm: 0.5,
-          yNorm: 0.42,
-          toXNorm: 0.5,
-          toYNorm: 0.51,
-        },
-        {
-          kind: "callout",
-          label: trimAtWordBoundary(caption, 64),
-          xNorm: 0.08,
-          yNorm: 0.53,
-          wNorm: 0.84,
-          hNorm: 0.18,
-        },
-      ],
-    };
+  // 5. Mechanism / cause-effect explanation -> whiteboard (blocked when breaking limited update)
+  if (
+    !params.isBreakingLimitedUpdate &&
+    (params.slotType === "POURQUOI" || CAUSAL_MECHANISM_RE.test(normalizeFitText(caption)))
+  ) {
+    const supportedCausal = (params.causalLinks || []).filter(
+      (l) => l.status !== "disputed_or_unknown"
+    );
+    if (params.storyFormat === "EXPLAINER" && supportedCausal.length >= 2) {
+      const multiStep = buildMultiStepCausalWhiteboardScene({
+        title: "Mécanisme et causes",
+        causalLinks: params.causalLinks || [],
+        unknownOrDisputedCauses: params.unknownOrDisputedCauses,
+      });
+      if (multiStep) return multiStep;
+    }
+
+    if (params.storyFormat !== "DAILY_NEWS") {
+      return {
+        type: "whiteboard",
+        provenance: "ORIGINAL_GRAPHIC",
+        headline: "Mécanisme et causes",
+        paperStyle: "grid",
+        elements: [
+          {
+            kind: "box",
+            label: trimAtWordBoundary(headline, 54),
+            xNorm: 0.08,
+            yNorm: 0.25,
+            wNorm: 0.84,
+            hNorm: 0.16,
+          },
+          {
+            kind: "arrow",
+            xNorm: 0.5,
+            yNorm: 0.42,
+            toXNorm: 0.5,
+            toYNorm: 0.51,
+          },
+          {
+            kind: "callout",
+            label: trimAtWordBoundary(caption, 64),
+            xNorm: 0.08,
+            yNorm: 0.53,
+            wNorm: 0.84,
+            hNorm: 0.18,
+          },
+        ],
+      };
+    }
+  }
+
+  // 5b. Affected groups in EXPLAINER -> layered-illustration
+  if (
+    params.storyFormat === "EXPLAINER" &&
+    !params.isBreakingLimitedUpdate &&
+    params.slotType === "FRANCE" &&
+    (params.affectedGroups || []).length >= 1
+  ) {
+    const layered = buildAffectedGroupsLayeredScene({
+      title: trimAtWordBoundary(headline, 50),
+      affectedGroups: params.affectedGroups || [],
+    });
+    if (layered) return layered;
   }
 
   // 6. Fallback without well-fitting documentary media -> concise kicker only (avoid duplicating bottom caption)
