@@ -55,10 +55,113 @@ const FRENCH_NUMBER_WORDS: Record<string, number> = {
   cinquante: 50,
   soixante: 60,
   cent: 100,
+  cents: 100,
   mille: 1000,
   million: 1000000,
+  millions: 1000000,
+  milliard: 1000000000,
   milliards: 1000000000,
 };
+
+const UN_QUANTITY_UNIT_WORDS = new Set([
+  "million",
+  "millions",
+  "milliard",
+  "milliards",
+  "pourcent",
+  "pourcents",
+  "%",
+  "euro",
+  "euros",
+  "dollar",
+  "dollars",
+  "livre",
+  "livres",
+  "franc",
+  "francs",
+  "point",
+  "points",
+  "metre",
+  "metres",
+  "mètre",
+  "mètres",
+  "centimetre",
+  "centimetres",
+  "centimètre",
+  "centimètres",
+  "millimetre",
+  "millimetres",
+  "millimètre",
+  "millimètres",
+  "kilometre",
+  "kilometres",
+  "kilomètre",
+  "kilomètres",
+  "km",
+  "hectare",
+  "hectares",
+  "tonne",
+  "tonnes",
+  "kilogramme",
+  "kilogrammes",
+  "kg",
+  "kilo",
+  "kilos",
+  "gramme",
+  "grammes",
+  "litre",
+  "litres",
+  "watt",
+  "watts",
+  "kilowatt",
+  "kilowatts",
+  "kw",
+  "megawatt",
+  "megawatts",
+  "mégawatt",
+  "mégawatts",
+  "mw",
+  "gigawatt",
+  "gigawatts",
+  "gw",
+  "degre",
+  "degres",
+  "degré",
+  "degrés",
+]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isUnQuantityCorroborated(
+  unitToken: string,
+  isPourCent: boolean,
+  sourceNumericClean: string
+): boolean {
+  if (isPourCent || unitToken === "%" || unitToken === "pourcent" || unitToken === "pourcents") {
+    return /\b(?:un|une|1)(?:[.,]0+)?\s*(?:%|pour\s+cents?|pourcents?)\b/.test(sourceNumericClean);
+  }
+  const cleanUnit = cleanText(unitToken);
+  if (cleanUnit === "million" || cleanUnit === "millions") {
+    return (
+      /\b(?:un|une|1)(?:[.,]0+)?\s+millions?\b/.test(sourceNumericClean) ||
+      /\b1000000\b/.test(sourceNumericClean)
+    );
+  }
+  if (cleanUnit === "milliard" || cleanUnit === "milliards") {
+    return (
+      /\b(?:un|une|1)(?:[.,]0+)?\s+milliards?\b/.test(sourceNumericClean) ||
+      /\b1000000000\b/.test(sourceNumericClean)
+    );
+  }
+  const unitStem = cleanUnit.replace(/s$/, "");
+  if (!unitStem) return false;
+  const re = new RegExp(
+    `\\b(?:un|une|1)(?:[.,]0+)?\\s+(?:seule?\\s+)?${escapeRegExp(unitStem)}s?\\b`
+  );
+  return re.test(sourceNumericClean);
+}
 
 const MONTH_NAMES = [
   "janvier",
@@ -262,14 +365,49 @@ export function verifyScriptAgainstSource(
       }
     }
 
-    const words = segText.toLowerCase().split(/[^\wà-öø-ÿ]+/);
-    for (let wi = 0; wi < words.length; wi++) {
-      const w = words[wi];
-      if (!w || coveredByCompound.has(w)) continue;
-      if ((w === "cent" || w === "cents") && words[wi - 1] === "pour") continue;
+    const tokens = segText.toLowerCase().match(/[\wà-öø-ÿ]+|%/g) || [];
+    for (let wi = 0; wi < tokens.length; wi++) {
+      const w = tokens[wi];
+      if (!w || w === "%" || coveredByCompound.has(w)) continue;
+      if ((w === "cent" || w === "cents") && tokens[wi - 1] === "pour") continue;
+
+      if (w === "un" || w === "une") {
+        const next = tokens[wi + 1] || "";
+        const next2 = tokens[wi + 2] || "";
+        const isPourCent = next === "pour" && (next2 === "cent" || next2 === "cents");
+        const isUnitOrMultiplier = isPourCent || UN_QUANTITY_UNIT_WORDS.has(next);
+        if (!isUnitOrMultiplier) {
+          continue;
+        }
+        if (!isUnQuantityCorroborated(next, isPourCent, sourceNumericClean)) {
+          segmentHadAlert = true;
+          alerts.push({
+            id: `alert-wordnum-${index}-${w}`,
+            category: "chiffre",
+            severity: "warning",
+            segmentIndex: index + 1,
+            segmentId: seg.id,
+            term: w,
+            explanation: `Le nombre en toutes lettres « ${w} » (1) ne figure pas textuellement dans la source.`,
+            suggestedAction: "Validez la conformité de ce montant avec l'article d'origine.",
+          });
+        }
+        continue;
+      }
+
       if (FRENCH_NUMBER_WORDS[w] !== undefined && w.length > 2) {
         const val = FRENCH_NUMBER_WORDS[w];
-        const hasWord = sourceFullClean.includes(cleanText(w));
+        const cleanWord = cleanText(w);
+        let hasWord: boolean;
+        if (cleanWord === "million" || cleanWord === "millions") {
+          hasWord = /\bmillions?\b/.test(sourceFullClean);
+        } else if (cleanWord === "milliard" || cleanWord === "milliards") {
+          hasWord = /\bmilliards?\b/.test(sourceFullClean);
+        } else if (cleanWord === "cent" || cleanWord === "cents") {
+          hasWord = /\bcents?\b/.test(sourceFullClean);
+        } else {
+          hasWord = sourceFullClean.includes(cleanWord);
+        }
         const hasDigit = sourceNumericClean.includes(String(val));
         if (!hasWord && !hasDigit) {
           segmentHadAlert = true;

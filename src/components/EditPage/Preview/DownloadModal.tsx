@@ -1,4 +1,4 @@
-import React, { FC, useState, useMemo } from "react";
+import React, { FC, useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { Alert, Button, Form, Input, Modal, Progress, Radio, Switch, Typography, message } from "antd";
 import { DownloadOutlined, FileProtectOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
 import { useGlobalState } from "@/state/globalState";
@@ -72,12 +72,38 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   const [downloadForm] = Form.useForm<FormType>();
   const [isProcessing, setIsProcessing] = useState(false);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+  const activeDownloadUrlRef = useRef<string | null>(null);
   const [tiktokMetadata, setTiktokMetadata] = useState<TikTokMetadata | null>(null);
   const [isMetadataLoading, setIsMetadataLoading] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress>({
     percent: 0,
     message: "",
   });
+
+  const updateDownloadUrl = useCallback((nextUrl: string | null) => {
+    const prevUrl = activeDownloadUrlRef.current;
+    if (prevUrl && prevUrl !== nextUrl && prevUrl.startsWith("blob:")) {
+      URL.revokeObjectURL(prevUrl);
+    }
+    activeDownloadUrlRef.current = nextUrl;
+    setDownloadUrl(nextUrl);
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      updateDownloadUrl(null);
+    }
+  }, [open, updateDownloadUrl]);
+
+  useEffect(() => {
+    return () => {
+      const prevUrl = activeDownloadUrlRef.current;
+      if (prevUrl && prevUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(prevUrl);
+        activeDownloadUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // Single source of truth for rendered media rights & attributions across the edition
   const mediaRights = useMemo(() => evaluateEditionMediaRights(tabs), [tabs]);
@@ -268,7 +294,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
 
   const handleDownload = async (values: FormType) => {
     setIsProcessing(true);
-    setDownloadUrl(null);
+    updateDownloadUrl(null);
 
     try {
       if (values.exportType === "Projet AI News Studio") {
@@ -469,7 +495,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       }
 
       const finalUrl = URL.createObjectURL(finalBlob);
-      setDownloadUrl(finalUrl);
+      updateDownloadUrl(finalUrl);
 
       // Trigger automatic file download
       const a = document.createElement("a");

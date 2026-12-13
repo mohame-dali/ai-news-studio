@@ -190,19 +190,22 @@ export const aiVisualStatusEnum = z.enum(["pending_review", "approved", "rejecte
 export type AiVisualStatus = z.infer<typeof aiVisualStatusEnum>;
 
 export const aiProvenanceSidecarSchema = z.object({
-  schemaVersion: z.literal("1.0"),
+  schemaVersion: z
+    .union([z.literal("1.0"), z.literal(1)])
+    .transform((v): "1.0" => (v === 1 ? "1.0" : v)),
   mediaId: z.string(),
-  provider: z.literal("generated"),
+  provider: z.literal("generated").optional().default("generated"),
   generatorProvider: z.string(),
   provenance: z.literal("AI_RECONSTRUCTION"),
   digitalSourceType: z.string().optional(),
   visualStatus: aiVisualStatusEnum,
-  disclosureLabel: z.literal("Reconstitution visuelle"),
+  disclosureLabel: z.string().min(1).default("Reconstitution visuelle"),
   promptSummary: z.string(),
   createdAt: z.string(),
   assetUrl: z.string(),
   sidecarUrl: z.string().optional(),
   imageSha256: z.string().optional(),
+  seed: z.number().optional(),
   width: z.number().positive().optional(),
   height: z.number().positive().optional(),
   editorialUseAllowed: z.boolean(),

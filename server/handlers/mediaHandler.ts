@@ -2465,8 +2465,9 @@ function saveCachedAiImageBuffer(params: {
   const publicUrl = `/api/media/cached/${safeFilename}`;
   const sidecarUrl = `/api/media/cached/${safeFilename}.meta.json`;
   const sidecarPayload = {
-    schemaVersion: 1,
+    schemaVersion: '1.0',
     mediaId: params.mediaId,
+    provider: 'generated',
     assetUrl: publicUrl,
     sidecarUrl,
     provenance: 'AI_RECONSTRUCTION',
