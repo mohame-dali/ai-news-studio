@@ -429,3 +429,102 @@ export function trimAtWordBoundary(raw: string, maxChars: number): string {
   const cut = lastSpace >= Math.floor(maxChars * 0.5) ? slice.slice(0, lastSpace) : clean.slice(0, maxChars);
   return `${cut.replace(/[,;:\-–—]+$/, "").trim()}…`;
 }
+
+const RIGHT_SIDE_SENTENCE_STARTERS = new Set([
+  "le",
+  "la",
+  "les",
+  "un",
+  "une",
+  "des",
+  "ce",
+  "cet",
+  "cette",
+  "ces",
+  "comment",
+  "pourquoi",
+  "quand",
+  "quel",
+  "quelle",
+  "quels",
+  "quelles",
+  "tout",
+  "tous",
+  "toutes",
+  "voici",
+  "vers",
+  "apres",
+  "avant",
+  "pour",
+  "entre",
+  "dans",
+  "sur",
+]);
+
+function extractProperNounKeys(text: string, allowInitialCommonWordSkip: boolean): string[] {
+  const matches = text.match(/\b[A-ZÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸ][A-Za-zÀ-ÖØ-öø-ÿ'’-]{1,}\b/g) || [];
+  const keys: string[] = [];
+  matches.forEach((word, idx) => {
+    const clean = word.replace(/^['’]+|['’]+$/g, "");
+    if (!clean) return;
+    const isAcronym = /^[A-ZÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸ]{2,}$/.test(clean);
+    const norm = clean
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+    if (
+      allowInitialCommonWordSkip &&
+      idx === 0 &&
+      !isAcronym &&
+      RIGHT_SIDE_SENTENCE_STARTERS.has(norm)
+    ) {
+      return;
+    }
+    keys.push(norm);
+  });
+  return keys;
+}
+
+/**
+ * Extracts a shorter topic title only when cutting at `:`, `|`, `-`, `–`, `—`
+ * will not discard digits, currency markers, percentages, or proper nouns absent
+ * from the kept side.
+ */
+export function extractSafeTopicTitle(rawTitle: string): string {
+  const clean = (rawTitle || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+
+  const match = clean.match(/(?:\s+[-–—|]\s+|[:|–—])/);
+  if (!match || typeof match.index !== "number") {
+    return clean;
+  }
+
+  const left = clean.slice(0, match.index).trim();
+  const right = clean.slice(match.index + match[0].length).trim();
+  if (!left || !right) return clean;
+
+  const leftWords = left.split(/\s+/).filter(Boolean);
+  if (leftWords.length < 2) {
+    return clean;
+  }
+
+  // Reject cut if removed right side has digits, currency markers, or percentages
+  if (/\d/.test(right)) return clean;
+  if (/[€$£]|\b(?:euros?|dollars?|livres?|milliards?|millions?|md|m€)\b/i.test(right)) {
+    return clean;
+  }
+  if (/%|\bpourcent(?:age)?s?\b/i.test(right)) return clean;
+
+  // Reject cut if removed right side contains any proper noun absent from kept side
+  const leftNorm = left
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const rightProperNouns = extractProperNounKeys(right, true);
+  if (rightProperNouns.some((pn) => !leftNorm.includes(pn))) {
+    return clean;
+  }
+
+  return left.replace(/[,;:\-–—]+$/, "").trim() || clean;
+}
+

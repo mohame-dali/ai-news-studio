@@ -1151,21 +1151,24 @@ Réponds uniquement en JSON sous le format : {"lines": ["Phrase orale factuelle 
   }
 
   markOllamaFallback(`[Section Script] Repli déterministe pour la section "${sectionKey}".`);
+  const unusedByIndex = (idx: number): string | undefined => facts[idx]?.fact;
   const relevantFact =
     sectionKey === "accroche"
-      ? facts[0]?.fact
+      ? unusedByIndex(0)
       : sectionKey === "contexte"
-      ? facts[1]?.fact || facts[0]?.fact
+      ? unusedByIndex(1)
       : sectionKey === "faits_cles"
-      ? facts[2]?.fact || facts[1]?.fact || facts[0]?.fact
+      ? unusedByIndex(2) || (facts.length === 1 ? unusedByIndex(0) : undefined)
       : sectionKey === "impact"
-      ? facts[3]?.fact || facts[facts.length - 1]?.fact || "Les retombées directes restent à confirmer selon la source."
-      : isSensitive
-      ? "Les autorités poursuivent le suivi de cette situation."
-      : "Quelle conséquence vous paraît la plus décisive ?";
+      ? unusedByIndex(3)
+      : unusedByIndex(4);
 
-  const cleanFallback = sanitizeSpokenFrenchSentence(relevantFact || "", maxSentenceWords);
-  return [cleanFallback || "Information vérifiée par la rédaction."];
+  if (!relevantFact) {
+    return [];
+  }
+
+  const cleanFallback = sanitizeSpokenFrenchSentence(relevantFact, maxSentenceWords);
+  return cleanFallback ? [cleanFallback] : [];
 }
 
 export const explanatoryNarrativeResponseSchema = z.object({

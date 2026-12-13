@@ -324,7 +324,14 @@ describe("GDELT Context Timeout, Bounded Params, Retry & Non-Blocking Fallback",
     assert.equal(readiness.canGenerate, true);
 
     const generated = await generateScriptFromCombinedResearch(readyTab);
-    assert.ok((generated.tab.manuscript?.segments.length || 0) >= 5);
+    const segs = generated.tab.manuscript?.segments || [];
+    assert.ok(segs.length >= 2);
+    for (const seg of segs) {
+      assert.doesNotMatch(
+        seg.text || "",
+        /Information vérifiée par la rédaction|Les autorités poursuivent|Les autorités maintiennent|ces éléments restent encadrés par les vérifications officielles|Les sources disponibles ne précisent pas|Contexte limité aux éléments immédiatement confirmés/i
+      );
+    }
 
     const postGenReadiness = evaluateScriptGenerationReadiness(generated.tab);
     assert.equal(postGenReadiness.canGenerate, true);

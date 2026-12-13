@@ -535,6 +535,21 @@ export function routeSemanticSceneForSegment(
     }
 
     if (params.storyFormat !== "DAILY_NEWS") {
+      const boxSnippet = headline
+        .replace(/[.?!…]+$/g, "")
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 4)
+        .join(" ");
+      const calloutWords = caption
+        .replace(/[.?!…]+$/g, "")
+        .split(/\s+/)
+        .filter(Boolean);
+      const calloutSnippet = (
+        calloutWords.length > 7
+          ? calloutWords.slice(calloutWords.length - 4)
+          : calloutWords.slice(0, 4)
+      ).join(" ");
       return {
         type: "whiteboard",
         provenance: "ORIGINAL_GRAPHIC",
@@ -543,7 +558,7 @@ export function routeSemanticSceneForSegment(
         elements: [
           {
             kind: "box",
-            label: trimAtWordBoundary(headline, 54),
+            label: trimAtWordBoundary(boxSnippet ? `Sujet : ${boxSnippet}` : "Sujet clé", 38),
             xNorm: 0.08,
             yNorm: 0.25,
             wNorm: 0.84,
@@ -558,7 +573,10 @@ export function routeSemanticSceneForSegment(
           },
           {
             kind: "callout",
-            label: trimAtWordBoundary(caption, 64),
+            label: trimAtWordBoundary(
+              calloutSnippet ? `Cause : ${calloutSnippet}` : "Mécanisme vérifié",
+              42
+            ),
             xNorm: 0.08,
             yNorm: 0.53,
             wNorm: 0.84,

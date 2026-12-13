@@ -55,6 +55,8 @@ import {
   validateSynthesizedNarrative,
 } from "@/lib/editorialIntelligence";
 import {
+  extractSafeTopicTitle,
+  isCompleteFrenchSentence,
   trimAtWordBoundary,
   trimFrenchSentenceSafely,
 } from "@/lib/frenchSentenceUtils";
@@ -450,6 +452,45 @@ function normalizeHookKey(text: string): string {
     .replace(/[^a-z0-9]/g, "");
 }
 
+function isHollowDiagnosticFallbackText(text?: string): boolean {
+  const clean = (text || "").trim();
+  if (!clean) return true;
+  return /^(?:Contexte limité aux éléments immédiatement confirmés|Les sources décrivent les faits établis|Les sources disponibles ne précisent pas|Impact direct non encore chiffré|Aucune prochaine échéance chiffrée|Aucun angle secondaire supplémentaire|Plusieurs points restent contestés ou en attente|Information vérifiée par la rédaction|Les autorités (?:poursuivent|maintiennent))/i.test(
+    clean
+  );
+}
+
+function buildConciseWhiteboardLabel(rawText: string, prefix?: string): string {
+  const clean = (rawText || "").replace(/\s+/g, " ").trim();
+  if (!clean) return prefix ? prefix.replace(/[:\s]+$/, "") : "Point clé";
+  const prefixWords = prefix ? prefix.trim().split(/\s+/).filter(Boolean).length : 0;
+  const maxContentWords = Math.max(2, 6 - prefixWords);
+  const words = clean
+    .replace(/[.?!…]+$/g, "")
+    .split(/\s+/)
+    .filter(Boolean);
+  // Prefer a short trailing/salient slice when text is long so it never echoes the opening prefix of bottom captions
+  const sliceWords =
+    words.length > maxContentWords + 3
+      ? words.slice(Math.max(0, words.length - maxContentWords))
+      : words.slice(0, maxContentWords);
+  const snippet = trimAtWordBoundary(sliceWords.join(" "), 32).replace(/…$/, "").trim();
+  if (!snippet) return prefix ? prefix.replace(/[:\s]+$/, "") : "Point clé";
+  return prefix ? `${prefix} ${snippet}` : snippet;
+}
+
+function jaccardBeatOverlap(a: string, b: string): number {
+  const toksA = new Set(normalizeBeatOverlapKey(a));
+  const toksB = new Set(normalizeBeatOverlapKey(b));
+  if (toksA.size === 0 || toksB.size === 0) return 0;
+  let shared = 0;
+  for (const t of toksA) {
+    if (toksB.has(t)) shared += 1;
+  }
+  const union = new Set([...toksA, ...toksB]).size;
+  return union === 0 ? 0 : shared / union;
+}
+
 export function buildDeterministicHookVariants(params: {
   primaryHook: string;
   title: string;
@@ -463,9 +504,9 @@ export function buildDeterministicHookVariants(params: {
   const seen = new Set<string>();
 
   const pushUnique = (raw?: string) => {
-    if (!raw) return;
+    if (!raw || isHollowDiagnosticFallbackText(raw)) return;
     const cleaned = sanitizeSpokenFrenchSentence(raw, 15);
-    if (!cleaned) return;
+    if (!cleaned || !isCompleteFrenchSentence(cleaned)) return;
     const key = normalizeHookKey(cleaned);
     if (!key || seen.has(key)) return;
     seen.add(key);
@@ -474,17 +515,22 @@ export function buildDeterministicHookVariants(params: {
 
   pushUnique(primaryHook);
 
-  const numberFact = facts.find((f) => f.number) || facts[0];
+  const safeTitle = extractSafeTopicTitle(title);
+
+  // Angle 1: Magnitude / numeric figure
+  const numberFact = facts.find((f) => f.number || /\d/.test(f.fact)) || facts[0];
   if (numberFact?.number) {
-    const cleanTopic = trimAtWordBoundary(title.replace(/(?:\s+[-–|]\s+|[:–|]).*$/, ""), 48);
-    pushUnique(`${numberFact.number} : ${cleanTopic || numberFact.fact}`);
+    pushUnique(
+      safeTitle
+        ? `${numberFact.number} : ${safeTitle}.`
+        : numberFact.fact
+    );
+  }
+  if (numberFact?.fact) {
+    pushUnique(numberFact.fact);
   }
 
-  for (const fact of facts) {
-    pushUnique(fact.fact);
-    if (candidates.length >= 4) break;
-  }
-
+  // Angle 2: Direct impact / affected group
   if (beats?.pourLaFrance) {
     pushUnique(
       involvesFrance
@@ -492,12 +538,22 @@ export function buildDeterministicHookVariants(params: {
         : beats.pourLaFrance
     );
   }
+
+  // Angle 3: Attribution / causal / additional verified facts
   if (beats?.pourquoi) {
     pushUnique(`Pourquoi maintenant ? ${beats.pourquoi}`);
   }
+  for (const fact of facts) {
+    if (candidates.length >= 4) break;
+    pushUnique(fact.fact);
+    if (candidates.length < 4 && fact.who && !fact.fact.toLowerCase().includes(fact.who.toLowerCase())) {
+      const fText = fact.fact.trim();
+      pushUnique(`Selon ${fact.who}, ${fText.charAt(0).toLowerCase()}${fText.slice(1)}`);
+    }
+  }
 
   if (teaseStoryTitle) {
-    const shortTopic = trimAtWordBoundary(teaseStoryTitle.replace(/(?:\s+[-–|]\s+|[:–|]).*$/, ""), 42);
+    const shortTopic = trimAtWordBoundary(extractSafeTopicTitle(teaseStoryTitle), 42).replace(/…$/, "");
     if (shortTopic) {
       const base = sanitizeSpokenFrenchSentence(facts[0]?.fact || title, 9).replace(/[.?!]+$/, "");
       if (base) {
@@ -506,10 +562,23 @@ export function buildDeterministicHookVariants(params: {
     }
   }
 
-  const shortTitle = trimAtWordBoundary(title.replace(/(?:\s+[-–|]\s+|[:–|]).*$/, "").trim(), 54);
-  if (shortTitle) {
-    pushUnique(`${shortTitle} : ce qui change dès aujourd'hui.`);
-    pushUnique(`Ce que révèle l'actualité sur ${shortTitle}.`);
+  // Grounded syntactic variations on sparse fixtures (never generic boilerplate)
+  if (candidates.length < 3) {
+    if (safeTitle) {
+      pushUnique(safeTitle);
+    }
+    for (const fact of facts) {
+      if (candidates.length >= 3) break;
+      const clause = trimFrenchSentenceSafely(fact.fact, 9, { softSlack: 2, minWords: 4 });
+      if (clause) pushUnique(clause);
+      if (candidates.length < 3 && fact.who) {
+        const fText = fact.fact.trim();
+        pushUnique(`Selon ${fact.who}, ${fText.charAt(0).toLowerCase()}${fText.slice(1)}`);
+      }
+      if (candidates.length < 3 && fact.when && safeTitle) {
+        pushUnique(`${safeTitle} (${fact.when}).`);
+      }
+    }
   }
 
   return candidates.slice(0, 3);
@@ -550,8 +619,10 @@ function isNearDuplicateBeatText(candidate: string, existingTexts: string[], thr
     for (const tok of candTokens) {
       if (prevTokens.has(tok)) shared += 1;
     }
-    const denom = Math.min(candTokens.size, prevTokens.size);
-    if (denom > 0 && shared / denom >= threshold) {
+    const minTokens = Math.min(candTokens.size, prevTokens.size);
+    const unionTokens = candTokens.size + prevTokens.size - shared;
+    const score = minTokens >= 6 ? shared / minTokens : unionTokens > 0 ? shared / unionTokens : 0;
+    if (score >= threshold) {
       return true;
     }
   }
@@ -570,8 +641,12 @@ function findSupportingFactIdsForText(
   const scored = facts
     .map((f) => {
       if (!f.id) return { id: "", score: 0 };
-      const factTokens = normalizeBeatOverlapKey(
-        [f.fact, f.who, f.where, f.quote].filter(Boolean).join(" ")
+      const factTokens = Array.from(
+        new Set(
+          normalizeBeatOverlapKey(
+            [f.fact, f.who, f.where, f.quote].filter(Boolean).join(" ")
+          )
+        )
       );
       const tokenMatches = factTokens.filter((t) => cleanTokens.has(t)).length;
       const factNums = ([f.fact, f.number, ...(f.numbers || [])]
@@ -738,13 +813,14 @@ Réponds UNIQUEMENT en JSON strict :
 
           if (hasEnoughForFormat) {
             const finalClosing =
-              closing ||
-              (isSensitive
-                ? "Les autorités poursuivent le suivi de cette situation."
-                : "Quel point vous semble le plus décisif aujourd'hui ?");
+              closing && !isHollowDiagnosticFallbackText(closing) ? closing : "";
             const candidateEntries: Array<{ role: EditorialNarrativeBeatRole; text: string }> = [
               { role: "HOOK", text: hook },
-              { role: "WHAT_HAPPENED", text: quoi || flash1 },
+              ...(quoi && normalizeHookKey(quoi) !== normalizeHookKey(hook) && jaccardBeatOverlap(quoi, hook) < 0.72
+                ? [{ role: "WHAT_HAPPENED" as const, text: quoi }]
+                : flash1 && normalizeHookKey(flash1) !== normalizeHookKey(hook) && jaccardBeatOverlap(flash1, hook) < 0.72
+                  ? [{ role: "WHAT_HAPPENED" as const, text: flash1 }]
+                  : []),
               ...(pourquoi ? [{ role: "WHY_HOW" as const, text: pourquoi }] : []),
               ...(pourLaFrance ? [{ role: "CONCRETE_IMPACT" as const, text: pourLaFrance }] : []),
               ...(finalClosing ? [{ role: "WHAT_HAPPENS_NEXT" as const, text: finalClosing }] : []),
@@ -869,33 +945,51 @@ Réponds UNIQUEMENT en JSON strict :
       sanitizeSpokenFrenchSentence(effectiveReasoning.narrativePlan.hookAngles[0], 15)) ||
     grounded.hook;
 
-  const chosenSoFar: string[] = [primaryHook];
+  const chosenNonHookTexts: string[] = [];
+  const canUseWhatHappened = (cand?: string): boolean => {
+    if (!cand || isHollowDiagnosticFallbackText(cand)) return false;
+    if (normalizeHookKey(cand) === normalizeHookKey(primaryHook)) return false;
+    if (jaccardBeatOverlap(cand, primaryHook) >= 0.72) return false;
+    return true;
+  };
+
   const quoiCand = plannedQuoi
     ? composeNaturalSpokenBeat([plannedQuoi], 18, { maxSentenceWords: 16 })
     : "";
   const quoi =
-    (quoiCand && !isNearDuplicateBeatText(quoiCand, chosenSoFar) ? quoiCand : "") ||
-    (!isNearDuplicateBeatText(grounded.quoi, chosenSoFar) ? grounded.quoi : primaryHook);
-  chosenSoFar.push(quoi);
+    (canUseWhatHappened(quoiCand) ? quoiCand : "") ||
+    (canUseWhatHappened(grounded.quoi) ? grounded.quoi : "");
+  if (quoi) chosenNonHookTexts.push(quoi);
 
-  const pourquoiCand = plannedPourquoi
-    ? composeNaturalSpokenBeat([plannedPourquoi], 22, { maxSentenceWords: 17 })
-    : "";
+  const canUseFollowupBeat = (cand?: string): boolean => {
+    if (!cand || isHollowDiagnosticFallbackText(cand)) return false;
+    if (isNearDuplicateBeatText(cand, chosenNonHookTexts)) return false;
+    if (normalizeHookKey(cand) === normalizeHookKey(primaryHook)) return false;
+    if (jaccardBeatOverlap(cand, primaryHook) >= 0.72) return false;
+    return true;
+  };
+
+  const pourquoiCand =
+    plannedPourquoi && !isHollowDiagnosticFallbackText(plannedPourquoi)
+      ? composeNaturalSpokenBeat([plannedPourquoi], 22, { maxSentenceWords: 17 })
+      : "";
   const pourquoi =
-    (pourquoiCand && !isNearDuplicateBeatText(pourquoiCand, chosenSoFar) ? pourquoiCand : "") ||
-    (resolvedFormat === "EXPLAINER" && !isNearDuplicateBeatText(grounded.pourquoi, chosenSoFar)
+    (canUseFollowupBeat(pourquoiCand) ? pourquoiCand : "") ||
+    (resolvedFormat === "EXPLAINER" && canUseFollowupBeat(grounded.pourquoi)
       ? grounded.pourquoi
       : "");
-  if (pourquoi) chosenSoFar.push(pourquoi);
+  if (pourquoi) chosenNonHookTexts.push(pourquoi);
 
-  const franceCand = plannedFrance
-    ? composeNaturalSpokenBeat([plannedFrance], 20, { maxSentenceWords: 16 })
-    : "";
+  const franceCand =
+    plannedFrance && !isHollowDiagnosticFallbackText(plannedFrance)
+      ? composeNaturalSpokenBeat([plannedFrance], 20, { maxSentenceWords: 16 })
+      : "";
   const pourLaFrance =
-    (franceCand && !isNearDuplicateBeatText(franceCand, chosenSoFar) ? franceCand : "") ||
-    (resolvedFormat === "EXPLAINER" && !isNearDuplicateBeatText(grounded.pourLaFrance, chosenSoFar)
+    (canUseFollowupBeat(franceCand) ? franceCand : "") ||
+    (resolvedFormat === "EXPLAINER" && canUseFollowupBeat(grounded.pourLaFrance)
       ? grounded.pourLaFrance
       : "");
+  if (pourLaFrance) chosenNonHookTexts.push(pourLaFrance);
 
   const fallbackBeats: EditorialBeats = {
     quoi,
@@ -931,17 +1025,24 @@ Réponds UNIQUEMENT en JSON strict :
     if (dedupedVariants.length >= 3) break;
   }
 
-  const flash1Out = composeNaturalSpokenBeat([fallbackBeats.quoi], 16) || grounded.flashLines[0];
+  const flash1Out =
+    (fallbackBeats.quoi && composeNaturalSpokenBeat([fallbackBeats.quoi], 16)) ||
+    grounded.flashLines[0] ||
+    primaryHook;
+  const flash2Raw = fallbackBeats.pourLaFrance || fallbackBeats.pourquoi;
   const flash2Candidate =
-    composeNaturalSpokenBeat([fallbackBeats.pourLaFrance || fallbackBeats.pourquoi], 16) ||
+    (flash2Raw && composeNaturalSpokenBeat([flash2Raw], 16)) ||
     (!isNearDuplicateBeatText(grounded.flashLines[1], [flash1Out]) ? grounded.flashLines[1] : "");
+
+  const groundedClosingOut =
+    grounded.closing && canUseFollowupBeat(grounded.closing) ? grounded.closing : "";
 
   return {
     hook: primaryHook,
     hookVariants: dedupedVariants,
     beats: fallbackBeats,
     flashLines: [flash1Out, flash2Candidate],
-    closing: grounded.closing,
+    closing: groundedClosingOut,
     generatorMode: "deterministic",
     fallbackUsed: true,
     fallbackReason,
@@ -1420,42 +1521,44 @@ export async function generateManuscriptFromInput(
 
     if (pacingMode === "deep-dive") {
       // 1. QUOI ? (4-5s) -> ARCHIVAL photo or kinetic-type fallback
-      plannedSlots.push({
-        slotType: "QUOI",
-        slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "QUOI"),
-        narrativeRole: "WHAT_HAPPENED",
-        text: synthesized.beats.quoi,
-        mood: "neutral",
-        cameraMovement: "zoom-in",
-        style: "bottom",
-        minSec: 4.0,
-        maxSec: 5.5,
-        preferArchivalMedia: true,
-        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.factIds || [],
-        sceneFactory: (hasArchival) =>
-          hasArchival
-            ? undefined
-            : routeSemanticSceneForSegment({
-                caption: synthesized.beats.quoi,
-                facts: normalizedFacts,
-                category: broadcastCategory,
-                slotType: "QUOI",
-                hasFittedExternalMedia: false,
-                title,
-                storyFormat: resolvedStoryFormat,
-                isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
-                causalLinks: reasoning.causalAnalysis.links,
-                affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
-                unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
-              }) || {
-                type: "kinetic-type",
-                provenance: "ORIGINAL_GRAPHIC",
-                kicker: "QUOI ?",
-                headline: "",
-                highlightWords: pickHighlightWords(synthesized.beats.quoi),
-                alignment: "left",
-              },
-      });
+      if (synthesized.beats.quoi) {
+        plannedSlots.push({
+          slotType: "QUOI",
+          slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "QUOI"),
+          narrativeRole: "WHAT_HAPPENED",
+          text: synthesized.beats.quoi,
+          mood: "neutral",
+          cameraMovement: "zoom-in",
+          style: "bottom",
+          minSec: 4.0,
+          maxSec: 5.5,
+          preferArchivalMedia: true,
+          factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.factIds || [],
+          sceneFactory: (hasArchival) =>
+            hasArchival
+              ? undefined
+              : routeSemanticSceneForSegment({
+                  caption: synthesized.beats.quoi,
+                  facts: normalizedFacts,
+                  category: broadcastCategory,
+                  slotType: "QUOI",
+                  hasFittedExternalMedia: false,
+                  title,
+                  storyFormat: resolvedStoryFormat,
+                  isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+                  causalLinks: reasoning.causalAnalysis.links,
+                  affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+                  unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+                }) || {
+                  type: "kinetic-type",
+                  provenance: "ORIGINAL_GRAPHIC",
+                  kicker: "QUOI ?",
+                  headline: "",
+                  highlightWords: pickHighlightWords(synthesized.beats.quoi),
+                  alignment: "left",
+                },
+        });
+      }
 
       // 2. POURQUOI ? (6-8s) -> offline-map (geo) | d3-chart (comparable numbers or timeline) | whiteboard
       if (synthesized.beats.pourquoi) {
@@ -1550,7 +1653,10 @@ export async function generateManuscriptFromInput(
               elements: [
                 {
                   kind: "box",
-                  label: `FAIT : ${trimAtWordBoundary(synthesized.beats.quoi, 52)}`,
+                  label: buildConciseWhiteboardLabel(
+                    synthesized.beats.quoi || synthesized.hook,
+                    "Fait :"
+                  ),
                   xNorm: 0.08,
                   yNorm: 0.25,
                   wNorm: 0.84,
@@ -1565,7 +1671,7 @@ export async function generateManuscriptFromInput(
                 },
                 {
                   kind: "callout",
-                  label: `CAUSE : ${trimAtWordBoundary(synthesized.beats.pourquoi, 58)}`,
+                  label: buildConciseWhiteboardLabel(synthesized.beats.pourquoi, "Cause :"),
                   xNorm: 0.08,
                   yNorm: 0.53,
                   wNorm: 0.84,
@@ -1577,44 +1683,46 @@ export async function generateManuscriptFromInput(
         });
       }
 
-      // 3. ET POUR LA FRANCE ? / PORTÉE & ENJEUX (5-7s) -> big-number or kinetic-type
-      const pourLaFranceText = synthesized.beats.pourLaFrance || synthesized.beats.quoi;
-      const franceNum = extractBigNumberFromText(pourLaFranceText, normalizedFacts);
-      const impactSlotName = involvesFrance ? "ET POUR LA FRANCE ?" : "PORTÉE & ENJEUX";
-      const impactBadge = involvesFrance ? "🇫🇷 ET POUR LA FRANCE ?" : "🌍 PORTÉE & ENJEUX";
-      plannedSlots.push({
-        slotType: "FRANCE",
-        slotLabel: makeSlotLabel(storyNumber, broadcastCategory, impactSlotName),
-        narrativeRole: "CONCRETE_IMPACT",
-        text: pourLaFranceText,
-        mood: "hopeful",
-        cameraMovement: "zoom-out",
-        style: "bottom",
-        minSec: 5.0,
-        maxSec: 7.2,
-        preferArchivalMedia: false,
-        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.factIds || [],
-        sceneFactory: () =>
-          franceNum
-            ? {
-                type: "big-number",
-                provenance: "ORIGINAL_GRAPHIC",
-                formattedValue: franceNum.formattedValue,
-                unit: franceNum.unit,
-                ...(franceNum.sourceFactIds.length > 0
-                  ? { sourceFactIds: franceNum.sourceFactIds }
-                  : {}),
-                badgeLabel: impactBadge,
-              }
-            : {
-                type: "kinetic-type",
-                provenance: "ORIGINAL_GRAPHIC",
-                kicker: impactSlotName,
-                headline: "",
-                highlightWords: pickHighlightWords(pourLaFranceText),
-                alignment: "center",
-              },
-      });
+      // 3. ET POUR LA FRANCE ? / PORTÉE & ENJEUX (5-7s) -> emitted only when distinct grounded impact exists
+      const pourLaFranceText = synthesized.beats.pourLaFrance;
+      if (pourLaFranceText) {
+        const franceNum = extractBigNumberFromText(pourLaFranceText, normalizedFacts);
+        const impactSlotName = involvesFrance ? "ET POUR LA FRANCE ?" : "PORTÉE & ENJEUX";
+        const impactBadge = involvesFrance ? "🇫🇷 ET POUR LA FRANCE ?" : "🌍 PORTÉE & ENJEUX";
+        plannedSlots.push({
+          slotType: "FRANCE",
+          slotLabel: makeSlotLabel(storyNumber, broadcastCategory, impactSlotName),
+          narrativeRole: "CONCRETE_IMPACT",
+          text: pourLaFranceText,
+          mood: "hopeful",
+          cameraMovement: "zoom-out",
+          style: "bottom",
+          minSec: 5.0,
+          maxSec: 7.2,
+          preferArchivalMedia: false,
+          factIds: reasoning.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.factIds || [],
+          sceneFactory: () =>
+            franceNum
+              ? {
+                  type: "big-number",
+                  provenance: "ORIGINAL_GRAPHIC",
+                  formattedValue: franceNum.formattedValue,
+                  unit: franceNum.unit,
+                  ...(franceNum.sourceFactIds.length > 0
+                    ? { sourceFactIds: franceNum.sourceFactIds }
+                    : {}),
+                  badgeLabel: impactBadge,
+                }
+              : {
+                  type: "kinetic-type",
+                  provenance: "ORIGINAL_GRAPHIC",
+                  kicker: impactSlotName,
+                  headline: "",
+                  highlightWords: pickHighlightWords(pourLaFranceText),
+                  alignment: "center",
+                },
+        });
+      }
     } else {
       // Rapid-Fire Flash (Stories 3, 4 & 5 — 1 Segment, ~8-10s)
       const flashText = `${synthesized.flashLines[0]} ${synthesized.flashLines[1]}`.trim();
@@ -1705,7 +1813,7 @@ export async function generateManuscriptFromInput(
       });
     }
 
-    if (options.includePunchyClosing) {
+    if (options.includePunchyClosing && synthesized.closing) {
       plannedSlots.push({
         slotType: "OUTRO",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CLÔTURE"),
@@ -1721,7 +1829,7 @@ export async function generateManuscriptFromInput(
         sceneFactory: () => ({
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
-          kicker: isSensitive ? "À RETENIR" : "VOTRE AVIS",
+          kicker: isSensitive ? "À RETENIR" : "SUITE & ENJEUX",
           headline: "",
           highlightWords: pickHighlightWords(synthesized.closing),
           alignment: "center",
@@ -1985,23 +2093,40 @@ export async function generateManuscriptFromInput(
       isSensitive,
     });
 
-    const chosenStandardTexts: string[] = [];
+    let hookStandardText = "";
+    const chosenNonHookStandardTexts: string[] = [];
 
     const pickDistinctBeatText = (
       candidates: Array<string | undefined>,
       targetWords: number,
-      maxSentenceWords: number
+      maxSentenceWords: number,
+      allowHookTeaserExpansion = false
     ): string => {
       for (const rawCand of candidates) {
         const cand = (rawCand || "").trim();
-        if (!cand || isNearDuplicateBeatText(cand, chosenStandardTexts)) continue;
+        if (!cand || isHollowDiagnosticFallbackText(cand)) continue;
+        if (isNearDuplicateBeatText(cand, chosenNonHookStandardTexts)) continue;
+        if (hookStandardText) {
+          if (normalizeHookKey(cand) === normalizeHookKey(hookStandardText)) continue;
+          if (jaccardBeatOverlap(cand, hookStandardText) >= 0.72) continue;
+          if (!allowHookTeaserExpansion && isNearDuplicateBeatText(cand, [hookStandardText])) {
+            continue;
+          }
+        }
         const composed = composeNaturalSpokenBeat([cand], targetWords, {
           maxSentenceWords,
         });
-        if (composed && !isNearDuplicateBeatText(composed, chosenStandardTexts)) {
-          chosenStandardTexts.push(composed);
-          return composed;
+        if (!composed || isHollowDiagnosticFallbackText(composed)) continue;
+        if (isNearDuplicateBeatText(composed, chosenNonHookStandardTexts)) continue;
+        if (hookStandardText) {
+          if (normalizeHookKey(composed) === normalizeHookKey(hookStandardText)) continue;
+          if (jaccardBeatOverlap(composed, hookStandardText) >= 0.72) continue;
+          if (!allowHookTeaserExpansion && isNearDuplicateBeatText(composed, [hookStandardText])) {
+            continue;
+          }
         }
+        chosenNonHookStandardTexts.push(composed);
+        return composed;
       }
       return "";
     };
@@ -2025,7 +2150,7 @@ export async function generateManuscriptFromInput(
         text =
           sanitizeSpokenFrenchSentence(planBeat.summary || "", 15) ||
           grounded.hook;
-        if (text) chosenStandardTexts.push(text);
+        if (text) hookStandardText = text;
       } else if (planBeat.role === "WHAT_HAPPENED") {
         text = pickDistinctBeatText(
           [
@@ -2037,7 +2162,8 @@ export async function generateManuscriptFromInput(
             grounded.quoi,
           ],
           planBeat.targetWords || (resolvedStoryFormat === "DAILY_NEWS" ? 20 : 28),
-          resolvedStoryFormat === "DAILY_NEWS" ? 16 : 18
+          resolvedStoryFormat === "DAILY_NEWS" ? 16 : 18,
+          true
         );
       } else if (planBeat.role === "CONTEXT") {
         text = pickDistinctBeatText(
@@ -2071,10 +2197,7 @@ export async function generateManuscriptFromInput(
         );
       } else if (planBeat.role === "QUOTES") {
         text = pickDistinctBeatText(
-          [
-            planBeat.summary,
-            reasoning.centralStory.mostImportantFact,
-          ],
+          [planBeat.summary],
           planBeat.targetWords || 20,
           16
         );
@@ -2234,14 +2357,10 @@ export async function generateManuscriptFromInput(
   const derivedBeats: EditorialBeats = {
     quoi:
       chosenBeats.find((b) => b.role === "WHAT_HAPPENED")?.text ||
-      sentences[1] ||
-      sentences[0] ||
       "",
     pourquoi:
       chosenBeats.find((b) => b.role === "WHY_HOW")?.text ||
-      (resolvedStoryFormat === "EXPLAINER"
-        ? reasoning.causalAnalysis.plainMechanismSummary
-        : ""),
+      "",
     pourLaFrance:
       chosenBeats.find((b) => b.role === "CONCRETE_IMPACT")?.text ||
       "",
@@ -2571,40 +2690,63 @@ export async function generateScriptFromCombinedResearch(
     sanitizeSpokenFrenchSentence(fallback.hook, 15) ||
     fallback.hook;
 
-  const chosenCombinedTexts: string[] = [hookText];
+  const chosenCombinedTexts: string[] = [];
   const pickDistinctCombinedBeat = (
     candidates: Array<string | undefined>,
     budgetWords: number,
-    fallbackLine?: string
+    fallbackLine?: string,
+    allowHookTeaserExpansion = false
   ): string => {
     for (const rawCand of candidates) {
       const cand = (rawCand || "").trim();
-      if (!cand || isNearDuplicateBeatText(cand, chosenCombinedTexts)) continue;
+      if (!cand || isHollowDiagnosticFallbackText(cand)) continue;
+      if (isNearDuplicateBeatText(cand, chosenCombinedTexts)) continue;
+      if (hookText) {
+        if (normalizeHookKey(cand) === normalizeHookKey(hookText)) continue;
+        if (jaccardBeatOverlap(cand, hookText) >= 0.72) continue;
+        if (!allowHookTeaserExpansion && isNearDuplicateBeatText(cand, [hookText])) {
+          continue;
+        }
+      }
       const composed = composeNaturalSpokenBeat([cand], budgetWords, {
         maxSentenceWords: 18,
       });
-      if (composed && !isNearDuplicateBeatText(composed, chosenCombinedTexts)) {
-        chosenCombinedTexts.push(composed);
-        return composed;
+      if (!composed || isHollowDiagnosticFallbackText(composed)) continue;
+      if (isNearDuplicateBeatText(composed, chosenCombinedTexts)) continue;
+      if (hookText) {
+        if (normalizeHookKey(composed) === normalizeHookKey(hookText)) continue;
+        if (jaccardBeatOverlap(composed, hookText) >= 0.72) continue;
+        if (!allowHookTeaserExpansion && isNearDuplicateBeatText(composed, [hookText])) {
+          continue;
+        }
       }
+      chosenCombinedTexts.push(composed);
+      return composed;
     }
-    if (fallbackLine && !isNearDuplicateBeatText(fallbackLine, chosenCombinedTexts)) {
+    if (
+      fallbackLine &&
+      !isHollowDiagnosticFallbackText(fallbackLine) &&
+      !isNearDuplicateBeatText(fallbackLine, chosenCombinedTexts) &&
+      normalizeHookKey(fallbackLine) !== normalizeHookKey(hookText) &&
+      jaccardBeatOverlap(fallbackLine, hookText) < 0.72 &&
+      (allowHookTeaserExpansion || !isNearDuplicateBeatText(fallbackLine, [hookText]))
+    ) {
       chosenCombinedTexts.push(fallbackLine);
       return fallbackLine;
     }
     return "";
   };
 
-  let factsEstablishedText =
-    pickDistinctCombinedBeat(
-      [
-        verifiedClaims[0]?.claimText,
-        plannedWhat?.summary,
-        combinedFacts[0]?.fact,
-      ],
-      24,
-      fallback.quoi
-    ) || fallback.quoi;
+  let factsEstablishedText = pickDistinctCombinedBeat(
+    [
+      verifiedClaims[0]?.claimText,
+      plannedWhat?.summary,
+      combinedFacts[0]?.fact,
+    ],
+    24,
+    fallback.quoi,
+    true
+  );
 
   const hasReviewedDossierSynthesis = Boolean(dossier) && effectiveFormatMode !== "DAILY_NEWS";
 
@@ -2631,7 +2773,6 @@ export async function generateScriptFromCombinedResearch(
             plannedImpact?.summary,
             reasoning.consequencesAndImpact.mechanismToPublicImpact,
             reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : undefined,
-            reasoning.uncertaintyAndNextSteps.nextStepsSummary,
           ],
           26,
           resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis
@@ -2639,9 +2780,6 @@ export async function generateScriptFromCombinedResearch(
             : undefined
         )
       : "";
-  if (!impactText && hasReviewedDossierSynthesis) {
-    impactText = fallback.pourLaFrance;
-  }
 
   // Optional Ollama synthesis grounded in EditorialReasoningAnalysis (strictly validated)
   let generatorMode: "ollama" | "deterministic" = "deterministic";
@@ -2720,13 +2858,13 @@ export async function generateScriptFromCombinedResearch(
     fallbackReason = ollamaCombined.fallbackReason;
   }
 
-  // 4. CITATIONS & POINTS DE VUE (capped at 1–2 quotes with explicit attribution)
+  // 4. CITATIONS & POINTS DE VUE (only when explicit attributed quotes exist; capped at 1–2)
   const quotesBeatText =
     cappedQuotes.length > 0
       ? cappedQuotes.map((q) => formatAttributedQuoteLine(q)).join(" ")
-      : `Selon ${publisher}, ces éléments restent encadrés par les vérifications officielles.`;
+      : "";
 
-  // 6. POINT DE VIGILANCE (conditional when contradictions, paywalled/partial source, sensitive topic, or attributed opinion)
+  // 6. POINT DE VIGILANCE (conditional triggers preserved; text specific to actual trigger)
   const hasContradiction = traceableDossier.contradictions.length > 0;
   const needsVigilanceBeat =
     hasContradiction ||
@@ -2738,17 +2876,25 @@ export async function generateScriptFromCombinedResearch(
   let vigilanceText = "";
   if (needsVigilanceBeat) {
     if (hasContradiction) {
-      vigilanceText =
-        "Point de vigilance : certaines déclarations divergent des bilans publics vérifiés.";
+      const contr = traceableDossier.contradictions[0];
+      const contrSource = contr?.speaker || traceableDossier.youtubeChannelTitle;
+      vigilanceText = contrSource
+        ? `Point de vigilance : certaines déclarations attribuées à ${contrSource} divergent des bilans publics vérifiés.`
+        : "Point de vigilance : certaines déclarations divergent des bilans publics vérifiés.";
     } else if (isPaywalledOrPartial) {
       vigilanceText =
-        "Point de vigilance : synthèse établie sur extraits sourcés et dossier vérifié.";
+        "Point de vigilance : le texte source n'est disponible que partiellement.";
     } else if (opinionClaims.length > 0) {
-      vigilanceText =
-        "Point de vigilance : ces analyses reflètent le point de vue de leur auteur.";
+      const opSource =
+        opinionClaims[0]?.speaker || traceableDossier.youtubeChannelTitle;
+      vigilanceText = opSource
+        ? `Point de vigilance : les analyses de ${opSource} reflètent un point de vue éditorial et non un fait établi.`
+        : "Point de vigilance : les analyses citées reflètent un point de vue et non un fait établi.";
+    } else if (rejectedClaims.length > 0) {
+      const rejSource = traceableDossier.youtubeChannelTitle || publisher;
+      vigilanceText = `Point de vigilance : une affirmation relayée par ${rejSource} a été écartée faute de vérification.`;
     } else {
-      vigilanceText =
-        "Point de vigilance : dossier suivi avec prudence par la rédaction.";
+      vigilanceText = `Point de vigilance : sujet sensible limité aux seuls faits confirmés par ${publisher}.`;
     }
   }
 
@@ -2785,39 +2931,43 @@ export async function generateScriptFromCombinedResearch(
         alignment: "center",
       },
     },
-    {
-      slotType: "QUOI",
-      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "FAITS ÉTABLIS"),
-      narrativeRole: "WHAT_HAPPENED",
-      factIds: plannedWhat?.factIds || [],
-      text: factsEstablishedText,
-      mood: "neutral",
-      cameraMovement: "zoom-in",
-      style: "bottom",
-      minSec: 4.5,
-      maxSec: 6.5,
-      scene:
-        routeSemanticSceneForSegment({
-          caption: factsEstablishedText,
-          facts: combinedFacts,
-          category: broadcastCategory,
-          slotType: "QUOI",
-          hasFittedExternalMedia: false,
-          title,
-          storyFormat: resolvedStoryFormat,
-          isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
-          causalLinks: reasoning.causalAnalysis.links,
-          affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
-          unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
-        }) || {
-          type: "kinetic-type",
-          provenance: "ORIGINAL_GRAPHIC",
-          kicker: "FAITS ÉTABLIS",
-          headline: "",
-          highlightWords: pickHighlightWords(factsEstablishedText),
-          alignment: "left",
-        },
-    },
+    ...(factsEstablishedText
+      ? [
+          {
+            slotType: "QUOI" as const,
+            slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "FAITS ÉTABLIS"),
+            narrativeRole: "WHAT_HAPPENED" as const,
+            factIds: plannedWhat?.factIds || [],
+            text: factsEstablishedText,
+            mood: "neutral" as const,
+            cameraMovement: "zoom-in" as const,
+            style: "bottom" as const,
+            minSec: 4.5,
+            maxSec: 6.5,
+            scene:
+              routeSemanticSceneForSegment({
+                caption: factsEstablishedText,
+                facts: combinedFacts,
+                category: broadcastCategory,
+                slotType: "QUOI",
+                hasFittedExternalMedia: false,
+                title,
+                storyFormat: resolvedStoryFormat,
+                isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+                causalLinks: reasoning.causalAnalysis.links,
+                affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+                unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+              }) || {
+                type: "kinetic-type" as const,
+                provenance: "ORIGINAL_GRAPHIC" as const,
+                kicker: "FAITS ÉTABLIS",
+                headline: "",
+                highlightWords: pickHighlightWords(factsEstablishedText),
+                alignment: "left" as const,
+              },
+          },
+        ]
+      : []),
   ];
 
   if (contextText) {
@@ -2875,7 +3025,10 @@ export async function generateScriptFromCombinedResearch(
               elements: [
                 {
                   kind: "box",
-                  label: trimAtWordBoundary(factsEstablishedText, 56),
+                  label: buildConciseWhiteboardLabel(
+                    factsEstablishedText || hookText,
+                    "Fait :"
+                  ),
                   xNorm: 0.08,
                   yNorm: 0.25,
                   wNorm: 0.84,
@@ -2890,7 +3043,7 @@ export async function generateScriptFromCombinedResearch(
                 },
                 {
                   kind: "callout",
-                  label: trimAtWordBoundary(contextText, 62),
+                  label: buildConciseWhiteboardLabel(contextText, "Repère :"),
                   xNorm: 0.08,
                   yNorm: 0.53,
                   wNorm: 0.84,
@@ -2901,15 +3054,13 @@ export async function generateScriptFromCombinedResearch(
     });
   }
 
-  if (cappedQuotes.length > 0 || resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis) {
+  if (cappedQuotes.length > 0 && quotesBeatText) {
     beatsSpec.push({
       slotType: "QUOI",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CITATIONS & POINTS DE VUE"),
       narrativeRole: "QUOTES",
       factIds: findSupportingFactIdsForText(
-        cappedQuotes.length > 0
-          ? cappedQuotes.map((q) => `${q.speaker || ""} ${q.quote}`).join(" ")
-          : quotesBeatText,
+        cappedQuotes.map((q) => `${q.speaker || ""} ${q.quote}`).join(" "),
         combinedFacts
       ),
       text: quotesBeatText,
@@ -2918,23 +3069,13 @@ export async function generateScriptFromCombinedResearch(
       style: "middle",
       minSec: 4.5,
       maxSec: 6.8,
-      scene:
-        cappedQuotes.length > 0
-          ? {
-              type: "quote",
-              provenance: "VERIFIED_PRESS",
-              quote: cappedQuotes[0].quote,
-              speaker: cappedQuotes[0].speaker || cappedQuotes[0].channelTitle || publisher,
-              badgeLabel: "CITATION ATTRIBUÉE",
-            }
-          : {
-              type: "kinetic-type",
-              provenance: "ORIGINAL_GRAPHIC",
-              kicker: "POINTS DE VUE",
-              headline: "",
-              highlightWords: pickHighlightWords(quotesBeatText),
-              alignment: "left",
-            },
+      scene: {
+        type: "quote",
+        provenance: "VERIFIED_PRESS",
+        quote: cappedQuotes[0].quote,
+        speaker: cappedQuotes[0].speaker || cappedQuotes[0].channelTitle || publisher,
+        badgeLabel: "CITATION ATTRIBUÉE",
+      },
     });
   }
 
@@ -2981,18 +3122,24 @@ export async function generateScriptFromCombinedResearch(
   }
 
   if (needsVigilanceBeat && vigilanceText) {
-    const vigilanceSupportContext = [
-      vigilanceText,
-      ...traceableDossier.contradictions.map((c) => c.claimText),
-      ...opinionClaims.map((c) => c.claimText),
-      ...reasoning.uncertaintyAndNextSteps.unconfirmedPoints,
-    ].join(" ");
-    const matchedVigilanceFactIds = findSupportingFactIdsForText(
-      vigilanceSupportContext,
-      combinedFacts
-    );
+    const isRejectedOnlyTrigger =
+      !hasContradiction &&
+      !isPaywalledOrPartial &&
+      opinionClaims.length === 0 &&
+      rejectedClaims.length > 0;
+    const vigilanceSupportContext = isRejectedOnlyTrigger
+      ? ""
+      : [
+          vigilanceText,
+          ...traceableDossier.contradictions.map((c) => c.claimText),
+          ...opinionClaims.map((c) => c.claimText),
+          ...reasoning.uncertaintyAndNextSteps.unconfirmedPoints,
+        ].join(" ");
+    const matchedVigilanceFactIds = isRejectedOnlyTrigger
+      ? []
+      : findSupportingFactIdsForText(vigilanceSupportContext, combinedFacts);
     const partialPrimaryIds =
-      matchedVigilanceFactIds.length === 0 && isPaywalledOrPartial
+      !isRejectedOnlyTrigger && matchedVigilanceFactIds.length === 0 && isPaywalledOrPartial
         ? combinedFacts
             .filter((f) => f.sourceId === "src-primary" && f.id)
             .slice(0, 1)

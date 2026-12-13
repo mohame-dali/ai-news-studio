@@ -336,8 +336,8 @@ test("P1-G Test 4: generateScriptFromCombinedResearch produces 5-6 beats, caps q
 
   const tab = makeBaseTab({ youtubeDossier: makeSampleDossier() });
   const res = await generateScriptFromCombinedResearch(tab);
-  // Sample dossier has rejected claim + opinion claim -> 6 beats (including POINT DE VIGILANCE)
-  assert.ok(res.segments.length >= 5 && res.segments.length <= 6);
+  // Sample dossier has 2 facts + rejected claim + opinion claim + 2 quotes -> 3-6 beats without inventing filler
+  assert.ok(res.segments.length >= 3 && res.segments.length <= 6);
   assert.equal(res.scriptProvenance.fingerprintAlgorithm, "fnv1a64");
   assert.match(res.scriptProvenance.combinedFingerprint, /^[0-9a-f]{16}$/);
   assert.equal(res.scriptProvenance.quotedCount, 2);
@@ -346,7 +346,9 @@ test("P1-G Test 4: generateScriptFromCombinedResearch produces 5-6 beats, caps q
   const allNarration = res.segments.map((s) => s.text).join("\n");
   assert.equal(allNarration.includes("35 %"), false);
   assert.equal(allNarration.includes("Troisième citation à écarter"), false);
-  assert.ok(/Selon\s+.+\s*:\s*«/i.test(res.segments[3].text));
+  const quotesSeg = res.segments.find((s) => /CITATIONS/i.test(s.slotLabel || ""));
+  assert.ok(quotesSeg, "Expected CITATIONS segment by slotLabel");
+  assert.ok(/Selon\s+.+\s*:\s*«/i.test(quotesSeg.text));
   assert.ok(res.segments.some((s) => /POINT DE VIGILANCE/i.test(s.slotLabel || "")));
 
   // Provenance detects drift when dossier mutates afterward

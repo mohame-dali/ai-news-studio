@@ -213,7 +213,7 @@ function buildWhiteboardScene(
       : [
           {
             kind: "callout" as const,
-            label: cleanCaption.slice(0, 80) || "Point clé",
+            label: "Point clé",
             xNorm: 0.06,
             yNorm: 0.16,
             wNorm: 0.88,

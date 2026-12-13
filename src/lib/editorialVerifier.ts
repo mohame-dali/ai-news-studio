@@ -7,6 +7,8 @@ import {
 import { fr } from "./i18n";
 import {
   endsWithDanglingFrenchWord,
+  extractSafeTopicTitle,
+  isCompleteFrenchSentence,
   trimFrenchSentenceSafely,
 } from "./frenchSentenceUtils";
 
@@ -858,13 +860,46 @@ export function buildFactGroundedFallbackScript(params: {
   const { title, facts, sourceArticle, isSensitive = false, teaseStoryTitle } = params;
   const safeFacts = (facts || []).filter((f) => Boolean(f?.fact && f.fact.trim()));
 
+  const tokenOverlapRatio = (a: string, b: string): number => {
+    const tokensA = new Set(
+      cleanText(a)
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3)
+    );
+    const tokensB = new Set(
+      cleanText(b)
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3)
+    );
+    if (tokensA.size === 0 || tokensB.size === 0) return 0;
+    let intersection = 0;
+    tokensA.forEach((t) => {
+      if (tokensB.has(t)) intersection += 1;
+    });
+    const union = new Set([...tokensA, ...tokensB]).size;
+    return union === 0 ? 0 : intersection / union;
+  };
+
+  const isNearDuplicate = (candidate: string, against: string[]): boolean => {
+    const cleanCand = cleanText(candidate);
+    if (!cleanCand) return true;
+    return against.some((existing) => {
+      const cleanEx = cleanText(existing);
+      if (!cleanEx) return false;
+      if (cleanCand === cleanEx) return true;
+      return tokenOverlapRatio(cleanCand, cleanEx) >= 0.72;
+    });
+  };
+
   const formatGroundedSentence = (
     factItem: PersistedExtractedFact | undefined,
     fallbackText: string,
     maxWords = 14
   ): string => {
     if (!factItem) {
-      return cleanSpokenLine(fallbackText, maxWords) || "Information vérifiée par la rédaction.";
+      return fallbackText ? cleanSpokenLine(fallbackText, maxWords) : "";
     }
     const baseFact = factItem.fact.trim();
     const baseClean = cleanText(baseFact);
@@ -881,65 +916,144 @@ export function buildFactGroundedFallbackScript(params: {
     return cleanSpokenLine(enriched, maxWords) || cleanSpokenLine(baseFact, maxWords);
   };
 
-  const buildSafeTopicSnippet = (rawTitle: string, maxTokens: number): string => {
-    const tokens = rawTitle
-      .replace(/(?:\s+[-–|]\s+|[:–|]).*$/, "")
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, maxTokens);
-    while (tokens.length > 2 && endsWithDanglingFrenchWord(tokens.join(" "))) {
-      tokens.pop();
+  const usedFactIndexes = new Set<number>();
+  const usedNonHookTexts: string[] = [];
+
+  // WHAT_HAPPENED states the main verified fact in full
+  const quoiFactIdx = safeFacts.length > 0 ? 0 : -1;
+  const quoi =
+    quoiFactIdx >= 0
+      ? formatGroundedSentence(safeFacts[quoiFactIdx], title, 14)
+      : cleanSpokenLine(title, 14);
+  if (quoiFactIdx >= 0) usedFactIndexes.add(quoiFactIdx);
+  if (quoi) usedNonHookTexts.push(quoi);
+
+  const pickUnusedFactIndex = (
+    predicate?: (f: PersistedExtractedFact, idx: number) => boolean
+  ): number => {
+    for (let i = 0; i < safeFacts.length; i++) {
+      if (usedFactIndexes.has(i)) continue;
+      const candidateFact = safeFacts[i];
+      if (predicate && !predicate(candidateFact, i)) continue;
+      const formatted = formatGroundedSentence(candidateFact, "", 14);
+      if (!formatted || isNearDuplicate(formatted, usedNonHookTexts)) continue;
+      return i;
     }
-    return tokens.join(" ");
+    return -1;
   };
 
-  const primaryFact = safeFacts.find((f) => Boolean(f.number)) || safeFacts[0];
-  let hook = formatGroundedSentence(primaryFact, title, 15);
+  // WHY_HOW uses a distinct unused fact (never repeats quoi)
+  const pourquoiIdx = pickUnusedFactIndex();
+  const pourquoi =
+    pourquoiIdx >= 0 ? formatGroundedSentence(safeFacts[pourquoiIdx], "", 14) : "";
+  if (pourquoiIdx >= 0 && pourquoi) {
+    usedFactIndexes.add(pourquoiIdx);
+    usedNonHookTexts.push(pourquoi);
+  }
+
+  // CONCRETE_IMPACT uses another distinct unused fact (never repeats quoi/pourquoi)
+  const pourLaFranceIdx = pickUnusedFactIndex();
+  const pourLaFrance =
+    pourLaFranceIdx >= 0
+      ? formatGroundedSentence(safeFacts[pourLaFranceIdx], "", 14)
+      : "";
+  if (pourLaFranceIdx >= 0 && pourLaFrance) {
+    usedFactIndexes.add(pourLaFranceIdx);
+    usedNonHookTexts.push(pourLaFrance);
+  }
+
+  // CLOSING only if an unused fact provides a concrete pending deadline, tradeoff, or next step
+  const deadlineOrTradeoffRe =
+    /\b(?:d['’]ici|avant|vote|audience|reunion|sommet|echeance|calendrier|prevu|attendu|a\s+partir\s+du|en\s+attente|a\s+confirmer|enquete|provisoire|risque|sans\s+accord|reserve|condition|prochain|etape|suite)\b/i;
+  const closingDeadlineIdx = pickUnusedFactIndex((f) =>
+    deadlineOrTradeoffRe.test(cleanText(f.fact))
+  );
+  const closingIdx =
+    closingDeadlineIdx >= 0
+      ? closingDeadlineIdx
+      : safeFacts.length >= 4
+        ? pickUnusedFactIndex()
+        : -1;
+  const closing =
+    closingIdx >= 0 ? formatGroundedSentence(safeFacts[closingIdx], "", 14) : "";
+  if (closingIdx >= 0 && closing) {
+    usedFactIndexes.add(closingIdx);
+    usedNonHookTexts.push(closing);
+  }
+
+  // HOOK teasers the main fact/topic without identical duplication or >= 0.72 overlap with WHAT_HAPPENED
+  const safeTopic = extractSafeTopicTitle(title);
+  const primaryFact = safeFacts[0];
+  const hookCandidates: string[] = [];
+
+  if (safeTopic) {
+    const topicLine = cleanSpokenLine(safeTopic, 11);
+    if (topicLine) hookCandidates.push(topicLine);
+  }
+  if (primaryFact) {
+    const shortClause = trimFrenchSentenceSafely(primaryFact.fact, 8, {
+      softSlack: 2,
+      minWords: 4,
+    });
+    if (shortClause) hookCandidates.push(shortClause);
+    if (primaryFact.number && safeTopic) {
+      const numericAngle = cleanSpokenLine(`${safeTopic} : ${primaryFact.number}.`, 11);
+      if (numericAngle) hookCandidates.push(numericAngle);
+    }
+    if (primaryFact.who && safeTopic) {
+      const actorAngle = cleanSpokenLine(`${primaryFact.who} : ${safeTopic}.`, 11);
+      if (actorAngle) hookCandidates.push(actorAngle);
+    }
+    const rawPrimary = formatGroundedSentence(primaryFact, title, 14);
+    if (rawPrimary) hookCandidates.push(rawPrimary);
+  } else {
+    const titleFallback = cleanSpokenLine(title, 12);
+    if (titleFallback) hookCandidates.push(titleFallback);
+  }
+
+  let hook =
+    hookCandidates.find(
+      (cand) =>
+        isCompleteFrenchSentence(cand) &&
+        cleanText(cand) !== cleanText(quoi) &&
+        tokenOverlapRatio(cand, quoi) < 0.72
+    ) ||
+    hookCandidates.find(
+      (cand) => isCompleteFrenchSentence(cand) && cleanText(cand) !== cleanText(quoi)
+    ) ||
+    hookCandidates.find((cand) => isCompleteFrenchSentence(cand)) ||
+    quoi;
+
   if (teaseStoryTitle) {
     const hookWords = hook.split(/\s+/).filter(Boolean);
-    const shortTopic = buildSafeTopicSnippet(teaseStoryTitle, 4);
-    if (hookWords.length <= 9 && shortTopic) {
+    const shortTopic = extractSafeTopicTitle(teaseStoryTitle)
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(" ");
+    if (hookWords.length <= 9 && shortTopic && !endsWithDanglingFrenchWord(shortTopic)) {
       const candidate = cleanSpokenLine(
         `${hook.replace(/[.?!]+$/, "")} — et à suivre : ${shortTopic}.`,
         15
       );
-      if (candidate) hook = candidate;
+      if (candidate && isCompleteFrenchSentence(candidate)) hook = candidate;
     }
   }
 
-  const quoi = formatGroundedSentence(safeFacts[0], title, 14);
-  const pourquoi = formatGroundedSentence(safeFacts[1] || safeFacts[0], title, 14);
-  const pourLaFrance = formatGroundedSentence(
-    safeFacts[2] || safeFacts[safeFacts.length - 1] || safeFacts[0],
-    quoi,
-    14
-  );
-
-  const storyTopicSnippet = buildSafeTopicSnippet(title, 5);
-
-  const closing = isSensitive
-    ? formatGroundedSentence(
-        safeFacts[safeFacts.length - 1],
-        "Les autorités maintiennent leur suivi sur ce dossier.",
-        14
-      )
-    : cleanSpokenLine(
-        storyTopicSnippet && !endsWithDanglingFrenchWord(storyTopicSnippet)
-          ? `Sur ${storyTopicSnippet}, quel impact vous concerne le plus ?`
-          : "Quel impact concret retenez-vous de cette décision ?",
-        14
-      );
+  const secondFlash =
+    pourLaFrance ||
+    (pourquoi && !isNearDuplicate(pourquoi, [quoi]) ? pourquoi : "");
 
   const sectionLines: [string, string, string, string] = [
     cleanSpokenLine(hook, 12) || hook,
-    cleanSpokenLine(safeFacts[1]?.fact || quoi, 14) || quoi,
-    cleanSpokenLine(safeFacts[2]?.fact || pourLaFrance, 14) || pourLaFrance,
+    pourquoi,
+    pourLaFrance,
     closing,
   ];
 
-  const syntheticSegments: SegmentType[] = [quoi, pourquoi, pourLaFrance, closing].map(
-    (txt, idx) => ({
+  const syntheticSegments: SegmentType[] = [quoi, pourquoi, pourLaFrance, closing]
+    .filter((txt) => Boolean(txt && txt.trim()))
+    .map((txt, idx) => ({
       id: `grounded-${idx + 1}`,
       type: "segment",
       mood: "neutral",
@@ -947,8 +1061,7 @@ export function buildFactGroundedFallbackScript(params: {
       cameraMovement: "zoom-in",
       text: txt,
       texts: [{ type: "text", line_id: idx + 1, text: txt }],
-    })
-  );
+    }));
 
   const quality = evaluateScriptQuality(
     syntheticSegments,
@@ -962,7 +1075,7 @@ export function buildFactGroundedFallbackScript(params: {
     quoi,
     pourquoi,
     pourLaFrance,
-    flashLines: [quoi, pourLaFrance],
+    flashLines: [quoi, secondFlash],
     closing,
     sectionLines,
     quality,

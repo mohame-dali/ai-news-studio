@@ -362,15 +362,19 @@ describe("Editorial Display, Sentence Completeness, and International Classifica
       },
       isSensitive: false,
     });
-    for (const field of [
-      fallback.hook,
-      fallback.quoi,
+    for (const requiredField of [fallback.hook, fallback.quoi]) {
+      assert.ok(requiredField.trim().length > 0, "Expected non-empty required field");
+      assert.equal(endsWithDanglingFrenchWord(requiredField), false, `Dangling word in: ${requiredField}`);
+      assert.equal(isCompleteFrenchSentence(requiredField), true, `Incomplete sentence: ${requiredField}`);
+    }
+    for (const optionalField of [
       fallback.pourquoi,
       fallback.pourLaFrance,
       fallback.closing,
     ]) {
-      assert.equal(endsWithDanglingFrenchWord(field), false, `Dangling word in: ${field}`);
-      assert.equal(isCompleteFrenchSentence(field), true, `Incomplete sentence: ${field}`);
+      if (!optionalField.trim()) continue;
+      assert.equal(endsWithDanglingFrenchWord(optionalField), false, `Dangling word in: ${optionalField}`);
+      assert.equal(isCompleteFrenchSentence(optionalField), true, `Incomplete sentence: ${optionalField}`);
     }
 
     const hookVariants = buildDeterministicHookVariants({
@@ -507,10 +511,12 @@ describe("Editorial Display, Sentence Completeness, and International Classifica
         slotLabels.some((lbl) => lbl.includes("01 • FRANCE") || lbl.includes("ET POUR LA FRANCE")),
         false
       );
-      assert.ok(
-        slotLabels.some((lbl) => lbl.includes("PORTÉE & ENJEUX")),
-        `Expected PORTÉE & ENJEUX on slot 3, got: ${slotLabels.join(" | ")}`
-      );
+      if (generated.manuscript.editorialBeats?.pourLaFrance) {
+        assert.ok(
+          slotLabels.some((lbl) => lbl.includes("PORTÉE & ENJEUX")),
+          `Expected PORTÉE & ENJEUX when distinct impact exists, got: ${slotLabels.join(" | ")}`
+        );
+      }
 
       const builtTab = buildStoryTabFromResult(
         { ...intlStory, broadcastCategory: "France" },
@@ -520,6 +526,57 @@ describe("Editorial Display, Sentence Completeness, and International Classifica
         "France"
       );
       assert.equal(builtTab.broadcastCategory, "International");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("5. Requires PORTÉE & ENJEUX on International deep-dive story with >= 3 distinct facts including concrete impact", async () => {
+    const richTitle = "L'énergie grimpe à Berlin : hausse de 14 % sur les tarifs régulés";
+    const richContent =
+      "À Berlin, l'agence fédérale des réseaux annonce une hausse de 14 % des tarifs régulés d'électricité en Allemagne dès janvier 2026. " +
+      "Cette hausse découle de la fin des subventions fédérales décidée par le gouvernement allemand sur les coûts de transport. " +
+      "Environ 18 millions de ménages et d'entreprises allemandes sont directement concernés par une hausse moyenne de 190 euros sur leur facture annuelle.";
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("Offline in unit test");
+    }) as typeof fetch;
+
+    try {
+      const cfg = buildDefaultConfig("test-intl-rich");
+      const generated = await generateManuscriptFromInput(
+        "web",
+        { url: "https://example.org/berlin-energy" },
+        cfg,
+        {
+          durationOption: "standard",
+          editorialFormat: "LE_JOUR_EN_CLAIR",
+          storyNumber: 2,
+          broadcastCategory: "France",
+          newsCategory: "international",
+          pacingMode: "deep-dive",
+          includeColdOpenHook: true,
+          overrideArticle: {
+            title: richTitle,
+            content: richContent,
+            publisher: "Deutsche Presse",
+            url: "https://example.org/berlin-energy",
+            extractionMethod: "manual",
+          },
+        }
+      );
+
+      assert.equal(generated.broadcastCategory, "International");
+      const slotLabels = generated.manuscript.segments.map((s) => s.slotLabel || "");
+      assert.ok(
+        slotLabels.some((lbl) => lbl.includes("PORTÉE & ENJEUX")),
+        `Expected PORTÉE & ENJEUX for rich 3-fact International story, got: ${slotLabels.join(" | ")}`
+      );
+      assert.equal(
+        slotLabels.some((lbl) => lbl.includes("ET POUR LA FRANCE")),
+        false
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

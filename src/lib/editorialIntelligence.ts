@@ -26,6 +26,8 @@ import {
 import { DURATION_PRESETS } from "./constants";
 import { verifyScriptAgainstSource } from "./editorialVerifier";
 import {
+  extractSafeTopicTitle,
+  isCompleteFrenchSentence,
   isIntroductoryOrOrphanClause,
   splitFrenchSentences,
   trimFrenchSentenceSafely,
@@ -112,7 +114,7 @@ function computeJaccardOverlap(a: string, b: string): number {
   for (const tok of ta) {
     if (tb.has(tok)) shared += 1;
   }
-  const denom = Math.min(ta.size, tb.size);
+  const denom = ta.size + tb.size - shared;
   return denom > 0 ? shared / denom : 0;
 }
 
@@ -1368,27 +1370,24 @@ export function analyzeEditorialResearch(
   const hookFact = centralFact;
   markFactUsed(hookFact);
 
-  // 2) WHAT_HAPPENED (prefer non-causal, non-deadline fact distinct from HOOK when available)
+  // 2) WHAT_HAPPENED (prefer distinct non-causal, non-impact, non-pending fact; otherwise state centralFact in full while HOOK teasers it)
   const causalFactTextSet = new Set(causalLinks.map((c) => normalizeText(c.mechanism)));
+  const impactFactTextSet = new Set(impactFactCandidates.map((f) => normalizeText(f.fact)));
   const pendingFactTextSet = new Set(pendingDecisionsOrDeadlines.map((p) => normalizeText(p)));
   const unknownCauseTextSet = new Set(unknownOrDisputedCauses.map((u) => normalizeText(u)));
-  const whatHappenedFact = pickUnusedFact([
-    facts.find(
-      (f) =>
-        isFactUnused(f) &&
-        !causalFactTextSet.has(normalizeText(f.fact)) &&
-        !pendingFactTextSet.has(normalizeText(f.fact)) &&
-        !unknownCauseTextSet.has(normalizeText(f.fact))
-    ),
-    facts.find(
-      (f) =>
-        isFactUnused(f) &&
-        !causalFactTextSet.has(normalizeText(f.fact)) &&
-        !pendingFactTextSet.has(normalizeText(f.fact))
-    ),
-    facts.find((f) => isFactUnused(f) && !pendingFactTextSet.has(normalizeText(f.fact))),
-    facts[0] === hookFact ? facts[1] : facts[0],
-  ]);
+  const nonHookNonCausalFact = facts.find(
+    (f) =>
+      isFactUnused(f) &&
+      f.fact.trim().split(/\s+/).length >= 6 &&
+      isCompleteFrenchSentence(f.fact) &&
+      !causalFactTextSet.has(normalizeText(f.fact)) &&
+      !impactFactTextSet.has(normalizeText(f.fact)) &&
+      !pendingFactTextSet.has(normalizeText(f.fact)) &&
+      !unknownCauseTextSet.has(normalizeText(f.fact))
+  );
+  const whatHappenedFact = nonHookNonCausalFact
+    ? pickUnusedFact([nonHookNonCausalFact])
+    : centralFact;
 
   // 3) WHY_HOW (prefer unused causal link / mechanism or legal/historical context)
   const unusedCausalLink = causalLinks.find((c) => isTextUnused(c.mechanism));
@@ -1410,11 +1409,7 @@ export function analyzeEditorialResearch(
     unusedCausalLink?.mechanism ||
     unusedContextText ||
     (whyHowHasUnused ? whyHowFact.fact : undefined) ||
-    unknownOrDisputedCauses.find((u) => isTextUnused(u)) ||
-    (isTextUnused(contextRequiredForComprehension) &&
-    !contextRequiredForComprehension.startsWith("Contexte limité")
-      ? contextRequiredForComprehension
-      : undefined);
+    unknownOrDisputedCauses.find((u) => isTextUnused(u));
   const hasGroundedWhyHow = Boolean(
     rawWhyHowText &&
       (causalLinks.length > 0 ||
@@ -1422,8 +1417,7 @@ export function analyzeEditorialResearch(
         priorEventsOrDecisions.length > 0 ||
         unknownOrDisputedCauses.length > 0)
   );
-  const whyHowSummary =
-    rawWhyHowText || "Contexte limité aux éléments immédiatement confirmés par la dépêche.";
+  const whyHowSummary = rawWhyHowText || "";
   if (hasGroundedWhyHow && rawWhyHowText) {
     usedFactNorms.add(normalizeText(rawWhyHowText));
   }
@@ -1461,10 +1455,7 @@ export function analyzeEditorialResearch(
       ? overlookedExplanation
       : undefined);
   const hasGroundedImpact = Boolean(rawImpactText);
-  const impactSummary =
-    rawImpactText ||
-    impactLimitationsNote ||
-    "Les sources disponibles ne précisent pas davantage d'impact concret à ce stade.";
+  const impactSummary = rawImpactText || "";
   if (hasGroundedImpact && rawImpactText) {
     usedFactNorms.add(normalizeText(rawImpactText));
   }
@@ -1509,27 +1500,45 @@ export function analyzeEditorialResearch(
     nextFact !== impactFact
       ? nextFact.fact
       : undefined) ||
-    pendingDecisionsOrDeadlines.find((p) => p !== hookFact.fact && p !== whatHappenedFact.fact);
+    pendingDecisionsOrDeadlines.find(
+      (p) =>
+        isTextUnused(p) &&
+        p !== hookFact.fact &&
+        p !== whatHappenedFact.fact
+    );
   const hasGroundedNext = Boolean(rawNextText);
   const nextSummary =
     rawNextText ||
-    (overlookedAngleType !== "none_grounded" ? overlookedExplanation : undefined) ||
-    pendingDecisionsOrDeadlines[0] ||
-    nextStepsSummary;
+    (overlookedAngleType !== "none_grounded" && isTextUnused(overlookedExplanation)
+      ? overlookedExplanation
+      : "") ||
+    pendingDecisionsOrDeadlines.find((p) => isTextUnused(p)) ||
+    "";
   if (hasGroundedNext && rawNextText) {
     usedFactNorms.add(normalizeText(rawNextText));
   }
 
-  // Build 3 distinct grounded hook angles
+  // Build up to 3 distinct fact-grounded hook angles (magnitude, impact, attribution/causal) — zero generic padding
   const hookAngles: string[] = [];
-  const pushHookAngle = (raw: string) => {
+  const pushHookAngle = (raw: string, similarityCutoff = 0.78) => {
     const cleaned = composeNaturalSpokenBeat([raw], 15, { maxSentenceWords: 15 });
-    if (!cleaned) return;
-    if (!hookAngles.some((existing) => computeJaccardOverlap(existing, cleaned) >= 0.8)) {
+    if (!cleaned || !isCompleteFrenchSentence(cleaned)) return;
+    const normCleaned = normalizeText(cleaned);
+    if (!normCleaned) return;
+    if (hookAngles.some((existing) => normalizeText(existing) === normCleaned)) return;
+    if (!hookAngles.some((existing) => computeJaccardOverlap(existing, cleaned) >= similarityCutoff)) {
       hookAngles.push(cleaned);
     }
   };
-  pushHookAngle(hookFact.fact);
+
+  // Angle 1: Magnitude / figure or headline fact
+  const numericFact = facts.find((f) => Boolean(f.number || /\d/.test(f.fact)));
+  pushHookAngle((numericFact || hookFact).fact);
+  if (numericFact && numericFact !== hookFact) {
+    pushHookAngle(hookFact.fact);
+  }
+
+  // Angle 2: Direct impact / affected group
   if (impactFact && impactFact.id !== hookFact.id) {
     pushHookAngle(impactFact.fact);
   } else if (impactFactCandidates[1]) {
@@ -1539,18 +1548,56 @@ export function analyzeEditorialResearch(
   } else if (impactFactCandidates[0]) {
     pushHookAngle(impactFactCandidates[0].fact);
   }
+
+  // Angle 3: Causal / overlooked / attribution / deadline / other verified fact
   if (causalLinks[0]) {
     pushHookAngle(causalLinks[0].mechanism);
   } else if (overlookedAngleType !== "none_grounded") {
     pushHookAngle(overlookedExplanation);
-  } else if (whatHappenedFact) {
+  } else if (whatHappenedFact && whatHappenedFact !== hookFact) {
     pushHookAngle(whatHappenedFact.fact);
+  } else if (pendingDecisionsOrDeadlines[0]) {
+    pushHookAngle(pendingDecisionsOrDeadlines[0]);
   }
+  for (const f of facts) {
+    if (hookAngles.length >= 3) break;
+    pushHookAngle(f.fact);
+  }
+
+  // On sparse fixtures (< 3 distinct facts), derive grounded phrasings from verified facts/metadata (never generic boilerplate)
   if (hookAngles.length < 3) {
-    const cleanShortTitle = dossier.title.replace(/[:\-–|].*$/, "").trim();
-    if (cleanShortTitle) {
-      pushHookAngle(`${cleanShortTitle} : ce qui évolue concrètement.`);
-      pushHookAngle(`Les points clés vérifiés sur ${cleanShortTitle}.`);
+    const safeTitle = extractSafeTopicTitle(dossier.title);
+    if (safeTitle) {
+      pushHookAngle(safeTitle, 0.92);
+    }
+    for (const f of facts) {
+      if (hookAngles.length >= 3) break;
+      const base = (f.fact || "").trim();
+      if (!base) continue;
+      if (f.who && !normalizeText(base).includes(normalizeText(f.who))) {
+        pushHookAngle(
+          `Selon ${f.who}, ${base.charAt(0).toLowerCase()}${base.slice(1)}`,
+          0.92
+        );
+      }
+      if (hookAngles.length < 3 && f.number && safeTitle) {
+        pushHookAngle(`${safeTitle} : ${f.number}.`, 0.92);
+      }
+      if (hookAngles.length < 3) {
+        const shortClause = trimFrenchSentenceSafely(base, 9, {
+          softSlack: 2,
+          minWords: 4,
+        });
+        if (shortClause) {
+          pushHookAngle(shortClause, 0.92);
+        }
+      }
+      if (hookAngles.length < 3 && dossier.publisher && !normalizeText(base).includes(normalizeText(dossier.publisher))) {
+        pushHookAngle(
+          `D'après ${dossier.publisher}, ${base.charAt(0).toLowerCase()}${base.slice(1)}`,
+          0.95
+        );
+      }
     }
   }
 
@@ -1558,31 +1605,58 @@ export function analyzeEditorialResearch(
   const scale = targetBudget / Math.max(1, preset.wordBudget);
   const w = (n: number) => Math.max(10, Math.round(n * scale));
 
+  // If WHAT_HAPPENED states centralFact in full, make HOOK a non-overlapping teaser (< 0.72 Jaccard)
+  let hookBeatSummary = hookAngles[0] || hookFact.fact;
+  const sameHookAndWhatFact =
+    whatHappenedFact === hookFact ||
+    normalizeText(whatHappenedFact.fact) === normalizeText(hookBeatSummary) ||
+    computeJaccardOverlap(hookBeatSummary, whatHappenedFact.fact) >= 0.72;
+  if (sameHookAndWhatFact) {
+    const safeTitle = extractSafeTopicTitle(dossier.title);
+    const teaserCandidates = [
+      composeNaturalSpokenBeat([safeTitle], 12, { maxSentenceWords: 12 }),
+      trimFrenchSentenceSafely(hookFact.fact, 8, { softSlack: 2, minWords: 4 }),
+      hookFact.number && safeTitle
+        ? composeNaturalSpokenBeat([`${safeTitle} : ${hookFact.number}.`], 12, { maxSentenceWords: 12 })
+        : "",
+    ].filter((c): c is string => Boolean(c && isCompleteFrenchSentence(c)));
+    const nonOverlappingTeaser = teaserCandidates.find(
+      (c) =>
+        normalizeText(c) !== normalizeText(whatHappenedFact.fact) &&
+        computeJaccardOverlap(c, whatHappenedFact.fact) < 0.72
+    );
+    if (nonOverlappingTeaser) {
+      hookBeatSummary = nonOverlappingTeaser;
+    }
+  }
+  const canIncludeWhatHappened =
+    whatHappenedFact !== hookFact
+      ? computeJaccardOverlap(hookBeatSummary, whatHappenedFact.fact) < 0.72
+      : normalizeText(hookBeatSummary) !== normalizeText(whatHappenedFact.fact) &&
+        computeJaccardOverlap(hookBeatSummary, whatHappenedFact.fact) < 0.72;
+
   const plannedBeats: EditorialNarrativeBeatPlan[] = [];
   if (resolvedFormat === "DAILY_NEWS") {
     // Concise, direct JT structure: Hook + Core Facts + immediate relevance / uncertainty if grounded (never pad artificial WHY_HOW)
     plannedBeats.push({
       role: "HOOK",
       label: "Accroche directe",
-      summary: hookAngles[0] || hookFact.fact,
+      summary: hookBeatSummary,
       targetWords: Math.min(14, w(13)),
       factIds: hookFact.id ? [hookFact.id] : [],
       sourceIds: hookFact.sourceId ? [hookFact.sourceId] : [],
     });
-    if (whatHappenedFact !== hookFact || facts.length === 1) {
+    if (canIncludeWhatHappened) {
       plannedBeats.push({
         role: "WHAT_HAPPENED",
         label: "Faits essentiels",
-        summary:
-          whatHappenedFact !== hookFact
-            ? whatHappenedFact.fact
-            : centralFact.fact,
+        summary: whatHappenedFact.fact,
         targetWords: w(Math.max(16, Math.round(preset.sectionsBudget.faits_cles * 0.5))),
         factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
         sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
       });
     }
-    if (hasGroundedImpact) {
+    if (hasGroundedImpact && impactSummary) {
       plannedBeats.push({
         role: "CONCRETE_IMPACT",
         label: "Portée immédiate",
@@ -1590,7 +1664,6 @@ export function analyzeEditorialResearch(
         targetWords: w(Math.max(14, Math.round(preset.sectionsBudget.impact * 0.75))),
         factIds: impactFact.id ? [impactFact.id] : [],
         sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
-        uncertaintyNote: impactLimitationsNote,
       });
     }
     if (
@@ -1600,41 +1673,44 @@ export function analyzeEditorialResearch(
       contradictionTexts.length > 0
     ) {
       const dailyNextText =
-        (hasGroundedNext ? nextSummary : undefined) ||
-        unknownOrDisputedCauses[0] ||
-        unconfirmedPoints[0] ||
+        (hasGroundedNext && nextSummary ? nextSummary : undefined) ||
+        unknownOrDisputedCauses.find((u) => isTextUnused(u)) ||
+        unconfirmedPoints.find((u) => isTextUnused(u)) ||
         contradictionTexts[0] ||
-        nextSummary;
-      plannedBeats.push({
-        role: "WHAT_HAPPENS_NEXT",
-        label: dossier.isSensitive || unconfirmedPoints.length > 0 ? "Incertitudes & suivi" : "Prochaine étape",
-        summary: dailyNextText,
-        targetWords: w(Math.max(12, Math.round(preset.sectionsBudget.suite * 0.8))),
-        factIds: nextFact.id ? [nextFact.id] : [],
-        sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
-        uncertaintyNote: unconfirmedPoints[0] || contradictionTexts[0],
-      });
+        "";
+      if (dailyNextText && computeJaccardOverlap(dailyNextText, hookBeatSummary) < 0.72) {
+        plannedBeats.push({
+          role: "WHAT_HAPPENS_NEXT",
+          label: dossier.isSensitive || unconfirmedPoints.length > 0 ? "Incertitudes & suivi" : "Prochaine étape",
+          summary: dailyNextText,
+          targetWords: w(Math.max(12, Math.round(preset.sectionsBudget.suite * 0.8))),
+          factIds: nextFact.id ? [nextFact.id] : [],
+          sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
+          uncertaintyNote: unconfirmedPoints[0] || contradictionTexts[0],
+        });
+      }
     }
   } else {
     // EXPLAINER structure: Editorial angle + Facts + Context/Mechanisms + Impact + Next steps (omits genuinely unsupported sections rather than padding filler)
     plannedBeats.push({
       role: "HOOK",
       label: "Angle éditorial",
-      summary: hookAngles[0] || hookFact.fact,
+      summary: hookBeatSummary,
       targetWords: w(15),
       factIds: hookFact.id ? [hookFact.id] : [],
       sourceIds: hookFact.sourceId ? [hookFact.sourceId] : [],
     });
-    plannedBeats.push({
-      role: "WHAT_HAPPENED",
-      label: "Faits établis",
-      summary:
-        whatHappenedFact !== hookFact ? whatHappenedFact.fact : `${centralFact.fact}`,
-      targetWords: w(Math.max(18, Math.round(preset.sectionsBudget.faits_cles * 0.6))),
-      factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
-      sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
-    });
-    if (hasGroundedWhyHow) {
+    if (canIncludeWhatHappened) {
+      plannedBeats.push({
+        role: "WHAT_HAPPENED",
+        label: "Faits établis",
+        summary: whatHappenedFact.fact,
+        targetWords: w(Math.max(18, Math.round(preset.sectionsBudget.faits_cles * 0.6))),
+        factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
+        sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
+      });
+    }
+    if (hasGroundedWhyHow && whyHowSummary) {
       plannedBeats.push({
         role: "WHY_HOW",
         label: "Contexte & mécanismes",
@@ -1655,7 +1731,7 @@ export function analyzeEditorialResearch(
         uncertaintyNote: unknownOrDisputedCauses[0],
       });
     }
-    if (hasGroundedImpact) {
+    if (hasGroundedImpact && impactSummary) {
       plannedBeats.push({
         role: "CONCRETE_IMPACT",
         label: "Impact concret",
@@ -1663,10 +1739,9 @@ export function analyzeEditorialResearch(
         targetWords: w(Math.max(18, preset.sectionsBudget.impact)),
         factIds: impactFact.id ? [impactFact.id] : [],
         sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
-        uncertaintyNote: impactLimitationsNote,
       });
     }
-    if (hasGroundedNext) {
+    if (hasGroundedNext && nextSummary) {
       plannedBeats.push({
         role: "WHAT_HAPPENS_NEXT",
         label: dossier.isSensitive ? "Suivi & limites" : "Suite & enjeux",

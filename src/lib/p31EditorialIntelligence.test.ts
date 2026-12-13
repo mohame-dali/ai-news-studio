@@ -628,13 +628,15 @@ describe("P3.1 Editorial Intelligence Core Upgrade", () => {
       };
 
       const res = await generateScriptFromCombinedResearch(tab);
-      assert.ok(res.segments.length >= 5 && res.segments.length <= 6);
+      assert.ok(res.segments.length >= 3 && res.segments.length <= 6);
       assert.equal(res.scriptProvenance.fingerprintAlgorithm, "fnv1a64");
       assert.equal(res.scriptProvenance.fallbackUsed, true);
       assert.ok((res.scriptProvenance.traceabilityCoverage ?? 0) >= 60);
       assert.ok(res.editorialIntelligence);
       assert.ok(!res.segments.map((s) => s.text).join(" ").includes("45 %"));
-      assert.match(res.segments[3].text || "", /^Selon\s+.+\s*:\s*«/i);
+      const quotesSeg = res.segments.find((s) => /CITATIONS/i.test(s.slotLabel || ""));
+      assert.ok(quotesSeg, "Expected CITATIONS segment by slotLabel");
+      assert.match(quotesSeg.text || "", /^Selon\s+.+\s*:\s*«/i);
       assert.ok(res.segments.some((s) => /POINT DE VIGILANCE/i.test(s.slotLabel || "")));
     } finally {
       globalThis.fetch = originalFetch;

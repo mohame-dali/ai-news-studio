@@ -91,9 +91,80 @@ export function clampConciseKickerWords(
   return words.slice(0, maxWords).join(" ");
 }
 
+export function stripLeadingTagPrefix(raw?: string | null): string {
+  return (raw || "")
+    .replace(/^\s*(?:\[[^\]]{1,24}\]\s*|[A-ZÀ-ÖØ-Þ0-9][A-ZÀ-ÖØ-Þ0-9\s/&'-]{1,22}\s*:\s*)/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function isOverlayOverlappingSpoken(
+  overlay?: string | null,
+  spokenText?: string | null
+): boolean {
+  if (!overlay || !spokenText) return false;
+  if (isDuplicateOrPrefixOverlay(overlay, spokenText)) return true;
+
+  const stripped = stripLeadingTagPrefix(overlay);
+  if (stripped && stripped !== overlay.trim()) {
+    if (isDuplicateOrPrefixOverlay(stripped, spokenText)) return true;
+  }
+
+  const candidate = stripped || overlay;
+  const normCand = normalizeOverlayComparisonText(candidate);
+  const normSpoken = normalizeOverlayComparisonText(spokenText);
+  if (!normCand || !normSpoken) return false;
+
+  const candSigWords = normCand.split(" ").filter((w) => w.length >= 3);
+  const spokenSigSet = new Set(normSpoken.split(" ").filter((w) => w.length >= 3));
+  if (candSigWords.length >= 5 && spokenSigSet.size > 0) {
+    let shared = 0;
+    for (const w of candSigWords) {
+      if (spokenSigSet.has(w)) shared += 1;
+    }
+    if (shared / candSigWords.length >= 0.7) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeLabelOrUndefined(
+  raw?: string | null,
+  spokenText?: string | null,
+  maxWords = 6
+): string | undefined {
+  const clean = (raw || "").replace(/\s+/g, " ").trim();
+  if (!clean) return undefined;
+  if (!isOverlayOverlappingSpoken(clean, spokenText)) {
+    return clean;
+  }
+  const stripped = stripLeadingTagPrefix(clean);
+  const tagMatch = clean.match(
+    /^\s*(\[[^\]]{1,24}\]|[A-ZÀ-ÖØ-Þ0-9][A-ZÀ-ÖØ-Þ0-9\s/&'-]{1,22})\s*:/
+  );
+  if (tagMatch && tagMatch[1]) {
+    const tagOnly = tagMatch[1].replace(/^\[|\]$/g, "").trim();
+    const numericToken = (stripped || clean).match(
+      /[+-]?\d+(?:[.,]\d+)?\s*(?:%|euros?|€|milliards?|millions?|ans?)/i
+    )?.[0];
+    if (numericToken) {
+      const numericLabel = clampConciseKickerWords(`${tagOnly} : ${numericToken}`, maxWords);
+      if (numericLabel && !isOverlayOverlappingSpoken(numericLabel, spokenText)) {
+        return numericLabel;
+      }
+    }
+    const cleanTag = clampConciseKickerWords(tagOnly, maxWords);
+    if (cleanTag && !isOverlayOverlappingSpoken(cleanTag, spokenText)) {
+      return cleanTag;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Ensures the active visual scene overlay never duplicates or prefixes the bottom spoken subtitle.
- * Keeps concise <= 6 word kickers, badges, and key numeric metrics intact.
+ * Keeps concise <= 6 word kickers, badges, and key numeric metrics intact, and preserves quote metadata.
  */
 export function sanitizeSceneForCaptionParity(
   scene: NewsSceneSpec,
@@ -103,7 +174,7 @@ export function sanitizeSceneForCaptionParity(
 
   switch (scene.type) {
     case "kinetic-type": {
-      const duplicateHeadline = isDuplicateOrPrefixOverlay(scene.headline, spokenText);
+      const duplicateHeadline = isOverlayOverlappingSpoken(scene.headline, spokenText);
       const conciseKicker = clampConciseKickerWords(scene.kicker, 6);
       if (duplicateHeadline) {
         return {
@@ -122,11 +193,11 @@ export function sanitizeSceneForCaptionParity(
     }
     case "big-number": {
       const nextContext =
-        scene.contextText && !isDuplicateOrPrefixOverlay(scene.contextText, spokenText)
+        scene.contextText && !isOverlayOverlappingSpoken(scene.contextText, spokenText)
           ? scene.contextText
           : undefined;
       const nextSubtitle =
-        scene.subtitle && !isDuplicateOrPrefixOverlay(scene.subtitle, spokenText)
+        scene.subtitle && !isOverlayOverlappingSpoken(scene.subtitle, spokenText)
           ? scene.subtitle
           : undefined;
       if (nextContext !== scene.contextText || nextSubtitle !== scene.subtitle) {
@@ -140,12 +211,12 @@ export function sanitizeSceneForCaptionParity(
     }
     case "d3-chart": {
       const nextSubtitle =
-        scene.subtitle && !isDuplicateOrPrefixOverlay(scene.subtitle, spokenText)
+        scene.subtitle && !isOverlayOverlappingSpoken(scene.subtitle, spokenText)
           ? scene.subtitle
           : undefined;
       const nextTitle =
-        scene.title && isDuplicateOrPrefixOverlay(scene.title, spokenText)
-          ? clampConciseKickerWords(scene.title, 6)
+        scene.title && isOverlayOverlappingSpoken(scene.title, spokenText)
+          ? sanitizeLabelOrUndefined(scene.title, spokenText, 6)
           : scene.title;
       if (nextSubtitle !== scene.subtitle || nextTitle !== scene.title) {
         return {
@@ -158,11 +229,11 @@ export function sanitizeSceneForCaptionParity(
     }
     case "offline-map": {
       const nextSubtitle =
-        scene.subtitle && !isDuplicateOrPrefixOverlay(scene.subtitle, spokenText)
+        scene.subtitle && !isOverlayOverlappingSpoken(scene.subtitle, spokenText)
           ? scene.subtitle
           : undefined;
       const nextTitle =
-        scene.title && isDuplicateOrPrefixOverlay(scene.title, spokenText)
+        scene.title && isOverlayOverlappingSpoken(scene.title, spokenText)
           ? undefined
           : scene.title;
       if (nextSubtitle !== scene.subtitle || nextTitle !== scene.title) {
@@ -170,6 +241,116 @@ export function sanitizeSceneForCaptionParity(
           ...scene,
           title: nextTitle,
           subtitle: nextSubtitle,
+        };
+      }
+      return scene;
+    }
+    case "whiteboard": {
+      const nextHeadline =
+        scene.headline && isOverlayOverlappingSpoken(scene.headline, spokenText)
+          ? sanitizeLabelOrUndefined(scene.headline, spokenText, 6)
+          : scene.headline;
+      const nextTitle =
+        scene.title && isOverlayOverlappingSpoken(scene.title, spokenText)
+          ? sanitizeLabelOrUndefined(scene.title, spokenText, 6)
+          : scene.title;
+      const nextSubtitle =
+        scene.subtitle && isOverlayOverlappingSpoken(scene.subtitle, spokenText)
+          ? undefined
+          : scene.subtitle;
+      const nextCallout =
+        scene.callout &&
+        (isOverlayOverlappingSpoken(scene.callout.definition, spokenText) ||
+          isOverlayOverlappingSpoken(scene.callout.term, spokenText))
+          ? undefined
+          : scene.callout;
+      let elementsChanged = false;
+      const nextElements = scene.elements.map((el) => {
+        if (!el.label || !isOverlayOverlappingSpoken(el.label, spokenText)) {
+          return el;
+        }
+        elementsChanged = true;
+        return {
+          ...el,
+          label: sanitizeLabelOrUndefined(el.label, spokenText, 6),
+        };
+      });
+      if (
+        nextHeadline !== scene.headline ||
+        nextTitle !== scene.title ||
+        nextSubtitle !== scene.subtitle ||
+        nextCallout !== scene.callout ||
+        elementsChanged
+      ) {
+        return {
+          ...scene,
+          headline: nextHeadline,
+          title: nextTitle,
+          subtitle: nextSubtitle,
+          callout: nextCallout,
+          elements: elementsChanged ? nextElements : scene.elements,
+        };
+      }
+      return scene;
+    }
+    case "quote": {
+      // Keep quote, speaker, role, and sourceLabel completely untouched; sanitize auxiliary title/subtitle/badgeLabel only
+      const nextTitle =
+        scene.title && isOverlayOverlappingSpoken(scene.title, spokenText)
+          ? sanitizeLabelOrUndefined(scene.title, spokenText, 6)
+          : scene.title;
+      const nextSubtitle =
+        scene.subtitle && isOverlayOverlappingSpoken(scene.subtitle, spokenText)
+          ? undefined
+          : scene.subtitle;
+      const nextBadgeLabel =
+        scene.badgeLabel && isOverlayOverlappingSpoken(scene.badgeLabel, spokenText)
+          ? sanitizeLabelOrUndefined(scene.badgeLabel, spokenText, 6)
+          : scene.badgeLabel;
+      if (
+        nextTitle !== scene.title ||
+        nextSubtitle !== scene.subtitle ||
+        nextBadgeLabel !== scene.badgeLabel
+      ) {
+        return {
+          ...scene,
+          title: nextTitle,
+          subtitle: nextSubtitle,
+          badgeLabel: nextBadgeLabel,
+        };
+      }
+      return scene;
+    }
+    case "layered-illustration": {
+      const nextTitle =
+        scene.title && isOverlayOverlappingSpoken(scene.title, spokenText)
+          ? sanitizeLabelOrUndefined(scene.title, spokenText, 6)
+          : scene.title;
+      const nextSubtitle =
+        scene.subtitle && isOverlayOverlappingSpoken(scene.subtitle, spokenText)
+          ? undefined
+          : scene.subtitle;
+      let layersChanged = false;
+      const nextLayers = scene.layers.map((layer) => {
+        if (!layer.label || !isOverlayOverlappingSpoken(layer.label, spokenText)) {
+          return layer;
+        }
+        layersChanged = true;
+        return {
+          ...layer,
+          label: sanitizeLabelOrUndefined(layer.label, spokenText, 6),
+        };
+      });
+      if (
+        nextTitle !== scene.title ||
+        nextSubtitle !== scene.subtitle ||
+        layersChanged
+      ) {
+        return {
+          ...scene,
+          title: nextTitle,
+          subtitle: nextSubtitle,
+          layers: layersChanged ? nextLayers : scene.layers,
         };
       }
       return scene;
