@@ -12,6 +12,7 @@ import type {
   PersistedExtractedFact,
   ResolvedStoryFormat,
   SegmentType,
+  StoryVisualArchetype,
 } from "@/types";
 import { routeSemanticSceneForSegment } from "@/lib/mediaFit";
 import {
@@ -371,6 +372,9 @@ export interface ResolveSceneOptions {
   causalLinks?: EditorialCausalLink[];
   affectedGroups?: EditorialImpactedGroup[];
   unknownOrDisputedCauses?: string[];
+  storyArchetype?: StoryVisualArchetype;
+  previousSceneType?: NewsSceneSpec["type"];
+  isWorldRoundup?: boolean;
 }
 
 /**
@@ -453,6 +457,9 @@ export function resolveSceneFromSegment(
         affectedGroups: options.affectedGroups,
         unknownOrDisputedCauses: options.unknownOrDisputedCauses,
         directorCue: segment.directorCue,
+        storyArchetype: options.storyArchetype,
+        previousSceneType: options.previousSceneType,
+        isWorldRoundup: options.isWorldRoundup,
       });
       if (semanticScene) {
         return semanticScene;
@@ -487,6 +494,7 @@ export function buildSceneRenderContext(params: {
   showChannelLogo?: boolean;
   channelLogoUrl?: string;
   channelLogoImage?: HTMLImageElement | null;
+  backgroundImage?: HTMLImageElement | null;
   totalStories?: number;
   activeStoryIndex?: number;
   activeStoryProgress?: number;
@@ -526,6 +534,7 @@ export function buildSceneRenderContext(params: {
     showChannelLogo: params.showChannelLogo,
     channelLogoUrl: params.channelLogoUrl ?? params.playerConfig?.channelLogoUrl,
     channelLogoImage: params.channelLogoImage,
+    backgroundImage: params.backgroundImage,
     totalStories: params.totalStories,
     activeStoryIndex: params.activeStoryIndex,
     activeStoryProgress: params.activeStoryProgress,

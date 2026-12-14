@@ -446,6 +446,7 @@ export async function assembleDailyEdition(params: {
         broadcastCategory,
         includeColdOpenHook: i === 0,
         worldRoundupKicker: i === 0 ? worldRoundupKicker : undefined,
+        isWorldRoundup: internationalCount >= 2,
         teaseStoryTitle: i === 0 ? teaseStoryTitle : undefined,
         includePunchyClosing: i === stories.length - 1,
         usedExactKeys,

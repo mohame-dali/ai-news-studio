@@ -3,6 +3,7 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
+import { drawPressClippingCard } from "./pressClippingCard";
 import type {
   LayeredIllustrationSceneSpec,
   SceneRenderContext,
@@ -87,42 +88,46 @@ function getBackdropStops(
 /**
  * Generates stylized vector SVG Path2D silhouettes anchored around (0, 0) within ~[-100..100] coords.
  */
-function buildSilhouetteVectorPath(seedText: string): Path2D {
-  const lower = seedText.toLowerCase();
-  if (/parlement|assembl|palais|institution|mairie|sénat|europe|état/.test(lower)) {
-    // Classical colonnade / institutional facade silhouette
+function buildSilhouetteVectorPath(seedText: string): Path2D | null {
+  try {
+    const lower = seedText.toLowerCase();
+    if (/parlement|assembl|palais|institution|mairie|sénat|europe|état/.test(lower)) {
+      return new Path2D(
+        "M -95 70 L 95 70 L 95 54 L 82 54 L 82 -12 L 90 -12 L 0 -64 L -90 -12 L -82 -12 L -82 54 L -95 54 Z M -58 54 L -40 54 L -40 -6 L -58 -6 Z M -14 54 L 14 54 L 14 -6 L -14 -6 Z M 40 54 L 58 54 L 58 -6 L 40 -6 Z"
+      );
+    }
+    if (/ville|urbain|tour|industrie|énergie|usine|bâtiment/.test(lower)) {
+      return new Path2D(
+        "M -100 72 L -100 -18 L -64 -18 L -64 16 L -48 16 L -48 -68 L -4 -68 L -4 6 L 14 6 L 14 -42 L 56 -42 L 56 -4 L 74 -4 L 74 -28 L 100 -28 L 100 72 Z"
+      );
+    }
     return new Path2D(
-      "M -95 70 L 95 70 L 95 54 L 82 54 L 82 -12 L 90 -12 L 0 -64 L -90 -12 L -82 -12 L -82 54 L -95 54 Z M -58 54 L -40 54 L -40 -6 L -58 -6 Z M -14 54 L 14 54 L 14 -6 L -14 -6 Z M 40 54 L 58 54 L 58 -6 L 40 -6 Z"
+      "M 0 -70 A 22 22 0 1 1 0 -26 A 22 22 0 1 1 0 -70 Z M -52 72 C -52 16 -32 -12 0 -12 C 32 -12 52 16 52 72 Z"
     );
+  } catch {
+    return null;
   }
-  if (/ville|urbain|tour|industrie|énergie|usine|bâtiment/.test(lower)) {
-    // Urban skyline & industrial silhouette
-    return new Path2D(
-      "M -100 72 L -100 -18 L -64 -18 L -64 16 L -48 16 L -48 -68 L -4 -68 L -4 6 L 14 6 L 14 -42 L 56 -42 L 56 -4 L 74 -4 L 74 -28 L 100 -28 L 100 72 Z"
-    );
-  }
-  // Stylized editorial observer / citizen figure silhouette
-  return new Path2D(
-    "M 0 -70 A 22 22 0 1 1 0 -26 A 22 22 0 1 1 0 -70 Z M -52 72 C -52 16 -32 -12 0 -12 C 32 -12 52 16 52 72 Z"
-  );
 }
 
-function buildPropVectorPath(seedText: string): Path2D {
-  const lower = seedText.toLowerCase();
-  if (/globe|monde|climat|planète|territoire/.test(lower)) {
+function buildPropVectorPath(seedText: string): Path2D | null {
+  try {
+    const lower = seedText.toLowerCase();
+    if (/globe|monde|climat|planète|territoire/.test(lower)) {
+      return new Path2D(
+        "M 0 -54 A 54 54 0 1 0 0 54 A 54 54 0 1 0 0 -54 Z M -52 0 L 52 0 M 0 -54 C -26 -30 -26 30 0 54 M 0 -54 C 26 -30 26 30 0 54"
+      );
+    }
+    if (/loi|rapport|budget|document|décret|accord/.test(lower)) {
+      return new Path2D(
+        "M -42 -56 L 18 -56 L 42 -32 L 42 56 L -42 56 Z M 18 -56 L 18 -32 L 42 -32 M -24 -10 L 24 -10 M -24 12 L 24 12 M -24 34 L 10 34"
+      );
+    }
     return new Path2D(
-      "M 0 -54 A 54 54 0 1 0 0 54 A 54 54 0 1 0 0 -54 Z M -52 0 L 52 0 M 0 -54 C -26 -30 -26 30 0 54 M 0 -54 C 26 -30 26 30 0 54"
+      "M -46 -34 L 46 -34 A 12 12 0 0 1 58 -22 L 58 22 A 12 12 0 0 1 46 34 L -46 34 A 12 12 0 0 1 -58 22 L -58 -22 A 12 12 0 0 1 -46 -34 Z M -30 -8 L 14 -8 M -30 12 L 32 12"
     );
+  } catch {
+    return null;
   }
-  if (/loi|rapport|budget|document|décret|accord/.test(lower)) {
-    return new Path2D(
-      "M -42 -56 L 18 -56 L 42 -32 L 42 56 L -42 56 Z M 18 -56 L 18 -32 L 42 -32 M -24 -10 L 24 -10 M -24 12 L 24 12 M -24 34 L 10 34"
-    );
-  }
-  // Default editorial emblem / megaphone-broadcast card vector
-  return new Path2D(
-    "M -46 -34 L 46 -34 A 12 12 0 0 1 58 -22 L 58 22 A 12 12 0 0 1 46 34 L -46 34 A 12 12 0 0 1 -58 22 L -58 -22 A 12 12 0 0 1 -46 -34 Z M -30 -8 L 14 -8 M -30 12 L 32 12"
-  );
 }
 
 function buildCachedLayeredScene(
@@ -277,18 +282,72 @@ function buildCachedLayeredScene(
   };
 }
 
+function drawCoverPhotoBackdrop(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  width: number,
+  height: number,
+  progress: number
+): void {
+  const iw = img.naturalWidth || width;
+  const ih = img.naturalHeight || height;
+  const imgRatio = iw / Math.max(1, ih);
+  const canvasRatio = width / Math.max(1, height);
+
+  let renderW = width;
+  let renderH = height;
+  if (imgRatio > canvasRatio) {
+    renderW = height * imgRatio;
+  } else {
+    renderH = width / imgRatio;
+  }
+
+  const scale = 1.02 + progress * 0.05;
+  ctx.save();
+  ctx.translate(width / 2, height / 2);
+  ctx.scale(scale, scale);
+  try {
+    ctx.drawImage(img, -renderW / 2, -renderH / 2, renderW, renderH);
+  } catch {
+    // Graceful fallback if image cannot be painted
+  }
+  ctx.restore();
+
+  // Dark editorial scrim so documentary press card stays crisp
+  const scrim = ctx.createLinearGradient(0, 0, 0, height);
+  scrim.addColorStop(0, "rgba(7, 11, 24, 0.56)");
+  scrim.addColorStop(0.5, "rgba(7, 11, 24, 0.42)");
+  scrim.addColorStop(1, "rgba(7, 11, 24, 0.78)");
+  ctx.fillStyle = scrim;
+  ctx.fillRect(0, 0, width, height);
+}
+
 export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrationSceneSpec> = {
   type: "layered-illustration",
-  label: "Illustration 2D Multicouche",
+  label: "Illustration 2D & Carte Presse",
   render(ctx, spec, context) {
-    const { width, height, safeZone, progress, isDramatic, cache, segmentId, stylePreset } =
-      context;
+    const {
+      width,
+      height,
+      isVertical,
+      safeZone,
+      progress,
+      isDramatic,
+      cache,
+      segmentId,
+      stylePreset,
+      cleanCaption,
+      backgroundImage,
+    } = context;
     const styleTokens = getEditorialStyleTokens(stylePreset);
     const theme = styleTokens.theme;
     const isE24 = stylePreset === "e24-modern";
     const palette = getBackdropStops(spec, isDramatic, stylePreset);
 
-    // 1. Studio atmospheric gradient backdrop
+    const activePressCard = spec.pressCard || context.segment.directorCue?.pressCard;
+    const hasPhoto = Boolean(backgroundImage && backgroundImage.naturalWidth > 0);
+
+    // 1. Studio atmospheric gradient backdrop OR verified documentary photo
     const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
     bgGrad.addColorStop(0, palette.stops[0]);
     bgGrad.addColorStop(0.52, palette.stops[1]);
@@ -296,8 +355,12 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, width, height);
 
+    if (hasPhoto && backgroundImage) {
+      drawCoverPhotoBackdrop(ctx, backgroundImage, width, height, progress);
+    }
+
     const cacheKey = [
-      "layered-illustration-v2",
+      "layered-illustration-v3",
       stylePreset,
       width,
       height,
@@ -316,8 +379,20 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
     );
 
     // 2. Render each layer back-to-front with subtle depth parallax
+    // When a documentary press card or verified photo is active, skip overlapping text badges
+    // and let the crisp white press card carry the headline + yellow highlights.
     cached.layers.forEach((item) => {
       const { layer } = item;
+      if (
+        activePressCard &&
+        (layer.shape === "badge" || layer.shape === "caption-tag")
+      ) {
+        return;
+      }
+      if (hasPhoto && (layer.shape === "horizon" || layer.shape === "silhouette")) {
+        return;
+      }
+
       const parallaxX =
         (progress - 0.5) * safeZone.width * 0.08 * item.parallaxSpeed;
       const parallaxY =
@@ -336,14 +411,12 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         ctx.fillStyle = orb;
         ctx.fillRect(0, 0, width, height);
 
-        // Soft drifting editorial light ring
         ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.arc(cx, cy, radius * 0.48, 0, Math.PI * 2);
         ctx.stroke();
       } else if (layer.shape === "horizon") {
-        // Layered rolling horizon ridge spanning across full canvas width
         const amp = Math.round(height * 0.055 * item.scale);
         ctx.fillStyle = item.resolvedColor;
         ctx.beginPath();
@@ -365,7 +438,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         ctx.lineWidth = 2;
         ctx.stroke();
       } else if (layer.shape === "silhouette" && item.silhouettePath) {
-        const unitScale = (safeZone.width * 0.0042) * item.scale;
+        const unitScale = safeZone.width * 0.0042 * item.scale;
         ctx.save();
         ctx.translate(cx, cy);
         ctx.scale(unitScale, unitScale);
@@ -378,7 +451,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         ctx.stroke(item.silhouettePath);
         ctx.restore();
       } else if (layer.shape === "prop" && item.propPath) {
-        const unitScale = (safeZone.width * 0.0028) * item.scale;
+        const unitScale = safeZone.width * 0.0028 * item.scale;
         ctx.save();
         ctx.translate(cx, cy);
         ctx.scale(unitScale, unitScale);
@@ -441,7 +514,6 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
           safeZone.bottom - item.badgeHeight
         );
 
-        // Editorial pointer dot + stem
         ctx.strokeStyle = palette.accent;
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -451,7 +523,13 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
 
         ctx.fillStyle = palette.accent;
         ctx.beginPath();
-        ctx.arc(cx, Math.min(safeZone.bottom, by + item.badgeHeight + 22), 5, 0, Math.PI * 2);
+        ctx.arc(
+          cx,
+          Math.min(safeZone.bottom, by + item.badgeHeight + 22),
+          5,
+          0,
+          Math.PI * 2
+        );
         ctx.fill();
 
         ctx.fillStyle = item.resolvedColor;
@@ -480,8 +558,8 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         });
       }
 
-      // Optional caption under silhouette or prop
       if (
+        !activePressCard &&
         (layer.shape === "silhouette" || layer.shape === "prop") &&
         item.labelLines.length > 0
       ) {
@@ -508,8 +586,23 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
       ctx.restore();
     });
 
-    // 3. Optional scene title rendered crisply below chrome/disclosure zone
-    if (cached.titleLines.length > 0) {
+    // 3. Documentary Press Clipping Card (with yellow keyword marker highlights) OR crisp scene title
+    if (activePressCard) {
+      const topY = hasPhoto
+        ? safeZone.top + Math.round(safeZone.height * (isVertical ? 0.14 : 0.16))
+        : safeZone.top + Math.round(safeZone.height * (isVertical ? 0.21 : 0.22));
+      drawPressClippingCard(ctx, {
+        pressCard: activePressCard,
+        safeZone,
+        width,
+        height,
+        isVertical,
+        progress,
+        cleanCaption,
+        stylePreset,
+        topY,
+      });
+    } else if (cached.titleLines.length > 0) {
       ctx.save();
       ctx.fillStyle = theme.text.primary;
       ctx.font = `800 ${cached.titleFontSize}px ${styleTokens.subtitle.fontFamily}`;

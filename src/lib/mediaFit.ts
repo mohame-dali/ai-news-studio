@@ -18,6 +18,7 @@ import type {
   SegmentDirectorCue,
   SegmentSlotType,
   SegmentVisualRequirement,
+  StoryVisualArchetype,
 } from "@/types";
 import { trimAtWordBoundary } from "@/lib/frenchSentenceUtils";
 import {
@@ -26,6 +27,7 @@ import {
   extractVerifiedTimelineSpec,
   type GeoPairMatch,
   type GeoTargetMatch,
+  parseExplicitFrenchDatesFromText,
   resolveGeoContextFromText,
   resolveGeoPairFromText,
 } from "@/lib/visualExtractors";
@@ -39,10 +41,13 @@ import {
 import {
   buildAffectedGroupsLayeredScene,
   buildMultiStepCausalWhiteboardScene,
+  classifyStoryVisualArchetype,
+  isGeoConflictIncidentText,
 } from "@/lib/visualDirector";
 
 export type { GeoPairMatch, GeoTargetMatch, MediaEvidenceCandidateInput, MediaEvidenceContext };
 export {
+  classifyStoryVisualArchetype,
   evaluateMediaCandidateEvidence,
   extractBigNumberFromText,
   extractVerifiedChartSpec,
@@ -394,10 +399,15 @@ export interface RouteSemanticSceneParams {
   affectedGroups?: EditorialImpactedGroup[];
   unknownOrDisputedCauses?: string[];
   directorCue?: SegmentDirectorCue;
+  storyArchetype?: StoryVisualArchetype;
+  previousSceneType?: NewsSceneSpec["type"];
+  isWorldRoundup?: boolean;
+  photoUrl?: string;
 }
 
 function buildPressCardLayeredIllustration(
-  pressCard: NonNullable<SegmentDirectorCue["pressCard"]>
+  pressCard: NonNullable<SegmentDirectorCue["pressCard"]>,
+  photoUrl?: string
 ): NewsSceneSpec {
   const tags = pressCard.highlightWords
     .map((w) => w.trim())
@@ -415,6 +425,8 @@ function buildPressCardLayeredIllustration(
     sourceLabel: pressCard.publisher,
     title: trimAtWordBoundary(pressCard.headline, 64),
     moodTone: "neutral",
+    pressCard,
+    ...(photoUrl ? { photoUrl } : {}),
     layers: [
       {
         id: "press-sky",
@@ -506,126 +518,76 @@ export function routeSemanticSceneForSegment(
     };
   }
 
-  // 1. Verified comparable numerical figures (strict single canonical unit family) -> d3-chart
+  const storyArchetype: StoryVisualArchetype =
+    params.storyArchetype ||
+    classifyStoryVisualArchetype({
+      title: headline,
+      facts,
+      category: params.category,
+      content: caption,
+      directorCue: params.directorCue,
+    });
+  const isGeoArchetype = storyArchetype === "GEO_INCIDENT";
+  const isWorldRoundup = Boolean(params.isWorldRoundup && isGeoArchetype);
+  const canUseType = (candidateType: NewsSceneSpec["type"]): boolean => {
+    if (!params.previousSceneType) return true;
+    return params.previousSceneType !== candidateType;
+  };
+
   const chartSpec = extractVerifiedChartSpec(facts, headline, caption);
-  if (chartSpec && (params.slotType === "POURQUOI" || /\d/.test(caption))) {
-    return chartSpec;
-  }
-
-  // 2. Verified chronological timeline from dated facts -> d3-chart (timeline)
   const timelineSpec = extractVerifiedTimelineSpec(facts, headline, caption);
-  if (
-    timelineSpec &&
-    (params.slotType === "POURQUOI" || TIMELINE_HINT_RE.test(normalizeFitText(caption)))
-  ) {
-    return timelineSpec;
-  }
-
-  // 3. Attributed direct speech -> quote (caption quote or grounded directorCue.pullQuote)
   const quoteMatch = caption.match(QUOTE_WITH_MARKS_RE);
-  if (quoteMatch) {
-    return {
-      type: "quote",
-      provenance: "VERIFIED_PRESS",
-      quote: quoteMatch[1].trim(),
-      speaker: extractSpeakerFromQuoteCaption(caption),
-    };
-  }
-  if (params.directorCue?.pullQuote) {
-    return {
-      type: "quote",
-      provenance: "VERIFIED_PRESS",
-      quote: params.directorCue.pullQuote.quote,
-      ...(params.directorCue.pullQuote.speaker
-        ? { speaker: params.directorCue.pullQuote.speaker }
-        : {}),
-      ...(params.directorCue.pullQuote.sourceLabel
-        ? { sourceLabel: params.directorCue.pullQuote.sourceLabel }
-        : {}),
-    };
-  }
+  const singleNum = extractBigNumberFromText(caption, facts);
+  const explicitDates = parseExplicitFrenchDatesFromText(
+    `${facts.map((f) => `${f.date || ""} ${f.when || ""} ${f.fact}`).join(" ")} ${caption} ${headline}`
+  );
+  const dateLabel =
+    params.directorCue?.pressCard?.dateLabel || explicitDates[0]?.displayDate;
+  const conflictTint =
+    isGeoArchetype && isGeoConflictIncidentText(`${headline} ${caption}`);
 
-  // 4. Geographic / spatial context (plus verified bilateral secondary location / directorCue.mapFocus) -> offline-map
-  const geoPair = resolveGeoPairFromText({
-    text: `${headline} ${caption}`,
-    facts,
-    category: params.category,
-  });
-  if (geoPair) {
-    const primary = geoPair.primary;
-    const cueRouteTarget = params.directorCue?.mapFocus?.routeTarget;
-    const resolvedCueSecondary =
-      !geoPair.secondary && cueRouteTarget
-        ? resolveGeoContextFromText(cueRouteTarget, params.category)
-        : null;
-    const secondary = geoPair.secondary || resolvedCueSecondary || undefined;
-    return {
-      type: "offline-map",
-      provenance: "PUBLIC_DATA",
-      location: {
-        lat: primary.lat,
-        lon: primary.lon,
-        zoomStart: geoPair.zoomStart,
-        zoomEnd: geoPair.zoomStart + 1.1,
-      },
-      placeName: primary.placeName,
-      countryCode: primary.countryCode,
-      regionFocus: geoPair.regionFocus,
-      ...(secondary
-        ? {
-            secondaryLocation: {
-              lat: secondary.lat,
-              lon: secondary.lon,
-            },
-            secondaryLabel:
-              !geoPair.secondary && cueRouteTarget ? cueRouteTarget : secondary.placeName,
-          }
-        : {}),
-      ...(geoPair.sourceFactIds.length > 0
-        ? { sourceFactIds: geoPair.sourceFactIds }
-        : {}),
-      title: trimAtWordBoundary(headline, 54),
-    };
-  }
-
-  if (params.directorCue?.mapFocus) {
-    const mapPrimary = resolveGeoContextFromText(
-      `${params.directorCue.mapFocus.locationLabel} ${params.directorCue.mapFocus.countryOrRegion}`,
-      params.category
-    );
-    if (mapPrimary) {
-      const mapSecondary = params.directorCue.mapFocus.routeTarget
-        ? resolveGeoContextFromText(params.directorCue.mapFocus.routeTarget, params.category)
-        : null;
+  const buildQuoteCandidate = (): NewsSceneSpec | null => {
+    if (!canUseType("quote")) return null;
+    if (quoteMatch) {
       return {
-        type: "offline-map",
-        provenance: "PUBLIC_DATA",
-        location: {
-          lat: mapPrimary.lat,
-          lon: mapPrimary.lon,
-          zoomStart: mapPrimary.zoomStart,
-          zoomEnd: mapPrimary.zoomStart + 1.1,
-        },
-        placeName: params.directorCue.mapFocus.locationLabel,
-        countryCode: mapPrimary.countryCode,
-        regionFocus: mapPrimary.regionFocus,
-        ...(mapSecondary
-          ? {
-              secondaryLocation: {
-                lat: mapSecondary.lat,
-                lon: mapSecondary.lon,
-              },
-              secondaryLabel: params.directorCue.mapFocus.routeTarget || mapSecondary.placeName,
-            }
-          : {}),
-        title: trimAtWordBoundary(headline, 54),
+        type: "quote",
+        provenance: "VERIFIED_PRESS",
+        quote: quoteMatch[1].trim(),
+        speaker: extractSpeakerFromQuoteCaption(caption),
       };
     }
-  }
+    if (params.directorCue?.pullQuote) {
+      return {
+        type: "quote",
+        provenance: "VERIFIED_PRESS",
+        quote: params.directorCue.pullQuote.quote,
+        ...(params.directorCue.pullQuote.speaker
+          ? { speaker: params.directorCue.pullQuote.speaker }
+          : {}),
+        ...(params.directorCue.pullQuote.sourceLabel
+          ? { sourceLabel: params.directorCue.pullQuote.sourceLabel }
+          : {}),
+      };
+    }
+    return null;
+  };
 
-  // 5. Single prominent metric -> big-number
-  const singleNum = extractBigNumberFromText(caption, facts);
-  if (singleNum) {
+  const buildChartCandidate = (): NewsSceneSpec | null => {
+    if (!canUseType("d3-chart")) return null;
+    if (chartSpec && (params.slotType === "POURQUOI" || /\d/.test(caption) || storyArchetype === "ECONOMY_MARKETS")) {
+      return chartSpec;
+    }
+    if (
+      timelineSpec &&
+      (params.slotType === "POURQUOI" || TIMELINE_HINT_RE.test(normalizeFitText(caption)))
+    ) {
+      return timelineSpec;
+    }
+    return null;
+  };
+
+  const buildBigNumberCandidate = (): NewsSceneSpec | null => {
+    if (!canUseType("big-number") || !singleNum) return null;
     return {
       type: "big-number",
       provenance: "ORIGINAL_GRAPHIC",
@@ -635,98 +597,254 @@ export function routeSemanticSceneForSegment(
         ? { sourceFactIds: singleNum.sourceFactIds }
         : {}),
     };
-  }
+  };
 
-  // 5. Mechanism / cause-effect explanation -> whiteboard (blocked when breaking limited update)
-  if (
-    !params.isBreakingLimitedUpdate &&
-    (params.slotType === "POURQUOI" || CAUSAL_MECHANISM_RE.test(normalizeFitText(caption)))
-  ) {
-    const supportedCausal = (params.causalLinks || []).filter(
-      (l) => l.status !== "disputed_or_unknown"
-    );
-    if (params.storyFormat === "EXPLAINER" && supportedCausal.length >= 2) {
-      const multiStep = buildMultiStepCausalWhiteboardScene({
-        title: "Mécanisme et causes",
-        causalLinks: params.causalLinks || [],
-        unknownOrDisputedCauses: params.unknownOrDisputedCauses,
+  const buildPressOrLayeredCandidate = (): NewsSceneSpec | null => {
+    if (!canUseType("layered-illustration")) return null;
+    if (
+      params.storyFormat === "EXPLAINER" &&
+      !params.isBreakingLimitedUpdate &&
+      params.slotType === "FRANCE" &&
+      (params.affectedGroups || []).length >= 1
+    ) {
+      const layered = buildAffectedGroupsLayeredScene({
+        title: trimAtWordBoundary(headline, 50),
+        affectedGroups: params.affectedGroups || [],
       });
-      if (multiStep) return multiStep;
+      if (layered) return layered;
     }
+    if (params.directorCue?.pressCard && !params.hasFittedExternalMedia) {
+      return buildPressCardLayeredIllustration(
+        params.directorCue.pressCard,
+        params.photoUrl
+      );
+    }
+    return null;
+  };
 
-    if (params.storyFormat !== "DAILY_NEWS") {
-      const boxSnippet = headline
-        .replace(/[.?!…]+$/g, "")
-        .split(/\s+/)
-        .filter(Boolean)
-        .slice(0, 4)
-        .join(" ");
-      const calloutWords = caption
-        .replace(/[.?!…]+$/g, "")
-        .split(/\s+/)
-        .filter(Boolean);
-      const calloutSnippet = (
-        calloutWords.length > 7
-          ? calloutWords.slice(calloutWords.length - 4)
-          : calloutWords.slice(0, 4)
-      ).join(" ");
+  const buildOfflineMapCandidate = (): NewsSceneSpec | null => {
+    // Strictly forbid offline-map / globe visuals outside GEO_INCIDENT
+    if (!isGeoArchetype || !canUseType("offline-map")) return null;
+
+    const geoPair = resolveGeoPairFromText({
+      text: `${headline} ${caption}`,
+      facts,
+      category: params.category,
+    });
+    if (geoPair) {
+      const primary = geoPair.primary;
+      const cueRouteTarget = params.directorCue?.mapFocus?.routeTarget;
+      const resolvedCueSecondary =
+        !geoPair.secondary && cueRouteTarget
+          ? resolveGeoContextFromText(cueRouteTarget, params.category)
+          : null;
+      const secondary = geoPair.secondary || resolvedCueSecondary || undefined;
       return {
-        type: "whiteboard",
-        provenance: "ORIGINAL_GRAPHIC",
-        headline: "Mécanisme et causes",
-        paperStyle: "grid",
-        elements: [
-          {
-            kind: "box",
-            label: trimAtWordBoundary(boxSnippet ? `Sujet : ${boxSnippet}` : "Sujet clé", 38),
-            xNorm: 0.08,
-            yNorm: 0.25,
-            wNorm: 0.84,
-            hNorm: 0.16,
-          },
-          {
-            kind: "arrow",
-            xNorm: 0.5,
-            yNorm: 0.42,
-            toXNorm: 0.5,
-            toYNorm: 0.51,
-          },
-          {
-            kind: "callout",
-            label: trimAtWordBoundary(
-              calloutSnippet ? `Cause : ${calloutSnippet}` : "Mécanisme vérifié",
-              42
-            ),
-            xNorm: 0.08,
-            yNorm: 0.53,
-            wNorm: 0.84,
-            hNorm: 0.18,
-          },
-        ],
+        type: "offline-map",
+        provenance: "PUBLIC_DATA",
+        location: {
+          lat: primary.lat,
+          lon: primary.lon,
+          zoomStart: geoPair.zoomStart,
+          zoomEnd: geoPair.zoomStart + 1.1,
+        },
+        placeName: primary.placeName,
+        countryCode: primary.countryCode,
+        regionFocus: geoPair.regionFocus,
+        ...(isWorldRoundup ? { isWorldRoundup: true } : {}),
+        ...(conflictTint ? { conflictTint: true } : {}),
+        ...(dateLabel ? { dateLabel } : {}),
+        ...(params.directorCue?.pressCard
+          ? { pressCard: params.directorCue.pressCard }
+          : {}),
+        ...(secondary
+          ? {
+              secondaryLocation: {
+                lat: secondary.lat,
+                lon: secondary.lon,
+              },
+              secondaryLabel:
+                !geoPair.secondary && cueRouteTarget ? cueRouteTarget : secondary.placeName,
+            }
+          : {}),
+        ...(geoPair.sourceFactIds.length > 0
+          ? { sourceFactIds: geoPair.sourceFactIds }
+          : {}),
+        title: trimAtWordBoundary(headline, 54),
       };
     }
-  }
 
-  // 5b. Affected groups in EXPLAINER -> layered-illustration
-  if (
-    params.storyFormat === "EXPLAINER" &&
-    !params.isBreakingLimitedUpdate &&
-    params.slotType === "FRANCE" &&
-    (params.affectedGroups || []).length >= 1
+    if (params.directorCue?.mapFocus) {
+      const mapPrimary = resolveGeoContextFromText(
+        `${params.directorCue.mapFocus.locationLabel} ${params.directorCue.mapFocus.countryOrRegion}`,
+        params.category
+      );
+      if (mapPrimary) {
+        const mapSecondary = params.directorCue.mapFocus.routeTarget
+          ? resolveGeoContextFromText(params.directorCue.mapFocus.routeTarget, params.category)
+          : null;
+        return {
+          type: "offline-map",
+          provenance: "PUBLIC_DATA",
+          location: {
+            lat: mapPrimary.lat,
+            lon: mapPrimary.lon,
+            zoomStart: mapPrimary.zoomStart,
+            zoomEnd: mapPrimary.zoomStart + 1.1,
+          },
+          placeName: params.directorCue.mapFocus.locationLabel,
+          countryCode: mapPrimary.countryCode,
+          regionFocus: mapPrimary.regionFocus,
+          ...(isWorldRoundup ? { isWorldRoundup: true } : {}),
+          ...(conflictTint ? { conflictTint: true } : {}),
+          ...(dateLabel ? { dateLabel } : {}),
+          ...(params.directorCue?.pressCard
+            ? { pressCard: params.directorCue.pressCard }
+            : {}),
+          ...(mapSecondary
+            ? {
+                secondaryLocation: {
+                  lat: mapSecondary.lat,
+                  lon: mapSecondary.lon,
+                },
+                secondaryLabel: params.directorCue.mapFocus.routeTarget || mapSecondary.placeName,
+              }
+            : {}),
+          title: trimAtWordBoundary(headline, 54),
+        };
+      }
+    }
+
+    return null;
+  };
+
+  const buildWhiteboardCandidate = (): NewsSceneSpec | null => {
+    if (!canUseType("whiteboard")) return null;
+    if (
+      !params.isBreakingLimitedUpdate &&
+      (params.slotType === "POURQUOI" || CAUSAL_MECHANISM_RE.test(normalizeFitText(caption)))
+    ) {
+      const supportedCausal = (params.causalLinks || []).filter(
+        (l) => l.status !== "disputed_or_unknown"
+      );
+      if (params.storyFormat === "EXPLAINER" && supportedCausal.length >= 2) {
+        const multiStep = buildMultiStepCausalWhiteboardScene({
+          title: "Mécanisme et causes",
+          causalLinks: params.causalLinks || [],
+          unknownOrDisputedCauses: params.unknownOrDisputedCauses,
+        });
+        if (multiStep) return multiStep;
+      }
+
+      if (params.storyFormat !== "DAILY_NEWS") {
+        const boxSnippet = headline
+          .replace(/[.?!…]+$/g, "")
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 4)
+          .join(" ");
+        const calloutWords = caption
+          .replace(/[.?!…]+$/g, "")
+          .split(/\s+/)
+          .filter(Boolean);
+        const calloutSnippet = (
+          calloutWords.length > 7
+            ? calloutWords.slice(calloutWords.length - 4)
+            : calloutWords.slice(0, 4)
+        ).join(" ");
+        return {
+          type: "whiteboard",
+          provenance: "ORIGINAL_GRAPHIC",
+          headline: "Mécanisme et causes",
+          paperStyle: "grid",
+          elements: [
+            {
+              kind: "box",
+              label: trimAtWordBoundary(boxSnippet ? `Sujet : ${boxSnippet}` : "Sujet clé", 38),
+              xNorm: 0.08,
+              yNorm: 0.25,
+              wNorm: 0.84,
+              hNorm: 0.16,
+            },
+            {
+              kind: "arrow",
+              xNorm: 0.5,
+              yNorm: 0.42,
+              toXNorm: 0.5,
+              toYNorm: 0.51,
+            },
+            {
+              kind: "callout",
+              label: trimAtWordBoundary(
+                calloutSnippet ? `Cause : ${calloutSnippet}` : "Mécanisme vérifié",
+                42
+              ),
+              xNorm: 0.08,
+              yNorm: 0.53,
+              wNorm: 0.84,
+              hNorm: 0.18,
+            },
+          ],
+        };
+      }
+    }
+    return null;
+  };
+
+  if (storyArchetype === "ECONOMY_MARKETS") {
+    const economyOrder = [
+      buildChartCandidate,
+      buildBigNumberCandidate,
+      buildQuoteCandidate,
+      buildPressOrLayeredCandidate,
+      buildWhiteboardCandidate,
+    ];
+    for (const pick of economyOrder) {
+      const candidate = pick();
+      if (candidate) return candidate;
+    }
+  } else if (
+    storyArchetype === "POLITICAL_INSTITUTIONAL" ||
+    storyArchetype === "TECH_SCIENCE_SOCIETY"
   ) {
-    const layered = buildAffectedGroupsLayeredScene({
-      title: trimAtWordBoundary(headline, 50),
-      affectedGroups: params.affectedGroups || [],
-    });
-    if (layered) return layered;
+    const editorialOrder = [
+      buildQuoteCandidate,
+      buildPressOrLayeredCandidate,
+      buildChartCandidate,
+      buildBigNumberCandidate,
+      buildWhiteboardCandidate,
+    ];
+    for (const pick of editorialOrder) {
+      const candidate = pick();
+      if (candidate) return candidate;
+    }
+  } else {
+    // GEO_INCIDENT: prioritize geo-anchored offline-map on primary beat, while allowing chart/quote/number/pressCard alternation
+    const geoOrder =
+      params.slotType === "POURQUOI"
+        ? [
+            buildChartCandidate,
+            buildQuoteCandidate,
+            buildOfflineMapCandidate,
+            buildBigNumberCandidate,
+            buildPressOrLayeredCandidate,
+            buildWhiteboardCandidate,
+          ]
+        : [
+            buildQuoteCandidate,
+            buildOfflineMapCandidate,
+            buildChartCandidate,
+            buildBigNumberCandidate,
+            buildPressOrLayeredCandidate,
+            buildWhiteboardCandidate,
+          ];
+    for (const pick of geoOrder) {
+      const candidate = pick();
+      if (candidate) return candidate;
+    }
   }
 
-  // 5c. Grounded Press Card -> documentary layered-illustration (never automatic whiteboard)
-  if (params.directorCue?.pressCard && !params.hasFittedExternalMedia) {
-    return buildPressCardLayeredIllustration(params.directorCue.pressCard);
-  }
-
-  // 6. Fallback without well-fitting documentary media -> concise kicker + <= 3 kinetic words only
+  // Fallback without repeating kinetic-type unnecessarily when another option wasn't hit
   const cueWords = params.directorCue?.kineticWords?.filter(Boolean).slice(0, 3) || [];
   const highlightWords =
     cueWords.length > 0

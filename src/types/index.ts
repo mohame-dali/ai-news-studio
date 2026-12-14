@@ -392,6 +392,7 @@ export const directorPressCardSchema = z.object({
   publisher: z.string().min(1),
   dateLabel: z.string().min(1),
   headline: z.string().min(1),
+  excerpt: z.string().optional(),
   highlightWords: z.array(z.string()),
 });
 export type DirectorPressCard = z.infer<typeof directorPressCardSchema>;
@@ -836,6 +837,11 @@ export const offlineMapSceneSchema = z.object({
   regionFocus: z.enum(["france", "europe", "world"]).optional(),
   secondaryLocation: locationSchema.optional(),
   secondaryLabel: z.string().optional(),
+  isWorldRoundup: z.boolean().optional(),
+  conflictTint: z.boolean().optional(),
+  conflictLabel: z.string().optional(),
+  dateLabel: z.string().optional(),
+  pressCard: directorPressCardSchema.optional(),
 });
 
 export const d3ChartDatumSchema = z.object({
@@ -901,6 +907,8 @@ export const layeredIllustrationSceneSchema = z.object({
   type: z.literal("layered-illustration"),
   moodTone: moodEnum.optional(),
   layers: z.array(illustrationLayerSchema),
+  pressCard: directorPressCardSchema.optional(),
+  photoUrl: z.string().optional(),
 });
 
 export const kineticTypeSceneSchema = z.object({
@@ -1165,9 +1173,19 @@ export const segmentVisualRequirementSchema = z.object({
 });
 export type SegmentVisualRequirement = z.infer<typeof segmentVisualRequirementSchema>;
 
+export const storyVisualArchetypeEnum = z.enum([
+  "ECONOMY_MARKETS",
+  "POLITICAL_INSTITUTIONAL",
+  "TECH_SCIENCE_SOCIETY",
+  "GEO_INCIDENT",
+]);
+export type StoryVisualArchetype = z.infer<typeof storyVisualArchetypeEnum>;
+
 export const storyVisualPlanSchema = z.object({
   resolvedFormat: resolvedStoryFormatEnum,
   isBreakingLimitedUpdate: z.boolean(),
+  storyArchetype: storyVisualArchetypeEnum.optional(),
+  isWorldRoundup: z.boolean().optional(),
   requirements: z.array(segmentVisualRequirementSchema),
   templateSequence: z.array(z.string()),
   diversitySummary: z.object({

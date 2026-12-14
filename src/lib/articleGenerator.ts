@@ -27,6 +27,7 @@ import {
   SourceAccessStatus,
   SourceTier,
   StoryFormatDecision,
+  StoryVisualArchetype,
   StoryVisualPlan,
   Tab,
   TabSourceMetadata,
@@ -67,6 +68,8 @@ import {
   attachAdvisoryVisualPlanToSegments,
   buildMultiStepCausalWhiteboardScene,
   buildStoryVisualPlan,
+  classifyStoryVisualArchetype,
+  isGeoConflictIncidentText,
 } from "@/lib/visualDirector";
 import {
   extractBigNumberFromText,
@@ -276,6 +279,7 @@ export interface GenerateManuscriptOptions {
   pacingMode?: "deep-dive" | "flash" | "standard";
   includeColdOpenHook?: boolean;
   worldRoundupKicker?: string;
+  isWorldRoundup?: boolean;
   teaseStoryTitle?: string;
   includePunchyClosing?: boolean;
   orientation?: MediaOrientation;
@@ -1458,6 +1462,14 @@ export async function generateManuscriptFromInput(
     broadcastCategory,
   });
   const storyNumber = options.storyNumber;
+  const isWorldRoundup = Boolean(options.isWorldRoundup || options.worldRoundupKicker);
+  const storyArchetype: StoryVisualArchetype = classifyStoryVisualArchetype({
+    title,
+    facts: normalizedFacts,
+    category: options.newsCategory,
+    broadcastCategory,
+    content,
+  });
   const mediaOrientation: MediaOrientation =
     options.orientation ||
     (config?.exportDefaults?.exportType === "Horizontal" ? "landscape" : "portrait");
@@ -1496,7 +1508,10 @@ export async function generateManuscriptFromInput(
       preferArchivalMedia: boolean;
       factIds: string[];
       directorCue: SegmentDirectorCue;
-      sceneFactory: (hasArchivalPhoto: boolean) => NewsSceneSpec | undefined;
+      sceneFactory: (
+        hasArchivalPhoto: boolean,
+        previousSceneType?: NewsSceneSpec["type"]
+      ) => NewsSceneSpec | undefined;
     }
 
     const plannedSlots: PlannedSlot[] = [];
@@ -1566,7 +1581,7 @@ export async function generateManuscriptFromInput(
           preferArchivalMedia: true,
           factIds: quoiFactIds,
           directorCue: quoiCue,
-          sceneFactory: (hasArchival) =>
+          sceneFactory: (hasArchival, previousSceneType) =>
             hasArchival
               ? undefined
               : routeSemanticSceneForSegment({
@@ -1582,6 +1597,9 @@ export async function generateManuscriptFromInput(
                   affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
                   unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
                   directorCue: quoiCue,
+                  storyArchetype,
+                  previousSceneType,
+                  isWorldRoundup,
                 }) || {
                   type: "kinetic-type",
                   provenance: "ORIGINAL_GRAPHIC",
@@ -1630,8 +1648,12 @@ export async function generateManuscriptFromInput(
           preferArchivalMedia: false,
           factIds: whyFactIds,
           directorCue: whyCue,
-          sceneFactory: () => {
-            if (geoPair) {
+          sceneFactory: (_hasArchival, previousSceneType) => {
+            if (
+              storyArchetype === "GEO_INCIDENT" &&
+              geoPair &&
+              previousSceneType !== "offline-map"
+            ) {
               const primary = geoPair.primary;
               const secondary = geoPair.secondary;
               return {
@@ -1646,6 +1668,12 @@ export async function generateManuscriptFromInput(
                 placeName: primary.placeName,
                 countryCode: primary.countryCode,
                 regionFocus: geoPair.regionFocus,
+                ...(isWorldRoundup ? { isWorldRoundup: true } : {}),
+                ...(isGeoConflictIncidentText(`${title} ${synthesized.beats.pourquoi}`)
+                  ? { conflictTint: true }
+                  : {}),
+                ...(formattedSourceDate ? { dateLabel: formattedSourceDate } : {}),
+                ...(whyCue.pressCard ? { pressCard: whyCue.pressCard } : {}),
                 ...(secondary
                   ? {
                       secondaryLocation: {
@@ -1661,13 +1689,33 @@ export async function generateManuscriptFromInput(
                 title: "POURQUOI ?",
               };
             }
-            if (chartSpec) {
+            if (chartSpec && previousSceneType !== "d3-chart") {
               return chartSpec;
             }
-            if (timelineSpec) {
+            if (timelineSpec && previousSceneType !== "d3-chart") {
               return timelineSpec;
             }
-            if (reasoning.narrativePlan.isBreakingLimitedUpdate) {
+            const routedWhy = routeSemanticSceneForSegment({
+              caption: synthesized.beats.pourquoi,
+              facts: normalizedFacts,
+              category: broadcastCategory,
+              slotType: "POURQUOI",
+              hasFittedExternalMedia: false,
+              title,
+              storyFormat: resolvedStoryFormat,
+              isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+              causalLinks: reasoning.causalAnalysis.links,
+              affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+              unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+              directorCue: whyCue,
+              storyArchetype,
+              previousSceneType,
+              isWorldRoundup,
+            });
+            if (routedWhy && routedWhy.type !== previousSceneType) {
+              return routedWhy;
+            }
+            if (reasoning.narrativePlan.isBreakingLimitedUpdate || previousSceneType === "whiteboard") {
               return {
                 type: "kinetic-type",
                 provenance: "ORIGINAL_GRAPHIC",
@@ -1748,29 +1796,51 @@ export async function generateManuscriptFromInput(
           preferArchivalMedia: false,
           factIds: impactFactIds,
           directorCue: impactCue,
-          sceneFactory: () =>
-            franceNum
-              ? {
-                  type: "big-number",
-                  provenance: "ORIGINAL_GRAPHIC",
-                  formattedValue: franceNum.formattedValue,
-                  unit: franceNum.unit,
-                  ...(franceNum.sourceFactIds.length > 0
-                    ? { sourceFactIds: franceNum.sourceFactIds }
-                    : {}),
-                  badgeLabel: impactBadge,
-                }
-              : {
-                  type: "kinetic-type",
-                  provenance: "ORIGINAL_GRAPHIC",
-                  kicker: impactSlotName,
-                  headline: "",
-                  highlightWords:
-                    impactCue.kineticWords.length > 0
-                      ? impactCue.kineticWords.slice(0, 3)
-                      : pickHighlightWords(pourLaFranceText),
-                  alignment: "center",
-                },
+          sceneFactory: (_hasArchival, previousSceneType) => {
+            if (franceNum && previousSceneType !== "big-number") {
+              return {
+                type: "big-number",
+                provenance: "ORIGINAL_GRAPHIC",
+                formattedValue: franceNum.formattedValue,
+                unit: franceNum.unit,
+                ...(franceNum.sourceFactIds.length > 0
+                  ? { sourceFactIds: franceNum.sourceFactIds }
+                  : {}),
+                badgeLabel: impactBadge,
+              };
+            }
+            const routedFrance = routeSemanticSceneForSegment({
+              caption: pourLaFranceText,
+              facts: normalizedFacts,
+              category: broadcastCategory,
+              slotType: "FRANCE",
+              hasFittedExternalMedia: false,
+              title,
+              storyFormat: resolvedStoryFormat,
+              isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+              causalLinks: reasoning.causalAnalysis.links,
+              affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+              unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+              directorCue: impactCue,
+              storyArchetype,
+              previousSceneType,
+              isWorldRoundup,
+            });
+            if (routedFrance && routedFrance.type !== previousSceneType) {
+              return routedFrance;
+            }
+            return {
+              type: "kinetic-type",
+              provenance: "ORIGINAL_GRAPHIC",
+              kicker: impactSlotName,
+              headline: "",
+              highlightWords:
+                impactCue.kineticWords.length > 0
+                  ? impactCue.kineticWords.slice(0, 3)
+                  : pickHighlightWords(pourLaFranceText),
+              alignment: "center",
+            };
+          },
         });
       }
     } else {
@@ -1798,7 +1868,7 @@ export async function generateManuscriptFromInput(
         preferArchivalMedia: true,
         factIds: flashFactIds,
         directorCue: flashCue,
-        sceneFactory: (hasArchival) => {
+        sceneFactory: (hasArchival, previousSceneType) => {
           if (hasArchival) return undefined;
           const semanticFlash = routeSemanticSceneForSegment({
             caption: flashText,
@@ -1813,11 +1883,14 @@ export async function generateManuscriptFromInput(
             affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
             unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
             directorCue: flashCue,
+            storyArchetype,
+            previousSceneType,
+            isWorldRoundup,
           });
           if (semanticFlash && semanticFlash.type !== "kinetic-type") {
             return semanticFlash;
           }
-          if (flashNum) {
+          if (flashNum && previousSceneType !== "big-number") {
             return {
               type: "big-number",
               provenance: "ORIGINAL_GRAPHIC",
@@ -1829,7 +1902,11 @@ export async function generateManuscriptFromInput(
               badgeLabel: `FLASH · ${formatCategoryBadge(broadcastCategory)}`,
             };
           }
-          if (flashGeo) {
+          if (
+            storyArchetype === "GEO_INCIDENT" &&
+            flashGeo &&
+            previousSceneType !== "offline-map"
+          ) {
             return {
               type: "offline-map",
               provenance: "PUBLIC_DATA",
@@ -1841,6 +1918,12 @@ export async function generateManuscriptFromInput(
               placeName: flashGeo.primary.placeName,
               countryCode: flashGeo.primary.countryCode,
               regionFocus: flashGeo.regionFocus,
+              ...(isWorldRoundup ? { isWorldRoundup: true } : {}),
+              ...(isGeoConflictIncidentText(`${title} ${flashText}`)
+                ? { conflictTint: true }
+                : {}),
+              ...(formattedSourceDate ? { dateLabel: formattedSourceDate } : {}),
+              ...(flashCue.pressCard ? { pressCard: flashCue.pressCard } : {}),
               ...(flashGeo.secondary
                 ? {
                     secondaryLocation: {
@@ -1950,6 +2033,7 @@ export async function generateManuscriptFromInput(
     }
 
     let currentTime = 0;
+    let previousSceneType: NewsSceneSpec["type"] | undefined;
     const segments: SegmentType[] = plannedSlots.map((slot, index) => {
       const segDuration = estimateSpokenDuration(slot.text, slot.minSec, slot.maxSec);
       const start = Math.round(currentTime * 10) / 10;
@@ -1959,7 +2043,8 @@ export async function generateManuscriptFromInput(
       const openverseItem = slot.preferArchivalMedia ? openverseMediaList[index] : null;
       const hasArchival = Boolean(openverseItem?.url);
       const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title, mediaOrientation);
-      const scene = slot.sceneFactory(hasArchival);
+      const scene = slot.sceneFactory(hasArchival, previousSceneType);
+      previousSceneType = !hasArchival && scene ? scene.type : undefined;
 
       return {
         id: `${storyNumber || 1}-${slot.slotType.toLowerCase()}-${index + 1}`,
@@ -2007,6 +2092,8 @@ export async function generateManuscriptFromInput(
       storyFormat: resolvedStoryFormat,
       isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
       category: broadcastCategory,
+      storyArchetype,
+      isWorldRoundup,
     });
     const visualPlan: StoryVisualPlan =
       dedupWarnings.length > 0
@@ -2455,6 +2542,7 @@ export async function generateManuscriptFromInput(
   }
 
   let currentTime = 0;
+  let previousStandardSceneType: NewsSceneSpec["type"] | undefined;
   const segments: SegmentType[] = chosenBeats.map((beat, index) => {
     const wordCount = beat.text.split(/\s+/).filter(Boolean).length;
     const minSec = beat.role === "HOOK" ? 2.6 : resolvedStoryFormat === "DAILY_NEWS" ? 3.4 : 4.2;
@@ -2488,8 +2576,12 @@ export async function generateManuscriptFromInput(
           affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
           unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
           directorCue: beatDirectorCue,
+          storyArchetype,
+          previousSceneType: previousStandardSceneType,
+          isWorldRoundup,
         })
       : null;
+    previousStandardSceneType = !hasArchival && semanticScene ? semanticScene.type : undefined;
 
     return {
       id: index + 1,
@@ -2535,6 +2627,8 @@ export async function generateManuscriptFromInput(
     storyFormat: resolvedStoryFormat,
     isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
     category: broadcastCategory,
+    storyArchetype,
+    isWorldRoundup,
   });
   const visualPlan: StoryVisualPlan =
     standardDedupWarnings.length > 0
@@ -2987,12 +3081,67 @@ export async function generateScriptFromCombinedResearch(
       quoteOnBeat,
     });
 
+  const combinedStoryArchetype = classifyStoryVisualArchetype({
+    title,
+    facts: combinedFacts,
+    category: tab.category,
+    broadcastCategory,
+    content: syntheticSourceArticle.content,
+  });
+
   const hookCombinedFactIds = plannedHook?.factIds || [reasoning.centralStory.mostImportantFactId];
   const hookCombinedCue = makeCombinedCue(hookText, "HOOK", hookCombinedFactIds);
   const whatCombinedFactIds = plannedWhat?.factIds || [];
   const whatCombinedCue = factsEstablishedText
     ? makeCombinedCue(factsEstablishedText, "WHAT_HAPPENED", whatCombinedFactIds)
     : undefined;
+
+  const hookCombinedScene: NewsSceneSpec = {
+    type: "kinetic-type",
+    provenance: "ORIGINAL_GRAPHIC",
+    kicker: "LE JOUR EN CLAIR",
+    headline: "",
+    highlightWords:
+      hookCombinedCue.kineticWords.length > 0
+        ? hookCombinedCue.kineticWords.slice(0, 3)
+        : pickHighlightWords(hookText),
+    alignment: "center",
+  };
+
+  let prevCombinedSceneType: NewsSceneSpec["type"] | undefined = hookCombinedScene.type;
+
+  const whatCombinedScene =
+    factsEstablishedText && whatCombinedCue
+      ? routeSemanticSceneForSegment({
+          caption: factsEstablishedText,
+          facts: combinedFacts,
+          category: broadcastCategory,
+          slotType: "QUOI",
+          hasFittedExternalMedia: false,
+          title,
+          storyFormat: resolvedStoryFormat,
+          isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+          causalLinks: reasoning.causalAnalysis.links,
+          affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+          unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+          directorCue: whatCombinedCue,
+          storyArchetype: combinedStoryArchetype,
+          previousSceneType: prevCombinedSceneType,
+        }) || {
+          type: "kinetic-type" as const,
+          provenance: "ORIGINAL_GRAPHIC" as const,
+          kicker: "FAITS ÉTABLIS",
+          headline: "",
+          highlightWords:
+            whatCombinedCue.kineticWords.length > 0
+              ? whatCombinedCue.kineticWords.slice(0, 3)
+              : pickHighlightWords(factsEstablishedText),
+          alignment: "left" as const,
+        }
+      : undefined;
+  if (whatCombinedScene) {
+    prevCombinedSceneType = whatCombinedScene.type;
+  }
 
   const beatsSpec: Array<{
     slotType: SegmentSlotType;
@@ -3020,17 +3169,7 @@ export async function generateScriptFromCombinedResearch(
       minSec: 2.6,
       maxSec: 3.4,
       directorCue: hookCombinedCue,
-      scene: {
-        type: "kinetic-type",
-        provenance: "ORIGINAL_GRAPHIC",
-        kicker: "LE JOUR EN CLAIR",
-        headline: "",
-        highlightWords:
-          hookCombinedCue.kineticWords.length > 0
-            ? hookCombinedCue.kineticWords.slice(0, 3)
-            : pickHighlightWords(hookText),
-        alignment: "center",
-      },
+      scene: hookCombinedScene,
     },
     ...(factsEstablishedText && whatCombinedCue
       ? [
@@ -3046,31 +3185,7 @@ export async function generateScriptFromCombinedResearch(
             minSec: 4.5,
             maxSec: 6.5,
             directorCue: whatCombinedCue,
-            scene:
-              routeSemanticSceneForSegment({
-                caption: factsEstablishedText,
-                facts: combinedFacts,
-                category: broadcastCategory,
-                slotType: "QUOI",
-                hasFittedExternalMedia: false,
-                title,
-                storyFormat: resolvedStoryFormat,
-                isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
-                causalLinks: reasoning.causalAnalysis.links,
-                affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
-                unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
-                directorCue: whatCombinedCue,
-              }) || {
-                type: "kinetic-type" as const,
-                provenance: "ORIGINAL_GRAPHIC" as const,
-                kicker: "FAITS ÉTABLIS",
-                headline: "",
-                highlightWords:
-                  whatCombinedCue.kineticWords.length > 0
-                    ? whatCombinedCue.kineticWords.slice(0, 3)
-                    : pickHighlightWords(factsEstablishedText),
-                alignment: "left" as const,
-              },
+            scene: whatCombinedScene,
           },
         ]
       : []),
@@ -3081,6 +3196,86 @@ export async function generateScriptFromCombinedResearch(
     const contextFactIds = plannedWhy?.factIds || [];
     const contextRole = useWhyHowRole ? "WHY_HOW" : "CONTEXT";
     const contextCue = makeCombinedCue(contextText, contextRole, contextFactIds);
+    const contextChart =
+      prevCombinedSceneType !== "d3-chart"
+        ? extractVerifiedChartSpec(combinedFacts, title, contextText) ||
+          extractVerifiedTimelineSpec(combinedFacts, title, contextText)
+        : null;
+    const contextSemantic = !contextChart
+      ? routeSemanticSceneForSegment({
+          caption: contextText,
+          facts: combinedFacts,
+          category: broadcastCategory,
+          slotType: "POURQUOI",
+          hasFittedExternalMedia: false,
+          title,
+          storyFormat: resolvedStoryFormat,
+          isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+          causalLinks: reasoning.causalAnalysis.links,
+          affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+          unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+          directorCue: contextCue,
+          storyArchetype: combinedStoryArchetype,
+          previousSceneType: prevCombinedSceneType,
+        })
+      : null;
+    const contextScene: NewsSceneSpec =
+      contextChart ||
+      (contextSemantic && contextSemantic.type !== prevCombinedSceneType
+        ? contextSemantic
+        : null) ||
+      (reasoning.narrativePlan.isBreakingLimitedUpdate || prevCombinedSceneType === "whiteboard"
+        ? {
+            type: "kinetic-type",
+            provenance: "ORIGINAL_GRAPHIC",
+            kicker: "POINT DE VIGILANCE",
+            headline: "",
+            highlightWords:
+              contextCue.kineticWords.length > 0
+                ? contextCue.kineticWords.slice(0, 3)
+                : pickHighlightWords(contextText),
+            alignment: "left",
+          }
+        : (resolvedStoryFormat === "EXPLAINER" &&
+            buildMultiStepCausalWhiteboardScene({
+              title: "Contexte et mécanismes",
+              causalLinks: reasoning.causalAnalysis.links,
+              unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+            })) || {
+            type: "whiteboard",
+            provenance: "ORIGINAL_GRAPHIC",
+            headline: "Contexte et mécanismes",
+            paperStyle: "grid",
+            elements: [
+              {
+                kind: "box",
+                label: buildConciseWhiteboardLabel(
+                  factsEstablishedText || hookText,
+                  "Fait :"
+                ),
+                xNorm: 0.08,
+                yNorm: 0.25,
+                wNorm: 0.84,
+                hNorm: 0.16,
+              },
+              {
+                kind: "arrow",
+                xNorm: 0.5,
+                yNorm: 0.42,
+                toXNorm: 0.5,
+                toYNorm: 0.51,
+              },
+              {
+                kind: "callout",
+                label: buildConciseWhiteboardLabel(contextText, "Repère :"),
+                xNorm: 0.08,
+                yNorm: 0.53,
+                wNorm: 0.84,
+                hNorm: 0.18,
+              },
+            ],
+          });
+    prevCombinedSceneType = contextScene.type;
     beatsSpec.push({
       slotType: "POURQUOI",
       slotLabel: makeSlotLabel(
@@ -3097,74 +3292,7 @@ export async function generateScriptFromCombinedResearch(
       minSec: 5.5,
       maxSec: 8.5,
       directorCue: contextCue,
-      scene:
-        extractVerifiedChartSpec(combinedFacts, title, contextText) ||
-        extractVerifiedTimelineSpec(combinedFacts, title, contextText) ||
-        routeSemanticSceneForSegment({
-          caption: contextText,
-          facts: combinedFacts,
-          category: broadcastCategory,
-          slotType: "POURQUOI",
-          hasFittedExternalMedia: false,
-          title,
-          storyFormat: resolvedStoryFormat,
-          isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
-          causalLinks: reasoning.causalAnalysis.links,
-          affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
-          unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
-          directorCue: contextCue,
-        }) ||
-        (reasoning.narrativePlan.isBreakingLimitedUpdate
-          ? {
-              type: "kinetic-type",
-              provenance: "ORIGINAL_GRAPHIC",
-              kicker: "POINT DE VIGILANCE",
-              headline: "",
-              highlightWords:
-                contextCue.kineticWords.length > 0
-                  ? contextCue.kineticWords.slice(0, 3)
-                  : pickHighlightWords(contextText),
-              alignment: "left",
-            }
-          : (resolvedStoryFormat === "EXPLAINER" &&
-              buildMultiStepCausalWhiteboardScene({
-                title: "Contexte et mécanismes",
-                causalLinks: reasoning.causalAnalysis.links,
-                unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
-              })) || {
-              type: "whiteboard",
-              provenance: "ORIGINAL_GRAPHIC",
-              headline: "Contexte et mécanismes",
-              paperStyle: "grid",
-              elements: [
-                {
-                  kind: "box",
-                  label: buildConciseWhiteboardLabel(
-                    factsEstablishedText || hookText,
-                    "Fait :"
-                  ),
-                  xNorm: 0.08,
-                  yNorm: 0.25,
-                  wNorm: 0.84,
-                  hNorm: 0.16,
-                },
-                {
-                  kind: "arrow",
-                  xNorm: 0.5,
-                  yNorm: 0.42,
-                  toXNorm: 0.5,
-                  toYNorm: 0.51,
-                },
-                {
-                  kind: "callout",
-                  label: buildConciseWhiteboardLabel(contextText, "Repère :"),
-                  xNorm: 0.08,
-                  yNorm: 0.53,
-                  wNorm: 0.84,
-                  hNorm: 0.18,
-                },
-              ],
-            }),
+      scene: contextScene,
     });
   }
 
@@ -3198,6 +3326,7 @@ export async function generateScriptFromCombinedResearch(
         badgeLabel: "CITATION ATTRIBUÉE",
       },
     });
+    prevCombinedSceneType = "quote";
   }
 
   if (impactText) {
@@ -3209,6 +3338,57 @@ export async function generateScriptFromCombinedResearch(
         : [];
     })();
     const impactCue = makeCombinedCue(impactText, "CONCRETE_IMPACT", impactFactIds);
+    const impactScene: NewsSceneSpec = (() => {
+      const num = extractBigNumberFromText(impactText, combinedFacts);
+      if (num && prevCombinedSceneType !== "big-number") {
+        return {
+          type: "big-number" as const,
+          provenance: "ORIGINAL_GRAPHIC" as const,
+          formattedValue: num.formattedValue,
+          unit: num.unit,
+          ...(num.sourceFactIds.length > 0 ? { sourceFactIds: num.sourceFactIds } : {}),
+          badgeLabel: "IMPACT CONCRET",
+        };
+      }
+      const routedImpact = routeSemanticSceneForSegment({
+        caption: impactText,
+        facts: combinedFacts,
+        category: broadcastCategory,
+        slotType: "FRANCE",
+        hasFittedExternalMedia: false,
+        title,
+        storyFormat: resolvedStoryFormat,
+        isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+        causalLinks: reasoning.causalAnalysis.links,
+        affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+        unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+        directorCue: impactCue,
+        storyArchetype: combinedStoryArchetype,
+        previousSceneType: prevCombinedSceneType,
+      });
+      if (routedImpact && routedImpact.type !== prevCombinedSceneType) {
+        return routedImpact;
+      }
+      if (prevCombinedSceneType === "kinetic-type") {
+        return {
+          type: "actu-direct" as const,
+          provenance: "ORIGINAL_GRAPHIC" as const,
+          watermark: "IMPACT CONCRET",
+        };
+      }
+      return {
+        type: "kinetic-type" as const,
+        provenance: "ORIGINAL_GRAPHIC" as const,
+        kicker: "IMPACT CONCRET",
+        headline: "",
+        highlightWords:
+          impactCue.kineticWords.length > 0
+            ? impactCue.kineticWords.slice(0, 3)
+            : pickHighlightWords(impactText),
+        alignment: "center" as const,
+      };
+    })();
+    prevCombinedSceneType = impactScene.type;
     beatsSpec.push({
       slotType: "FRANCE",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "IMPACT CONCRET"),
@@ -3221,30 +3401,7 @@ export async function generateScriptFromCombinedResearch(
       minSec: 4.5,
       maxSec: 7.0,
       directorCue: impactCue,
-      scene: (() => {
-        const num = extractBigNumberFromText(impactText, combinedFacts);
-        if (num) {
-          return {
-            type: "big-number" as const,
-            provenance: "ORIGINAL_GRAPHIC" as const,
-            formattedValue: num.formattedValue,
-            unit: num.unit,
-            ...(num.sourceFactIds.length > 0 ? { sourceFactIds: num.sourceFactIds } : {}),
-            badgeLabel: "IMPACT CONCRET",
-          };
-        }
-        return {
-          type: "kinetic-type" as const,
-          provenance: "ORIGINAL_GRAPHIC" as const,
-          kicker: "IMPACT CONCRET",
-          headline: "",
-          highlightWords:
-            impactCue.kineticWords.length > 0
-              ? impactCue.kineticWords.slice(0, 3)
-              : pickHighlightWords(impactText),
-          alignment: "center" as const,
-        };
-      })(),
+      scene: impactScene,
     });
   }
 
@@ -3275,6 +3432,37 @@ export async function generateScriptFromCombinedResearch(
     const vigilanceFactIds =
       matchedVigilanceFactIds.length > 0 ? matchedVigilanceFactIds : partialPrimaryIds;
     const vigilanceCue = makeCombinedCue(vigilanceText, "VIGILANCE", vigilanceFactIds);
+    const vigilanceScene: NewsSceneSpec =
+      prevCombinedSceneType === "kinetic-type"
+        ? routeSemanticSceneForSegment({
+            caption: vigilanceText,
+            facts: combinedFacts,
+            category: broadcastCategory,
+            slotType: "OUTRO",
+            hasFittedExternalMedia: false,
+            title,
+            storyFormat: resolvedStoryFormat,
+            isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+            directorCue: vigilanceCue,
+            storyArchetype: combinedStoryArchetype,
+            previousSceneType: prevCombinedSceneType,
+          }) || {
+            type: "actu-direct",
+            provenance: "ORIGINAL_GRAPHIC",
+            watermark: "POINT DE VIGILANCE",
+          }
+        : {
+            type: "kinetic-type",
+            provenance: "ORIGINAL_GRAPHIC",
+            kicker: "POINT DE VIGILANCE",
+            headline: "",
+            highlightWords:
+              vigilanceCue.kineticWords.length > 0
+                ? vigilanceCue.kineticWords.slice(0, 3)
+                : pickHighlightWords(vigilanceText),
+            alignment: "center",
+          };
+    prevCombinedSceneType = vigilanceScene.type;
     beatsSpec.push({
       slotType: "OUTRO",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POINT DE VIGILANCE"),
@@ -3287,17 +3475,7 @@ export async function generateScriptFromCombinedResearch(
       minSec: 3.2,
       maxSec: 4.8,
       directorCue: vigilanceCue,
-      scene: {
-        type: "kinetic-type",
-        provenance: "ORIGINAL_GRAPHIC",
-        kicker: "POINT DE VIGILANCE",
-        headline: "",
-        highlightWords:
-          vigilanceCue.kineticWords.length > 0
-            ? vigilanceCue.kineticWords.slice(0, 3)
-            : pickHighlightWords(vigilanceText),
-        alignment: "center",
-      },
+      scene: vigilanceScene,
     });
   }
 
@@ -3430,6 +3608,7 @@ export async function generateScriptFromCombinedResearch(
     storyFormat: resolvedStoryFormat,
     isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
     category: broadcastCategory,
+    storyArchetype: combinedStoryArchetype,
   });
   const visualPlan: StoryVisualPlan =
     combinedDedupWarnings.length > 0

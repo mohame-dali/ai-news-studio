@@ -6,11 +6,14 @@ import type {
   EditorialReasoningAnalysis,
   MediaAssetType,
   Mood,
+  NewsCategory,
   NewsSceneSpec,
   PersistedExtractedFact,
   ResolvedStoryFormat,
+  SegmentDirectorCue,
   SegmentType,
   SegmentVisualRequirement,
+  StoryVisualArchetype,
   StoryVisualPlan,
   VisualConflictRecord,
   VisualPreferredMedium,
@@ -467,6 +470,107 @@ export function buildAffectedGroupsLayeredScene(params: {
 }
 
 // ============================================================================
+// P3.5a: Deterministic Story Visual Archetype Classifier
+// ============================================================================
+
+const GEO_INCIDENT_KINETIC_RE =
+  /\b(?:frappe|frappes|drone|drones|missile|missiles|armee|militaire|troupe|troupes|front|conflit|guerre|offensive|cessez-le-feu|navire|patrouilleur|sous-marin|detroit|mer\s+(?:du\s+nord|rouge|noire|baltique)|seisme|tremblement\s+de\s+terre|cyclone|ouragan|inondation|incendie|eruption|attentat|attaque|otage|evacuation|frontiere|corridor|ferroviaire|liaison\s+directe)\b/i;
+
+const GEO_CONFLICT_TINT_RE =
+  /\b(?:frappe|frappes|drone|drones|missile|missiles|armee|militaire|conflit|guerre|offensive|attaque|attentat|crise|alerte|seisme|tremblement|inondation|incendie|urgence|sanction|patrouilleur|sous-marin)\b/i;
+
+const ECONOMY_MARKETS_RE =
+  /\b(?:inflation|bce|fed|banque\s+centrale|taux\s+(?:d'interet|directeur)|livret\s+a|cac\s*40|bourse|nasdaq|wall\s+street|dow\s+jones|bitcoin|crypto|cryptomonnaie|pib|croissance\s+economique|recession|deficit|dette\s+publique|budget\s+de\s+l['’]etat|marche\s+financier|marches\s+financiers|actionnaires|obligation|pouvoir\s+d'achat|smic|salaire|chomage|emploi|tarif|douan|impot|fiscalite|epargnant|epargne)\b/i;
+
+const TECH_SCIENCE_SOCIETY_RE =
+  /\b(?:intelligence\s+artificielle|\bia\b|openai|mistral|algorithme|puce|semi-conducteur|spatial|nasa|esa|fusee|orbite|telescope|chercheur|chercheurs|etude\s+scientifique|recherche\s+medicale|diagnostics?|decouverte|universite|vaccin|sante\s+publique|hopital|hopitaux|medecin|biodiversite|rechauffement\s+climatique|climat|ecole|lycee|reseau\s+social|reseaux\s+sociaux|smartphone|logiciel|cyberattaque|donnees\s+personnelles|rgpd|numerique|robot|quantique)\b/i;
+
+const POLITICAL_INSTITUTIONAL_RE =
+  /\b(?:parlement|assemblee\s+nationale|senat|gouvernement|ministre|premier\s+ministre|elysee|matignon|conseil\s+constitutionnel|commission\s+europeenne|projet\s+de\s+loi|proposition\s+de\s+loi|decret|reforme|election|scrutin|presidentielle|legislatives|motion\s+de\s+censure|syndicat|greve|sommet|diplomatie|conseil\s+des\s+ministres|collectivite)\b/i;
+
+export function classifyStoryVisualArchetype(params: {
+  title?: string;
+  facts?: Array<Pick<PersistedExtractedFact, "fact" | "where">>;
+  category?: BroadcastNewsCategory | NewsCategory | string;
+  broadcastCategory?: BroadcastNewsCategory;
+  content?: string;
+  text?: string;
+  directorCue?: SegmentDirectorCue;
+}): StoryVisualArchetype {
+  const rawCorpus = [
+    params.title || "",
+    params.content ? params.content.slice(0, 900) : "",
+    params.text ? params.text.slice(0, 900) : "",
+    ...(params.facts || []).slice(0, 8).map((f) => `${f.fact || ""} ${f.where || ""}`),
+  ]
+    .join(" ")
+    .trim();
+  const normCorpus = normalizeExtractorText(rawCorpus);
+  const cat = String(params.broadcastCategory || params.category || "").trim();
+  const normCat = normalizeExtractorText(cat);
+
+  if (
+    (normCat === "economie" || normCat === "economy" || ECONOMY_MARKETS_RE.test(normCorpus)) &&
+    !GEO_INCIDENT_KINETIC_RE.test(normCorpus)
+  ) {
+    return "ECONOMY_MARKETS";
+  }
+
+  if (GEO_INCIDENT_KINETIC_RE.test(normCorpus)) {
+    return "GEO_INCIDENT";
+  }
+
+  if (
+    (normCat === "technologie" ||
+      normCat === "tech" ||
+      normCat === "technology" ||
+      normCat === "science" ||
+      normCat === "sante" ||
+      normCat === "societe" ||
+      TECH_SCIENCE_SOCIETY_RE.test(normCorpus)) &&
+    !POLITICAL_INSTITUTIONAL_RE.test(normCorpus)
+  ) {
+    return "TECH_SCIENCE_SOCIETY";
+  }
+
+  if (TECH_SCIENCE_SOCIETY_RE.test(normCorpus)) {
+    return "TECH_SCIENCE_SOCIETY";
+  }
+
+  if (
+    normCat === "politique" ||
+    normCat === "politics" ||
+    POLITICAL_INSTITUTIONAL_RE.test(normCorpus)
+  ) {
+    return "POLITICAL_INSTITUTIONAL";
+  }
+
+  const geoPair = resolveGeoPairFromText({
+    text: rawCorpus,
+    facts: params.facts as PersistedExtractedFact[] | undefined,
+    category: params.category as BroadcastNewsCategory | undefined,
+  });
+
+  if (
+    (normCat === "international" || normCat === "europe") &&
+    (geoPair || params.directorCue?.mapFocus)
+  ) {
+    return "GEO_INCIDENT";
+  }
+
+  if (geoPair || params.directorCue?.mapFocus) {
+    return "GEO_INCIDENT";
+  }
+
+  return "POLITICAL_INSTITUTIONAL";
+}
+
+export function isGeoConflictIncidentText(text?: string | null): boolean {
+  if (!text) return false;
+  return GEO_CONFLICT_TINT_RE.test(normalizeExtractorText(text));
+}
+
+// ============================================================================
 // P3.3-B1 Visual Requirement Planner & Story Visual Plan
 // ============================================================================
 
@@ -480,6 +584,8 @@ export interface BuildSegmentVisualRequirementParams {
   isBreakingLimitedUpdate?: boolean;
   category?: BroadcastNewsCategory;
   avoidSceneTypes?: Set<NewsSceneSpec["type"]>;
+  storyArchetype?: StoryVisualArchetype;
+  isWorldRoundup?: boolean;
 }
 
 function buildDocumentarySearchQueries(params: {
@@ -599,6 +705,17 @@ export function buildSegmentVisualRequirement(
     | BroadcastNewsCategory
     | undefined;
   const avoidTypes = params.avoidSceneTypes || new Set<NewsSceneSpec["type"]>();
+  const storyArchetype: StoryVisualArchetype =
+    params.storyArchetype ||
+    classifyStoryVisualArchetype({
+      title: title || caption,
+      facts,
+      category,
+      content: caption,
+      directorCue: segment.directorCue,
+    });
+  const isGeoArchetype = storyArchetype === "GEO_INCIDENT";
+  const isWorldRoundup = Boolean(params.isWorldRoundup && isGeoArchetype);
 
   const matchedFacts =
     segment.sourceFactIds && segment.sourceFactIds.length > 0
@@ -615,11 +732,14 @@ export function buildSegmentVisualRequirement(
   ];
   const relevantPeriodOrDate = rawDateCandidates[0]?.displayDate;
 
-  const geoPair = resolveGeoPairFromText({
-    text: `${title || ""} ${caption}`,
-    facts: prioritizedFacts,
-    category,
-  });
+  const geoPair = isGeoArchetype
+    ? resolveGeoPairFromText({
+        text: `${title || ""} ${caption}`,
+        facts: prioritizedFacts,
+        category,
+      })
+    : null;
+  const conflictTint = isGeoArchetype && isGeoConflictIncidentText(`${title || ""} ${caption}`);
   const relevantLocation = geoPair
     ? geoPair.secondary
       ? `${geoPair.primary.placeName} ↔ ${geoPair.secondary.placeName}`
@@ -783,7 +903,12 @@ export function buildSegmentVisualRequirement(
     editorialRationale =
       "Prise de parole attribuée ou citation directe vérifiée : carte citation dédiée.";
   } else if (slotType === "HOOK" || role === "HOOK") {
-    if (geoPair && storyFormat === "DAILY_NEWS" && !avoidTypes.has("offline-map")) {
+    if (
+      isGeoArchetype &&
+      geoPair &&
+      storyFormat === "DAILY_NEWS" &&
+      !avoidTypes.has("offline-map")
+    ) {
       visualIntent = "location_context";
       preferredMedium = hasRealMedia ? "documentary_media" : "vector_scene";
       suggestedSceneType = "offline-map";
@@ -799,6 +924,12 @@ export function buildSegmentVisualRequirement(
         placeName: geoPair.primary.placeName,
         countryCode: geoPair.primary.countryCode,
         regionFocus: geoPair.regionFocus,
+        ...(isWorldRoundup ? { isWorldRoundup: true } : {}),
+        ...(conflictTint ? { conflictTint: true } : {}),
+        ...(relevantPeriodOrDate ? { dateLabel: relevantPeriodOrDate } : {}),
+        ...(segment.directorCue?.pressCard
+          ? { pressCard: segment.directorCue.pressCard }
+          : {}),
         ...(geoPair.secondary
           ? {
               secondaryLocation: {
@@ -842,7 +973,7 @@ export function buildSegmentVisualRequirement(
     // Documentary media preferred for core factual beat
     visualIntent = "documentary_proof";
     preferredMedium = "documentary_media";
-    if (geoPair && !hasRealMedia && !avoidTypes.has("offline-map")) {
+    if (isGeoArchetype && geoPair && !hasRealMedia && !avoidTypes.has("offline-map")) {
       visualIntent = "location_context";
       suggestedSceneType = "offline-map";
       recommendedScene = {
@@ -857,6 +988,12 @@ export function buildSegmentVisualRequirement(
         placeName: geoPair.primary.placeName,
         countryCode: geoPair.primary.countryCode,
         regionFocus: geoPair.regionFocus,
+        ...(isWorldRoundup ? { isWorldRoundup: true } : {}),
+        ...(conflictTint ? { conflictTint: true } : {}),
+        ...(relevantPeriodOrDate ? { dateLabel: relevantPeriodOrDate } : {}),
+        ...(segment.directorCue?.pressCard
+          ? { pressCard: segment.directorCue.pressCard }
+          : {}),
         ...(geoPair.secondary
           ? {
               secondaryLocation: {
@@ -873,6 +1010,27 @@ export function buildSegmentVisualRequirement(
       };
       editorialRationale =
         "Fait central situé géographiquement : média documentaire prioritaire, repli carte vérifiée.";
+    } else if (
+      !isGeoArchetype &&
+      segment.directorCue?.pressCard &&
+      !hasRealMedia &&
+      !avoidTypes.has("layered-illustration") &&
+      storyArchetype !== "ECONOMY_MARKETS"
+    ) {
+      visualIntent = "documentary_proof";
+      preferredMedium = "illustration_scene";
+      suggestedSceneType = "layered-illustration";
+      recommendedScene = {
+        type: "layered-illustration",
+        provenance: "VERIFIED_PRESS",
+        sourceLabel: segment.directorCue.pressCard.publisher,
+        title: trimAtWordBoundary(segment.directorCue.pressCard.headline, 64),
+        pressCard: segment.directorCue.pressCard,
+        moodTone: segment.mood || "neutral",
+        layers: [],
+      };
+      editorialRationale =
+        "Fait central documenté : fiche de presse sourcée avec mots-clés surlignés sans carte inutile.";
     } else if (bigNumberSpec && !hasRealMedia && !avoidTypes.has("big-number")) {
       suggestedSceneType = "big-number";
       recommendedScene = {
@@ -886,6 +1044,26 @@ export function buildSegmentVisualRequirement(
       };
       editorialRationale =
         "Fait central chiffré : média documentaire prioritaire ou indicateur clé si aucun média n'est retenu.";
+    } else if (
+      storyArchetype === "ECONOMY_MARKETS" &&
+      segment.directorCue?.pressCard &&
+      !hasRealMedia &&
+      !avoidTypes.has("layered-illustration")
+    ) {
+      visualIntent = "documentary_proof";
+      preferredMedium = "illustration_scene";
+      suggestedSceneType = "layered-illustration";
+      recommendedScene = {
+        type: "layered-illustration",
+        provenance: "VERIFIED_PRESS",
+        sourceLabel: segment.directorCue.pressCard.publisher,
+        title: trimAtWordBoundary(segment.directorCue.pressCard.headline, 64),
+        pressCard: segment.directorCue.pressCard,
+        moodTone: segment.mood || "neutral",
+        layers: [],
+      };
+      editorialRationale =
+        "Sujet économie/marchés : carte documentaire de presse privilégiée en l'absence de graphique.";
     } else {
       suggestedSceneType = "kinetic-type";
       recommendedScene = {
@@ -994,7 +1172,7 @@ export function buildSegmentVisualRequirement(
           "Illustration éditoriale stratifiée présentant les publics et secteurs concernés.";
       }
     }
-  } else if (geoPair && !avoidTypes.has("offline-map")) {
+  } else if (isGeoArchetype && geoPair && !avoidTypes.has("offline-map")) {
     visualIntent = "location_context";
     preferredMedium = "vector_scene";
     suggestedSceneType = "offline-map";
@@ -1010,6 +1188,12 @@ export function buildSegmentVisualRequirement(
       placeName: geoPair.primary.placeName,
       countryCode: geoPair.primary.countryCode,
       regionFocus: geoPair.regionFocus,
+      ...(isWorldRoundup ? { isWorldRoundup: true } : {}),
+      ...(conflictTint ? { conflictTint: true } : {}),
+      ...(relevantPeriodOrDate ? { dateLabel: relevantPeriodOrDate } : {}),
+      ...(segment.directorCue?.pressCard
+        ? { pressCard: segment.directorCue.pressCard }
+        : {}),
       ...(geoPair.secondary
         ? {
             secondaryLocation: {
@@ -1045,6 +1229,21 @@ export function buildSegmentVisualRequirement(
     };
     editorialRationale =
       "Indicateur chiffré vérifié mis en exergue pour ancrer la portée du fait.";
+  } else if (segment.directorCue?.pressCard && !avoidTypes.has("layered-illustration")) {
+    visualIntent = "documentary_proof";
+    preferredMedium = "illustration_scene";
+    suggestedSceneType = "layered-illustration";
+    recommendedScene = {
+      type: "layered-illustration",
+      provenance: "VERIFIED_PRESS",
+      sourceLabel: segment.directorCue.pressCard.publisher,
+      title: trimAtWordBoundary(segment.directorCue.pressCard.headline, 64),
+      pressCard: segment.directorCue.pressCard,
+      moodTone: segment.mood || "neutral",
+      layers: [],
+    };
+    editorialRationale =
+      "Coupure de presse vérifiée associée aux mots-clés surlignés de la séquence.";
   } else {
     visualIntent =
       storyFormat === "DAILY_NEWS"
@@ -1074,15 +1273,17 @@ export function buildSegmentVisualRequirement(
     storyFormat === "DAILY_NEWS" &&
     visualIntent === "causal_diagram"
   ) {
-    visualIntent = geoPair
+    const canFallbackMap = isGeoArchetype && Boolean(geoPair) && !avoidTypes.has("offline-map");
+    const canFallbackNumber = Boolean(bigNumberSpec) && !avoidTypes.has("big-number");
+    visualIntent = canFallbackMap
       ? "location_context"
-      : bigNumberSpec
+      : canFallbackNumber
         ? "impact_kpi"
         : "documentary_proof";
     preferredMedium = "documentary_media";
-    suggestedSceneType = geoPair
+    suggestedSceneType = canFallbackMap
       ? "offline-map"
-      : bigNumberSpec
+      : canFallbackNumber
         ? "big-number"
         : "kinetic-type";
     recommendedScene = undefined;
@@ -1128,6 +1329,8 @@ export function buildStoryVisualPlan(params: {
   storyFormat?: ResolvedStoryFormat;
   isBreakingLimitedUpdate?: boolean;
   category?: BroadcastNewsCategory;
+  storyArchetype?: StoryVisualArchetype;
+  isWorldRoundup?: boolean;
 }): StoryVisualPlan {
   const storyFormat: ResolvedStoryFormat =
     params.storyFormat ||
@@ -1137,13 +1340,22 @@ export function buildStoryVisualPlan(params: {
   const isBreakingLimitedUpdate =
     params.isBreakingLimitedUpdate ??
     Boolean(params.reasoning?.narrativePlan.isBreakingLimitedUpdate);
+  const storyArchetype: StoryVisualArchetype =
+    params.storyArchetype ||
+    classifyStoryVisualArchetype({
+      title: params.title,
+      facts: params.facts || params.reasoning?.traceableFacts,
+      category: params.category,
+      content: params.segments.map((s) => s.text || "").join(" "),
+    });
 
   const requirements: SegmentVisualRequirement[] = [];
   const usedSubstantiveTypes = new Set<NewsSceneSpec["type"]>();
   let previousSuggestedType: string | undefined;
 
   params.segments.forEach((segment, idx) => {
-    // In EXPLAINER mode, discourage repeating substantive templates across segments
+    // In EXPLAINER mode, discourage repeating substantive templates across segments;
+    // in all modes, prevent immediately consecutive scene type repetition.
     const avoidSceneTypes =
       storyFormat === "EXPLAINER"
         ? new Set<NewsSceneSpec["type"]>(
@@ -1165,6 +1377,8 @@ export function buildStoryVisualPlan(params: {
       isBreakingLimitedUpdate,
       category: params.category,
       avoidSceneTypes,
+      storyArchetype,
+      isWorldRoundup: params.isWorldRoundup,
     });
 
     requirements.push(req);
@@ -1203,6 +1417,8 @@ export function buildStoryVisualPlan(params: {
   return {
     resolvedFormat: storyFormat,
     isBreakingLimitedUpdate,
+    storyArchetype,
+    ...(params.isWorldRoundup ? { isWorldRoundup: true } : {}),
     requirements,
     templateSequence,
     diversitySummary: {

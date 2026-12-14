@@ -349,10 +349,17 @@ export function renderFrameAtTime(
     causalLinks: parentReasoning?.causalAnalysis?.links,
     affectedGroups: parentReasoning?.consequencesAndImpact?.affectedGroups,
     unknownOrDisputedCauses: parentReasoning?.causalAnalysis?.unknownOrDisputedCauses,
+    storyArchetype: parentManuscript?.meta?.visualPlan?.storyArchetype,
+    isWorldRoundup: parentManuscript?.meta?.visualPlan?.isWorldRoundup,
   });
   const resolvedScene = rawResolvedScene
     ? sanitizeSceneForCaptionParity(rawResolvedScene, cleanCaption)
     : null;
+  const layeredBgImg =
+    resolvedScene?.type === "layered-illustration" && resolvedScene.photoUrl
+      ? loadedImages?.get(resolvedScene.photoUrl) ??
+        (mediaUrl === resolvedScene.photoUrl ? imgElem : null)
+      : null;
 
   const scopedKey = `${slot.tabIndex}:${slot.segmentId}`;
   const rawRuntimeWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);
@@ -438,6 +445,7 @@ export function renderFrameAtTime(
     showChannelLogo: showLogo,
     channelLogoUrl: resolvedChannelLogoUrl,
     channelLogoImage: effectiveChannelLogo,
+    backgroundImage: layeredBgImg,
     totalStories,
     activeStoryIndex,
     activeStoryProgress,
@@ -772,7 +780,9 @@ export function renderFrameAtTime(
 
   // 9. Bottom-left legal attribution badge (preserving P0-A safe-area separation)
   const legalBadge = formatMediaAttributionText(activeMedia);
-  if (legalBadge && hasActiveMediaRender) {
+  const hasPhotoAttribution =
+    hasActiveMediaRender || Boolean(layeredBgImg && layeredBgImg.naturalWidth > 0);
+  if (legalBadge && hasPhotoAttribution) {
     drawMediaAttributionBadge(ctx, {
       canvasWidth: width,
       canvasHeight: height,
@@ -791,7 +801,7 @@ export function renderFrameAtTime(
     renderSpec,
     resolvedScene,
     hasActiveMediaRender,
-    attributionText: hasActiveMediaRender ? legalBadge : "",
+    attributionText: hasPhotoAttribution ? legalBadge : "",
     subtitleBox: renderedSubtitleBox,
     transitionState,
   };

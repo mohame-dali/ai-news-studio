@@ -270,11 +270,22 @@ export function sanitizeSceneForCaptionParity(
         scene.title && isOverlayOverlappingSpoken(scene.title, spokenText)
           ? undefined
           : scene.title;
-      if (nextSubtitle !== scene.subtitle || nextTitle !== scene.title) {
+      const nextPressCard =
+        scene.pressCard &&
+        scene.pressCard.excerpt &&
+        isOverlayOverlappingSpoken(scene.pressCard.excerpt, spokenText)
+          ? { ...scene.pressCard, excerpt: undefined }
+          : scene.pressCard;
+      if (
+        nextSubtitle !== scene.subtitle ||
+        nextTitle !== scene.title ||
+        nextPressCard !== scene.pressCard
+      ) {
         return {
           ...scene,
           title: nextTitle,
           subtitle: nextSubtitle,
+          pressCard: nextPressCard,
         };
       }
       return scene;
@@ -375,16 +386,24 @@ export function sanitizeSceneForCaptionParity(
           label: sanitizeLabelOrUndefined(layer.label, spokenText, 6),
         };
       });
+      const nextPressCard =
+        scene.pressCard &&
+        scene.pressCard.excerpt &&
+        isOverlayOverlappingSpoken(scene.pressCard.excerpt, spokenText)
+          ? { ...scene.pressCard, excerpt: undefined }
+          : scene.pressCard;
       if (
         nextTitle !== scene.title ||
         nextSubtitle !== scene.subtitle ||
-        layersChanged
+        layersChanged ||
+        nextPressCard !== scene.pressCard
       ) {
         return {
           ...scene,
           title: nextTitle,
           subtitle: nextSubtitle,
           layers: layersChanged ? nextLayers : scene.layers,
+          pressCard: nextPressCard,
         };
       }
       return scene;

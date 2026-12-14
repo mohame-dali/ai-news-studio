@@ -76,6 +76,7 @@ export interface SceneRenderContext {
   showChannelLogo?: boolean;
   channelLogoUrl?: string;
   channelLogoImage?: HTMLImageElement | null;
+  backgroundImage?: HTMLImageElement | null;
   totalStories?: number;
   activeStoryIndex?: number;
   activeStoryProgress?: number;
