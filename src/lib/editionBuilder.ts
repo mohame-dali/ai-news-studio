@@ -299,6 +299,13 @@ export async function assembleDailyEdition(params: {
   baseConfig.manuscript.script_prompt = prompt || brand.scriptPrompt || baseConfig.manuscript.script_prompt;
 
   const broadcastCategories = assignBroadcastCategories(stories);
+  const internationalCount = stories.filter((story, idx) => {
+    if (broadcastCategories[idx] === "International") return true;
+    const rawCat = normalizeNewsCategory(story.category || story.region);
+    return story.broadcastCategory === "International" || rawCat === "international";
+  }).length;
+  const worldRoundupKicker =
+    internationalCount >= 2 ? "GÉOPOLITIQUE • 24 HEURES DANS LE MONDE" : undefined;
   const succeededTabs: Tab[] = [];
   const failedStories: FailedEditionStory[] = [];
   const selectedCategories: NewsCategory[] = [];
@@ -438,6 +445,7 @@ export async function assembleDailyEdition(params: {
         storyNumber,
         broadcastCategory,
         includeColdOpenHook: i === 0,
+        worldRoundupKicker: i === 0 ? worldRoundupKicker : undefined,
         teaseStoryTitle: i === 0 ? teaseStoryTitle : undefined,
         includePunchyClosing: i === stories.length - 1,
         usedExactKeys,
@@ -495,6 +503,7 @@ export async function assembleDailyEdition(params: {
     editorialFormat: "LE_JOUR_EN_CLAIR",
     storyCount: finalTabs.length,
     selectedCategories,
+    ...(worldRoundupKicker ? { worldRoundupKicker } : {}),
     createdAt: nowIso,
   };
 

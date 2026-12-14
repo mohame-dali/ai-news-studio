@@ -15,6 +15,7 @@ import type {
   NewsSceneSpec,
   PersistedExtractedFact,
   ResolvedStoryFormat,
+  SegmentDirectorCue,
   SegmentSlotType,
   SegmentVisualRequirement,
 } from "@/types";
@@ -392,6 +393,67 @@ export interface RouteSemanticSceneParams {
   causalLinks?: EditorialCausalLink[];
   affectedGroups?: EditorialImpactedGroup[];
   unknownOrDisputedCauses?: string[];
+  directorCue?: SegmentDirectorCue;
+}
+
+function buildPressCardLayeredIllustration(
+  pressCard: NonNullable<SegmentDirectorCue["pressCard"]>
+): NewsSceneSpec {
+  const tags = pressCard.highlightWords
+    .map((w) => w.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+  const tagPositions = [
+    { xNorm: 0.28, yNorm: 0.56 },
+    { xNorm: 0.72, yNorm: 0.56 },
+    { xNorm: 0.28, yNorm: 0.74 },
+    { xNorm: 0.72, yNorm: 0.74 },
+  ];
+  return {
+    type: "layered-illustration",
+    provenance: "VERIFIED_PRESS",
+    sourceLabel: pressCard.publisher,
+    title: trimAtWordBoundary(pressCard.headline, 64),
+    moodTone: "neutral",
+    layers: [
+      {
+        id: "press-sky",
+        shape: "sky",
+        xNorm: 0.5,
+        yNorm: 0.28,
+        scale: 1.1,
+        parallaxSpeed: 0.2,
+      },
+      {
+        id: "press-badge",
+        shape: "badge",
+        label: `${pressCard.publisher} · ${pressCard.dateLabel}`,
+        xNorm: 0.5,
+        yNorm: 0.2,
+        scale: 1,
+        parallaxSpeed: 0.4,
+      },
+      {
+        id: "press-doc-prop",
+        shape: "prop",
+        label: "DOCUMENT DE PRESSE",
+        xNorm: 0.5,
+        yNorm: 0.39,
+        scale: 0.95,
+        parallaxSpeed: 0.6,
+      },
+      ...tags.map((word, idx) => ({
+        id: `press-hl-${idx + 1}`,
+        shape: "caption-tag" as const,
+        label: word,
+        xNorm: tagPositions[idx]?.xNorm ?? 0.5,
+        yNorm: tagPositions[idx]?.yNorm ?? 0.65,
+        scale: 1,
+        parallaxSpeed: 0.85,
+        color: "#FACC15",
+      })),
+    ],
+  };
 }
 
 /**
@@ -423,13 +485,17 @@ export function routeSemanticSceneForSegment(
     return null;
   }
 
-  // Hooks & closings without fitted media use concise kicker badge only (spoken sentence lives in bottom subtitles)
+  // Hooks & closings without fitted media use concise kicker badge + 1–3 kinetic words only
   if (params.slotType === "HOOK" || params.slotType === "OUTRO") {
-    const words = caption
-      .split(/\s+/)
-      .map((w) => w.replace(/[.,!?;:«»"()]/g, ""))
-      .filter((w) => w.length >= 4 || /\d/.test(w))
-      .slice(0, 3);
+    const cueWords = params.directorCue?.kineticWords?.filter(Boolean).slice(0, 3) || [];
+    const words =
+      cueWords.length > 0
+        ? cueWords
+        : caption
+            .split(/\s+/)
+            .map((w) => w.replace(/[.,!?;:«»"()]/g, ""))
+            .filter((w) => w.length >= 4 || /\d/.test(w))
+            .slice(0, 3);
     return {
       type: "kinetic-type",
       provenance: "ORIGINAL_GRAPHIC",
@@ -455,7 +521,7 @@ export function routeSemanticSceneForSegment(
     return timelineSpec;
   }
 
-  // 3. Attributed direct speech -> quote
+  // 3. Attributed direct speech -> quote (caption quote or grounded directorCue.pullQuote)
   const quoteMatch = caption.match(QUOTE_WITH_MARKS_RE);
   if (quoteMatch) {
     return {
@@ -465,8 +531,21 @@ export function routeSemanticSceneForSegment(
       speaker: extractSpeakerFromQuoteCaption(caption),
     };
   }
+  if (params.directorCue?.pullQuote) {
+    return {
+      type: "quote",
+      provenance: "VERIFIED_PRESS",
+      quote: params.directorCue.pullQuote.quote,
+      ...(params.directorCue.pullQuote.speaker
+        ? { speaker: params.directorCue.pullQuote.speaker }
+        : {}),
+      ...(params.directorCue.pullQuote.sourceLabel
+        ? { sourceLabel: params.directorCue.pullQuote.sourceLabel }
+        : {}),
+    };
+  }
 
-  // 4. Geographic / spatial context (plus verified bilateral secondary location if supported) -> offline-map
+  // 4. Geographic / spatial context (plus verified bilateral secondary location / directorCue.mapFocus) -> offline-map
   const geoPair = resolveGeoPairFromText({
     text: `${headline} ${caption}`,
     facts,
@@ -474,7 +553,12 @@ export function routeSemanticSceneForSegment(
   });
   if (geoPair) {
     const primary = geoPair.primary;
-    const secondary = geoPair.secondary;
+    const cueRouteTarget = params.directorCue?.mapFocus?.routeTarget;
+    const resolvedCueSecondary =
+      !geoPair.secondary && cueRouteTarget
+        ? resolveGeoContextFromText(cueRouteTarget, params.category)
+        : null;
+    const secondary = geoPair.secondary || resolvedCueSecondary || undefined;
     return {
       type: "offline-map",
       provenance: "PUBLIC_DATA",
@@ -493,7 +577,8 @@ export function routeSemanticSceneForSegment(
               lat: secondary.lat,
               lon: secondary.lon,
             },
-            secondaryLabel: secondary.placeName,
+            secondaryLabel:
+              !geoPair.secondary && cueRouteTarget ? cueRouteTarget : secondary.placeName,
           }
         : {}),
       ...(geoPair.sourceFactIds.length > 0
@@ -501,6 +586,41 @@ export function routeSemanticSceneForSegment(
         : {}),
       title: trimAtWordBoundary(headline, 54),
     };
+  }
+
+  if (params.directorCue?.mapFocus) {
+    const mapPrimary = resolveGeoContextFromText(
+      `${params.directorCue.mapFocus.locationLabel} ${params.directorCue.mapFocus.countryOrRegion}`,
+      params.category
+    );
+    if (mapPrimary) {
+      const mapSecondary = params.directorCue.mapFocus.routeTarget
+        ? resolveGeoContextFromText(params.directorCue.mapFocus.routeTarget, params.category)
+        : null;
+      return {
+        type: "offline-map",
+        provenance: "PUBLIC_DATA",
+        location: {
+          lat: mapPrimary.lat,
+          lon: mapPrimary.lon,
+          zoomStart: mapPrimary.zoomStart,
+          zoomEnd: mapPrimary.zoomStart + 1.1,
+        },
+        placeName: params.directorCue.mapFocus.locationLabel,
+        countryCode: mapPrimary.countryCode,
+        regionFocus: mapPrimary.regionFocus,
+        ...(mapSecondary
+          ? {
+              secondaryLocation: {
+                lat: mapSecondary.lat,
+                lon: mapSecondary.lon,
+              },
+              secondaryLabel: params.directorCue.mapFocus.routeTarget || mapSecondary.placeName,
+            }
+          : {}),
+        title: trimAtWordBoundary(headline, 54),
+      };
+    }
   }
 
   // 5. Single prominent metric -> big-number
@@ -601,12 +721,21 @@ export function routeSemanticSceneForSegment(
     if (layered) return layered;
   }
 
-  // 6. Fallback without well-fitting documentary media -> concise kicker only (avoid duplicating bottom caption)
-  const highlightWords = caption
-    .split(/\s+/)
-    .map((w) => w.replace(/[.,!?;:«»"()]/g, ""))
-    .filter((w) => w.length >= 4 || /\d/.test(w))
-    .slice(0, 3);
+  // 5c. Grounded Press Card -> documentary layered-illustration (never automatic whiteboard)
+  if (params.directorCue?.pressCard && !params.hasFittedExternalMedia) {
+    return buildPressCardLayeredIllustration(params.directorCue.pressCard);
+  }
+
+  // 6. Fallback without well-fitting documentary media -> concise kicker + <= 3 kinetic words only
+  const cueWords = params.directorCue?.kineticWords?.filter(Boolean).slice(0, 3) || [];
+  const highlightWords =
+    cueWords.length > 0
+      ? cueWords
+      : caption
+          .split(/\s+/)
+          .map((w) => w.replace(/[.,!?;:«»"()]/g, ""))
+          .filter((w) => w.length >= 4 || /\d/.test(w))
+          .slice(0, 3);
   return {
     type: "kinetic-type",
     provenance: "ORIGINAL_GRAPHIC",

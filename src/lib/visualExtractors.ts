@@ -130,8 +130,14 @@ const GEO_LOOKUP: Array<GeoTargetMatch & { keys: string[] }> = [
   { keys: ["la haye", "amsterdam", "pays-bas", "neerlandais", "neerlandaise"], placeName: "La Haye · Pays-Bas", countryCode: "NL", regionFocus: "europe", lat: 52.0705, lon: 4.3007, zoomStart: 5 },
   { keys: ["geneve", "zurich", "davos", "berne", "suisse"], placeName: "Genève · Suisse", countryCode: "CH", regionFocus: "europe", lat: 46.2044, lon: 6.1432, zoomStart: 5 },
   { keys: ["varsovie", "pologne", "polonais", "polonaise"], placeName: "Varsovie · Pologne", countryCode: "PL", regionFocus: "europe", lat: 52.2297, lon: 21.0122, zoomStart: 4.5 },
-  { keys: ["kyiv", "kiev", "ukraine", "ukrainien", "ukrainienne"], placeName: "Kyiv · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 50.4501, lon: 30.5234, zoomStart: 4.2 },
-  { keys: ["moscou", "kremlin", "russie", "russe"], placeName: "Moscou · Russie", countryCode: "RU", regionFocus: "europe", lat: 55.7558, lon: 37.6173, zoomStart: 4 },
+  { keys: ["oslo", "norvege", "norvegien", "norvegienne"], placeName: "Oslo · Norvège", countryCode: "NO", regionFocus: "europe", lat: 59.9139, lon: 10.7522, zoomStart: 4.8 },
+  { keys: ["tcherniiv", "tchernihiv", "chernihiv"], placeName: "Tcherniïv · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 51.4982, lon: 31.2893, zoomStart: 5 },
+  { keys: ["kharkiv"], placeName: "Kharkiv · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 49.9935, lon: 36.2304, zoomStart: 5 },
+  { keys: ["odessa", "odesa"], placeName: "Odessa · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 46.4825, lon: 30.7233, zoomStart: 5 },
+  { keys: ["kyiv", "kiev"], placeName: "Kyiv · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 50.4501, lon: 30.5234, zoomStart: 4.2 },
+  { keys: ["ukraine", "ukrainien", "ukrainienne"], placeName: "Kyiv · Ukraine", countryCode: "UA", regionFocus: "europe", lat: 50.4501, lon: 30.5234, zoomStart: 4.2, isCountryLevel: true },
+  { keys: ["moscou", "kremlin"], placeName: "Moscou · Russie", countryCode: "RU", regionFocus: "europe", lat: 55.7558, lon: 37.6173, zoomStart: 4 },
+  { keys: ["russie", "russe"], placeName: "Moscou · Russie", countryCode: "RU", regionFocus: "europe", lat: 55.7558, lon: 37.6173, zoomStart: 4, isCountryLevel: true },
 
   // International hubs & countries
   { keys: ["washington", "new york", "etats-unis", "americain", "americaine", "fed", "maison-blanche", "maison blanche", "pentagone"], placeName: "Washington · États-Unis", countryCode: "US", regionFocus: "world", lat: 38.9072, lon: -77.0369, zoomStart: 3.5 },
@@ -185,13 +191,29 @@ function findGeoMatchesWithOffsets(text: string): Array<{ match: GeoTargetMatch;
   }
 
   // Sort by earliest mention in the text; filter redundant country-level fallback
-  // when a specific city/institution in the same country already matched.
+  // when a specific city/institution in the same country already matched, while
+  // letting the earliest specific city inherit the country mention's opening offset.
   const specificCountries = new Set(
     found.filter((f) => !f.match.isCountryLevel).map((f) => f.match.countryCode)
   );
-  const filtered = found.filter(
-    (f) => !f.match.isCountryLevel || !specificCountries.has(f.match.countryCode)
-  );
+  const countryEarliestIndex = new Map<string, number>();
+  for (const f of found) {
+    if (f.match.isCountryLevel) {
+      const prev = countryEarliestIndex.get(f.match.countryCode);
+      if (prev === undefined || f.index < prev) {
+        countryEarliestIndex.set(f.match.countryCode, f.index);
+      }
+    }
+  }
+  const filtered = found
+    .filter((f) => !f.match.isCountryLevel || !specificCountries.has(f.match.countryCode))
+    .map((f) => {
+      if (f.match.isCountryLevel) return f;
+      const countryIdx = countryEarliestIndex.get(f.match.countryCode);
+      return countryIdx !== undefined && countryIdx < f.index
+        ? { ...f, index: countryIdx }
+        : f;
+    });
 
   filtered.sort((a, b) => a.index - b.index);
   return filtered;

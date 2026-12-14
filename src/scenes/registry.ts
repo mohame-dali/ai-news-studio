@@ -452,6 +452,7 @@ export function resolveSceneFromSegment(
         causalLinks: options.causalLinks,
         affectedGroups: options.affectedGroups,
         unknownOrDisputedCauses: options.unknownOrDisputedCauses,
+        directorCue: segment.directorCue,
       });
       if (semanticScene) {
         return semanticScene;

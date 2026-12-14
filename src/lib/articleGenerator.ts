@@ -21,6 +21,7 @@ import {
   ResolvedStoryFormat,
   ScriptProvenance,
   ScriptQualityCheck,
+  SegmentDirectorCue,
   SegmentSlotType,
   SegmentType,
   SourceAccessStatus,
@@ -46,6 +47,7 @@ import {
 } from "@/lib/editorialVerifier";
 import {
   analyzeEditorialResearch,
+  buildDirectorCueForSegment,
   buildEditorialIntelligenceBundle,
   buildTraceableResearchDossier,
   composeNaturalSpokenBeat,
@@ -273,6 +275,7 @@ export interface GenerateManuscriptOptions {
   broadcastCategory?: BroadcastNewsCategory;
   pacingMode?: "deep-dive" | "flash" | "standard";
   includeColdOpenHook?: boolean;
+  worldRoundupKicker?: string;
   teaseStoryTitle?: string;
   includePunchyClosing?: boolean;
   orientation?: MediaOrientation;
@@ -731,15 +734,17 @@ ${causalLines ? `- Liens causaux analysés :\n${causalLines}` : ""}
     ? `Tu peux optionnellement évoquer en boucle ouverte ce sujet final : "${teaseStoryTitle}".`
     : "";
 
-  const prompt = `Tu es rédacteur en chef d'un JT TikTok quotidien français ("LE JOUR EN CLAIR").
-Rédige des phrases ORALES en français actif, direct, ${resolvedFormat === "EXPLAINER" ? "explicatif" : "concis et factuel"} et compréhensible.
+  const prompt = `Tu es rédacteur en chef et réalisateur d'un JT TikTok quotidien français ("LE JOUR EN CLAIR").
+Rédige des phrases ORALES en français actif, direct, ${resolvedFormat === "EXPLAINER" ? "explicatif" : "concis et factuel"} et calibré pour la voix off.
 RÈGLES STRICTES :
 - N'invente AUCUN fait, chiffre, date ou conséquence absent des faits ci-dessous.
 - Distingue clairement fait confirmé, explication officielle, corrélation et hypothèse : ne transforme pas une corrélation en causalité certaine.
+- Ouverture géo-ancrée : lorsqu'un lieu vérifié figure dans les faits, amorce le récit par un repère géographique net ("En Ukraine, ...", "À Washington, ...", "En Israël, ...").
+- Cadence broadcast (TTS) : alterne une phrase factuelle dense (10 à 16 mots) avec une phrase courte et percutante (3 à 6 mots, ex. "Sans donner de date.", "C'est une première.", "Le vote a lieu aujourd'hui."), sans subordonnées empilées.
 - Zéro formule de bienvenue ou d'intro robotique ("Voici les 5 informations à retenir aujourd'hui", "Bonjour").
 - Zéro transition creuse ("en effet", "par ailleurs", "il est à noter que").
 - Évite toute répétition entre "hook", "quoi", "pourquoi" et "pourLaFrance".
-${resolvedFormat === "DAILY_NEWS" ? '- Format BRÈVE JT : garde "quoi" et "flash1"/"flash2" très directs ; laisse "pourquoi" vide ("") si aucune cause vérifiée ne figure dans les faits.' : ""}
+${resolvedFormat === "DAILY_NEWS" ? '- Format BRÈVE JT : cadence 2 à 3 phrases courtes et denses (ancrage géo + fait/chiffre vérifié + conséquence ou statut net) ; laisse "pourquoi" vide ("") si aucune cause vérifiée ne figure dans les faits.' : ""}
 - Accroche ("hook") : 0-3s, maximum 15 mots, basée sur le chiffre le plus marquant, la tension ou la conséquence directe. ${teaseHint}
 - Propose aussi "hookVariants" : exactement 3 variantes distinctes d'accroche 0-3s (<= 15 mots chacune : angle chiffre/fait, angle impact direct, angle enjeu/tension).
 - Sujet sensible (${isSensitive ? "OUI — ton sobre, aucune question d'engagement" : "NON"}).
@@ -1490,12 +1495,31 @@ export async function generateManuscriptFromInput(
       maxSec: number;
       preferArchivalMedia: boolean;
       factIds: string[];
+      directorCue: SegmentDirectorCue;
       sceneFactory: (hasArchivalPhoto: boolean) => NewsSceneSpec | undefined;
     }
 
     const plannedSlots: PlannedSlot[] = [];
 
+    const makeSlotDirectorCue = (
+      segmentText: string,
+      role: EditorialNarrativeBeatRole,
+      factIds: string[]
+    ): SegmentDirectorCue =>
+      buildDirectorCueForSegment({
+        segmentText,
+        role,
+        factIds,
+        dossier: traceableDossier,
+        facts: normalizedFacts,
+      });
+
     if (options.includeColdOpenHook) {
+      const hookFactIds = reasoning.narrativePlan.beats[0]?.factIds || [];
+      const hookCue = makeSlotDirectorCue(synthesized.hook, "HOOK", hookFactIds);
+      const coldOpenKicker =
+        options.worldRoundupKicker ||
+        (broadcastCategory ? `LE JOUR EN CLAIR · ${broadcastCategory.toUpperCase()}` : "LE JOUR EN CLAIR");
       plannedSlots.push({
         slotType: "HOOK",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ACCROCHE 0-3s"),
@@ -1507,21 +1531,28 @@ export async function generateManuscriptFromInput(
         minSec: 2.5,
         maxSec: 3.3,
         preferArchivalMedia: false,
-        factIds: reasoning.narrativePlan.beats[0]?.factIds || [],
+        factIds: hookFactIds,
+        directorCue: hookCue,
         sceneFactory: () => ({
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
-          kicker: broadcastCategory ? `LE JOUR EN CLAIR · ${broadcastCategory.toUpperCase()}` : "LE JOUR EN CLAIR",
+          kicker: coldOpenKicker,
           headline: "",
-          highlightWords: pickHighlightWords(synthesized.hook),
+          highlightWords:
+            hookCue.kineticWords.length > 0
+              ? hookCue.kineticWords.slice(0, 3)
+              : pickHighlightWords(synthesized.hook),
           alignment: "center",
         }),
       });
     }
 
     if (pacingMode === "deep-dive") {
-      // 1. QUOI ? (4-5s) -> ARCHIVAL photo or kinetic-type fallback
+      // 1. QUOI ? (4-5s) -> ARCHIVAL photo or semantic scene / kinetic-type fallback
       if (synthesized.beats.quoi) {
+        const quoiFactIds =
+          reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.factIds || [];
+        const quoiCue = makeSlotDirectorCue(synthesized.beats.quoi, "WHAT_HAPPENED", quoiFactIds);
         plannedSlots.push({
           slotType: "QUOI",
           slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "QUOI"),
@@ -1533,7 +1564,8 @@ export async function generateManuscriptFromInput(
           minSec: 4.0,
           maxSec: 5.5,
           preferArchivalMedia: true,
-          factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENED")?.factIds || [],
+          factIds: quoiFactIds,
+          directorCue: quoiCue,
           sceneFactory: (hasArchival) =>
             hasArchival
               ? undefined
@@ -1549,12 +1581,16 @@ export async function generateManuscriptFromInput(
                   causalLinks: reasoning.causalAnalysis.links,
                   affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
                   unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+                  directorCue: quoiCue,
                 }) || {
                   type: "kinetic-type",
                   provenance: "ORIGINAL_GRAPHIC",
                   kicker: "QUOI ?",
                   headline: "",
-                  highlightWords: pickHighlightWords(synthesized.beats.quoi),
+                  highlightWords:
+                    quoiCue.kineticWords.length > 0
+                      ? quoiCue.kineticWords.slice(0, 3)
+                      : pickHighlightWords(synthesized.beats.quoi),
                   alignment: "left",
                 },
         });
@@ -1578,6 +1614,9 @@ export async function generateManuscriptFromInput(
           synthesized.beats.pourquoi
         );
 
+        const whyFactIds =
+          reasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.factIds || [];
+        const whyCue = makeSlotDirectorCue(synthesized.beats.pourquoi, "WHY_HOW", whyFactIds);
         plannedSlots.push({
           slotType: "POURQUOI",
           slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POURQUOI"),
@@ -1589,7 +1628,8 @@ export async function generateManuscriptFromInput(
           minSec: 6.0,
           maxSec: 8.2,
           preferArchivalMedia: false,
-          factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHY_HOW")?.factIds || [],
+          factIds: whyFactIds,
+          directorCue: whyCue,
           sceneFactory: () => {
             if (geoPair) {
               const primary = geoPair.primary;
@@ -1633,7 +1673,10 @@ export async function generateManuscriptFromInput(
                 provenance: "ORIGINAL_GRAPHIC",
                 kicker: "POINT DE VIGILANCE",
                 headline: "",
-                highlightWords: pickHighlightWords(synthesized.beats.pourquoi),
+                highlightWords:
+                  whyCue.kineticWords.length > 0
+                    ? whyCue.kineticWords.slice(0, 3)
+                    : pickHighlightWords(synthesized.beats.pourquoi),
                 alignment: "left",
               };
             }
@@ -1689,6 +1732,9 @@ export async function generateManuscriptFromInput(
         const franceNum = extractBigNumberFromText(pourLaFranceText, normalizedFacts);
         const impactSlotName = involvesFrance ? "ET POUR LA FRANCE ?" : "PORTÉE & ENJEUX";
         const impactBadge = involvesFrance ? "🇫🇷 ET POUR LA FRANCE ?" : "🌍 PORTÉE & ENJEUX";
+        const impactFactIds =
+          reasoning.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.factIds || [];
+        const impactCue = makeSlotDirectorCue(pourLaFranceText, "CONCRETE_IMPACT", impactFactIds);
         plannedSlots.push({
           slotType: "FRANCE",
           slotLabel: makeSlotLabel(storyNumber, broadcastCategory, impactSlotName),
@@ -1700,7 +1746,8 @@ export async function generateManuscriptFromInput(
           minSec: 5.0,
           maxSec: 7.2,
           preferArchivalMedia: false,
-          factIds: reasoning.narrativePlan.beats.find((b) => b.role === "CONCRETE_IMPACT")?.factIds || [],
+          factIds: impactFactIds,
+          directorCue: impactCue,
           sceneFactory: () =>
             franceNum
               ? {
@@ -1718,7 +1765,10 @@ export async function generateManuscriptFromInput(
                   provenance: "ORIGINAL_GRAPHIC",
                   kicker: impactSlotName,
                   headline: "",
-                  highlightWords: pickHighlightWords(pourLaFranceText),
+                  highlightWords:
+                    impactCue.kineticWords.length > 0
+                      ? impactCue.kineticWords.slice(0, 3)
+                      : pickHighlightWords(pourLaFranceText),
                   alignment: "center",
                 },
         });
@@ -1732,6 +1782,8 @@ export async function generateManuscriptFromInput(
         facts: normalizedFacts,
         category: broadcastCategory,
       });
+      const flashFactIds = normalizedFacts.slice(0, 2).map((f) => f.id || "fact-1");
+      const flashCue = makeSlotDirectorCue(flashText, "WHAT_HAPPENED", flashFactIds);
 
       plannedSlots.push({
         slotType: "FLASH",
@@ -1744,7 +1796,8 @@ export async function generateManuscriptFromInput(
         minSec: 8.0,
         maxSec: 9.8,
         preferArchivalMedia: true,
-        factIds: normalizedFacts.slice(0, 2).map((f) => f.id || "fact-1"),
+        factIds: flashFactIds,
+        directorCue: flashCue,
         sceneFactory: (hasArchival) => {
           if (hasArchival) return undefined;
           const semanticFlash = routeSemanticSceneForSegment({
@@ -1759,6 +1812,7 @@ export async function generateManuscriptFromInput(
             causalLinks: reasoning.causalAnalysis.links,
             affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
             unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+            directorCue: flashCue,
           });
           if (semanticFlash && semanticFlash.type !== "kinetic-type") {
             return semanticFlash;
@@ -1806,7 +1860,10 @@ export async function generateManuscriptFromInput(
             provenance: "ORIGINAL_GRAPHIC",
             kicker: formatCategoryBadge(broadcastCategory),
             headline: "",
-            highlightWords: pickHighlightWords(synthesized.flashLines[0]),
+            highlightWords:
+              flashCue.kineticWords.length > 0
+                ? flashCue.kineticWords.slice(0, 3)
+                : pickHighlightWords(synthesized.flashLines[0]),
             alignment: "center",
           };
         },
@@ -1814,6 +1871,9 @@ export async function generateManuscriptFromInput(
     }
 
     if (options.includePunchyClosing && synthesized.closing) {
+      const closingFactIds =
+        reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENS_NEXT")?.factIds || [];
+      const closingCue = makeSlotDirectorCue(synthesized.closing, "WHAT_HAPPENS_NEXT", closingFactIds);
       plannedSlots.push({
         slotType: "OUTRO",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CLÔTURE"),
@@ -1825,13 +1885,17 @@ export async function generateManuscriptFromInput(
         minSec: 2.8,
         maxSec: 4.2,
         preferArchivalMedia: false,
-        factIds: reasoning.narrativePlan.beats.find((b) => b.role === "WHAT_HAPPENS_NEXT")?.factIds || [],
+        factIds: closingFactIds,
+        directorCue: closingCue,
         sceneFactory: () => ({
           type: "kinetic-type",
           provenance: "ORIGINAL_GRAPHIC",
           kicker: isSensitive ? "À RETENIR" : "SUITE & ENJEUX",
           headline: "",
-          highlightWords: pickHighlightWords(synthesized.closing),
+          highlightWords:
+            closingCue.kineticWords.length > 0
+              ? closingCue.kineticWords.slice(0, 3)
+              : pickHighlightWords(synthesized.closing),
           alignment: "center",
         }),
       });
@@ -1926,6 +1990,7 @@ export async function generateManuscriptFromInput(
         slotLabel: slot.slotLabel,
         narrativeRole: slot.narrativeRole,
         sourceFactIds: slot.factIds,
+        directorCue: slot.directorCue,
         ...(index === 0 && synthesized.hookVariants.length > 0
           ? { hookVariants: synthesized.hookVariants }
           : {}),
@@ -2399,6 +2464,13 @@ export async function generateManuscriptFromInput(
     const end = Math.round((currentTime + segDur) * 10) / 10;
     currentTime = end;
 
+    const beatDirectorCue = buildDirectorCueForSegment({
+      segmentText: beat.text,
+      role: beat.role,
+      factIds: beat.factIds,
+      dossier: traceableDossier,
+      facts: normalizedFacts,
+    });
     const openverseItem = openverseMediaList[index];
     const hasArchival = Boolean(openverseItem?.url);
     const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title, mediaOrientation);
@@ -2415,6 +2487,7 @@ export async function generateManuscriptFromInput(
           causalLinks: reasoning.causalAnalysis.links,
           affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
           unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+          directorCue: beatDirectorCue,
         })
       : null;
 
@@ -2447,6 +2520,7 @@ export async function generateManuscriptFromInput(
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, beat.slotName),
       narrativeRole: beat.role,
       sourceFactIds: beat.factIds,
+      directorCue: beatDirectorCue,
       ...(index === 0 && mergedHookVariants.length > 0 ? { hookVariants: mergedHookVariants } : {}),
       start,
       end,
@@ -2898,6 +2972,28 @@ export async function generateScriptFromCombinedResearch(
     }
   }
 
+  const makeCombinedCue = (
+    segmentText: string,
+    role: EditorialNarrativeBeatRole,
+    factIds: string[],
+    quoteOnBeat?: { quote: string; speaker?: string; sourceLabel?: string }
+  ): SegmentDirectorCue =>
+    buildDirectorCueForSegment({
+      segmentText,
+      role,
+      factIds,
+      dossier: traceableDossier,
+      facts: combinedFacts,
+      quoteOnBeat,
+    });
+
+  const hookCombinedFactIds = plannedHook?.factIds || [reasoning.centralStory.mostImportantFactId];
+  const hookCombinedCue = makeCombinedCue(hookText, "HOOK", hookCombinedFactIds);
+  const whatCombinedFactIds = plannedWhat?.factIds || [];
+  const whatCombinedCue = factsEstablishedText
+    ? makeCombinedCue(factsEstablishedText, "WHAT_HAPPENED", whatCombinedFactIds)
+    : undefined;
+
   const beatsSpec: Array<{
     slotType: SegmentSlotType;
     slotLabel: string;
@@ -2909,41 +3005,47 @@ export async function generateScriptFromCombinedResearch(
     style: TextPlacement;
     minSec: number;
     maxSec: number;
+    directorCue: SegmentDirectorCue;
     scene?: NewsSceneSpec;
   }> = [
     {
       slotType: "HOOK",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ACCROCHE 0-3s"),
       narrativeRole: "HOOK",
-      factIds: plannedHook?.factIds || [reasoning.centralStory.mostImportantFactId],
+      factIds: hookCombinedFactIds,
       text: hookText,
       mood: "dramatic",
       cameraMovement: "zoom-in",
       style: "bottom",
       minSec: 2.6,
       maxSec: 3.4,
+      directorCue: hookCombinedCue,
       scene: {
         type: "kinetic-type",
         provenance: "ORIGINAL_GRAPHIC",
         kicker: "LE JOUR EN CLAIR",
         headline: "",
-        highlightWords: pickHighlightWords(hookText),
+        highlightWords:
+          hookCombinedCue.kineticWords.length > 0
+            ? hookCombinedCue.kineticWords.slice(0, 3)
+            : pickHighlightWords(hookText),
         alignment: "center",
       },
     },
-    ...(factsEstablishedText
+    ...(factsEstablishedText && whatCombinedCue
       ? [
           {
             slotType: "QUOI" as const,
             slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "FAITS ÉTABLIS"),
             narrativeRole: "WHAT_HAPPENED" as const,
-            factIds: plannedWhat?.factIds || [],
+            factIds: whatCombinedFactIds,
             text: factsEstablishedText,
             mood: "neutral" as const,
             cameraMovement: "zoom-in" as const,
             style: "bottom" as const,
             minSec: 4.5,
             maxSec: 6.5,
+            directorCue: whatCombinedCue,
             scene:
               routeSemanticSceneForSegment({
                 caption: factsEstablishedText,
@@ -2957,12 +3059,16 @@ export async function generateScriptFromCombinedResearch(
                 causalLinks: reasoning.causalAnalysis.links,
                 affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
                 unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+                directorCue: whatCombinedCue,
               }) || {
                 type: "kinetic-type" as const,
                 provenance: "ORIGINAL_GRAPHIC" as const,
                 kicker: "FAITS ÉTABLIS",
                 headline: "",
-                highlightWords: pickHighlightWords(factsEstablishedText),
+                highlightWords:
+                  whatCombinedCue.kineticWords.length > 0
+                    ? whatCombinedCue.kineticWords.slice(0, 3)
+                    : pickHighlightWords(factsEstablishedText),
                 alignment: "left" as const,
               },
           },
@@ -2972,6 +3078,9 @@ export async function generateScriptFromCombinedResearch(
 
   if (contextText) {
     const useWhyHowRole = resolvedStoryFormat === "EXPLAINER" || Boolean(plannedWhy);
+    const contextFactIds = plannedWhy?.factIds || [];
+    const contextRole = useWhyHowRole ? "WHY_HOW" : "CONTEXT";
+    const contextCue = makeCombinedCue(contextText, contextRole, contextFactIds);
     beatsSpec.push({
       slotType: "POURQUOI",
       slotLabel: makeSlotLabel(
@@ -2979,14 +3088,15 @@ export async function generateScriptFromCombinedResearch(
         broadcastCategory,
         useWhyHowRole ? "CONTEXTE & MÉCANISMES" : "CONTEXTE & REPÈRES"
       ),
-      narrativeRole: useWhyHowRole ? "WHY_HOW" : "CONTEXT",
-      factIds: plannedWhy?.factIds || [],
+      narrativeRole: contextRole,
+      factIds: contextFactIds,
       text: contextText,
       mood: "dramatic",
       cameraMovement: "pan-right",
       style: "bottom",
       minSec: 5.5,
       maxSec: 8.5,
+      directorCue: contextCue,
       scene:
         extractVerifiedChartSpec(combinedFacts, title, contextText) ||
         extractVerifiedTimelineSpec(combinedFacts, title, contextText) ||
@@ -3002,6 +3112,7 @@ export async function generateScriptFromCombinedResearch(
           causalLinks: reasoning.causalAnalysis.links,
           affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
           unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+          directorCue: contextCue,
         }) ||
         (reasoning.narrativePlan.isBreakingLimitedUpdate
           ? {
@@ -3009,7 +3120,10 @@ export async function generateScriptFromCombinedResearch(
               provenance: "ORIGINAL_GRAPHIC",
               kicker: "POINT DE VIGILANCE",
               headline: "",
-              highlightWords: pickHighlightWords(contextText),
+              highlightWords:
+                contextCue.kineticWords.length > 0
+                  ? contextCue.kineticWords.slice(0, 3)
+                  : pickHighlightWords(contextText),
               alignment: "left",
             }
           : (resolvedStoryFormat === "EXPLAINER" &&
@@ -3055,20 +3169,27 @@ export async function generateScriptFromCombinedResearch(
   }
 
   if (cappedQuotes.length > 0 && quotesBeatText) {
+    const quoteFactIds = findSupportingFactIdsForText(
+      cappedQuotes.map((q) => `${q.speaker || ""} ${q.quote}`).join(" "),
+      combinedFacts
+    );
+    const quoteCue = makeCombinedCue(quotesBeatText, "QUOTES", quoteFactIds, {
+      quote: cappedQuotes[0].quote,
+      speaker: cappedQuotes[0].speaker || cappedQuotes[0].channelTitle || publisher,
+      sourceLabel: cappedQuotes[0].channelTitle || publisher,
+    });
     beatsSpec.push({
       slotType: "QUOI",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "CITATIONS & POINTS DE VUE"),
       narrativeRole: "QUOTES",
-      factIds: findSupportingFactIdsForText(
-        cappedQuotes.map((q) => `${q.speaker || ""} ${q.quote}`).join(" "),
-        combinedFacts
-      ),
+      factIds: quoteFactIds,
       text: quotesBeatText,
       mood: "mellow",
       cameraMovement: "pan-left",
       style: "middle",
       minSec: 4.5,
       maxSec: 6.8,
+      directorCue: quoteCue,
       scene: {
         type: "quote",
         provenance: "VERIFIED_PRESS",
@@ -3080,23 +3201,26 @@ export async function generateScriptFromCombinedResearch(
   }
 
   if (impactText) {
+    const impactFactIds = (() => {
+      const matched = findSupportingFactIdsForText(impactText, combinedFacts);
+      if (matched.length > 0) return matched;
+      return plannedImpact?.summary && impactText.includes(plannedImpact.summary.slice(0, 24))
+        ? plannedImpact.factIds
+        : [];
+    })();
+    const impactCue = makeCombinedCue(impactText, "CONCRETE_IMPACT", impactFactIds);
     beatsSpec.push({
       slotType: "FRANCE",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "IMPACT CONCRET"),
       narrativeRole: "CONCRETE_IMPACT",
-      factIds: (() => {
-        const matched = findSupportingFactIdsForText(impactText, combinedFacts);
-        if (matched.length > 0) return matched;
-        return plannedImpact?.summary && impactText.includes(plannedImpact.summary.slice(0, 24))
-          ? plannedImpact.factIds
-          : [];
-      })(),
+      factIds: impactFactIds,
       text: impactText,
       mood: isSensitive ? "neutral" : "hopeful",
       cameraMovement: "zoom-out",
       style: "bottom",
       minSec: 4.5,
       maxSec: 7.0,
+      directorCue: impactCue,
       scene: (() => {
         const num = extractBigNumberFromText(impactText, combinedFacts);
         if (num) {
@@ -3114,7 +3238,10 @@ export async function generateScriptFromCombinedResearch(
           provenance: "ORIGINAL_GRAPHIC" as const,
           kicker: "IMPACT CONCRET",
           headline: "",
-          highlightWords: pickHighlightWords(impactText),
+          highlightWords:
+            impactCue.kineticWords.length > 0
+              ? impactCue.kineticWords.slice(0, 3)
+              : pickHighlightWords(impactText),
           alignment: "center" as const,
         };
       })(),
@@ -3145,24 +3272,30 @@ export async function generateScriptFromCombinedResearch(
             .slice(0, 1)
             .map((f) => f.id!)
         : [];
+    const vigilanceFactIds =
+      matchedVigilanceFactIds.length > 0 ? matchedVigilanceFactIds : partialPrimaryIds;
+    const vigilanceCue = makeCombinedCue(vigilanceText, "VIGILANCE", vigilanceFactIds);
     beatsSpec.push({
       slotType: "OUTRO",
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POINT DE VIGILANCE"),
       narrativeRole: "VIGILANCE",
-      factIds:
-        matchedVigilanceFactIds.length > 0 ? matchedVigilanceFactIds : partialPrimaryIds,
+      factIds: vigilanceFactIds,
       text: vigilanceText,
       mood: "neutral",
       cameraMovement: "none",
       style: "bottom",
       minSec: 3.2,
       maxSec: 4.8,
+      directorCue: vigilanceCue,
       scene: {
         type: "kinetic-type",
         provenance: "ORIGINAL_GRAPHIC",
         kicker: "POINT DE VIGILANCE",
         headline: "",
-        highlightWords: pickHighlightWords(vigilanceText),
+        highlightWords:
+          vigilanceCue.kineticWords.length > 0
+            ? vigilanceCue.kineticWords.slice(0, 3)
+            : pickHighlightWords(vigilanceText),
         alignment: "center",
       },
     });
@@ -3280,6 +3413,7 @@ export async function generateScriptFromCombinedResearch(
       slotLabel: beat.slotLabel,
       narrativeRole: beat.narrativeRole,
       sourceFactIds: beat.factIds,
+      directorCue: beat.directorCue,
       ...(index === 0 && combinedHookVariants.length > 0
         ? { hookVariants: combinedHookVariants }
         : {}),

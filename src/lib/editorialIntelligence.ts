@@ -1,5 +1,9 @@
 import {
   ArticleSourceData,
+  DirectorMapFocus,
+  DirectorPressCard,
+  DirectorPullQuote,
+  DirectorRhythmPattern,
   DossierClaimEntry,
   DurationOption,
   EditorialCausalLink,
@@ -16,6 +20,7 @@ import {
   PersistedExtractedFact,
   ResolvedStoryFormat,
   ScriptQualityCheck,
+  SegmentDirectorCue,
   SegmentType,
   SourceTier,
   StoryFormatDecision,
@@ -32,11 +37,13 @@ import {
   splitFrenchSentences,
   trimFrenchSentenceSafely,
 } from "./frenchSentenceUtils";
+import { resolveGeoPairFromText } from "./visualExtractors";
 
 export interface TraceableSourceEntry {
   sourceId: string;
   title: string;
   publisher?: string;
+  publishedAt?: string;
   tier: SourceTier;
   kind: "official" | "article" | "rss" | "youtube";
   priorityRank: number;
@@ -305,6 +312,382 @@ export function composeNaturalSpokenBeat(
   return output;
 }
 
+const KINETIC_STOPWORDS_FR = new Set([
+  ...STOPWORDS_FR,
+  "dans", "pour", "sans", "avec", "sous", "entre", "vers", "chez", "selon", "apres",
+  "avant", "pendant", "depuis", "contre", "mais", "donc", "alors", "ainsi", "comme",
+  "cette", "ceux", "celles", "leur", "leurs", "nous", "vous", "elles", "plus", "moins",
+  "tres", "bien", "fait", "sont", "etait", "seront", "etre", "avoir", "peut", "doit",
+  "faut", "reste", "donner", "avoir", "cest", "deux", "trois", "quatre", "cinq",
+  "apres", "suite", "point", "selon", "depuis", "toujours", "aucun", "aucune",
+  "plusieurs", "encore", "meme", "autre", "autres", "dont", "quand", "quel", "quelle",
+  "quels", "quelles", "aussi", "annonce", "indique", "precise", "declare", "estime",
+  "affirme", "selon", "rapporter", "touche", "concerne",
+]);
+
+const GENERIC_PRESS_TITLES_RE =
+  /^(?:actualite verifiee|actualite web|actualite du flux rss|actualite|article web|sans titre)$/i;
+const GENERIC_PUBLISHERS_RE =
+  /^(?:redaction|saisie directe redaction|source|source originale|inconnu|press|presse)$/i;
+const NON_PROPER_SENTENCE_STARTERS = new Set([
+  "en", "a", "au", "aux", "le", "la", "les", "un", "une", "des", "du", "de",
+  "selon", "pour", "dans", "sur", "sous", "par", "avec", "sans", "mais", "or",
+  "donc", "ce", "cet", "cette", "ces", "il", "elle", "ils", "elles", "nous",
+  "vous", "on", "c'est", "voici", "apres", "avant", "depuis", "pendant",
+  "malgre", "entre", "face", "contre", "lors", "tandis", "alors",
+]);
+
+function formatPressDateLabel(rawDate?: string): string | undefined {
+  const trimmed = (rawDate || "").trim();
+  if (!trimmed) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed) || /T\d{2}:\d{2}/.test(trimmed) || /^[A-Za-z]{3},/.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    if (!Number.isNaN(parsed)) {
+      return new Date(parsed).toLocaleDateString("fr-FR", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      });
+    }
+  }
+  return trimmed;
+}
+
+function extractKineticKeywords(text: string): string[] {
+  const cleanText = (text || "").replace(/\s+/g, " ").trim();
+  if (!cleanText) return [];
+
+  const rawWords = cleanText.split(/\s+/).filter(Boolean);
+  const candidates: Array<{ token: string; score: number; norm: string; idx: number }> = [];
+  const seen = new Set<string>();
+
+  rawWords.forEach((raw, idx) => {
+    const stripped = raw.replace(/^[«»"'(\[]+|[.,!?;:»"')\]…]+$/g, "").trim();
+    if (!stripped) return;
+    const norm = normalizeText(stripped).replace(/[^a-z0-9]/g, "");
+    if (!norm || seen.has(norm)) return;
+
+    const hasDigit = /\d/.test(stripped);
+    const isProper = /^[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’-]{1,}$/.test(stripped);
+    const isAcronym = /^[A-ZÀ-ÖØ-Þ0-9]{2,8}$/.test(stripped);
+    const isSentenceStartStop = idx === 0 && NON_PROPER_SENTENCE_STARTERS.has(norm);
+    const isStop = KINETIC_STOPWORDS_FR.has(norm) || isSentenceStartStop;
+
+    if (isStop && !hasDigit) return;
+    if (!hasDigit && !isAcronym && norm.length < 4) return;
+
+    let score = 10;
+    if (hasDigit) score += 50;
+    if (isAcronym) score += 35;
+    else if (isProper && idx > 0) score += 30;
+    else if (isProper) score += 18;
+    score += Math.min(16, norm.length);
+
+    seen.add(norm);
+    candidates.push({ token: stripped, score, norm, idx });
+  });
+
+  if (candidates.length === 0) {
+    const fallback = rawWords
+      .map((w) => w.replace(/^[«»"'(\[]+|[.,!?;:»"')\]…]+$/g, "").trim())
+      .filter((w) => w.length >= 3)
+      .slice(0, 2);
+    return fallback;
+  }
+
+  // Keep highest-signal tokens, then restore natural reading order for clean display
+  const top = [...candidates]
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .slice(0, 3)
+    .sort((a, b) => a.idx - b.idx);
+
+  return top.map((c) => c.token);
+}
+
+function extractPressHighlightWords(headline: string): string[] {
+  const words = (headline || "").split(/\s+/).filter(Boolean);
+  const scored: Array<{ word: string; score: number; norm: string; idx: number }> = [];
+  const seen = new Set<string>();
+
+  words.forEach((raw, idx) => {
+    const clean = raw.replace(/^[«»"'(\[]+|[.,!?;:»"')\]…]+$/g, "").trim();
+    if (!clean) return;
+    const norm = normalizeText(clean).replace(/[^a-z0-9]/g, "");
+    if (!norm || seen.has(norm)) return;
+    if (KINETIC_STOPWORDS_FR.has(norm) && !/\d/.test(clean)) return;
+    if (norm.length < 4 && !/\d/.test(clean) && !/^[A-Z]{2,}$/.test(clean)) return;
+
+    let score = norm.length;
+    if (/\d/.test(clean)) score += 30;
+    if (/^[A-ZÀ-ÖØ-Þ]/.test(clean) && idx > 0) score += 20;
+    if (/^[A-Z]{2,}$/.test(clean)) score += 22;
+
+    seen.add(norm);
+    scored.push({ word: clean, score, norm, idx });
+  });
+
+  return [...scored]
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .slice(0, 5)
+    .sort((a, b) => a.idx - b.idx)
+    .map((s) => s.word);
+}
+
+function buildGroundedGeoAnchor(
+  segmentText: string,
+  primaryPlaceName: string,
+  countryCode: string
+): { geoAnchor: string; locationLabel: string; countryOrRegion: string } {
+  const parts = primaryPlaceName.split(" · ").map((p) => p.trim()).filter(Boolean);
+  const cityOrPrimary = parts[0] || primaryPlaceName;
+  const countryPart = parts[1] || (countryCode === "FR" ? "France" : cityOrPrimary);
+
+  const normText = normalizeText(segmentText);
+  // Respect when text cites the country without the capital city (e.g. "En Ukraine" without "Kyiv")
+  if (primaryPlaceName === "Kyiv · Ukraine" && /\bukraine\b/.test(normText) && !/\b(?:kyiv|kiev)\b/.test(normText)) {
+    return {
+      geoAnchor: "En Ukraine",
+      locationLabel: "UKRAINE",
+      countryOrRegion: "Ukraine",
+    };
+  }
+  if (primaryPlaceName === "Moscou · Russie" && /\brussie\b/.test(normText) && !/\b(?:moscou|kremlin)\b/.test(normText)) {
+    return {
+      geoAnchor: "En Russie",
+      locationLabel: "RUSSIE",
+      countryOrRegion: "Russie",
+    };
+  }
+  if (primaryPlaceName === "Oslo · Norvège" && /\bnorvege\b/.test(normText) && !/\boslo\b/.test(normText)) {
+    return {
+      geoAnchor: "En Norvège",
+      locationLabel: "NORVÈGE",
+      countryOrRegion: "Norvège",
+    };
+  }
+
+  const leadingAnchorMatch = segmentText.match(/^\s*(En|À|Au|Aux)\s+([A-ZÀ-ÖØ-Þ][^,.:;!?]{1,26}),/i);
+  let geoAnchor: string;
+  if (leadingAnchorMatch) {
+    const prep = leadingAnchorMatch[1].charAt(0).toUpperCase() + leadingAnchorMatch[1].slice(1).toLowerCase();
+    geoAnchor = `${prep} ${leadingAnchorMatch[2].trim()}`;
+  } else if (/^france$/i.test(cityOrPrimary)) {
+    geoAnchor = "En France";
+  } else if (/^proche-orient$/i.test(cityOrPrimary)) {
+    geoAnchor = "Au Proche-Orient";
+  } else if (/^le caire$/i.test(cityOrPrimary)) {
+    geoAnchor = "Au Caire";
+  } else {
+    geoAnchor = `À ${cityOrPrimary}`;
+  }
+
+  return {
+    geoAnchor,
+    locationLabel: cityOrPrimary.toUpperCase(),
+    countryOrRegion: countryPart,
+  };
+}
+
+export interface BuildDirectorCueParams {
+  segmentText: string;
+  role: EditorialNarrativeBeatRole;
+  factIds?: string[];
+  sourceIds?: string[];
+  dossier: TraceableResearchDossier;
+  facts?: PersistedExtractedFact[];
+  quoteOnBeat?: { quote: string; speaker?: string; sourceLabel?: string };
+}
+
+/**
+ * Deterministically derives structured broadcast Director Cues strictly from grounded dossier facts,
+ * verified sources, and non-rejected quotes. Never hallucinates ungrounded press cards or pull quotes.
+ */
+export function buildDirectorCueForSegment(
+  params: BuildDirectorCueParams
+): SegmentDirectorCue {
+  const {
+    segmentText,
+    role,
+    factIds = [],
+    sourceIds = [],
+    dossier,
+    facts = dossier.facts,
+    quoteOnBeat,
+  } = params;
+
+  const beatFacts =
+    factIds.length > 0
+      ? facts.filter((f) => f.id && factIds.includes(f.id))
+      : [];
+
+  // 1. Geo anchor & map focus from verified locations only
+  const primaryGeoPair = resolveGeoPairFromText({
+    text: segmentText,
+    facts: beatFacts,
+  });
+  const fallbackGeoPair =
+    !primaryGeoPair && (role === "HOOK" || role === "WHAT_HAPPENED")
+      ? resolveGeoPairFromText({
+          text: `${segmentText} ${dossier.title}`,
+          facts: beatFacts.length > 0 ? beatFacts : facts,
+        })
+      : null;
+  const resolvedGeo = primaryGeoPair || fallbackGeoPair;
+
+  let geoAnchor: string | undefined;
+  let mapFocus: DirectorMapFocus | undefined;
+  if (resolvedGeo) {
+    const builtGeo = buildGroundedGeoAnchor(
+      segmentText,
+      resolvedGeo.primary.placeName,
+      resolvedGeo.primary.countryCode
+    );
+    geoAnchor = builtGeo.geoAnchor;
+    const routeTarget = resolvedGeo.secondary
+      ? resolvedGeo.secondary.placeName.split(" · ")[0].trim().toUpperCase()
+      : undefined;
+    mapFocus = {
+      locationLabel: builtGeo.locationLabel,
+      countryOrRegion: builtGeo.countryOrRegion,
+      ...(routeTarget ? { routeTarget } : {}),
+    };
+  }
+
+  // 2. Kinetic words (1–3 concrete nouns/numbers/proper nouns from spoken text)
+  const kineticWords = extractKineticKeywords(segmentText);
+
+  // 3. Strictly source-grounded press card (never fabricated if headline/publisher/date missing)
+  const rejectedNorms = new Set(
+    (dossier.rejectedClaims || []).map((c) => normalizeText(c.claimText)).filter(Boolean)
+  );
+  const candidateSources: TraceableSourceEntry[] = [];
+  if (sourceIds.length > 0) {
+    const matched = dossier.sources.filter((s) => sourceIds.includes(s.sourceId));
+    const rest = dossier.sources.filter((s) => !sourceIds.includes(s.sourceId));
+    candidateSources.push(...matched, ...rest);
+  } else {
+    candidateSources.push(...dossier.sources);
+  }
+
+  let pressCard: DirectorPressCard | undefined;
+  for (const src of candidateSources) {
+    const publisher = (src.publisher || "").trim();
+    const headline = (src.title || "").trim();
+    const dateLabel = formatPressDateLabel(src.publishedAt);
+    if (!publisher || GENERIC_PUBLISHERS_RE.test(normalizeText(publisher))) continue;
+    if (
+      !headline ||
+      headline.length < 10 ||
+      headline.split(/\s+/).filter(Boolean).length < 2 ||
+      GENERIC_PRESS_TITLES_RE.test(normalizeText(headline))
+    ) {
+      continue;
+    }
+    if (!dateLabel) continue;
+    const highlightWords = extractPressHighlightWords(headline);
+    if (highlightWords.length < 2) continue;
+    pressCard = {
+      publisher,
+      dateLabel,
+      headline,
+      highlightWords,
+    };
+    break;
+  }
+
+  // 4. Strictly grounded pull quote (only when verified non-rejected quote exists on beat)
+  let pullQuote: DirectorPullQuote | undefined;
+  const tryQuoteCandidate = (
+    rawQuote?: string,
+    speaker?: string,
+    sourceLabel?: string
+  ): DirectorPullQuote | undefined => {
+    const cleanQuote = (rawQuote || "").replace(/[«»"“”]/g, "").replace(/\s+/g, " ").trim();
+    if (cleanQuote.length < 8) return undefined;
+    if (isSentenceRejected(cleanQuote, rejectedNorms)) return undefined;
+    return {
+      quote: cleanQuote,
+      ...(speaker?.trim() ? { speaker: speaker.trim() } : {}),
+      ...(sourceLabel?.trim() ? { sourceLabel: sourceLabel.trim() } : {}),
+    };
+  };
+
+  if (quoteOnBeat) {
+    pullQuote = tryQuoteCandidate(
+      quoteOnBeat.quote,
+      quoteOnBeat.speaker,
+      quoteOnBeat.sourceLabel
+    );
+  }
+  if (!pullQuote) {
+    const factWithQuote = beatFacts.find((f) => Boolean(f.quote && f.quote.trim().length >= 8));
+    if (factWithQuote?.quote) {
+      pullQuote = tryQuoteCandidate(
+        factWithQuote.quote,
+        factWithQuote.who,
+        factWithQuote.sourceTitle || pressCard?.publisher
+      );
+    }
+  }
+  if (!pullQuote) {
+    const inlineQuoteMatch = segmentText.match(/[«"“]([^»"”]{8,})[»"”]/);
+    if (inlineQuoteMatch?.[1]) {
+      const normInline = normalizeText(inlineQuoteMatch[1]);
+      const matchedDossierQuote = (dossier.directQuotes || []).find((dq) => {
+        const normDq = normalizeText(dq.quote);
+        return normDq && (normDq.includes(normInline) || normInline.includes(normDq));
+      });
+      if (matchedDossierQuote) {
+        pullQuote = tryQuoteCandidate(
+          matchedDossierQuote.quote,
+          matchedDossierQuote.speaker || matchedDossierQuote.channelTitle,
+          matchedDossierQuote.channelTitle || pressCard?.publisher
+        );
+      } else {
+        const speakerMatch = segmentText.match(/(?:Selon|D'après)\s+([^:«"(]{2,40})/i);
+        pullQuote = tryQuoteCandidate(
+          inlineQuoteMatch[1],
+          speakerMatch?.[1],
+          pressCard?.publisher
+        );
+      }
+    }
+  }
+  if (!pullQuote && role === "QUOTES" && dossier.directQuotes.length > 0) {
+    const firstQuote = dossier.directQuotes[0];
+    pullQuote = tryQuoteCandidate(
+      firstQuote.quote,
+      firstQuote.speaker || firstQuote.channelTitle,
+      firstQuote.channelTitle || pressCard?.publisher
+    );
+  }
+
+  // 5. Broadcast rhythm pattern
+  let rhythmPattern: DirectorRhythmPattern = "fact-punch";
+  if (pullQuote || role === "QUOTES") {
+    rhythmPattern = "quote-proof";
+  } else if (geoAnchor && (role === "HOOK" || role === "WHAT_HAPPENED")) {
+    rhythmPattern = "geo-lead";
+  } else if (
+    role === "CONCRETE_IMPACT" ||
+    role === "WHO_IS_AFFECTED" ||
+    (/\d/.test(segmentText) && role !== "CONTEXT" && role !== "WHY_HOW")
+  ) {
+    rhythmPattern = "impact-stat";
+  } else if (role === "CONTEXT" || role === "WHY_HOW" || role === "WHAT_HAPPENS_NEXT" || role === "VIGILANCE") {
+    rhythmPattern = "context-bridge";
+  }
+
+  return {
+    ...(geoAnchor ? { geoAnchor } : {}),
+    kineticWords,
+    ...(mapFocus ? { mapFocus } : {}),
+    ...(pressCard ? { pressCard } : {}),
+    ...(pullQuote ? { pullQuote } : {}),
+    rhythmPattern,
+  };
+}
+
 /**
  * Step 1 of P3.1: Build normalized, hierarchy-sorted traceable dossier from article + external sources + YouTube dossier.
  */
@@ -321,7 +704,10 @@ export function buildTraceableResearchDossier(input: {
 }): TraceableResearchDossier {
   const title = (input.title || input.sourceArticle?.title || "Actualité vérifiée").trim();
   const publisher = (input.publisher || input.sourceArticle?.publisher || "Rédaction").trim();
-  const pubdate = input.pubdate || input.sourceArticle?.pubdate || new Date().toISOString();
+  const groundedPrimaryDate =
+    (input.pubdate || input.sourceArticle?.eventDate || input.sourceArticle?.pubdate || "").trim() ||
+    undefined;
+  const pubdate = groundedPrimaryDate || new Date().toISOString();
   const dossier = input.youtubeDossier;
   const claims = dossier?.claims || [];
   const rejectedClaims = claims.filter((c) => c.resolution.status === "rejected");
@@ -343,6 +729,7 @@ export function buildTraceableResearchDossier(input: {
     sourceId: primarySourceId,
     title,
     publisher,
+    ...(groundedPrimaryDate ? { publishedAt: groundedPrimaryDate } : {}),
     tier: primaryTier,
     kind: primaryTier === "official" ? "official" : "article",
     priorityRank: getTierPriority(primaryTier, primaryTier === "official" ? "official" : "article"),
@@ -360,6 +747,7 @@ export function buildTraceableResearchDossier(input: {
       sourceId: ext.id || `src-ext-${idx + 1}`,
       title: ext.title,
       publisher: ext.publisher,
+      ...(ext.publishedAt ? { publishedAt: ext.publishedAt } : {}),
       tier: extTier,
       kind: ext.sourceKind,
       priorityRank: getTierPriority(extTier, ext.sourceKind),
@@ -374,6 +762,7 @@ export function buildTraceableResearchDossier(input: {
       sourceId: `src-yt-${dossier.videoId}`,
       title: dossier.title || dossier.channelTitle,
       publisher: dossier.channelTitle,
+      ...(dossier.publishedAt ? { publishedAt: dossier.publishedAt } : {}),
       tier: "press",
       kind: "youtube",
       priorityRank: 4,
@@ -1635,36 +2024,54 @@ export function analyzeEditorialResearch(
       : normalizeText(hookBeatSummary) !== normalizeText(whatHappenedFact.fact) &&
         computeJaccardOverlap(hookBeatSummary, whatHappenedFact.fact) < 0.72;
 
+  const enrichBeatWithCue = (beat: EditorialNarrativeBeatPlan): EditorialNarrativeBeatPlan => ({
+    ...beat,
+    directorCue: buildDirectorCueForSegment({
+      segmentText: beat.summary,
+      role: beat.role,
+      factIds: beat.factIds,
+      sourceIds: beat.sourceIds,
+      dossier,
+      facts,
+    }),
+  });
+
   const plannedBeats: EditorialNarrativeBeatPlan[] = [];
   if (resolvedFormat === "DAILY_NEWS") {
     // Concise, direct JT structure: Hook + Core Facts + immediate relevance / uncertainty if grounded (never pad artificial WHY_HOW)
-    plannedBeats.push({
-      role: "HOOK",
-      label: "Accroche directe",
-      summary: hookBeatSummary,
-      targetWords: Math.min(14, w(13)),
-      factIds: hookFact.id ? [hookFact.id] : [],
-      sourceIds: hookFact.sourceId ? [hookFact.sourceId] : [],
-    });
+    plannedBeats.push(
+      enrichBeatWithCue({
+        role: "HOOK",
+        label: "Accroche directe",
+        summary: hookBeatSummary,
+        targetWords: Math.min(14, w(13)),
+        factIds: hookFact.id ? [hookFact.id] : [],
+        sourceIds: hookFact.sourceId ? [hookFact.sourceId] : [],
+      })
+    );
     if (canIncludeWhatHappened) {
-      plannedBeats.push({
-        role: "WHAT_HAPPENED",
-        label: "Faits essentiels",
-        summary: whatHappenedFact.fact,
-        targetWords: w(Math.max(16, Math.round(preset.sectionsBudget.faits_cles * 0.5))),
-        factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
-        sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
-      });
+      plannedBeats.push(
+        enrichBeatWithCue({
+          role: "WHAT_HAPPENED",
+          label: "Faits essentiels",
+          summary: whatHappenedFact.fact,
+          targetWords: w(Math.max(16, Math.round(preset.sectionsBudget.faits_cles * 0.5))),
+          factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
+          sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
+        })
+      );
     }
     if (hasGroundedImpact && impactSummary) {
-      plannedBeats.push({
-        role: "CONCRETE_IMPACT",
-        label: "Portée immédiate",
-        summary: impactSummary,
-        targetWords: w(Math.max(14, Math.round(preset.sectionsBudget.impact * 0.75))),
-        factIds: impactFact.id ? [impactFact.id] : [],
-        sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
-      });
+      plannedBeats.push(
+        enrichBeatWithCue({
+          role: "CONCRETE_IMPACT",
+          label: "Portée immédiate",
+          summary: impactSummary,
+          targetWords: w(Math.max(14, Math.round(preset.sectionsBudget.impact * 0.75))),
+          factIds: impactFact.id ? [impactFact.id] : [],
+          sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
+        })
+      );
     }
     if (
       hasGroundedNext ||
@@ -1679,78 +2086,90 @@ export function analyzeEditorialResearch(
         contradictionTexts[0] ||
         "";
       if (dailyNextText && computeJaccardOverlap(dailyNextText, hookBeatSummary) < 0.72) {
-        plannedBeats.push({
-          role: "WHAT_HAPPENS_NEXT",
-          label: dossier.isSensitive || unconfirmedPoints.length > 0 ? "Incertitudes & suivi" : "Prochaine étape",
-          summary: dailyNextText,
-          targetWords: w(Math.max(12, Math.round(preset.sectionsBudget.suite * 0.8))),
-          factIds: nextFact.id ? [nextFact.id] : [],
-          sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
-          uncertaintyNote: unconfirmedPoints[0] || contradictionTexts[0],
-        });
+        plannedBeats.push(
+          enrichBeatWithCue({
+            role: "WHAT_HAPPENS_NEXT",
+            label: dossier.isSensitive || unconfirmedPoints.length > 0 ? "Incertitudes & suivi" : "Prochaine étape",
+            summary: dailyNextText,
+            targetWords: w(Math.max(12, Math.round(preset.sectionsBudget.suite * 0.8))),
+            factIds: nextFact.id ? [nextFact.id] : [],
+            sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
+            uncertaintyNote: unconfirmedPoints[0] || contradictionTexts[0],
+          })
+        );
       }
     }
   } else {
     // EXPLAINER structure: Editorial angle + Facts + Context/Mechanisms + Impact + Next steps (omits genuinely unsupported sections rather than padding filler)
-    plannedBeats.push({
-      role: "HOOK",
-      label: "Angle éditorial",
-      summary: hookBeatSummary,
-      targetWords: w(15),
-      factIds: hookFact.id ? [hookFact.id] : [],
-      sourceIds: hookFact.sourceId ? [hookFact.sourceId] : [],
-    });
+    plannedBeats.push(
+      enrichBeatWithCue({
+        role: "HOOK",
+        label: "Angle éditorial",
+        summary: hookBeatSummary,
+        targetWords: w(15),
+        factIds: hookFact.id ? [hookFact.id] : [],
+        sourceIds: hookFact.sourceId ? [hookFact.sourceId] : [],
+      })
+    );
     if (canIncludeWhatHappened) {
-      plannedBeats.push({
-        role: "WHAT_HAPPENED",
-        label: "Faits établis",
-        summary: whatHappenedFact.fact,
-        targetWords: w(Math.max(18, Math.round(preset.sectionsBudget.faits_cles * 0.6))),
-        factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
-        sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
-      });
+      plannedBeats.push(
+        enrichBeatWithCue({
+          role: "WHAT_HAPPENED",
+          label: "Faits établis",
+          summary: whatHappenedFact.fact,
+          targetWords: w(Math.max(18, Math.round(preset.sectionsBudget.faits_cles * 0.6))),
+          factIds: whatHappenedFact.id ? [whatHappenedFact.id] : [],
+          sourceIds: whatHappenedFact.sourceId ? [whatHappenedFact.sourceId] : [],
+        })
+      );
     }
     if (hasGroundedWhyHow && whyHowSummary) {
-      plannedBeats.push({
-        role: "WHY_HOW",
-        label: "Contexte & mécanismes",
-        summary: whyHowSummary,
-        targetWords: w(Math.max(20, preset.sectionsBudget.contexte)),
-        factIds: Array.from(
-          new Set([
-            ...(whyHowFact.id ? [whyHowFact.id] : []),
-            ...((causalLinks.find((c) => c.mechanism === whyHowSummary)?.supportingFactIds) || []),
-          ])
-        ),
-        sourceIds: Array.from(
-          new Set([
-            ...(whyHowFact.sourceId ? [whyHowFact.sourceId] : []),
-            ...((causalLinks.find((c) => c.mechanism === whyHowSummary)?.sourceIds) || []),
-          ])
-        ),
-        uncertaintyNote: unknownOrDisputedCauses[0],
-      });
+      plannedBeats.push(
+        enrichBeatWithCue({
+          role: "WHY_HOW",
+          label: "Contexte & mécanismes",
+          summary: whyHowSummary,
+          targetWords: w(Math.max(20, preset.sectionsBudget.contexte)),
+          factIds: Array.from(
+            new Set([
+              ...(whyHowFact.id ? [whyHowFact.id] : []),
+              ...((causalLinks.find((c) => c.mechanism === whyHowSummary)?.supportingFactIds) || []),
+            ])
+          ),
+          sourceIds: Array.from(
+            new Set([
+              ...(whyHowFact.sourceId ? [whyHowFact.sourceId] : []),
+              ...((causalLinks.find((c) => c.mechanism === whyHowSummary)?.sourceIds) || []),
+            ])
+          ),
+          uncertaintyNote: unknownOrDisputedCauses[0],
+        })
+      );
     }
     if (hasGroundedImpact && impactSummary) {
-      plannedBeats.push({
-        role: "CONCRETE_IMPACT",
-        label: "Impact concret",
-        summary: impactSummary,
-        targetWords: w(Math.max(18, preset.sectionsBudget.impact)),
-        factIds: impactFact.id ? [impactFact.id] : [],
-        sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
-      });
+      plannedBeats.push(
+        enrichBeatWithCue({
+          role: "CONCRETE_IMPACT",
+          label: "Impact concret",
+          summary: impactSummary,
+          targetWords: w(Math.max(18, preset.sectionsBudget.impact)),
+          factIds: impactFact.id ? [impactFact.id] : [],
+          sourceIds: impactFact.sourceId ? [impactFact.sourceId] : [],
+        })
+      );
     }
     if (hasGroundedNext && nextSummary) {
-      plannedBeats.push({
-        role: "WHAT_HAPPENS_NEXT",
-        label: dossier.isSensitive ? "Suivi & limites" : "Suite & enjeux",
-        summary: nextSummary,
-        targetWords: w(Math.max(14, preset.sectionsBudget.suite)),
-        factIds: nextFact.id ? [nextFact.id] : [],
-        sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
-        uncertaintyNote: unconfirmedPoints[0] || contradictionTexts[0],
-      });
+      plannedBeats.push(
+        enrichBeatWithCue({
+          role: "WHAT_HAPPENS_NEXT",
+          label: dossier.isSensitive ? "Suivi & limites" : "Suite & enjeux",
+          summary: nextSummary,
+          targetWords: w(Math.max(14, preset.sectionsBudget.suite)),
+          factIds: nextFact.id ? [nextFact.id] : [],
+          sourceIds: nextFact.sourceId ? [nextFact.sourceId] : [],
+          uncertaintyNote: unconfirmedPoints[0] || contradictionTexts[0],
+        })
+      );
     }
   }
 

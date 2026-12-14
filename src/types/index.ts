@@ -372,6 +372,47 @@ export const editorialNarrativeBeatRoleEnum = z.enum([
 ]);
 export type EditorialNarrativeBeatRole = z.infer<typeof editorialNarrativeBeatRoleEnum>;
 
+export const directorRhythmPatternEnum = z.enum([
+  "geo-lead",
+  "fact-punch",
+  "context-bridge",
+  "impact-stat",
+  "quote-proof",
+]);
+export type DirectorRhythmPattern = z.infer<typeof directorRhythmPatternEnum>;
+
+export const directorMapFocusSchema = z.object({
+  locationLabel: z.string().min(1),
+  countryOrRegion: z.string().min(1),
+  routeTarget: z.string().optional(),
+});
+export type DirectorMapFocus = z.infer<typeof directorMapFocusSchema>;
+
+export const directorPressCardSchema = z.object({
+  publisher: z.string().min(1),
+  dateLabel: z.string().min(1),
+  headline: z.string().min(1),
+  highlightWords: z.array(z.string()),
+});
+export type DirectorPressCard = z.infer<typeof directorPressCardSchema>;
+
+export const directorPullQuoteSchema = z.object({
+  quote: z.string().min(1),
+  speaker: z.string().optional(),
+  sourceLabel: z.string().optional(),
+});
+export type DirectorPullQuote = z.infer<typeof directorPullQuoteSchema>;
+
+export const segmentDirectorCueSchema = z.object({
+  geoAnchor: z.string().optional(),
+  kineticWords: z.array(z.string()).max(3),
+  mapFocus: directorMapFocusSchema.optional(),
+  pressCard: directorPressCardSchema.optional(),
+  pullQuote: directorPullQuoteSchema.optional(),
+  rhythmPattern: directorRhythmPatternEnum,
+});
+export type SegmentDirectorCue = z.infer<typeof segmentDirectorCueSchema>;
+
 export const editorialNarrativeBeatPlanSchema = z.object({
   role: editorialNarrativeBeatRoleEnum,
   label: z.string(),
@@ -380,6 +421,7 @@ export const editorialNarrativeBeatPlanSchema = z.object({
   factIds: z.array(z.string()),
   sourceIds: z.array(z.string()),
   uncertaintyNote: z.string().optional(),
+  directorCue: segmentDirectorCueSchema.optional(),
 });
 export type EditorialNarrativeBeatPlan = z.infer<typeof editorialNarrativeBeatPlanSchema>;
 
@@ -1180,6 +1222,7 @@ export const segmentSchema = z.object({
   aiCandidates: z.array(aiImageCandidateSchema).optional(),
   visualRequirement: segmentVisualRequirementSchema.optional(),
   visualControl: segmentVisualControlSchema.optional(),
+  directorCue: segmentDirectorCueSchema.optional(),
 });
 
 export type SegmentType = z.infer<typeof segmentSchema>;
@@ -1408,6 +1451,7 @@ export interface EditionMetadata {
   editorialFormat?: EditorialFormatId;
   storyCount?: number;
   selectedCategories?: NewsCategory[];
+  worldRoundupKicker?: string;
   createdAt?: string;
 }
 

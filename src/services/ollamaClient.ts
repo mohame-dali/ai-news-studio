@@ -1070,7 +1070,7 @@ Budget cible : ${targetSentencesHint}.
 Faits vérifiés disponibles :
 ${factsFormatted}${reasoningBlock}${directiveBlock}
 Consigne de section : ${sectionRules}
-Style oral français : voix active, zéro transition creuse ("en effet", "par ailleurs", "il est à noter que"), zéro formule d'ouverture robotique. N'ajoute aucun fait hors de la liste.
+Style broadcast oral français : voix active, ancrage géographique net en tête si un lieu vérifié existe, alternance entre phrase factuelle dense (10 à 16 mots) et chute brève (3 à 6 mots) si multi-phrases, zéro transition creuse ("en effet", "par ailleurs", "il est à noter que"), zéro formule d'ouverture robotique. N'ajoute aucun fait hors de la liste.
 Réponds uniquement en JSON sous le format : {"lines": ["Phrase orale factuelle et fluide."]}`;
 
   let skipRetry = false;
@@ -1256,8 +1256,8 @@ export async function synthesizeExplanatoryNarrativeWithOllama(params: {
 
   const formatInstruction =
     resolvedFormat === "DAILY_NEWS"
-      ? "BRÈVE JT (DAILY_NEWS) : récit court, direct et factuel. Ne produis QUE les rôles listés dans le plan ci-dessous, sans ajouter de remplissage explicatif ni de développement artificiel."
-      : "DÉCRYPTAGE (EXPLAINER) : récit explicatif structuré (angle, faits établis, mécanisme/contexte, impact concret, suite si étayée), sans inventer ce qui manque.";
+      ? "BRÈVE JT (DAILY_NEWS) : récit court, direct et factuel (2 à 3 phrases rythmées par sujet, ancrage géo + fait chiffré + conséquence/statut net). Ne produis QUE les rôles listés dans le plan ci-dessous, sans ajouter de remplissage explicatif."
+      : "DÉCRYPTAGE (EXPLAINER) : récit explicatif structuré (angle géo-ancré, faits établis rythmés, mécanisme/contexte, impact concret, suite si étayée), sans inventer ce qui manque.";
 
   const beatsJsonPreview = reasoning.narrativePlan.beats
     .map((b) => `    {"role": "${b.role}", "text": "...", "factIds": ${JSON.stringify(b.factIds.length > 0 ? b.factIds : ["fact-1"])}}`)
@@ -1267,6 +1267,7 @@ export async function synthesizeExplanatoryNarrativeWithOllama(params: {
 Tu rédiges un script journalistique oral pour AI News Studio.
 SUJET : ${title}
 FORMAT ÉDITORIAL : ${formatInstruction}
+CADENCE BROADCAST : amorce les faits par un repère géographique vérifié quand il existe (« En Ukraine, ... », « À Washington, ... ») et alterne phrase factuelle dense (10-16 mots) et phrase courte percutante (3-6 mots) sans subordonnées empilées.
 SENSIBLE : ${isSensitive ? "OUI (ton sobre et neutre, zéro sensationnalisme, aucune question d'engagement)" : "NON"}
 ${angleDirective ? `ANGLE ÉDITORIAL DEMANDÉ (consigne rédactionnelle uniquement, aucun fait inventé) : ${angleDirective.slice(0, 220)}` : ""}
 

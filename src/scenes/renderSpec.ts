@@ -86,9 +86,22 @@ export function clampConciseKickerWords(
 ): string | undefined {
   const cleaned = (raw || "").replace(/\s+/g, " ").trim();
   if (!cleaned) return undefined;
-  const words = cleaned.split(" ").filter(Boolean);
-  if (words.length <= maxWords) return cleaned;
-  return words.slice(0, maxWords).join(" ");
+  const tokens = cleaned.split(" ").filter(Boolean);
+  const isWordToken = (t: string) => /[\p{L}\p{N}]/u.test(t);
+  const wordCount = tokens.filter(isWordToken).length;
+  if (wordCount <= maxWords) return cleaned;
+  const kept: string[] = [];
+  let seenWords = 0;
+  for (const tok of tokens) {
+    if (isWordToken(tok)) {
+      if (seenWords >= maxWords) break;
+      seenWords += 1;
+      kept.push(tok);
+    } else if (seenWords > 0 && seenWords < maxWords) {
+      kept.push(tok);
+    }
+  }
+  return kept.join(" ").replace(/[\s•·—\-|:]+$/u, "").trim();
 }
 
 export function stripLeadingTagPrefix(raw?: string | null): string {
@@ -176,17 +189,38 @@ export function sanitizeSceneForCaptionParity(
     case "kinetic-type": {
       const duplicateHeadline = isOverlayOverlappingSpoken(scene.headline, spokenText);
       const conciseKicker = clampConciseKickerWords(scene.kicker, 6);
-      if (duplicateHeadline) {
-        return {
-          ...scene,
-          kicker: conciseKicker,
-          headline: "",
-        };
+      const nextHeadline = duplicateHeadline ? "" : scene.headline;
+      const rawHighlights = scene.highlightWords;
+      let nextHighlightWords = rawHighlights;
+      let highlightsChanged = false;
+      if (Array.isArray(rawHighlights)) {
+        const sanitizedHighlights = rawHighlights
+          .map((item) => (item || "").replace(/\s+/g, " ").trim())
+          .filter((item) => {
+            if (!item) return false;
+            if (isOverlayOverlappingSpoken(item, spokenText)) return false;
+            const tokenWords = item.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w));
+            return tokenWords.length >= 1 && tokenWords.length <= 2;
+          })
+          .slice(0, 3);
+        if (
+          sanitizedHighlights.length !== rawHighlights.length ||
+          sanitizedHighlights.some((w, idx) => w !== rawHighlights[idx])
+        ) {
+          nextHighlightWords = sanitizedHighlights;
+          highlightsChanged = true;
+        }
       }
-      if (conciseKicker !== scene.kicker) {
+      if (
+        nextHeadline !== scene.headline ||
+        conciseKicker !== scene.kicker ||
+        highlightsChanged
+      ) {
         return {
           ...scene,
           kicker: conciseKicker,
+          headline: nextHeadline,
+          ...(nextHighlightWords !== undefined ? { highlightWords: nextHighlightWords } : {}),
         };
       }
       return scene;
