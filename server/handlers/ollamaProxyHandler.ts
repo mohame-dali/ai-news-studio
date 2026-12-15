@@ -7,6 +7,13 @@ import {
   requireStudioAccessAuth,
   sendJsonError,
 } from '../security.ts';
+import {
+  ensureOllamaRunning,
+  resolveOllamaBaseUrl,
+  shouldAutoStartOllama,
+  type EnsureOllamaOptions,
+  type EnsureOllamaResult,
+} from '../lib/ollamaProcessManager.ts';
 
 export const MAX_OLLAMA_BODY_BYTES = 1_048_576; // 1 MB
 export const OLLAMA_UPSTREAM_TIMEOUT_MS = 60_000;
@@ -186,9 +193,48 @@ export function isAllowedOllamaProxyRequest(
   };
 }
 
+export interface OllamaProxyDependencies {
+  ensureOllamaFn?: (options?: EnsureOllamaOptions) => Promise<EnsureOllamaResult>;
+  fetchFn?: typeof fetch;
+}
+
+function sendOllamaUnavailableJson(
+  res: ServerResponse,
+  baseUrl: string,
+  reason?: string
+): void {
+  if (res.headersSent) return;
+  res.statusCode = 503;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(
+    JSON.stringify({
+      success: false,
+      code: 'OLLAMA_UNAVAILABLE',
+      error: reason
+        ? `Le serveur Ollama local n'est pas en cours d'exécution et n'a pas pu démarrer automatiquement : ${reason}`
+        : "Le serveur Ollama local n'est pas en cours d'exécution et n'a pas pu démarrer automatiquement.",
+      autoStartAttempted: shouldAutoStartOllama(baseUrl),
+      baseUrl,
+      details: reason || null,
+    })
+  );
+}
+
+function isConnectionFailure(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const cause = (err as { cause?: { code?: string } }).cause;
+  const code = (err as NodeJS.ErrnoException).code || cause?.code || '';
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EHOSTUNREACH') {
+    return true;
+  }
+  const msg = err.message.toLowerCase();
+  return msg.includes('econnrefused') || msg.includes('fetch failed') || msg.includes('connect');
+}
+
 export async function handleOllamaProxyRequest(
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  deps: OllamaProxyDependencies = {}
 ): Promise<boolean> {
   if (!req.url) return false;
 
@@ -204,12 +250,9 @@ export async function handleOllamaProxyRequest(
     return true;
   }
 
-  const baseUrl = (
-    process.env.OLLAMA_BASE_URL ||
-    process.env.OLLAMA_URL ||
-    process.env.OLLAMA_HOST ||
-    'http://127.0.0.1:11434'
-  ).replace(/\/+$/, '');
+  const baseUrl = resolveOllamaBaseUrl();
+  const ensureOllamaFn = deps.ensureOllamaFn ?? ensureOllamaRunning;
+  const fetchFn = deps.fetchFn ?? globalThis.fetch;
 
   let normalizedSubPath: string;
   try {
@@ -233,7 +276,7 @@ export async function handleOllamaProxyRequest(
     }
     const checkedAt = new Date().toISOString();
     try {
-      const healthRes = await fetch(`${baseUrl}/api/tags`, {
+      const healthRes = await fetchFn(`${baseUrl}/api/tags`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(1500),
@@ -345,12 +388,37 @@ export async function handleOllamaProxyRequest(
       headers['accept'] = req.headers['accept'];
     }
 
-    const upstreamRes = await fetch(targetUrl, {
+    const ensureResult = await ensureOllamaFn({ baseUrl });
+    if (!ensureResult.running) {
+      sendOllamaUnavailableJson(res, baseUrl, ensureResult.error);
+      return true;
+    }
+
+    const requestInit: RequestInit = {
       method,
       headers,
       body: bodyBuffer && bodyBuffer.length > 0 ? new Uint8Array(bodyBuffer) : undefined,
       signal: AbortSignal.timeout(timeoutMs),
-    });
+    };
+
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetchFn(targetUrl, requestInit);
+    } catch (upstreamErr) {
+      if (isConnectionFailure(upstreamErr)) {
+        const recovery = await ensureOllamaFn({ baseUrl });
+        if (!recovery.running) {
+          sendOllamaUnavailableJson(res, baseUrl, recovery.error);
+          return true;
+        }
+        upstreamRes = await fetchFn(targetUrl, {
+          ...requestInit,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } else {
+        throw upstreamErr;
+      }
+    }
 
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
     const responseBuffer = Buffer.from(await upstreamRes.arrayBuffer());
@@ -363,18 +431,6 @@ export async function handleOllamaProxyRequest(
       sendJsonError(res, err.statusCode, err.message);
       return true;
     }
-    if (isTagsProbe) {
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(
-        JSON.stringify({
-          reachable: false,
-          models: [],
-          error: 'Ollama non démarré.',
-        })
-      );
-      return true;
-    }
     if (
       err instanceof Error &&
       (err.name === 'TimeoutError' || err.name === 'AbortError')
@@ -383,7 +439,8 @@ export async function handleOllamaProxyRequest(
       return true;
     }
 
-    sendJsonError(res, 503, 'Le serveur Ollama local est inaccessible.');
+    const fallbackMsg = err instanceof Error ? err.message : undefined;
+    sendOllamaUnavailableJson(res, baseUrl, fallbackMsg);
   }
   return true;
 }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { URL, pathToFileURL } from 'node:url';
 import { loadEnvFiles } from './server/env.ts';
 import { handleApiRequest } from './server/apiRouter.ts';
+import { ensureOllamaRunning } from './server/lib/ollamaProcessManager.ts';
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -239,5 +240,23 @@ if (isEntrypoint) {
   });
   server.listen(port, host, () => {
     console.log(`[AI News Studio] Standalone server listening on http://${host}:${port}`);
+    void ensureOllamaRunning()
+      .then((result) => {
+        if (result.running) {
+          console.log(
+            result.startedByUs
+              ? `[ollama] Ready (auto-started at ${result.baseUrl})`
+              : `[ollama] Ready (${result.baseUrl})`
+          );
+        } else {
+          console.warn(
+            `[ollama] Auto-start skipped/unavailable: ${result.error || 'unknown reason'}`
+          );
+        }
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`[ollama] Auto-start skipped/unavailable: ${message}`);
+      });
   });
 }
