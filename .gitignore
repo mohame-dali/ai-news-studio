@@ -1,4 +1,5 @@
 .DS_Store
+Thumbs.db
 
 # Local env/secrets
 .env
@@ -20,6 +21,8 @@ cms/.next/
 cms/tsconfig.tsbuildinfo
 **/*.tsbuildinfo
 dist/
+.vite/
+*.log
 build/
 coverage/
 
@@ -36,3 +39,4 @@ example_video_e24.mp4
 .git_broken/
 .git_corrupted/
 .git_old/
+ainews-transcode-*
