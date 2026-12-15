@@ -133,22 +133,60 @@ export function openStudioDatabase(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
+function normalizeStorageWriteError(rawErr: unknown): Error {
+  if (rawErr instanceof Error) {
+    return rawErr;
+  }
+  if (rawErr && typeof rawErr === "object") {
+    const obj = rawErr as { name?: unknown; message?: unknown; code?: unknown };
+    const message =
+      typeof obj.message === "string" && obj.message.trim()
+        ? obj.message
+        : "Erreur d'écriture IndexedDB.";
+    const err = new Error(message);
+    if (typeof obj.name === "string" && obj.name.trim()) {
+      err.name = obj.name;
+    } else if (obj.code === 22) {
+      err.name = "QuotaExceededError";
+    }
+    return err;
+  }
+  return new Error(
+    typeof rawErr === "string" && rawErr.trim() ? rawErr : "Erreur d'écriture IndexedDB."
+  );
+}
+
 function idbPut<T>(storeName: string, value: T): Promise<void> {
   return openStudioDatabase().then(
     (db) =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         if (!db) {
           resolve();
           return;
         }
+        let settled = false;
+        const fail = (rawErr: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(normalizeStorageWriteError(rawErr));
+        };
         try {
           const tx = db.transaction(storeName, "readwrite");
-          tx.objectStore(storeName).put(value);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        } catch {
-          resolve();
+          const req = tx.objectStore(storeName).put(value) as IDBRequest | undefined;
+          tx.oncomplete = () => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          };
+          tx.onerror = () => fail(tx.error || req?.error);
+          tx.onabort = () =>
+            fail(tx.error || req?.error || new Error("Transaction IndexedDB interrompue."));
+          if (req && typeof req === "object" && "onerror" in req) {
+            req.onerror = () => fail(req.error || tx.error);
+          }
+        } catch (err) {
+          fail(err);
         }
       })
   );

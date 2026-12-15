@@ -1,6 +1,6 @@
 import React, { FC, useEffect, useState } from "react";
-import { Alert, Button, Card, Flex, Input, List, Select, Tabs, Tag, Typography, Upload, message } from "antd";
-import { BgColorsOutlined, CheckCircleOutlined, SoundOutlined, UploadOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Flex, Input, List, Modal, Select, Tabs, Tag, Typography, message } from "antd";
+import { BgColorsOutlined, CheckCircleOutlined, EyeOutlined, SoundOutlined } from "@ant-design/icons";
 import { appConfigSchema, Config } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
@@ -28,6 +28,12 @@ export const EditConfig: FC = () => {
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [voiceOptions, setVoiceOptions] = useState<TtsVoiceOption[]>([]);
   const [kokoroAvailable, setKokoroAvailable] = useState(false);
+  const [previewAsset, setPreviewAsset] = useState<{
+    name: string;
+    type: string;
+    path: string;
+    kind: "image" | "video" | "audio";
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -96,13 +102,19 @@ export const EditConfig: FC = () => {
     }
   };
 
-  const sampleAssets = [
-    { name: "vs-logo.svg", type: "Logo Vectoriel", path: "/brand_assets/vs-logo.svg" },
-    { name: "logo.svg", type: "Logo Principal", path: "/assets/logo.svg" },
-    { name: "intro.webm", type: "Transition Intro (Vertical)", path: "/intro_outro_wipes/intro.webm" },
-    { name: "intro-16-9.webm", type: "Transition Intro (Horizontal)", path: "/intro_outro_wipes/intro-16-9.webm" },
-    { name: "outro.webm", type: "Vignette Outro", path: "/intro_outro_wipes/outro.webm" },
-    { name: "voice-sample.wav", type: "Clip Audio Voix Off", path: "/assets/voice-sample.wav" },
+  const sampleAssets: Array<{
+    name: string;
+    type: string;
+    path: string;
+    kind: "image" | "video" | "audio";
+  }> = [
+    { name: "vs-logo.svg", type: "Logo Vectoriel", path: "/brand_assets/vs-logo.svg", kind: "image" },
+    { name: "logo.svg", type: "Logo Principal", path: "/assets/logo.svg", kind: "image" },
+    { name: "intro.webm", type: "Transition Intro (Vertical)", path: "/intro_outro_wipes/intro.webm", kind: "video" },
+    { name: "intro-16-9.webm", type: "Transition Intro (Horizontal)", path: "/intro_outro_wipes/intro-16-9.webm", kind: "video" },
+    { name: "outro.webm", type: "Vignette Outro", path: "/intro_outro_wipes/outro.webm", kind: "video" },
+    { name: "voice-sample.wav", type: "Clip Audio Voix Off", path: "/assets/voice-sample.wav", kind: "audio" },
+    { name: "ambient-news-bed.wav", type: "Fond Sonore Broadcast (Local)", path: "/assets/ambient-news-bed.wav", kind: "audio" },
   ];
 
   const currentGlobalVoice = resolveEffectiveVoice({
@@ -283,20 +295,7 @@ export const EditConfig: FC = () => {
             label: fr.config.assetsTab,
             children: (
               <Flex vertical gap="middle">
-                <Flex justify="space-between" align="center">
-                  <Typography.Text strong>{fr.config.installedAssets}</Typography.Text>
-                  <Upload
-                    beforeUpload={(file) => {
-                      message.success(`${file.name} : ${fr.config.assetUploaded}`);
-                      return false;
-                    }}
-                    showUploadList={false}
-                  >
-                    <Button icon={<UploadOutlined />} size="small">
-                      {fr.config.uploadAsset}
-                    </Button>
-                  </Upload>
-                </Flex>
+                <Typography.Text strong>{fr.config.installedAssets}</Typography.Text>
 
                 <List
                   size="small"
@@ -309,7 +308,8 @@ export const EditConfig: FC = () => {
                           key="preview"
                           size="small"
                           type="link"
-                          onClick={() => window.open(item.path, "_blank")}
+                          icon={<EyeOutlined />}
+                          onClick={() => setPreviewAsset(item)}
                         >
                           Voir
                         </Button>,
@@ -322,6 +322,53 @@ export const EditConfig: FC = () => {
                     </List.Item>
                   )}
                 />
+
+                <Modal
+                  open={Boolean(previewAsset)}
+                  title={previewAsset ? `Aperçu — ${previewAsset.name}` : "Aperçu de l'asset"}
+                  onCancel={() => setPreviewAsset(null)}
+                  footer={[
+                    <Button key="close" type="primary" onClick={() => setPreviewAsset(null)}>
+                      Fermer
+                    </Button>,
+                  ]}
+                  destroyOnHidden
+                >
+                  {previewAsset && (
+                    <Flex vertical gap="middle" className="pt-2">
+                      <Typography.Text type="secondary" className="text-xs font-mono">
+                        {previewAsset.type} · {previewAsset.path}
+                      </Typography.Text>
+                      {previewAsset.kind === "image" && (
+                        <div className="flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-4">
+                          <img
+                            src={previewAsset.path}
+                            alt={previewAsset.name}
+                            className="max-h-72 max-w-full object-contain"
+                          />
+                        </div>
+                      )}
+                      {previewAsset.kind === "video" && (
+                        <video
+                          key={previewAsset.path}
+                          src={previewAsset.path}
+                          controls
+                          autoPlay
+                          playsInline
+                          className="w-full max-h-80 rounded-lg bg-black"
+                        />
+                      )}
+                      {previewAsset.kind === "audio" && (
+                        <audio
+                          key={previewAsset.path}
+                          src={previewAsset.path}
+                          controls
+                          className="w-full"
+                        />
+                      )}
+                    </Flex>
+                  )}
+                </Modal>
               </Flex>
             ),
           },

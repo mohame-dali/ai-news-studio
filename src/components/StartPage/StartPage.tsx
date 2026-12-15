@@ -39,8 +39,12 @@ import {
 } from "@/lib/editorialIntelligence";
 import { useGlobalState } from "@/state/globalState";
 import {
+  type StoragePersistenceStatus,
+  clearLastStoragePersistenceStatus,
+  getLastStoragePersistenceStatus,
   getProjectList,
   hydrateStorageFromIndexedDb,
+  onStoragePersistenceError,
   saveGeneration,
   GenerationRecord,
 } from "@/lib/storage";
@@ -83,6 +87,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [editionProgress, setEditionProgress] = useState("");
   const [editionFailures, setEditionFailures] = useState<FailedEditionStory[]>([]);
   const [createdEditionId, setCreatedEditionId] = useState<string | null>(null);
+  const [storageFailure, setStorageFailure] = useState<StoragePersistenceStatus | null>(() => {
+    const last = getLastStoragePersistenceStatus();
+    return last && !last.ok ? last : null;
+  });
 
   const [sourceStatuses, setSourceStatuses] = useState<SourceStatus[]>([]);
   const [newsLoading, setNewsLoading] = useState(true);
@@ -96,6 +104,16 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [mediastackLoading, setMediastackLoading] = useState(false);
   const [mediastackNotice, setMediastackNotice] = useState<string | null>(null);
   const loadedMediastackRef = useRef<RankedNewsItem[]>([]);
+
+  useEffect(() => {
+    return onStoragePersistenceError((status) => {
+      setStorageFailure(status);
+      message.error(
+        `${status.message || "Erreur de sauvegarde locale."} ${status.recommendedAction || "Exportez une sauvegarde JSON."}`,
+        8
+      );
+    });
+  }, [message]);
 
   const {
     setConfig,
@@ -679,6 +697,26 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           Composez votre édition quotidienne française (~5 sujets vérifiés) ou générez un sujet vidéo à l&apos;unité.
         </Paragraph>
       </div>
+
+      {storageFailure && !storageFailure.ok && (
+        <div className="w-full max-w-6xl mb-6">
+          <Alert
+            type="error"
+            showIcon
+            closable
+            onClose={() => {
+              clearLastStoragePersistenceStatus();
+              setStorageFailure(null);
+            }}
+            title={
+              storageFailure.isQuotaExceeded
+                ? "Stockage navigateur saturé (QuotaExceededError)"
+                : "Erreur de sauvegarde locale (IndexedDB)"
+            }
+            description={`${storageFailure.message || ""} ${storageFailure.recommendedAction || ""}`.trim()}
+          />
+        </div>
+      )}
 
       {/* Partial failure / fallback alerts for Daily Edition */}
       {(createdEditionId || editionFailures.length > 0) && (

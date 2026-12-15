@@ -27,12 +27,16 @@ import AddFetchedArticle from "./AddFetchedArticle";
 import EditorialWorkspace from "./EditorialWorkspace";
 import EditionStoryNav from "./EditionStoryNav";
 import {
+  type StoragePersistenceStatus,
   applyTabEditorialStatus,
+  clearLastStoragePersistenceStatus,
   exportGenerationBackup,
   findTabIndexByTarget,
   getGeneration,
+  getLastStoragePersistenceStatus,
   importGenerationBackupJson,
   loadGenerationAsync,
+  onStoragePersistenceError,
   revalidateApprovedTabs,
   saveGeneration,
   updateGenerationData,
@@ -88,6 +92,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSplitView, setIsSplitView] = useState(false);
   const [revocationNotice, setRevocationNotice] = useState<string | null>(null);
+  const [storageFailure, setStorageFailure] = useState<StoragePersistenceStatus | null>(() => {
+    const last = getLastStoragePersistenceStatus();
+    return last && !last.ok ? last : null;
+  });
 
   const loadedTargetIdRef = useRef<string | null>(null);
   const saveDebounceTimerRef = useRef<number | null>(null);
@@ -116,6 +124,17 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
       flushPendingSave();
     };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = onStoragePersistenceError((status) => {
+      setStorageFailure(status);
+      message.error(
+        `${status.message || "Erreur de sauvegarde locale."} ${status.recommendedAction || "Exportez une sauvegarde JSON."}`,
+        8
+      );
+    });
+    return unsubscribe;
   }, []);
 
   useEffect(() => {
@@ -986,6 +1005,30 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             </Tooltip>
           </Flex>
         </Flex>
+
+        {storageFailure && !storageFailure.ok && (
+          <Alert
+            type="error"
+            showIcon
+            closable
+            onClose={() => {
+              clearLastStoragePersistenceStatus();
+              setStorageFailure(null);
+            }}
+            title={
+              storageFailure.isQuotaExceeded
+                ? "Stockage navigateur saturé (QuotaExceededError)"
+                : "Erreur de persistance locale (IndexedDB)"
+            }
+            description={`${storageFailure.message || ""} ${storageFailure.recommendedAction || ""}`.trim()}
+            action={
+              <Button size="small" type="primary" danger onClick={handleExportBackup}>
+                Sauvegarde JSON
+              </Button>
+            }
+            className="mb-4"
+          />
+        )}
 
         {revocationNotice && (
           <Alert

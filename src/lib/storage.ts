@@ -56,6 +56,26 @@ export type GenerationRecord = {
 export type { InvalidatedStoryInfo };
 export { revalidateApprovedTabs };
 
+export type StorageFailureKind =
+  | "quota_exceeded"
+  | "indexeddb_error"
+  | "serialization_error"
+  | "unknown";
+
+export interface StoragePersistenceStatus {
+  ok: boolean;
+  kind?: StorageFailureKind;
+  isQuotaExceeded: boolean;
+  message?: string;
+  recommendedAction?: string;
+  recordId?: string;
+  timestamp: string;
+  localStoragePersisted: boolean;
+  indexedDbFailed?: boolean;
+}
+
+export type StorageErrorListener = (status: StoragePersistenceStatus) => void;
+
 const STORAGE_KEY_GENERATIONS = "videofy_generations";
 const STORAGE_KEY_PROJECTS = "videofy_projects";
 
@@ -64,6 +84,84 @@ const STORAGE_KEY_PROJECTS = "videofy_projects";
 let memoryGenerationsCache: Record<string, GenerationRecord> = {};
 let memoryProjectsCache: ProjectOption[] | null = null;
 let hydrationPromise: Promise<{ migratedCount: number; totalCount: number }> | null = null;
+let lastStoragePersistenceStatus: StoragePersistenceStatus | null = null;
+const storageErrorListeners = new Set<StorageErrorListener>();
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return typeof err === "string" && /quota/i.test(err);
+  }
+  const obj = err as { name?: unknown; message?: unknown; code?: unknown };
+  const name = typeof obj.name === "string" ? obj.name : "";
+  const message = typeof obj.message === "string" ? obj.message : "";
+  return (
+    name === "QuotaExceededError" ||
+    name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    obj.code === 22 ||
+    obj.code === 1014 ||
+    /quota|exceeded|storage full|espace insuffisant/i.test(message)
+  );
+}
+
+export function getLastStoragePersistenceStatus(): StoragePersistenceStatus | null {
+  return lastStoragePersistenceStatus;
+}
+
+export function clearLastStoragePersistenceStatus(): void {
+  lastStoragePersistenceStatus = null;
+}
+
+export function onStoragePersistenceError(listener: StorageErrorListener): () => void {
+  storageErrorListeners.add(listener);
+  return () => {
+    storageErrorListeners.delete(listener);
+  };
+}
+
+function buildStorageFailureStatus(
+  err: unknown,
+  context: { recordId?: string; localStoragePersisted: boolean; source: "indexeddb" | "sync" }
+): StoragePersistenceStatus {
+  const quota = isQuotaExceededError(err);
+  const rawMessage = err instanceof Error ? err.message : String(err || "");
+  const kind: StorageFailureKind = quota
+    ? "quota_exceeded"
+    : context.source === "indexeddb"
+      ? "indexeddb_error"
+      : "unknown";
+
+  return {
+    ok: false,
+    kind,
+    isQuotaExceeded: quota,
+    recordId: context.recordId,
+    timestamp: new Date().toISOString(),
+    localStoragePersisted: context.localStoragePersisted,
+    indexedDbFailed: context.source === "indexeddb",
+    message: quota
+      ? "Espace de stockage navigateur saturé (QuotaExceededError) : l'édition volumineuse n'a pas pu être enregistrée durablement."
+      : `Échec de sauvegarde locale (${rawMessage || "erreur IndexedDB"}).`,
+    recommendedAction:
+      "Exportez immédiatement une sauvegarde JSON (« Sauvegarde JSON ») pour sécuriser votre travail.",
+  };
+}
+
+function recordAndNotifyStorageFailure(
+  err: unknown,
+  context: { recordId?: string; localStoragePersisted: boolean; source: "indexeddb" | "sync" }
+): StoragePersistenceStatus {
+  const status = buildStorageFailureStatus(err, context);
+  lastStoragePersistenceStatus = status;
+  console.error("[Storage] Persistence failure surfaced:", status.message, err);
+  for (const listener of storageErrorListeners) {
+    try {
+      listener(status);
+    } catch (listenerErr) {
+      console.warn("[Storage] Error inside storage error listener:", listenerErr);
+    }
+  }
+  return status;
+}
 
 function readLocalStorageJson<T>(key: string): T | null {
   try {
@@ -75,14 +173,14 @@ function readLocalStorageJson<T>(key: string): T | null {
   }
 }
 
-function writeLocalStorageSafe(key: string, value: unknown): boolean {
+function writeLocalStorageSafe(key: string, value: unknown): { ok: boolean; error?: unknown } {
   try {
-    if (typeof localStorage === "undefined") return false;
+    if (typeof localStorage === "undefined") return { ok: false };
     localStorage.setItem(key, JSON.stringify(value));
-    return true;
+    return { ok: true };
   } catch (err) {
     console.warn(`LocalStorage write skipped for "${key}" (IndexedDB primary):`, err);
-    return false;
+    return { ok: false, error: err };
   }
 }
 
@@ -90,6 +188,7 @@ export function resetInMemoryStorageCachesForTesting(): void {
   memoryGenerationsCache = {};
   memoryProjectsCache = null;
   hydrationPromise = null;
+  lastStoragePersistenceStatus = null;
 }
 
 export function findTabIndexByTarget(tabs: Tab[], target: string | number = 0): number {
@@ -228,8 +327,22 @@ export function initializeStorage(): void {
 
       writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, memoryGenerationsCache);
       writeLocalStorageSafe(STORAGE_KEY_PROJECTS, defaultProjects);
-      void idbSaveGeneration(initialRecord);
-      defaultProjects.forEach((p) => void idbSaveProject(p));
+      void idbSaveGeneration(initialRecord).catch((err) => {
+        recordAndNotifyStorageFailure(err, {
+          recordId: initialRecord.id,
+          localStoragePersisted: true,
+          source: "indexeddb",
+        });
+      });
+      defaultProjects.forEach((p) => {
+        void idbSaveProject(p).catch((err) => {
+          recordAndNotifyStorageFailure(err, {
+            recordId: p.id,
+            localStoragePersisted: true,
+            source: "indexeddb",
+          });
+        });
+      });
     }
   } catch (err) {
     console.warn("Storage initialization error:", err);
@@ -270,8 +383,16 @@ export async function hydrateStorageFromIndexedDb(
           data: ensureUniqueTabStoryIds(legacyRec.data || []),
         };
         mergedGenerations[id] = normalized;
-        await idbSaveGeneration(normalized);
-        migratedCount += 1;
+        try {
+          await idbSaveGeneration(normalized);
+          migratedCount += 1;
+        } catch (err) {
+          recordAndNotifyStorageFailure(err, {
+            recordId: id,
+            localStoragePersisted: true,
+            source: "indexeddb",
+          });
+        }
       }
     }
 
@@ -287,7 +408,15 @@ export async function hydrateStorageFromIndexedDb(
     }
     for (const p of legacyProjects) {
       if (p?.id && !dbProjects.some((dp) => dp.id === p.id)) {
-        await idbSaveProject(p);
+        try {
+          await idbSaveProject(p);
+        } catch (err) {
+          recordAndNotifyStorageFailure(err, {
+            recordId: p.id,
+            localStoragePersisted: true,
+            source: "indexeddb",
+          });
+        }
       }
     }
 
@@ -376,55 +505,67 @@ export async function loadGenerationAsync(id: string): Promise<GenerationRecord 
   return getGeneration(id);
 }
 
-export function saveGeneration(record: GenerationRecord): void {
-  try {
-    const normalizedData = ensureUniqueTabStoryIds(record.data || []);
-    const gate = evaluateEditionGate(normalizedData, record.config);
+function prepareGenerationSavePayload(record: GenerationRecord): {
+  normalizedRecord: GenerationRecord;
+  projectEntry: ProjectOption;
+} {
+  const normalizedData = ensureUniqueTabStoryIds(record.data || []);
+  const gate = evaluateEditionGate(normalizedData, record.config);
 
-    const selectedCategories: NewsCategory[] = [];
-    for (const tab of normalizedData) {
-      if (tab.category) {
-        const normalizedCat = normalizeNewsCategory(tab.category);
-        if (!selectedCategories.includes(normalizedCat)) {
-          selectedCategories.push(normalizedCat);
-        }
+  const selectedCategories: NewsCategory[] = [];
+  for (const tab of normalizedData) {
+    if (tab.category) {
+      const normalizedCat = normalizeNewsCategory(tab.category);
+      if (!selectedCategories.includes(normalizedCat)) {
+        selectedCategories.push(normalizedCat);
       }
     }
+  }
 
-    const updatedEdition: EditionMetadata | undefined = record.edition
-      ? {
-          ...record.edition,
-          storyCount: normalizedData.length,
-          selectedCategories:
-            selectedCategories.length > 0
-              ? selectedCategories
-              : record.edition.selectedCategories,
-        }
-      : undefined;
+  const updatedEdition: EditionMetadata | undefined = record.edition
+    ? {
+        ...record.edition,
+        storyCount: normalizedData.length,
+        selectedCategories:
+          selectedCategories.length > 0
+            ? selectedCategories
+            : record.edition.selectedCategories,
+      }
+    : undefined;
 
-    const normalizedRecord: GenerationRecord = {
-      ...record,
-      data: normalizedData,
-      edition: updatedEdition,
-      editorialStatus: gate.derivedEditorialStatus,
-      updatedAt: new Date().toISOString(),
-    };
+  const normalizedRecord: GenerationRecord = {
+    ...record,
+    data: normalizedData,
+    edition: updatedEdition,
+    editorialStatus: gate.derivedEditorialStatus,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const projectEntry: ProjectOption = {
+    ...record.project,
+    isDailyEdition: updatedEdition?.isDailyEdition ?? record.project.isDailyEdition,
+    storyCount:
+      updatedEdition?.storyCount ??
+      (normalizedData.length > 1 ? normalizedData.length : record.project.storyCount),
+    editionDate: updatedEdition?.editionDate ?? record.project.editionDate,
+  };
+
+  return { normalizedRecord, projectEntry };
+}
+
+export function saveGeneration(
+  record: GenerationRecord,
+  options?: { onPersistError?: StorageErrorListener }
+): StoragePersistenceStatus {
+  try {
+    const { normalizedRecord, projectEntry } = prepareGenerationSavePayload(record);
 
     const all = getAllGenerations();
     all[record.id] = normalizedRecord;
     memoryGenerationsCache = all;
-    writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, all);
-    void idbSaveGeneration(normalizedRecord);
+    const lsGenWrite = writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, all);
 
     const projects = getProjectList();
-    const projectEntry: ProjectOption = {
-      ...record.project,
-      isDailyEdition: updatedEdition?.isDailyEdition ?? record.project.isDailyEdition,
-      storyCount:
-        updatedEdition?.storyCount ??
-        (normalizedData.length > 1 ? normalizedData.length : record.project.storyCount),
-      editionDate: updatedEdition?.editionDate ?? record.project.editionDate,
-    };
     const existingIdx = projects.findIndex((p) => p.id === record.projectId);
     if (existingIdx >= 0) {
       projects[existingIdx] = projectEntry;
@@ -432,10 +573,82 @@ export function saveGeneration(record: GenerationRecord): void {
       projects.unshift(projectEntry);
     }
     memoryProjectsCache = projects;
-    writeLocalStorageSafe(STORAGE_KEY_PROJECTS, projects);
-    void idbSaveProject(projectEntry);
+    const lsProjWrite = writeLocalStorageSafe(STORAGE_KEY_PROJECTS, projects);
+
+    const handleIdbError = (err: unknown) => {
+      const status = recordAndNotifyStorageFailure(err, {
+        recordId: normalizedRecord.id,
+        localStoragePersisted: lsGenWrite.ok,
+        source: "indexeddb",
+      });
+      options?.onPersistError?.(status);
+    };
+
+    void idbSaveGeneration(normalizedRecord).catch(handleIdbError);
+    void idbSaveProject(projectEntry).catch(handleIdbError);
+
+    const syncStatus: StoragePersistenceStatus = {
+      ok: true,
+      isQuotaExceeded: false,
+      recordId: normalizedRecord.id,
+      timestamp: new Date().toISOString(),
+      localStoragePersisted: lsGenWrite.ok && lsProjWrite.ok,
+    };
+    lastStoragePersistenceStatus = syncStatus;
+    return syncStatus;
   } catch (err) {
-    console.error("Failed to save generation:", err);
+    const status = recordAndNotifyStorageFailure(err, {
+      recordId: record?.id,
+      localStoragePersisted: false,
+      source: "sync",
+    });
+    options?.onPersistError?.(status);
+    return status;
+  }
+}
+
+export async function saveGenerationAsync(
+  record: GenerationRecord,
+  options?: { onPersistError?: StorageErrorListener }
+): Promise<StoragePersistenceStatus> {
+  try {
+    const { normalizedRecord, projectEntry } = prepareGenerationSavePayload(record);
+
+    const all = getAllGenerations();
+    all[record.id] = normalizedRecord;
+    memoryGenerationsCache = all;
+    const lsGenWrite = writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, all);
+
+    const projects = getProjectList();
+    const existingIdx = projects.findIndex((p) => p.id === record.projectId);
+    if (existingIdx >= 0) {
+      projects[existingIdx] = projectEntry;
+    } else {
+      projects.unshift(projectEntry);
+    }
+    memoryProjectsCache = projects;
+    const lsProjWrite = writeLocalStorageSafe(STORAGE_KEY_PROJECTS, projects);
+
+    await idbSaveGeneration(normalizedRecord);
+    await idbSaveProject(projectEntry);
+
+    const status: StoragePersistenceStatus = {
+      ok: true,
+      isQuotaExceeded: false,
+      recordId: normalizedRecord.id,
+      timestamp: new Date().toISOString(),
+      localStoragePersisted: lsGenWrite.ok && lsProjWrite.ok,
+    };
+    lastStoragePersistenceStatus = status;
+    return status;
+  } catch (err) {
+    const status = recordAndNotifyStorageFailure(err, {
+      recordId: record?.id,
+      localStoragePersisted: false,
+      source: "indexeddb",
+    });
+    options?.onPersistError?.(status);
+    return status;
   }
 }
 

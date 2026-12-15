@@ -5,6 +5,7 @@ import {
   SegmentType,
   Tab,
 } from "@/types";
+import { WORDS_PER_SECOND } from "@/lib/constants";
 import { rescaleSegmentAudioAlignment } from "@/lib/wordHighlight";
 
 export interface AudioBufferLike {
@@ -116,7 +117,7 @@ export function estimateSegmentDurationFromText(
   if (words.length === 0) {
     return 4.0;
   }
-  return Math.max(2.0, roundDuration(words.length * 0.42));
+  return Math.max(2.0, roundDuration(words.length / WORDS_PER_SECOND));
 }
 
 /**

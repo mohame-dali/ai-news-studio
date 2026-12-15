@@ -41,7 +41,13 @@ import {
   sanitizeSpokenFrenchSentence,
   synthesizeExplanatoryNarrativeWithOllama,
 } from "@/services/ollamaClient";
-import { DURATION_PRESETS, EDITORIAL_RULES_PROMPT, isSensitiveTopic } from "./constants";
+import {
+  DURATION_PRESETS,
+  EDITORIAL_RULES_PROMPT,
+  WORDS_PER_SECOND,
+  isSensitiveTopic,
+} from "./constants";
+import { resolveDefaultOllamaModel } from "@/config/ollamaConfig";
 import { fetchMediaCollectionForSegments, MediaResult } from "@/services/mediaService";
 import {
   buildFactGroundedFallbackScript,
@@ -432,8 +438,7 @@ function makeSlotLabel(storyNumber: number | undefined, category: BroadcastNewsC
 
 function estimateSpokenDuration(text: string, minSec: number, maxSec: number): number {
   const words = text.trim().split(/\s+/).filter(Boolean).length;
-  // ~2.35 spoken words/sec for clear French Edge-TTS cadence + brief beat pause
-  const estimated = words / 2.35 + 0.55;
+  const estimated = words / WORDS_PER_SECOND + 0.55;
   return Math.round(Math.max(minSec, Math.min(maxSec, estimated)) * 10) / 10;
 }
 
@@ -788,7 +793,7 @@ Réponds UNIQUEMENT en JSON strict :
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
-          model: "jpacifico/chocolatine-2.1:q4_k_m",
+          model: resolveDefaultOllamaModel(),
           prompt,
           stream: false,
           format: "json",
@@ -2842,7 +2847,7 @@ export async function generateManuscriptFromInput(
     const wordCount = beat.text.split(/\s+/).filter(Boolean).length;
     const minSec = beat.role === "HOOK" ? 2.6 : resolvedStoryFormat === "DAILY_NEWS" ? 3.4 : 4.2;
     const maxSec = durationOption === "court" ? 6.5 : durationOption === "long" ? 26 : 16;
-    const segDur = Math.max(minSec, Math.min(maxSec, Math.round((wordCount / 2.35 + 0.5) * 10) / 10));
+    const segDur = Math.max(minSec, Math.min(maxSec, Math.round((wordCount / WORDS_PER_SECOND + 0.5) * 10) / 10));
     const start = Math.round(currentTime * 10) / 10;
     const end = Math.round((currentTime + segDur) * 10) / 10;
     currentTime = end;

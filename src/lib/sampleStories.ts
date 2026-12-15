@@ -9,7 +9,7 @@ export const sampleNewsStories: Record<string, ManuscriptType> = {
       articleUrl: "arctic-climate-summit",
       uniqueId: "tab-arctic-climate-summit",
       audio: {
-        src: "https://actions.google.com/sounds/v1/weather/wind_arctic_cold.ogg",
+        src: "/assets/ambient-news-bed.wav",
       },
     },
     segments: [

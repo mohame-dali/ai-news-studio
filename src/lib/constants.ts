@@ -35,7 +35,7 @@ export const cameraMovements: { id: CameraMovement; name: string }[] = [
   { id: "none", name: fr.camera.none },
 ];
 
-export const WORDS_PER_SECOND = 2.5;
+export const WORDS_PER_SECOND = 2.4;
 
 export interface DurationPreset {
   id: "court" | "standard" | "long";
@@ -194,7 +194,7 @@ export const defaultBrands: BrandOption[] = [
           },
         },
         backgroundMusicVolume: 0.35,
-        backgroundMusic: "https://actions.google.com/sounds/v1/weather/rain_heavy.ogg",
+        backgroundMusic: "/assets/ambient-news-bed.wav",
       },
     },
   },
@@ -233,7 +233,7 @@ export const defaultBrands: BrandOption[] = [
           },
         },
         backgroundMusicVolume: 0.3,
-        backgroundMusic: "https://actions.google.com/sounds/v1/weather/rain_heavy.ogg",
+        backgroundMusic: "/assets/ambient-news-bed.wav",
       },
     },
   },
@@ -270,7 +270,7 @@ export const defaultBrands: BrandOption[] = [
             icon: "#e5e7eb",
           },
         },
-        backgroundMusic: "https://actions.google.com/sounds/v1/weather/rain_heavy.ogg",
+        backgroundMusic: "/assets/ambient-news-bed.wav",
         backgroundMusicVolume: 0.35,
       },
     },
@@ -477,7 +477,7 @@ export function buildDefaultConfig(projectId: string = "projet-actualites-france
       item_types: ["text", "image", "video", "map"],
     },
     audio: {
-      tts: "piper",
+      tts: "msedge-tts",
       background: {
         max_volume: 1,
         min_volume: 0.2,
@@ -513,7 +513,7 @@ export function buildDefaultConfig(projectId: string = "projet-actualites-france
         },
       },
       backgroundMusicVolume: 0.35,
-      backgroundMusic: "https://actions.google.com/sounds/v1/weather/rain_heavy.ogg",
+      backgroundMusic: "/assets/ambient-news-bed.wav",
     },
     default_assets_base_url: `/projects/${projectId}/files/input`,
     exportDefaults: {
