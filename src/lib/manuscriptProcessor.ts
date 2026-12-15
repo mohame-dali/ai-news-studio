@@ -6,7 +6,10 @@ import {
   Tab,
 } from "@/types";
 import { WORDS_PER_SECOND } from "@/lib/constants";
-import { rescaleSegmentAudioAlignment } from "@/lib/wordHighlight";
+import {
+  rescaleSegmentAudioAlignment,
+  rescaleWordTimings,
+} from "@/lib/wordHighlight";
 
 export interface AudioBufferLike {
   duration: number;
@@ -124,13 +127,18 @@ export function estimateSegmentDurationFromText(
  * Clears cached TTS audioDuration immediately when a segment's narration text is edited.
  */
 export function invalidateSegmentAudioDuration(segment: SegmentType): SegmentType {
-  if (segment.audioDuration === undefined && segment.audioAlignment === undefined) {
+  if (
+    segment.audioDuration === undefined &&
+    segment.audioAlignment === undefined &&
+    segment.wordTimings === undefined
+  ) {
     return segment;
   }
   return {
     ...segment,
     audioDuration: undefined,
     audioAlignment: undefined,
+    wordTimings: undefined,
   };
 }
 
@@ -175,6 +183,7 @@ export function updateSegmentNarrationText(
     texts: nextTexts,
     audioDuration: undefined,
     audioAlignment: undefined,
+    wordTimings: undefined,
   };
 }
 
@@ -407,6 +416,18 @@ function syncManuscriptListCore(
           ? rescaleSegmentAudioAlignment(seg.audioAlignment, nextAudioDuration)
           : seg.audioAlignment;
 
+      const prevWordTimingsDuration =
+        seg.wordTimings && seg.wordTimings.length > 0
+          ? seg.wordTimings[seg.wordTimings.length - 1].endSec
+          : 0;
+      const nextWordTimings =
+        seg.wordTimings &&
+        seg.wordTimings.length > 0 &&
+        nextAudioDuration !== undefined &&
+        Math.abs(prevWordTimingsDuration - nextAudioDuration) > 0.005
+          ? rescaleWordTimings(seg.wordTimings, nextAudioDuration)
+          : seg.wordTimings;
+
       const updatedSegment: SegmentType = segTimingChanged
         ? {
             ...seg,
@@ -414,6 +435,7 @@ function syncManuscriptListCore(
               ? { audioDuration: nextAudioDuration }
               : {}),
             ...(nextAudioAlignment ? { audioAlignment: nextAudioAlignment } : {}),
+            ...(nextWordTimings ? { wordTimings: nextWordTimings } : {}),
             start: tabStart,
             end: tabEnd,
             texts: nextTexts,

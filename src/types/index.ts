@@ -1046,6 +1046,18 @@ export type WordCue = {
   confidence: number;
 };
 
+export const wordTimingSpanSchema = z.object({
+  word: z.string(),
+  startSec: z.number().nonnegative(),
+  endSec: z.number().nonnegative(),
+});
+
+export type WordTimingSpan = {
+  word: string;
+  startSec: number;
+  endSec: number;
+};
+
 export const alignmentSourceEnum = z.enum([
   "edge_word_boundary",
   "forced_alignment",
@@ -1253,6 +1265,7 @@ export const segmentSchema = z.object({
   end: z.number().optional(),
   audioDuration: z.number().positive().optional(),
   audioAlignment: segmentAudioAlignmentSchema.optional(),
+  wordTimings: z.array(wordTimingSpanSchema).optional(),
   renderSpec: renderSpecSchema.optional(),
   licenseValidated: z.boolean().optional(),
   graphicMode: graphicModeEnum.optional(),

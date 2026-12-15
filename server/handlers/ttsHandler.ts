@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { URL } from 'node:url';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
-import type { SegmentAudioAlignment, WordCue } from '../../src/types/index.ts';
+import type {
+  SegmentAudioAlignment,
+  WordCue,
+  WordTimingSpan,
+} from '../../src/types/index.ts';
 import { loadEnvFiles } from '../env.ts';
 import {
   BadJsonBodyError,
@@ -17,7 +21,7 @@ import {
   sendJsonError,
 } from '../security.ts';
 
-export type { SegmentAudioAlignment, WordCue };
+export type { SegmentAudioAlignment, WordCue, WordTimingSpan };
 
 export interface TtsWord {
   text: string;
@@ -45,6 +49,7 @@ export interface TtsCacheEntry {
   audioBase64: string;
   durationSec: number;
   words: TtsWord[];
+  wordTimings?: WordTimingSpan[];
   alignment?: SegmentAudioAlignment;
   mimeType: string;
   voice: string;
@@ -235,51 +240,108 @@ function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-export function estimateWordTimings(text: string, totalDurationSec: number): TtsWord[] {
+export function toWordTimingSpans(
+  words: Array<{ text?: string; word?: string; offsetSec?: number; durationSec?: number; start?: number; end?: number }>,
+  totalDurationSec?: number
+): WordTimingSpan[] {
+  if (!Array.isArray(words) || words.length === 0) return [];
+  const cap =
+    typeof totalDurationSec === 'number' && Number.isFinite(totalDurationSec) && totalDurationSec > 0
+      ? roundMs(totalDurationSec)
+      : undefined;
+  let prevEnd = 0;
+  return words.map((w) => {
+    const label = typeof w.text === 'string' ? w.text : typeof w.word === 'string' ? w.word : '';
+    const rawStart =
+      typeof w.start === 'number'
+        ? w.start
+        : typeof w.offsetSec === 'number'
+          ? w.offsetSec
+          : 0;
+    const rawEnd =
+      typeof w.end === 'number'
+        ? w.end
+        : rawStart + (typeof w.durationSec === 'number' ? Math.max(0, w.durationSec) : 0);
+    const clampedStart = Math.max(prevEnd, roundMs(rawStart));
+    const clampedEnd = Math.max(clampedStart, roundMs(rawEnd));
+    const startSec = cap !== undefined ? Math.min(cap, clampedStart) : clampedStart;
+    const endSec = cap !== undefined ? Math.min(cap, Math.max(startSec, clampedEnd)) : clampedEnd;
+    prevEnd = endSec;
+    return {
+      word: label,
+      startSec,
+      endSec,
+    };
+  });
+}
+
+export function estimateProportionalWordTimings(
+  text: string,
+  totalDurationSec: number
+): WordTimingSpan[] {
   const tokens = text
     .split(/\s+/)
     .map((t) => t.trim())
     .filter(Boolean);
-  if (tokens.length === 0 || totalDurationSec <= 0) return [];
+  const safeDuration =
+    Number.isFinite(totalDurationSec) && totalDurationSec > 0
+      ? roundMs(totalDurationSec)
+      : 0;
+  if (tokens.length === 0 || safeDuration <= 0) return [];
 
-  const safeDuration = roundMs(Math.max(0.01, totalDurationSec));
-  const weights = tokens.map((tok) => Math.max(2, tok.replace(/[^a-zA-Z0-9À-ÿ]/g, '').length));
+  const weights = tokens.map((tok) => {
+    const lexLen = tok.replace(/[^a-zA-Z0-9À-ÿ]/g, '').length;
+    return Math.max(2, lexLen || tok.length);
+  });
   const totalWeight = weights.reduce((acc, w) => acc + w, 0) || tokens.length;
 
-  const words: TtsWord[] = [];
+  const spans: WordTimingSpan[] = [];
   let cursor = 0;
+  let prevEnd = 0;
   tokens.forEach((tok, idx) => {
     const share = (weights[idx] / totalWeight) * safeDuration;
-    const offsetSec = Math.min(safeDuration, roundMs(cursor));
-    const rawEnd = idx === tokens.length - 1 ? safeDuration : Math.min(safeDuration, roundMs(cursor + share));
-    const durationSec = Math.max(0, roundMs(rawEnd - offsetSec));
-    words.push({
-      text: tok,
-      offsetSec,
-      durationSec,
-    });
+    const startSec = Math.min(safeDuration, Math.max(prevEnd, roundMs(cursor)));
     cursor += share;
+    const endSec =
+      idx === tokens.length - 1
+        ? safeDuration
+        : Math.min(safeDuration, Math.max(startSec, roundMs(cursor)));
+    prevEnd = endSec;
+    spans.push({
+      word: tok,
+      startSec,
+      endSec,
+    });
   });
-  return words;
+  return spans;
+}
+
+export function estimateWordTimings(text: string, totalDurationSec: number): TtsWord[] {
+  return estimateProportionalWordTimings(text, totalDurationSec).map((span) => ({
+    text: span.word,
+    offsetSec: span.startSec,
+    durationSec: roundMs(Math.max(0, span.endSec - span.startSec)),
+  }));
 }
 
 export function buildEstimatedSegmentAlignment(
   cleanText: string,
   audioDuration: number
-): { alignment: SegmentAudioAlignment; words: TtsWord[] } {
+): { alignment: SegmentAudioAlignment; words: TtsWord[]; wordTimings: WordTimingSpan[] } {
   const safeDuration =
     Number.isFinite(audioDuration) && audioDuration > 0 ? roundMs(audioDuration) : 0;
-  const words = safeDuration > 0 ? estimateWordTimings(cleanText, safeDuration) : [];
-  const cues: WordCue[] = words.map((w) => {
-    const start = Math.max(0, Math.min(safeDuration, roundMs(w.offsetSec)));
-    const end = Math.max(start, Math.min(safeDuration, roundMs(w.offsetSec + w.durationSec)));
-    return {
-      word: w.text,
-      start,
-      end,
-      confidence: 0.5,
-    };
-  });
+  const wordTimings = safeDuration > 0 ? estimateProportionalWordTimings(cleanText, safeDuration) : [];
+  const words: TtsWord[] = wordTimings.map((span) => ({
+    text: span.word,
+    offsetSec: span.startSec,
+    durationSec: roundMs(Math.max(0, span.endSec - span.startSec)),
+  }));
+  const cues: WordCue[] = wordTimings.map((span) => ({
+    word: span.word,
+    start: span.startSec,
+    end: span.endSec,
+    confidence: 0.5,
+  }));
   return {
     alignment: {
       audioDuration: safeDuration,
@@ -287,6 +349,7 @@ export function buildEstimatedSegmentAlignment(
       words: cues,
     },
     words,
+    wordTimings,
   };
 }
 
@@ -294,7 +357,7 @@ export function validateAndNormalizeWordAlignment(options: {
   rawBoundaries: RawEdgeWordBoundary[];
   cleanText: string;
   audioDuration: number;
-}): { alignment: SegmentAudioAlignment; words: TtsWord[] } {
+}): { alignment: SegmentAudioAlignment; words: TtsWord[]; wordTimings: WordTimingSpan[] } {
   const { rawBoundaries, cleanText, audioDuration } = options;
   const safeDuration =
     Number.isFinite(audioDuration) && audioDuration > 0 ? roundMs(audioDuration) : 0;
@@ -364,6 +427,7 @@ export function validateAndNormalizeWordAlignment(options: {
     offsetSec: cue.start,
     durationSec: roundMs(Math.max(0, cue.end - cue.start)),
   }));
+  const wordTimings = toWordTimingSpans(validatedCues, safeDuration);
 
   return {
     alignment: {
@@ -372,6 +436,7 @@ export function validateAndNormalizeWordAlignment(options: {
       words: validatedCues,
     },
     words: normalizedWords,
+    wordTimings,
   };
 }
 
@@ -620,6 +685,7 @@ async function synthesizeWithKokoro(
       audioBase64: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
       durationSec: estimated.alignment.audioDuration,
       words: estimated.words,
+      wordTimings: estimated.wordTimings,
       alignment: estimated.alignment,
       mimeType: 'audio/wav',
       voice,
@@ -641,6 +707,7 @@ async function synthesizeWithKokoro(
       audioBase64: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
       durationSec: estimated.alignment.audioDuration,
       words: estimated.words,
+      wordTimings: estimated.wordTimings,
       alignment: estimated.alignment,
       mimeType: 'audio/wav',
       voice,
@@ -726,7 +793,7 @@ async function synthesizeWithEdgeTts(
     durationSec = Math.max(1, Math.round((totalBuffer.length / 6000) * 10) / 10);
   }
   const resolvedDuration = roundMs(durationSec);
-  const { alignment, words } = validateAndNormalizeWordAlignment({
+  const { alignment, words, wordTimings } = validateAndNormalizeWordAlignment({
     rawBoundaries,
     cleanText,
     audioDuration: resolvedDuration,
@@ -736,6 +803,7 @@ async function synthesizeWithEdgeTts(
     audioBase64,
     durationSec: alignment.audioDuration,
     words,
+    wordTimings,
     alignment,
     mimeType: 'audio/mp3',
     voice: effectiveEdgeVoice,
@@ -763,6 +831,7 @@ export async function synthesizeSpeechServer(options: {
       audioBase64: '',
       durationSec: 0,
       words: [],
+      wordTimings: [],
       alignment: {
         audioDuration: 0,
         alignmentSource: 'estimated',
@@ -807,8 +876,13 @@ export async function synthesizeSpeechServer(options: {
           cleanText,
           audioDuration: fallback.durationSec,
         }).alignment;
+      const ensuredTimings =
+        fallback.wordTimings && fallback.wordTimings.length > 0
+          ? fallback.wordTimings
+          : toWordTimingSpans(ensured.words, ensured.audioDuration);
       resultPayload = {
         ...fallback,
+        wordTimings: ensuredTimings,
         alignment: ensured,
         voice: normalizeEdgeVoiceId(fallback.voice),
         providerUsed: 'msedge-tts',
@@ -829,8 +903,13 @@ export async function synthesizeSpeechServer(options: {
         cleanText,
         audioDuration: edgeRes.durationSec,
       }).alignment;
+    const ensuredTimings =
+      edgeRes.wordTimings && edgeRes.wordTimings.length > 0
+        ? edgeRes.wordTimings
+        : toWordTimingSpans(ensured.words, ensured.audioDuration);
     resultPayload = {
       ...edgeRes,
+      wordTimings: ensuredTimings,
       alignment: ensured,
     };
   }

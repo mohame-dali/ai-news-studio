@@ -105,6 +105,13 @@ export interface EditionExportPlan {
   batches: EditionExportBatch[];
 }
 
+export interface ExportAudioMixMetadata {
+  backgroundMusicAsset?: string;
+  musicVolume?: number;
+  musicStartOffsetSec?: number;
+  transitionCueTimestampsSec?: number[];
+}
+
 export interface PreparedExportSession {
   width: number;
   height: number;
@@ -116,6 +123,7 @@ export interface PreparedExportSession {
   cues: EditionAudioCue[];
   timelineSpec: TimelineSpec;
   fullAudioWavBlob: Blob;
+  audioMixMetadata?: ExportAudioMixMetadata;
   plan: EditionExportPlan;
   playerConfig: PlayerConfig | undefined;
   options: ExportOptions;
@@ -404,6 +412,7 @@ export function encodeFrameSequenceBundle(params: {
   audioWavBlob: Blob;
   frameBlobs: Blob[];
   authMetadata?: ExportFrameBundleMetadata;
+  audioMixMetadata?: ExportAudioMixMetadata;
 }): Blob {
   const headerJson = JSON.stringify({
     fps: params.fps,
@@ -413,6 +422,7 @@ export function encodeFrameSequenceBundle(params: {
     expectedDuration: params.expectedDuration,
     frameFormat: params.frameFormat,
     audioByteLength: params.audioWavBlob.size,
+    ...(params.audioMixMetadata ? params.audioMixMetadata : {}),
     ...(params.authMetadata ? params.authMetadata : {}),
   });
 
@@ -585,10 +595,27 @@ export function planEditionExportBatches(
   };
 }
 
+function isBundledServerMusicAsset(url?: string): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  return /^\/assets\/[a-zA-Z0-9._-]+\.(?:wav|mp3|aac|ogg|flac)$/i.test(trimmed);
+}
+
+function collectStoryTransitionTimestamps(cues: EditionAudioCue[]): number[] {
+  const timestamps: number[] = [];
+  for (let i = 1; i < cues.length; i++) {
+    if (cues[i].tabIndex !== cues[i - 1].tabIndex && cues[i].start > 0.05) {
+      timestamps.push(Number(cues[i].start.toFixed(3)));
+    }
+  }
+  return timestamps;
+}
+
 /**
  * Deterministically renders the export WAV audio track faster-than-real-time:
- * - Voice-only: exact cue concatenation via P0-B `concatenateCueAudioBuffersToWavBlob`.
- * - Voice + Music (or Music-only): sample-accurate OfflineAudioContext render with EBU ducking.
+ * - Voice-only (or bundled `/assets/` music handled server-side by FFmpeg sidechaincompress):
+ *   exact cue concatenation via P0-B `concatenateCueAudioBuffersToWavBlob`.
+ * - Non-bundled custom music URL: sample-accurate OfflineAudioContext render with ducking.
  * - Muted/no audio: exact-duration silent WAV so FFmpeg always outputs verified H.264/AAC MP4.
  */
 async function buildDeterministicExportAudioWav(params: {
@@ -622,6 +649,7 @@ async function buildDeterministicExportAudioWav(params: {
   if (
     includeMusic &&
     backgroundMusicUrl &&
+    !isBundledServerMusicAsset(backgroundMusicUrl) &&
     typeof window !== "undefined" &&
     typeof OfflineAudioContext !== "undefined"
   ) {
@@ -940,6 +968,26 @@ export async function prepareExportSession(
     ttsWordsMap,
   });
 
+  const resolvedMusicAsset =
+    options.audio &&
+    options.music &&
+    isBundledServerMusicAsset(playerConfig?.backgroundMusic)
+      ? playerConfig?.backgroundMusic?.trim()
+      : undefined;
+  const resolvedMusicVolume =
+    resolvedMusicAsset !== undefined
+      ? Math.max(0, Math.min(1, Number(playerConfig?.backgroundMusicVolume ?? 0.35) || 0))
+      : 0;
+  const transitionCueTimestampsSec = collectStoryTransitionTimestamps(audioSchedule.cues);
+  const audioMixMetadata: ExportAudioMixMetadata | undefined =
+    resolvedMusicAsset && resolvedMusicVolume > 0
+      ? {
+          backgroundMusicAsset: resolvedMusicAsset,
+          musicVolume: resolvedMusicVolume,
+          ...(transitionCueTimestampsSec.length > 0 ? { transitionCueTimestampsSec } : {}),
+        }
+      : undefined;
+
   return {
     width,
     height,
@@ -951,6 +999,7 @@ export async function prepareExportSession(
     cues: audioSchedule.cues,
     timelineSpec,
     fullAudioWavBlob,
+    audioMixMetadata,
     plan,
     playerConfig,
     options,
@@ -1098,6 +1147,7 @@ export async function renderPreparedSinglePass(
     audioWavBlob: session.fullAudioWavBlob,
     frameBlobs,
     authMetadata,
+    audioMixMetadata: session.audioMixMetadata,
   });
   frameBlobs.length = 0;
   return bundleBlob;
@@ -1161,6 +1211,21 @@ export async function renderPreparedBatchesSequentially(
       batch.endSec
     );
 
+    const batchTransitionCues = session.audioMixMetadata?.transitionCueTimestampsSec
+      ?.filter((ts) => ts > batch.startSec + 0.05 && ts < batch.endSec - 0.15)
+      .map((ts) => Number((ts - batch.startSec).toFixed(3)));
+    const batchAudioMixMetadata: ExportAudioMixMetadata | undefined =
+      session.audioMixMetadata
+        ? {
+            backgroundMusicAsset: session.audioMixMetadata.backgroundMusicAsset,
+            musicVolume: session.audioMixMetadata.musicVolume,
+            musicStartOffsetSec: Number(batch.startSec.toFixed(3)),
+            ...(batchTransitionCues && batchTransitionCues.length > 0
+              ? { transitionCueTimestampsSec: batchTransitionCues }
+              : {}),
+          }
+        : undefined;
+
     const bundleBlob = encodeFrameSequenceBundle({
       fps,
       width,
@@ -1170,6 +1235,7 @@ export async function renderPreparedBatchesSequentially(
       audioWavBlob: slicedWavBlob,
       frameBlobs,
       authMetadata,
+      audioMixMetadata: batchAudioMixMetadata,
     });
 
     // Release frame JPEG buffers immediately before awaiting next upload/story
@@ -1265,6 +1331,7 @@ export async function recordPlayerVideo(
     frameFormat: "jpeg",
     audioWavBlob: session.fullAudioWavBlob,
     frameBlobs,
+    audioMixMetadata: session.audioMixMetadata,
   });
   const url = URL.createObjectURL(bundleBlob);
   const filename = `${options.title || "video-actualite"}-${options.exportType.toLowerCase()}.mp4`;

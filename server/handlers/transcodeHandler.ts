@@ -63,6 +63,10 @@ export interface FrameSequenceHeader {
   expectedDuration: number;
   frameFormat: 'jpeg' | 'png' | 'webp';
   audioByteLength: number;
+  backgroundMusicAsset?: string;
+  musicVolume?: number;
+  musicStartOffsetSec?: number;
+  transitionCueTimestampsSec?: number[];
   generationId?: string;
   approvalFingerprint?: string;
   mediaRightsFingerprint?: string;
@@ -78,6 +82,10 @@ export interface JsonFrameSequencePayload {
   frameFormat?: 'jpeg' | 'png' | 'webp';
   audioWavBase64: string;
   framesBase64: string[];
+  backgroundMusicAsset?: string;
+  musicVolume?: number;
+  musicStartOffsetSec?: number;
+  transitionCueTimestampsSec?: number[];
   generationId?: string;
   approvalFingerprint?: string;
   mediaRightsFingerprint?: string;
@@ -302,6 +310,204 @@ function assertConfinedPath(workDir: string, targetFile: string): string {
   return resolvedTarget;
 }
 
+const ALLOWED_BUNDLED_AUDIO_EXTS = new Set(['.wav', '.mp3', '.aac', '.ogg', '.flac']);
+const MAX_TRANSITION_CUES = 32;
+
+export function resolveBundledAudioAssetPath(
+  rawAsset?: string | null,
+  options: { assetsDir?: string; existsImpl?: (p: string) => boolean } = {}
+): string | null {
+  if (typeof rawAsset !== 'string') return null;
+  const trimmed = rawAsset.trim();
+  if (!trimmed) return null;
+
+  if (
+    trimmed.includes('\0') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed.includes(':') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
+    throw new TranscodeValidationError('Chemin de musique de fond non autorisé.');
+  }
+
+  let relative = trimmed;
+  if (relative.startsWith('/assets/')) {
+    relative = relative.slice('/assets/'.length);
+  } else if (relative.startsWith('assets/')) {
+    relative = relative.slice('assets/'.length);
+  }
+
+  if (!relative || relative.includes('/') || !/^[a-zA-Z0-9._-]+$/.test(relative)) {
+    throw new TranscodeValidationError('Nom de ressource audio de fond invalide.');
+  }
+
+  const ext = path.extname(relative).toLowerCase();
+  if (!ALLOWED_BUNDLED_AUDIO_EXTS.has(ext)) {
+    throw new TranscodeValidationError('Format de ressource audio de fond non supporté.');
+  }
+
+  const assetsDir = options.assetsDir ?? path.resolve(process.cwd(), 'public', 'assets');
+  let confinedPath: string;
+  try {
+    confinedPath = assertConfinedPath(assetsDir, path.join(assetsDir, relative));
+  } catch {
+    throw new TranscodeValidationError('Chemin de musique de fond hors répertoire autorisé.');
+  }
+
+  const existsFn = options.existsImpl ?? fs.existsSync;
+  if (!existsFn(confinedPath)) {
+    throw new TranscodeValidationError('Ressource audio de fond introuvable.');
+  }
+  return confinedPath;
+}
+
+export function buildBroadcastAudioFilterGraph(params: {
+  hasMusic: boolean;
+  musicVolume?: number;
+  expectedDuration: number;
+  skipAudioLoudnorm?: boolean;
+  transitionCueTimestampsSec?: number[];
+}): {
+  filterComplex?: string;
+  audioFilter?: string;
+  audioMapLabel: string;
+} {
+  const safeDuration = Math.max(0.1, Number(params.expectedDuration) || 0.1);
+  const rawVol = typeof params.musicVolume === 'number' ? params.musicVolume : 0;
+  const clampedVol = Number.isFinite(rawVol) ? Math.max(0, Math.min(1, rawVol)) : 0;
+
+  if (!params.hasMusic || clampedVol <= 0) {
+    return {
+      audioFilter: params.skipAudioLoudnorm ? undefined : EXPORT_LOUDNORM_FILTER,
+      audioMapLabel: '1:a:0',
+    };
+  }
+
+  const trimDur = safeDuration.toFixed(3);
+  const volStr = clampedVol.toFixed(4);
+  const validCues = (params.transitionCueTimestampsSec || [])
+    .filter((t) => Number.isFinite(t) && t > 0.05 && t < safeDuration - 0.15)
+    .slice(0, MAX_TRANSITION_CUES);
+
+  const stages: string[] = [
+    '[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[narr_mix][narr_sc]',
+    `[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimDur},asetpts=PTS-STARTPTS,volume=${volStr}[music_vol]`,
+    '[music_vol][narr_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=350:makeup=1:level_sc=1[music_ducked]',
+  ];
+
+  const mixInputs = ['[narr_mix]', '[music_ducked]'];
+  validCues.forEach((cueSec, idx) => {
+    const delayMs = Math.max(1, Math.round(cueSec * 1000));
+    stages.push(
+      `aevalsrc=0.06*(sin(2*PI*587.33*t)+0.5*sin(2*PI*880*t))*exp(-14*t):s=44100:c=stereo:d=0.22,adelay=${delayMs}|${delayMs}[cue_${idx}]`
+    );
+    mixInputs.push(`[cue_${idx}]`);
+  });
+
+  if (params.skipAudioLoudnorm) {
+    stages.push(
+      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0[aout]`
+    );
+  } else {
+    stages.push(
+      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0[mixed]`
+    );
+    stages.push(`[mixed]${EXPORT_LOUDNORM_FILTER}[aout]`);
+  }
+
+  return {
+    filterComplex: stages.join(';'),
+    audioMapLabel: '[aout]',
+  };
+}
+
+export function buildMuxFfmpegArgs(params: {
+  framePattern: string;
+  audioPath: string;
+  outputPath: string;
+  fps: number;
+  expectedDuration: number;
+  skipAudioLoudnorm?: boolean;
+  backgroundMusicPath?: string | null;
+  musicVolume?: number;
+  musicStartOffsetSec?: number;
+  transitionCueTimestampsSec?: number[];
+}): string[] {
+  const normalizedFramePattern = normalizeFfmpegPath(params.framePattern);
+  const normalizedAudioPath = normalizeFfmpegPath(params.audioPath);
+  const normalizedOutputPath = normalizeFfmpegPath(params.outputPath);
+  const hasMusic = Boolean(
+    params.backgroundMusicPath &&
+      typeof params.musicVolume === 'number' &&
+      params.musicVolume > 0
+  );
+  const audioGraph = buildBroadcastAudioFilterGraph({
+    hasMusic,
+    musicVolume: params.musicVolume,
+    expectedDuration: params.expectedDuration,
+    skipAudioLoudnorm: params.skipAudioLoudnorm,
+    transitionCueTimestampsSec: params.transitionCueTimestampsSec,
+  });
+
+  const musicOffset =
+    typeof params.musicStartOffsetSec === 'number' &&
+    Number.isFinite(params.musicStartOffsetSec) &&
+    params.musicStartOffsetSec > 0
+      ? params.musicStartOffsetSec
+      : 0;
+
+  const args: string[] = [
+    '-y',
+    '-start_number',
+    '0',
+    '-framerate',
+    String(params.fps),
+    '-i',
+    normalizedFramePattern,
+    '-i',
+    normalizedAudioPath,
+  ];
+
+  if (hasMusic && params.backgroundMusicPath) {
+    args.push('-stream_loop', '-1');
+    if (musicOffset > 0) {
+      args.push('-ss', musicOffset.toFixed(3));
+    }
+    args.push('-i', normalizeFfmpegPath(params.backgroundMusicPath));
+  }
+
+  if (audioGraph.filterComplex) {
+    args.push('-filter_complex', audioGraph.filterComplex);
+  }
+
+  args.push('-map', '0:v:0', '-map', audioGraph.audioMapLabel);
+  args.push(
+    '-vf',
+    'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+    '-c:v',
+    'libx264',
+    '-crf',
+    '18',
+    '-preset',
+    'fast',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k'
+  );
+
+  if (audioGraph.audioFilter) {
+    args.push('-af', audioGraph.audioFilter);
+  }
+
+  args.push('-shortest', '-movflags', '+faststart', normalizedOutputPath);
+  return args;
+}
+
 export function validateFrameSequenceHeader(
   raw: Partial<FrameSequenceHeader>
 ): FrameSequenceHeader {
@@ -341,6 +547,48 @@ export function validateFrameSequenceHeader(
     throw new TranscodeValidationError('Flux audio WAV invalide.');
   }
 
+  let musicVolume: number | undefined;
+  if (raw.musicVolume !== undefined) {
+    const parsedVol = Number(raw.musicVolume);
+    if (!Number.isFinite(parsedVol) || parsedVol < 0 || parsedVol > 1) {
+      throw new TranscodeValidationError('Volume musical invalide (0 à 1 requis).');
+    }
+    musicVolume = parsedVol;
+  }
+
+  let musicStartOffsetSec: number | undefined;
+  if (raw.musicStartOffsetSec !== undefined) {
+    const parsedOffset = Number(raw.musicStartOffsetSec);
+    if (!Number.isFinite(parsedOffset) || parsedOffset < 0 || parsedOffset > 3600) {
+      throw new TranscodeValidationError('Décalage musical invalide.');
+    }
+    musicStartOffsetSec = parsedOffset;
+  }
+
+  let backgroundMusicAsset: string | undefined;
+  if (typeof raw.backgroundMusicAsset === 'string' && raw.backgroundMusicAsset.trim()) {
+    backgroundMusicAsset = raw.backgroundMusicAsset.trim();
+  }
+
+  let transitionCueTimestampsSec: number[] | undefined;
+  if (raw.transitionCueTimestampsSec !== undefined) {
+    if (
+      !Array.isArray(raw.transitionCueTimestampsSec) ||
+      raw.transitionCueTimestampsSec.length > MAX_TRANSITION_CUES
+    ) {
+      throw new TranscodeValidationError('Liste de repères audio de transition invalide.');
+    }
+    const sanitizedCues: number[] = [];
+    for (const item of raw.transitionCueTimestampsSec) {
+      const ts = Number(item);
+      if (!Number.isFinite(ts) || ts < 0 || ts > 600) {
+        throw new TranscodeValidationError('Horodatage de transition audio invalide.');
+      }
+      sanitizedCues.push(ts);
+    }
+    transitionCueTimestampsSec = sanitizedCues;
+  }
+
   return {
     fps,
     width,
@@ -349,6 +597,10 @@ export function validateFrameSequenceHeader(
     expectedDuration,
     frameFormat,
     audioByteLength,
+    ...(backgroundMusicAsset ? { backgroundMusicAsset } : {}),
+    ...(musicVolume !== undefined ? { musicVolume } : {}),
+    ...(musicStartOffsetSec !== undefined ? { musicStartOffsetSec } : {}),
+    ...(transitionCueTimestampsSec ? { transitionCueTimestampsSec } : {}),
     ...(typeof raw.generationId === 'string' ? { generationId: raw.generationId } : {}),
     ...(typeof raw.approvalFingerprint === 'string'
       ? { approvalFingerprint: raw.approvalFingerprint }
@@ -552,6 +804,10 @@ export async function writeJsonFrameSequenceToWorkDir(
     expectedDuration: payload.expectedDuration,
     frameFormat: payload.frameFormat || 'jpeg',
     audioByteLength: audioBuffer.length,
+    backgroundMusicAsset: payload.backgroundMusicAsset,
+    musicVolume: payload.musicVolume,
+    musicStartOffsetSec: payload.musicStartOffsetSec,
+    transitionCueTimestampsSec: payload.transitionCueTimestampsSec,
     generationId: payload.generationId,
     approvalFingerprint: payload.approvalFingerprint,
     mediaRightsFingerprint: payload.mediaRightsFingerprint,
@@ -589,6 +845,10 @@ export async function muxFrameSequenceToMp4(params: {
   fps: number;
   expectedDuration: number;
   skipAudioLoudnorm?: boolean;
+  backgroundMusicPath?: string | null;
+  musicVolume?: number;
+  musicStartOffsetSec?: number;
+  transitionCueTimestampsSec?: number[];
   timeoutMs?: number;
   sigkillDelayMs?: number;
   abortSignal?: AbortSignal;
@@ -601,44 +861,18 @@ export async function muxFrameSequenceToMp4(params: {
     params.timeoutMs ?? getPositiveEnvInt('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS);
   const sigkillDelayMs =
     params.sigkillDelayMs ?? getPositiveEnvInt('FFMPEG_SIGKILL_DELAY_MS', DEFAULT_SIGKILL_DELAY_MS);
-  const normalizedFramePattern = normalizeFfmpegPath(params.framePattern);
-  const normalizedAudioPath = normalizeFfmpegPath(params.audioPath);
-  const normalizedOutputPath = normalizeFfmpegPath(params.outputPath);
-
-  const ffmpegArgs = [
-    '-y',
-    '-start_number',
-    '0',
-    '-framerate',
-    String(params.fps),
-    '-i',
-    normalizedFramePattern,
-    '-i',
-    normalizedAudioPath,
-    '-map',
-    '0:v:0',
-    '-map',
-    '1:a:0',
-    '-vf',
-    'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-    '-c:v',
-    'libx264',
-    '-crf',
-    '18',
-    '-preset',
-    'fast',
-    '-pix_fmt',
-    'yuv420p',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '192k',
-    ...(params.skipAudioLoudnorm ? [] : ['-af', EXPORT_LOUDNORM_FILTER]),
-    '-shortest',
-    '-movflags',
-    '+faststart',
-    normalizedOutputPath,
-  ];
+  const ffmpegArgs = buildMuxFfmpegArgs({
+    framePattern: params.framePattern,
+    audioPath: params.audioPath,
+    outputPath: params.outputPath,
+    fps: params.fps,
+    expectedDuration: params.expectedDuration,
+    skipAudioLoudnorm: params.skipAudioLoudnorm,
+    backgroundMusicPath: params.backgroundMusicPath,
+    musicVolume: params.musicVolume,
+    musicStartOffsetSec: params.musicStartOffsetSec,
+    transitionCueTimestampsSec: params.transitionCueTimestampsSec,
+  });
 
   console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} (${params.fps} FPS)`);
   const ffmpegResult = await activeCommandRunner(ffmpegPath, ffmpegArgs, {
@@ -1166,6 +1400,8 @@ export async function handleTranscodeRequest(
           ? headerExpectedDuration
           : header.expectedDuration;
 
+      const backgroundMusicPath = resolveBundledAudioAssetPath(header.backgroundMusicAsset);
+
       const { probe } = await muxFrameSequenceToMp4({
         framePattern,
         audioPath,
@@ -1173,6 +1409,10 @@ export async function handleTranscodeRequest(
         fps: header.fps,
         expectedDuration,
         skipAudioLoudnorm: true,
+        backgroundMusicPath,
+        musicVolume: header.musicVolume,
+        musicStartOffsetSec: header.musicStartOffsetSec,
+        transitionCueTimestampsSec: header.transitionCueTimestampsSec,
         abortSignal: abortController.signal,
       });
 
@@ -1468,12 +1708,18 @@ export async function handleTranscodeRequest(
         ? headerExpectedDuration
         : header.expectedDuration;
 
+    const backgroundMusicPath = resolveBundledAudioAssetPath(header.backgroundMusicAsset);
+
     const { probe } = await muxFrameSequenceToMp4({
       framePattern,
       audioPath,
       outputPath,
       fps: header.fps,
       expectedDuration,
+      backgroundMusicPath,
+      musicVolume: header.musicVolume,
+      musicStartOffsetSec: header.musicStartOffsetSec,
+      transitionCueTimestampsSec: header.transitionCueTimestampsSec,
       abortSignal: abortController.signal,
     });
 

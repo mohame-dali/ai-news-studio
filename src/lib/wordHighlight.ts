@@ -1,5 +1,7 @@
 import { motionConfig, type MotionPreset } from "@/config/motionConfig";
-import type { SegmentAudioAlignment, WordCue } from "@/types";
+import type { SegmentAudioAlignment, WordCue, WordTimingSpan } from "@/types";
+
+export type { WordTimingSpan };
 
 export interface TimedWord {
   text: string;
@@ -11,6 +13,16 @@ export interface WordHighlightState {
   wordIndex: number;
   scale: number;
   highlighted: boolean;
+}
+
+export interface PhraseWindow {
+  windowIndex: number;
+  startIndex: number;
+  endIndex: number;
+  words: TimedWord[];
+  text: string;
+  startSec: number;
+  endSec: number;
 }
 
 function roundMs(value: number): number {
@@ -28,6 +40,145 @@ export function wordCuesToTimedWords(cues?: WordCue[] | null): TimedWord[] {
     offsetSec: Math.max(0, roundMs(cue.start)),
     durationSec: Math.max(0, roundMs(cue.end - cue.start)),
   }));
+}
+
+export function wordTimingsToTimedWords(timings?: WordTimingSpan[] | null): TimedWord[] {
+  if (!Array.isArray(timings) || timings.length === 0) return [];
+  return timings.map((t) => {
+    const startSec = Math.max(0, roundMs(t.startSec));
+    const endSec = Math.max(startSec, roundMs(t.endSec));
+    return {
+      text: t.word,
+      offsetSec: startSec,
+      durationSec: roundMs(Math.max(0, endSec - startSec)),
+    };
+  });
+}
+
+export function timedWordsToWordTimings(
+  words?: TimedWord[] | null,
+  maxDurationSec?: number
+): WordTimingSpan[] {
+  if (!Array.isArray(words) || words.length === 0) return [];
+  const cap =
+    typeof maxDurationSec === "number" && Number.isFinite(maxDurationSec) && maxDurationSec > 0
+      ? roundMs(maxDurationSec)
+      : undefined;
+  let prevEnd = 0;
+  return words.map((w) => {
+    const rawStart = Math.max(prevEnd, roundMs(w.offsetSec));
+    const rawEnd = Math.max(rawStart, roundMs(w.offsetSec + Math.max(0, w.durationSec)));
+    const startSec = cap !== undefined ? Math.min(cap, rawStart) : rawStart;
+    const endSec = cap !== undefined ? Math.min(cap, Math.max(startSec, rawEnd)) : rawEnd;
+    prevEnd = endSec;
+    return {
+      word: w.text,
+      startSec,
+      endSec,
+    };
+  });
+}
+
+export function wordCuesToWordTimings(
+  cues?: WordCue[] | null,
+  maxDurationSec?: number
+): WordTimingSpan[] {
+  if (!Array.isArray(cues) || cues.length === 0) return [];
+  const cap =
+    typeof maxDurationSec === "number" && Number.isFinite(maxDurationSec) && maxDurationSec > 0
+      ? roundMs(maxDurationSec)
+      : undefined;
+  let prevEnd = 0;
+  return cues.map((cue) => {
+    const rawStart = Math.max(prevEnd, roundMs(cue.start));
+    const rawEnd = Math.max(rawStart, roundMs(cue.end));
+    const startSec = cap !== undefined ? Math.min(cap, rawStart) : rawStart;
+    const endSec = cap !== undefined ? Math.min(cap, Math.max(startSec, rawEnd)) : rawEnd;
+    prevEnd = endSec;
+    return {
+      word: cue.word,
+      startSec,
+      endSec,
+    };
+  });
+}
+
+/**
+ * Deterministic proportional fallback word-timing estimator for segments
+ * synthesized by Kokoro, Piper, custom recordings, or browser speech.
+ * Guarantees monotonic, non-overlapping spans covering [0, safeDuration].
+ */
+export function estimateProportionalWordTimings(
+  text: string,
+  durationSeconds: number
+): WordTimingSpan[] {
+  const safeDuration =
+    typeof durationSeconds === "number" && Number.isFinite(durationSeconds) && durationSeconds > 0
+      ? roundMs(durationSeconds)
+      : 0;
+  const tokens = getSubtitleTokens(text);
+  if (!tokens.length || safeDuration <= 0) return [];
+
+  const weights = tokens.map((tok) => {
+    const lexLen = tok.replace(/[^\p{L}\p{N}]/gu, "").length;
+    return Math.max(2, lexLen || [...tok].length);
+  });
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || tokens.length;
+
+  let cursor = 0;
+  let prevEnd = 0;
+  return tokens.map((token, idx) => {
+    const share = (weights[idx] / totalWeight) * safeDuration;
+    const startSec = Math.min(safeDuration, Math.max(prevEnd, roundMs(cursor)));
+    cursor += share;
+    const endSec =
+      idx === tokens.length - 1
+        ? safeDuration
+        : Math.min(safeDuration, Math.max(startSec, roundMs(cursor)));
+    prevEnd = endSec;
+    return {
+      word: token,
+      startSec,
+      endSec,
+    };
+  });
+}
+
+export function rescaleWordTimings(
+  timings: WordTimingSpan[],
+  targetDurationSec: number
+): WordTimingSpan[] {
+  if (!Array.isArray(timings) || timings.length === 0) return [];
+  const target =
+    typeof targetDurationSec === "number" && Number.isFinite(targetDurationSec) && targetDurationSec > 0
+      ? roundMs(targetDurationSec)
+      : 0;
+  if (target <= 0) {
+    return timings.map((w) => ({ word: w.word, startSec: 0, endSec: 0 }));
+  }
+  const baseDuration = timings[timings.length - 1]?.endSec || 0;
+  if (baseDuration <= 0) {
+    return estimateProportionalWordTimings(
+      timings.map((w) => w.word).join(" "),
+      target
+    );
+  }
+  const scale = target / baseDuration;
+  let prevEnd = 0;
+  return timings.map((w, idx) => {
+    const startSec = Math.min(target, Math.max(prevEnd, roundMs(w.startSec * scale)));
+    const scaledEnd =
+      idx === timings.length - 1 && w.endSec >= baseDuration - 0.05
+        ? target
+        : roundMs(w.endSec * scale);
+    const endSec = Math.min(target, Math.max(startSec, scaledEnd));
+    prevEnd = endSec;
+    return {
+      word: w.word,
+      startSec,
+      endSec,
+    };
+  });
 }
 
 export function timedWordsToWordCues(
@@ -62,42 +213,16 @@ export function buildEstimatedAudioAlignment(
     typeof durationSeconds === "number" && Number.isFinite(durationSeconds) && durationSeconds > 0
       ? roundMs(durationSeconds)
       : 0;
-  const tokens = getSubtitleTokens(text);
-  const characterCount = [...text.replace(/\s+/gu, "")].length;
-  if (!tokens.length || safeDuration <= 0 || characterCount === 0) {
-    return {
-      audioDuration: safeDuration,
-      alignmentSource: "estimated",
-      words: [],
-    };
-  }
-  let consumedCharacters = 0;
-  const words: WordCue[] = tokens.map((token, idx) => {
-    const tokenCharacters = [...token].length;
-    const start = Math.min(
-      safeDuration,
-      Math.max(0, roundMs((consumedCharacters / characterCount) * safeDuration))
-    );
-    consumedCharacters += tokenCharacters;
-    const end =
-      idx === tokens.length - 1
-        ? safeDuration
-        : Math.min(
-            safeDuration,
-            Math.max(start, roundMs((consumedCharacters / characterCount) * safeDuration))
-          );
-    return {
-      word: token,
-      start,
-      end,
-      confidence: 0.5,
-    };
-  });
-
+  const spans = estimateProportionalWordTimings(text, safeDuration);
   return {
     audioDuration: safeDuration,
     alignmentSource: "estimated",
-    words,
+    words: spans.map((s) => ({
+      word: s.word,
+      start: s.startSec,
+      end: s.endSec,
+      confidence: 0.5,
+    })),
   };
 }
 
@@ -275,15 +400,129 @@ export function getWordTimings(
   });
 }
 
+export function resolveActiveWordIndex(
+  words: TimedWord[],
+  timeSeconds: number,
+  maxHoldGapSec = 0.35
+): number {
+  if (!Array.isArray(words) || words.length === 0) return -1;
+  const t = Math.max(0, timeSeconds);
+  const exact = words.findIndex(
+    (word) => t >= word.offsetSec && t < word.offsetSec + word.durationSec
+  );
+  if (exact >= 0) return exact;
+
+  // Hold the previous word smoothly across brief inter-word breath gaps
+  for (let i = words.length - 1; i >= 0; i--) {
+    const endSec = words[i].offsetSec + words[i].durationSec;
+    if (t >= endSec) {
+      const nextStart = i + 1 < words.length ? words[i + 1].offsetSec : endSec + maxHoldGapSec;
+      if (t - endSec <= maxHoldGapSec && t < nextStart) {
+        return i;
+      }
+      break;
+    }
+  }
+  return -1;
+}
+
+export function buildPhraseWindows(
+  words: TimedWord[],
+  minWords = 4,
+  maxWords = 6
+): PhraseWindow[] {
+  if (!Array.isArray(words) || words.length === 0) return [];
+  const safeMin = Math.max(2, Math.floor(minWords));
+  const safeMax = Math.max(safeMin, Math.floor(maxWords));
+  const total = words.length;
+
+  const pushWindow = (acc: PhraseWindow[], start: number, end: number) => {
+    const slice = words.slice(start, end);
+    if (slice.length === 0) return;
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    acc.push({
+      windowIndex: acc.length,
+      startIndex: start,
+      endIndex: end,
+      words: slice,
+      text: slice.map((w) => w.text).join(" "),
+      startSec: first.offsetSec,
+      endSec: roundMs(last.offsetSec + last.durationSec),
+    });
+  };
+
+  const windows: PhraseWindow[] = [];
+  if (total <= safeMax) {
+    pushWindow(windows, 0, total);
+    return windows;
+  }
+
+  // Choose balanced chunk count targeting ~5 words per window while keeping chunks in [4..6] for total >= 8
+  const minChunks = Math.ceil(total / safeMax);
+  const maxChunks = Math.max(minChunks, Math.floor(total / safeMin));
+  const idealChunks = Math.ceil(total / 5);
+  const chunkCount = Math.min(maxChunks, Math.max(minChunks, idealChunks));
+
+  const baseSize = Math.floor(total / chunkCount);
+  const remainder = total % chunkCount;
+  let cursor = 0;
+  for (let i = 0; i < chunkCount; i++) {
+    const size = baseSize + (i < remainder ? 1 : 0);
+    const nextCursor = Math.min(total, cursor + size);
+    pushWindow(windows, cursor, nextCursor);
+    cursor = nextCursor;
+  }
+  return windows;
+}
+
+export function selectActivePhraseWindow(
+  words: TimedWord[],
+  timeSeconds: number,
+  options: { minWords?: number; maxWords?: number } = {}
+): (PhraseWindow & { activeGlobalWordIndex: number; activeLocalWordIndex: number }) | null {
+  const windows = buildPhraseWindows(words, options.minWords ?? 4, options.maxWords ?? 6);
+  if (windows.length === 0) return null;
+
+  const activeWordIdx = resolveActiveWordIndex(words, timeSeconds);
+  let chosen = windows[0];
+
+  if (activeWordIdx >= 0) {
+    const match = windows.find(
+      (w) => activeWordIdx >= w.startIndex && activeWordIdx < w.endIndex
+    );
+    if (match) chosen = match;
+  } else if (timeSeconds >= windows[windows.length - 1].startSec) {
+    chosen = windows[windows.length - 1];
+  } else {
+    const t = Math.max(0, timeSeconds);
+    for (let i = windows.length - 1; i >= 0; i--) {
+      if (t >= windows[i].startSec) {
+        chosen = windows[i];
+        break;
+      }
+    }
+  }
+
+  const activeLocalWordIndex =
+    activeWordIdx >= chosen.startIndex && activeWordIdx < chosen.endIndex
+      ? activeWordIdx - chosen.startIndex
+      : -1;
+
+  return {
+    ...chosen,
+    activeGlobalWordIndex: activeWordIdx,
+    activeLocalWordIndex,
+  };
+}
+
 export function getWordHighlightState(
   words: TimedWord[],
   timeSeconds: number,
   preset: MotionPreset,
   popScaleOverride?: number,
 ): WordHighlightState {
-  const index = words.findIndex(
-    (word) => timeSeconds >= word.offsetSec && timeSeconds < word.offsetSec + word.durationSec,
-  );
+  const index = resolveActiveWordIndex(words, timeSeconds);
   const settings = motionConfig.presets[preset];
   const targetPopScale =
     typeof popScaleOverride === "number" && Number.isFinite(popScaleOverride)
@@ -292,7 +531,7 @@ export function getWordHighlightState(
   if (index < 0 || !settings.pop) {
     return { wordIndex: index, scale: 1, highlighted: index >= 0 && settings.colourHighlight };
   }
-  const elapsed = timeSeconds - words[index].offsetSec;
+  const elapsed = Math.max(0, timeSeconds - words[index].offsetSec);
   const progress = Math.min(elapsed / motionConfig.popDurationSeconds, 1);
   const pop = Math.sin(progress * Math.PI);
   return {

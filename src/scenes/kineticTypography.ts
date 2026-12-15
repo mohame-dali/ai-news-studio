@@ -11,6 +11,7 @@ import {
   fitTextBoxToSafeArea,
   getWordHighlightState,
   reconcileTimedWordsToDisplayTokens,
+  selectActivePhraseWindow,
   type SafeTextBox,
   type TimedWord,
 } from "@/lib/wordHighlight";
@@ -36,6 +37,7 @@ export interface SubtitleRenderOptions {
   backgroundColor?: string;
   textColor?: string;
   highlightColor?: string;
+  phraseWindow?: boolean | { minWords?: number; maxWords?: number };
 }
 
 /**
@@ -109,19 +111,39 @@ export function drawKineticSubtitles(
     words,
     Math.max(0.5, segmentDuration)
   );
+  const usePhraseWindow = Boolean(options.phraseWindow);
+  const windowConfig =
+    typeof options.phraseWindow === "object" && options.phraseWindow !== null
+      ? options.phraseWindow
+      : {};
+  const activePhrase = usePhraseWindow
+    ? selectActivePhraseWindow(timedWords, Math.max(0, segmentTime), {
+        minWords: windowConfig.minWords ?? 4,
+        maxWords: windowConfig.maxWords ?? 6,
+      })
+    : null;
+  const activeWordsForRender = activePhrase ? activePhrase.words : timedWords;
+  const effectiveSourceText = activePhrase ? activePhrase.text : trimmed;
+
   const highlightState = getWordHighlightState(
-    timedWords,
+    activeWordsForRender,
     Math.max(0, segmentTime),
     motionPreset,
     sub.popScale
   );
+
+  const needsDarkWordChip =
+    /^#(?:facc15|ffe500)$/i.test(highlightColor.trim()) &&
+    /^#(?:fdfaf3|ffffff|f8fafc|faf7f0)$/i.test(backgroundColor.trim());
 
   if (sub.layoutMode === "per-line-pills") {
     const safeZone = getSafeZoneRect(canvasWidth, canvasHeight);
     const socialGrid = getSocialSafeZoneGrid(canvasWidth, canvasHeight, safeZone);
     const subtitleBand = socialGrid.subtitleZone;
     const maxSafeBoxHeight = safeZone.height * (isVertical ? 0.44 : 0.48);
-    const displayText = sub.uppercase ? trimmed.toUpperCase() : trimmed;
+    const displayText = sub.uppercase
+      ? effectiveSourceText.toUpperCase()
+      : effectiveSourceText;
     const maxCandidateWidth = Math.min(subtitleBand.width * 0.94, canvasWidth * 0.78);
 
     ctx.save();
@@ -269,9 +291,20 @@ export function drawKineticSubtitles(
 
         ctx.textAlign = "center";
         if (isActiveWord && highlightState.highlighted) {
-          ctx.fillStyle = highlightColor;
-          ctx.shadowColor = sub.highlightGlowColor;
-          ctx.shadowBlur = 4;
+          if (needsDarkWordChip) {
+            const chipPadX = Math.max(4, Math.round(effectiveFontSize * 0.18));
+            const chipW = tokenWidth + chipPadX * 2;
+            const chipH = Math.max(effectiveFontSize + 6, pillH - Math.max(4, Math.round(padY * 0.45)));
+            ctx.fillStyle = "#0D0D09";
+            ctx.beginPath();
+            ctx.roundRect(-chipW / 2, -chipH / 2 - 0.5, chipW, chipH, Math.max(4, sub.boxRadius - 1));
+            ctx.fill();
+            ctx.fillStyle = highlightColor;
+          } else {
+            ctx.fillStyle = highlightColor;
+            ctx.shadowColor = sub.highlightGlowColor;
+            ctx.shadowBlur = 4;
+          }
         } else {
           ctx.fillStyle = textColor;
         }
@@ -316,7 +349,12 @@ export function drawKineticSubtitles(
       scaleFactor < 1
         ? Math.round(sub.maxCharsPerLine / scaleFactor)
         : sub.maxCharsPerLine;
-    allLines = wrapCanvasLines(ctx, trimmed, maxCandidateWidth, effectiveMaxChars);
+    allLines = wrapCanvasLines(
+      ctx,
+      effectiveSourceText,
+      maxCandidateWidth,
+      effectiveMaxChars
+    );
     const totalH = allLines.length * lineHeight + padY * 2;
     const fitsSubtitleBand =
       !(isVertical && placement === "bottom") || totalH <= subtitleBand.height;

@@ -13,9 +13,12 @@ import {
   isVectorOrDataScene,
 } from "@/lib/renderedMedia";
 import {
+  estimateProportionalWordTimings,
   isTimedWordsCompatibleWithText,
   rescaleSegmentAudioAlignment,
+  rescaleWordTimings,
   wordCuesToTimedWords,
+  wordTimingsToTimedWords,
   type SafeTextBox,
 } from "@/lib/wordHighlight";
 import {
@@ -378,17 +381,39 @@ export function renderFrameAtTime(
   const runtimeWords = isTimedWordsCompatibleWithText(rawRuntimeWords, cleanCaption)
     ? rawRuntimeWords
     : undefined;
+  const compatibleWordTimings =
+    seg.wordTimings &&
+    seg.wordTimings.length > 0 &&
+    isTimedWordsCompatibleWithText(seg.wordTimings, cleanCaption)
+      ? seg.wordTimings
+      : undefined;
+  const compatibleAudioAlignment =
+    seg.audioAlignment?.words?.length &&
+    isTimedWordsCompatibleWithText(seg.audioAlignment.words, cleanCaption)
+      ? seg.audioAlignment
+      : undefined;
+
   const segWords =
     runtimeWords && runtimeWords.length > 0
       ? runtimeWords
-      : isTimedWordsCompatibleWithText(seg.audioAlignment?.words, cleanCaption) &&
-        seg.audioAlignment?.words?.length
-      ? wordCuesToTimedWords(
-          seg.audioAlignment.audioDuration > 0 &&
-            Math.abs(seg.audioAlignment.audioDuration - segDuration) > 0.02
-            ? rescaleSegmentAudioAlignment(seg.audioAlignment, segDuration).words
-            : seg.audioAlignment.words
+      : compatibleWordTimings
+      ? wordTimingsToTimedWords(
+          (() => {
+            const lastEnd = compatibleWordTimings[compatibleWordTimings.length - 1]?.endSec ?? 0;
+            return lastEnd > 0 && Math.abs(lastEnd - segDuration) > 0.02
+              ? rescaleWordTimings(compatibleWordTimings, segDuration)
+              : compatibleWordTimings;
+          })()
         )
+      : compatibleAudioAlignment
+      ? wordCuesToTimedWords(
+          compatibleAudioAlignment.audioDuration > 0 &&
+            Math.abs(compatibleAudioAlignment.audioDuration - segDuration) > 0.02
+            ? rescaleSegmentAudioAlignment(compatibleAudioAlignment, segDuration).words
+            : compatibleAudioAlignment.words
+        )
+      : cleanCaption.trim()
+      ? wordTimingsToTimedWords(estimateProportionalWordTimings(cleanCaption, segDuration))
       : undefined;
 
   const resolvedChannelLogoUrl =
@@ -729,6 +754,7 @@ export function renderFrameAtTime(
   const textColor = isE24Style
     ? styleTokens.subtitle.textColor
     : playerConfig?.colors?.text?.text || styleTokens.subtitle.textColor;
+  const subtitlePlacement = seg.style || "bottom";
   const renderedSubtitleBox = cleanCaption.trim()
     ? drawKineticSubtitles(ctx, {
         text: cleanCaption,
@@ -737,12 +763,13 @@ export function renderFrameAtTime(
         segmentDuration: segDuration,
         canvasWidth: width,
         canvasHeight: height,
-        placement: seg.style || "bottom",
+        placement: subtitlePlacement,
         motionPreset,
         stylePreset: effectiveStylePreset,
         backgroundColor: textBgColor,
         textColor,
-        highlightColor: styleTokens.subtitle.highlightColor,
+        highlightColor: motionConfig.editorialTheme.accent.highlightYellow.toUpperCase(),
+        phraseWindow: subtitlePlacement === "bottom" ? { minWords: 4, maxWords: 6 } : false,
       })
     : null;
 

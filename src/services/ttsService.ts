@@ -5,11 +5,17 @@
  */
 
 import { getDefaultTtsVoice, motionConfig } from "@/config/motionConfig";
-import type { CustomAudioType, SegmentAudioAlignment, Tab } from "@/types";
+import type {
+  CustomAudioType,
+  SegmentAudioAlignment,
+  Tab,
+  WordTimingSpan,
+} from "@/types";
 import { getAudioBlobRecord } from "@/lib/indexedDbStorage";
 import {
   buildEstimatedAudioAlignment,
   wordCuesToTimedWords,
+  wordCuesToWordTimings,
 } from "@/lib/wordHighlight";
 import {
   type AudioBufferLike,
@@ -45,6 +51,7 @@ export interface TtsSpeechData {
   audioBase64: string;
   durationSec: number;
   words: TtsWord[];
+  wordTimings?: WordTimingSpan[];
   alignment?: SegmentAudioAlignment;
   mimeType: string;
   voice: string;
@@ -228,6 +235,7 @@ export async function fetchEdgeTts(
       audioBase64: "",
       durationSec: 0,
       words: [],
+      wordTimings: [],
       mimeType: "audio/mp3",
       voice: effectiveVoice,
     };
@@ -286,11 +294,16 @@ export async function fetchEdgeTts(
         Array.isArray(data.words) && data.words.length > 0
           ? data.words
           : wordCuesToTimedWords(fallbackAlignment.words);
+      const wordTimings =
+        Array.isArray(data.wordTimings) && data.wordTimings.length > 0
+          ? (data.wordTimings as WordTimingSpan[])
+          : wordCuesToWordTimings(fallbackAlignment.words, durationSec);
 
       const speechData: TtsSpeechData = {
         audioBase64: data.audioBase64,
         durationSec,
         words,
+        wordTimings,
         alignment: fallbackAlignment,
         mimeType: data.mimeType || "audio/mp3",
         voice: typeof data.voice === "string" && data.voice.trim() ? data.voice : voice,
