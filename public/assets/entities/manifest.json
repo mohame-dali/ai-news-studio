@@ -1,0 +1,192 @@
+{
+  "schemaVersion": "1.0",
+  "description": "Local offline-first open-source entity media vault for recurring public institutions and landmarks.",
+  "entities": [
+    {
+      "key": "elysee",
+      "label": "Palais de l'Élysée",
+      "aliases": [
+        "palais de l'elysee",
+        "elysee",
+        "presidence francaise",
+        "presidence de la republique"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/palais_elysee.svg",
+      "thumbnail": "/assets/entities/palais_elysee.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "wikimedia",
+      "author": "Archives institutionnelles françaises",
+      "license": "Public Domain",
+      "licenseUrl": "https://creativecommons.org/publicdomain/mark/1.0/",
+      "source": "Wikimedia Commons",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/Palais_de_l%27%C3%89lys%C3%A9e",
+      "attribution": "Wikimedia Commons • Archives institutionnelles françaises • Public Domain"
+    },
+    {
+      "key": "assemblee-nationale",
+      "label": "Assemblée nationale",
+      "aliases": [
+        "assemblee nationale",
+        "palais bourbon",
+        "parlement francais",
+        "deputes"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/assemblee_nationale.svg",
+      "thumbnail": "/assets/entities/assemblee_nationale.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "wikimedia",
+      "author": "Archives parlementaires",
+      "license": "CC0 1.0",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "source": "Wikimedia Commons",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/Palais_Bourbon",
+      "attribution": "Wikimedia Commons • Archives parlementaires • CC0 1.0"
+    },
+    {
+      "key": "parlement-europeen",
+      "label": "Parlement européen",
+      "aliases": [
+        "parlement europeen",
+        "union europeenne",
+        "strasbourg",
+        "bruxelles",
+        "commission europeenne"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/parlement_europeen.svg",
+      "thumbnail": "/assets/entities/parlement_europeen.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "wikimedia",
+      "author": "Parlement européen",
+      "license": "CC BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "source": "Wikimedia Commons",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/European_Parliament",
+      "attribution": "Wikimedia Commons • Parlement européen • CC BY 4.0"
+    },
+    {
+      "key": "bce",
+      "label": "Banque centrale européenne",
+      "aliases": [
+        "banque centrale europeenne",
+        "bce",
+        "eurotower",
+        "francfort",
+        "zone euro"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/bce_francfort.svg",
+      "thumbnail": "/assets/entities/bce_francfort.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "wikimedia",
+      "author": "Archives BCE Francfort",
+      "license": "CC BY-SA 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "source": "Wikimedia Commons",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/European_Central_Bank",
+      "attribution": "Wikimedia Commons • Archives BCE Francfort • CC BY-SA 4.0"
+    },
+    {
+      "key": "tour-eiffel",
+      "label": "Tour Eiffel · Paris",
+      "aliases": [
+        "tour eiffel",
+        "paris",
+        "champ de mars"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/tour_eiffel.svg",
+      "thumbnail": "/assets/entities/tour_eiffel.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "wikimedia",
+      "author": "Archives Paris",
+      "license": "Public Domain",
+      "licenseUrl": "https://creativecommons.org/publicdomain/mark/1.0/",
+      "source": "Wikimedia Commons",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/Tour_Eiffel",
+      "attribution": "Wikimedia Commons • Archives Paris • Public Domain"
+    },
+    {
+      "key": "onu",
+      "label": "Siège des Nations unies",
+      "aliases": [
+        "onu",
+        "nations unies",
+        "conseil de securite",
+        "united nations"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/onu_new_york.svg",
+      "thumbnail": "/assets/entities/onu_new_york.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "wikimedia",
+      "author": "UN Archives",
+      "license": "Public Domain",
+      "licenseUrl": "https://creativecommons.org/publicdomain/mark/1.0/",
+      "source": "Wikimedia Commons",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/United_Nations_Headquarters",
+      "attribution": "Wikimedia Commons • UN Archives • Public Domain"
+    },
+    {
+      "key": "maison-blanche",
+      "label": "Maison-Blanche",
+      "aliases": [
+        "maison blanche",
+        "maison-blanche",
+        "white house",
+        "washington"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/maison_blanche.svg",
+      "thumbnail": "/assets/entities/maison_blanche.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "wikimedia",
+      "author": "White House Photo Office",
+      "license": "Public Domain",
+      "licenseUrl": "https://creativecommons.org/publicdomain/mark/1.0/",
+      "source": "Wikimedia Commons",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/White_House",
+      "attribution": "Wikimedia Commons • White House Photo Office • Public Domain"
+    },
+    {
+      "key": "nasa",
+      "label": "NASA · Centre spatial",
+      "aliases": [
+        "nasa",
+        "cap canaveral",
+        "kennedy space center",
+        "houston",
+        "artemis"
+      ],
+      "entityType": "where",
+      "mediaRole": "documentary-photo",
+      "url": "/assets/entities/nasa_centre_spatial.svg",
+      "thumbnail": "/assets/entities/nasa_centre_spatial.svg",
+      "width": 1200,
+      "height": 800,
+      "provider": "nasa",
+      "author": "NASA",
+      "license": "Public Domain",
+      "licenseUrl": "https://www.nasa.gov/multimedia/guidelines/index.html",
+      "source": "NASA",
+      "sourceUrl": "https://images.nasa.gov/",
+      "attribution": "NASA • Public Domain"
+    }
+  ]
+}

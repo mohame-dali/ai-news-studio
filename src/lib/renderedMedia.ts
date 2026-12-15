@@ -137,7 +137,14 @@ export function hasKnownVerifiedLicense(license?: string | null): boolean {
 export function isOpenCommonsLicense(license?: string | null): boolean {
   if (!hasKnownVerifiedLicense(license)) return false;
   const normalized = normalizeLicenseText(license);
-  return /^(cc[\s-]?0|cc[\s-]?by(?!-nc|-nd)|public domain|domaine public|pdm|etalab|licence ouverte)/i.test(
+  if (
+    /\b(?:nc|nd|non-?commercial|no-?derivatives?|sans modification)\b|(?:by-nc|by-nd|nc-nd|nc-sa)/i.test(
+      normalized
+    )
+  ) {
+    return false;
+  }
+  return /^(cc[\s-]?(?:0|zero|by(?:\s|$|-sa|[\s\d.])|sa)|creative\s+commons(?:\s+(?:cc0|zero|by|attribution))?|public domain|domaine public|pd(?:-|\b)|pdm|etalab|licence ouverte)/i.test(
     normalized
   );
 }
@@ -526,10 +533,13 @@ function inferMediaSource(media: MediaAssetType): string {
         return "Openverse";
       case "wikimedia":
         return "Wikimedia Commons";
+      case "nasa":
+        return "NASA";
       case "generated":
         return "ComfyUI (IA locale)";
     }
   }
+  if (url.includes("nasa.gov")) return "NASA";
   if (url.includes("wikimedia")) return "Wikimedia Commons";
   if (url.includes("openverse")) return "Openverse";
   if (url.includes("pixabay.com")) return "Pixabay";
@@ -574,20 +584,24 @@ export function formatMediaAttributionText(
     "provider" in media && media.provider
       ? media.provider === "wikimedia"
         ? "Wikimedia Commons"
-        : media.provider === "openverse"
-          ? "Openverse"
-          : media.provider === "pixabay"
-            ? "Pixabay"
-            : media.provider === "unsplash"
-              ? "Unsplash"
-              : media.provider === "europeana"
-                ? "Europeana"
-                : "ComfyUI (IA locale)"
+        : media.provider === "nasa"
+          ? "NASA"
+          : media.provider === "openverse"
+            ? "Openverse"
+            : media.provider === "pixabay"
+              ? "Pixabay"
+              : media.provider === "unsplash"
+                ? "Unsplash"
+                : media.provider === "europeana"
+                  ? "Europeana"
+                  : "ComfyUI (IA locale)"
       : "";
   const source =
     media.source?.trim() ||
     providerSource ||
-    (url.includes("wikimedia")
+    (url.includes("nasa.gov")
+      ? "NASA"
+      : url.includes("wikimedia")
       ? "Wikimedia Commons"
       : url.includes("openverse")
       ? "Openverse"

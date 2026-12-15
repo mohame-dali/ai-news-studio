@@ -26,7 +26,17 @@ export type MediaProviderId =
   | 'europeana'
   | 'openverse'
   | 'wikimedia'
+  | 'nasa'
   | 'generated';
+
+export const OPEN_SOURCE_MEDIA_ALLOWED_HOSTS = [
+  'fr.wikipedia.org',
+  'en.wikipedia.org',
+  'commons.wikimedia.org',
+  'upload.wikimedia.org',
+  'images-api.nasa.gov',
+  'images-assets.nasa.gov',
+] as const;
 
 export type MediaProvenance =
   | 'VERIFIED_PRESS'
@@ -80,6 +90,7 @@ export interface NormalizedMediaItem extends MediaAsset {
     | 'explanatory_illustration'
     | 'map_or_data_viz'
     | 'ai_reconstruction';
+  mediaRole?: 'documentary-photo' | 'split-comparison' | 'leader-portrait';
 }
 
 export type OpenverseMediaItem = NormalizedMediaItem;
@@ -87,6 +98,7 @@ export type OpenverseMediaItem = NormalizedMediaItem;
 export interface MediaProviderStatus {
   openverse: boolean;
   wikimedia: boolean;
+  nasa: boolean;
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
@@ -172,6 +184,7 @@ export function getMediaProvidersStatus(): MediaProviderStatus {
   return {
     openverse: true,
     wikimedia: true,
+    nasa: true,
     pixabay: Boolean(keys.pixabay),
     unsplash: Boolean(keys.unsplash),
     europeana: Boolean(keys.europeana),
@@ -296,12 +309,12 @@ async function fetchOpenverseQueued(
   return task;
 }
 
-function cleanHtml(htmlStr: string): string {
+export function cleanWikimediaHtml(htmlStr: string): string {
   if (!htmlStr) return '';
   return htmlStr
     .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
     .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
-    .replace(/<[^>]*>?/gm, '')
+    .replace(/<[^>]*>?/gm, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -312,6 +325,8 @@ function cleanHtml(htmlStr: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+const cleanHtml = cleanWikimediaHtml;
 
 export function classifyEuropeanaRights(rawRights?: string | null): {
   license: string;
@@ -417,12 +432,97 @@ export function classifyEuropeanaRights(rawRights?: string | null): {
   };
 }
 
-function isWikimediaEditorialAllowed(license: string): boolean {
-  const normalized = license.toLowerCase();
-  if (!normalized || /unknown|inconnue?|copyright|rights reserved|non-commercial|nc\b/i.test(normalized)) {
+export function isCommercialSafeWikimediaLicense(
+  license: string,
+  options: { commercialSafe?: boolean } = {}
+): boolean {
+  const commercialSafe = options.commercialSafe !== false;
+  const normalized = cleanWikimediaHtml(license || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!normalized) return false;
+  if (
+    /\b(unknown|inconnue?|copyright|copyrighted|fair\s*use|rights\s*reserved|all\s*rights\s*reserved|non-?commercial|no-?derivatives?|sans\s*modification)\b/i.test(
+      normalized
+    )
+  ) {
     return false;
   }
-  return /^(cc|public domain|pd|pdm|gfdl|fal|mit|bsd|apache|etalab)/i.test(normalized);
+  if (
+    commercialSafe &&
+    (/(?:^|[\s-])(?:nc|nd)(?:$|[\s-])|(?:by-nc|by-nd|nc-nd|nc-sa)/i.test(normalized))
+  ) {
+    return false;
+  }
+  return /^(cc[\s-]?(?:0|zero|by(?:\s|$|-sa|[\s\d.])|sa)|creative\s+commons(?:\s+(?:cc0|zero|by|attribution))?|public\s*domain|domaine\s*public|pd(?:-|\b)|pdm|gfdl|fal|mit|bsd|apache|etalab|licence\s*ouverte)/i.test(
+    normalized
+  );
+}
+
+export function isWikimediaEditorialAllowed(license: string): boolean {
+  return isCommercialSafeWikimediaLicense(license, { commercialSafe: true });
+}
+
+export interface ParsedWikimediaExtMetadata {
+  artist: string;
+  license: string;
+  licenseUrl: string;
+  description: string;
+  capturedAt?: string;
+  publishedAt?: string;
+  tags: string[];
+  locationHint?: string;
+}
+
+export function parseWikimediaExtMetadata(
+  extmetadata: Record<string, { value?: string }> | undefined,
+  fallbackTitle = ''
+): ParsedWikimediaExtMetadata {
+  const meta = extmetadata || {};
+  const rawArtist = meta.Artist?.value || meta.Credit?.value || '';
+  const artist = cleanHtml(rawArtist) || 'Contributeur Wikimedia Commons';
+  const license =
+    cleanHtml(
+      meta.LicenseShortName?.value ||
+        meta.License?.value ||
+        meta.UsageTerms?.value ||
+        ''
+    ) || 'Unknown';
+  const rawLicenseUrl = (meta.LicenseUrl?.value || '').trim();
+  const licenseUrl = /^https?:\/\//i.test(rawLicenseUrl)
+    ? rawLicenseUrl
+    : 'https://creativecommons.org/licenses/';
+  const description = cleanHtml(
+    meta.ImageDescription?.value ||
+      meta.ObjectName?.value ||
+      fallbackTitle.replace(/^File:/i, '') ||
+      ''
+  );
+  const capturedAt = cleanHtml(meta.DateTimeOriginal?.value || '') || undefined;
+  const publishedAt = cleanHtml(meta.DateTime?.value || '') || undefined;
+  const tags = cleanHtml(meta.Categories?.value || '')
+    .split('|')
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const locationParts = [
+    cleanHtml(meta.Location?.value || ''),
+    cleanHtml(meta.City?.value || ''),
+    cleanHtml(meta.Country?.value || ''),
+  ].filter(Boolean);
+  const locationHint =
+    locationParts.length > 0 ? Array.from(new Set(locationParts)).join(', ') : undefined;
+
+  return {
+    artist,
+    license,
+    licenseUrl,
+    description,
+    capturedAt,
+    publishedAt,
+    tags,
+    locationHint,
+  };
 }
 
 export async function searchOpenverseServer(
@@ -577,25 +677,124 @@ export async function searchOpenverseServer(
   return { ok: true, items, results: items };
 }
 
+function mapWikimediaPageToMediaItem(
+  page: any,
+  retrievedAt: string,
+  options: { commercialSafeOnly?: boolean; mediaRole?: NormalizedMediaItem['mediaRole'] } = {}
+): NormalizedMediaItem | null {
+  const info = page?.imageinfo?.[0];
+  if (!info || !info.url) return null;
+
+  const cleanUrl = String(info.url).split('?')[0].toLowerCase();
+  const isSupported =
+    cleanUrl.endsWith('.jpg') ||
+    cleanUrl.endsWith('.jpeg') ||
+    cleanUrl.endsWith('.png') ||
+    cleanUrl.endsWith('.webp') ||
+    cleanUrl.endsWith('.svg') ||
+    cleanUrl.endsWith('.mp4') ||
+    cleanUrl.endsWith('.webm');
+  if (!isSupported) return null;
+
+  const parsed = parseWikimediaExtMetadata(info.extmetadata, page.title || '');
+  const commercialSafe = isCommercialSafeWikimediaLicense(parsed.license, { commercialSafe: true });
+  if (options.commercialSafeOnly !== false && !commercialSafe) {
+    return null;
+  }
+
+  const cleanTitle = cleanHtml(String(page.title || 'Média Wikimedia').replace(/^File:/i, ''));
+  const isVideo = cleanUrl.endsWith('.mp4') || cleanUrl.endsWith('.webm');
+  const mediaId = String(page.pageid || info.url);
+  const sourceUrl =
+    (typeof info.descriptionurl === 'string' && /^https?:\/\//i.test(info.descriptionurl)
+      ? info.descriptionurl
+      : info.url) || info.url;
+  const width = typeof info.width === 'number' ? info.width : undefined;
+  const height = typeof info.height === 'number' ? info.height : undefined;
+  const isPortraitRatio = Boolean(width && height && height > width * 1.05);
+  const resolvedRole: NormalizedMediaItem['mediaRole'] | undefined =
+    options.mediaRole || (isPortraitRatio ? 'leader-portrait' : undefined);
+
+  return {
+    provider: 'wikimedia',
+    mediaId,
+    id: mediaId,
+    title: cleanTitle,
+    type: isVideo ? 'video' : 'image',
+    mediaType: isVideo ? 'video' : 'image',
+    url: info.url,
+    thumbnail: info.thumburl || info.url,
+    author: parsed.artist,
+    license: parsed.license,
+    licenseUrl: parsed.licenseUrl,
+    attribution: `Wikimedia Commons • ${parsed.artist} • ${parsed.license}`,
+    sourceUrl,
+    editorialUseAllowed: commercialSafe,
+    description: parsed.description,
+    width,
+    height,
+    source: 'Wikimedia Commons',
+    retrievedAt,
+    mediaCategory: 'documentary_archival',
+    ...(resolvedRole ? { mediaRole: resolvedRole } : {}),
+    ...(parsed.capturedAt ? { capturedAt: parsed.capturedAt } : {}),
+    ...(parsed.publishedAt ? { publishedAt: parsed.publishedAt } : {}),
+    ...(parsed.tags.length > 0 ? { tags: parsed.tags } : {}),
+    ...(parsed.locationHint ? { locationHint: parsed.locationHint } : {}),
+  };
+}
+
 export async function searchWikimediaServer(
   query: string,
-  limit = 10
+  limit = 10,
+  options: OpenverseServerOptions & { commercialSafeOnly?: boolean } = {}
 ): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
   const safeLimit = Math.min(20, Math.max(1, limit));
-  const cacheKey = `wikimedia::${safeLimit}::${query.toLowerCase()}`;
+  const commercialSafeOnly = options.commercialSafeOnly !== false;
+  const cacheKey = `wikimedia::${commercialSafeOnly ? 'cs' : 'all'}::${safeLimit}::${query.toLowerCase()}`;
   const cached = getCachedProviderResults(cacheKey);
   if (cached) {
     return { ok: true, items: cached };
   }
 
-  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&prop=imageinfo&iiprop=url|extmetadata|dimensions&iiurlwidth=800&gsrlimit=${safeLimit}&format=json`;
-  const wikiRes = await fetch(endpoint, {
-    headers: {
-      'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
-      Accept: 'application/json',
-    },
-    signal: AbortSignal.timeout(10000),
-  });
+  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&prop=imageinfo&iiprop=url|size|extmetadata&iiurlwidth=1000&gsrlimit=${safeLimit}&format=json`;
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+
+  let wikiRes: SafeFetchResponse;
+  try {
+    wikiRes = await fetchWithValidatedRedirects(endpoint, {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 5,
+      allowedPorts: [443],
+      allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+      headers: {
+        'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+        Accept: 'application/json',
+      },
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+  } catch (err) {
+    if (err instanceof SafeFetchError) {
+      return {
+        ok: false,
+        items: [],
+        status: err.statusCode,
+        error: err.message,
+      };
+    }
+    return {
+      ok: false,
+      items: [],
+      status: 502,
+      error: `Erreur réseau Wikimedia : ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 
   if (!wikiRes.ok) {
     return {
@@ -611,89 +810,365 @@ export async function searchWikimediaServer(
   const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
 
   const items: NormalizedMediaItem[] = pages
-    .map((page: any): NormalizedMediaItem | null => {
-      const info = page.imageinfo?.[0];
-      if (!info || !info.url) return null;
+    .map((page: any) => mapWikimediaPageToMediaItem(page, retrievedAt, { commercialSafeOnly }))
+    .filter((item): item is NormalizedMediaItem => Boolean(item));
 
-      const cleanUrl = info.url.split('?')[0].toLowerCase();
-      const isSupported =
-        cleanUrl.endsWith('.jpg') ||
-        cleanUrl.endsWith('.jpeg') ||
-        cleanUrl.endsWith('.png') ||
-        cleanUrl.endsWith('.webp') ||
-        cleanUrl.endsWith('.svg') ||
-        cleanUrl.endsWith('.mp4') ||
-        cleanUrl.endsWith('.webm');
-      if (!isSupported) return null;
+  setCachedProviderResults(cacheKey, items);
+  return { ok: true, items };
+}
 
-      const meta = info.extmetadata || {};
-      const rawArtist = meta.Artist?.value || meta.Credit?.value || '';
-      const artist = cleanHtml(rawArtist) || 'Contributeur Wikimedia Commons';
-      const license =
-        cleanHtml(
-          meta.LicenseShortName?.value ||
-            meta.License?.value ||
-            meta.UsageTerms?.value ||
-            'Creative Commons'
-        ) || 'Creative Commons';
-      const licenseUrl = meta.LicenseUrl?.value || 'https://creativecommons.org/licenses/';
-      const desc = cleanHtml(
-        meta.ImageDescription?.value ||
-          meta.ObjectName?.value ||
-          page.title?.replace(/^File:/, '') ||
-          ''
-      );
-      const cleanTitle = cleanHtml(page.title?.replace(/^File:/, '') || 'Média Wikimedia');
-      const isVideo = cleanUrl.endsWith('.mp4') || cleanUrl.endsWith('.webm');
-      const mediaId = String(page.pageid || info.url);
-      const sourceUrl =
-        (typeof info.descriptionurl === 'string' && /^https?:\/\//i.test(info.descriptionurl)
-          ? info.descriptionurl
-          : info.url) || info.url;
-      const capturedAt = cleanHtml(meta.DateTimeOriginal?.value || '') || undefined;
-      const publishedAt = cleanHtml(meta.DateTime?.value || '') || undefined;
-      const rawCategories = cleanHtml(meta.Categories?.value || '')
-        .split('|')
-        .map((c) => c.trim())
-        .filter(Boolean);
-      const locationParts = [
-        cleanHtml(meta.Location?.value || ''),
-        cleanHtml(meta.City?.value || ''),
-        cleanHtml(meta.Country?.value || ''),
-      ].filter(Boolean);
-      const locationHint = locationParts.length > 0 ? Array.from(new Set(locationParts)).join(', ') : undefined;
+export interface WikipediaEntityMediaOptions extends OpenverseServerOptions {
+  lang?: 'fr' | 'en' | 'auto';
+  entityKind?: 'who' | 'where' | 'auto';
+  commercialSafeOnly?: boolean;
+}
+
+export async function searchWikipediaEntityMediaServer(
+  entityName: string,
+  options: WikipediaEntityMediaOptions = {}
+): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
+  const cleanEntity = entityName.replace(/\s+/g, ' ').trim();
+  if (!cleanEntity) {
+    return { ok: false, items: [], status: 400, error: "Nom d'entité manquant." };
+  }
+
+  const langMode = options.lang || 'auto';
+  const commercialSafeOnly = options.commercialSafeOnly !== false;
+  const entityKind = options.entityKind || 'auto';
+  const cacheKey = `wiki-entity::${langMode}::${entityKind}::${commercialSafeOnly ? 'cs' : 'all'}::${cleanEntity.toLowerCase()}`;
+  const cached = getCachedProviderResults(cacheKey);
+  if (cached) {
+    return { ok: true, items: cached };
+  }
+
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 9_000;
+  const langs: Array<'fr' | 'en'> =
+    langMode === 'fr' ? ['fr'] : langMode === 'en' ? ['en'] : ['fr', 'en'];
+
+  const retrievedAt = new Date().toISOString();
+  const collected: NormalizedMediaItem[] = [];
+
+  for (const wikiLang of langs) {
+    const wpUrl = `https://${wikiLang}.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(cleanEntity)}&redirects=1&prop=pageimages|pageprops&piprop=original|thumbnail&pithumbsize=1000&format=json`;
+    let wpRes: SafeFetchResponse;
+    try {
+      wpRes = await fetchWithValidatedRedirects(wpUrl, {
+        timeoutMs: effectiveTimeoutMs,
+        perHopTimeoutMs: effectiveTimeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        maxRedirects: 5,
+        allowedPorts: [443],
+        allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+        headers: {
+          'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+          Accept: 'application/json',
+        },
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+      });
+    } catch (err) {
+      if (err instanceof SafeFetchError) {
+        return { ok: false, items: [], status: err.statusCode, error: err.message };
+      }
+      continue;
+    }
+
+    if (!wpRes.ok) continue;
+    const wpData = (await wpRes.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            pageid?: number;
+            title?: string;
+            missing?: unknown;
+            pageimage?: string;
+            original?: { source?: string; width?: number; height?: number };
+            thumbnail?: { source?: string; width?: number; height?: number };
+          }
+        >;
+      };
+    };
+
+    const wpPages = wpData?.query?.pages ? Object.values(wpData.query.pages) : [];
+    const matchedPage = wpPages.find((p) => p && p.missing === undefined && (p.pageimage || p.original?.source));
+    if (!matchedPage) continue;
+
+    const rawFile = (matchedPage.pageimage || '').trim();
+    if (rawFile) {
+      const fileTitle = rawFile.startsWith('File:') ? rawFile : `File:${rawFile}`;
+      const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(fileTitle)}&prop=imageinfo&iiprop=url|size|extmetadata&iiurlwidth=1000&format=json`;
+      try {
+        const commonsRes = await fetchWithValidatedRedirects(commonsUrl, {
+          timeoutMs: effectiveTimeoutMs,
+          perHopTimeoutMs: effectiveTimeoutMs,
+          maxBytes: 2 * 1024 * 1024,
+          maxRedirects: 5,
+          allowedPorts: [443],
+          allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+          headers: {
+            'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+            Accept: 'application/json',
+          },
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+        });
+        if (commonsRes.ok) {
+          const commonsJson = (await commonsRes.json()) as { query?: { pages?: Record<string, any> } };
+          const commonsPages = commonsJson?.query?.pages ? Object.values(commonsJson.query.pages) : [];
+          for (const cp of commonsPages) {
+            const mapped = mapWikimediaPageToMediaItem(cp, retrievedAt, {
+              commercialSafeOnly,
+              mediaRole: entityKind === 'who' ? 'leader-portrait' : undefined,
+            });
+            if (mapped) {
+              collected.push({
+                ...mapped,
+                title: matchedPage.title || mapped.title || cleanEntity,
+                description: mapped.description || `${matchedPage.title || cleanEntity} (${wikiLang}.wikipedia.org)`,
+                tags: Array.from(new Set([...(mapped.tags || []), cleanEntity])),
+              });
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof SafeFetchError) {
+          return { ok: false, items: [], status: err.statusCode, error: err.message };
+        }
+      }
+    }
+
+    if (collected.length > 0) break;
+  }
+
+  setCachedProviderResults(cacheKey, collected);
+  return { ok: true, items: collected };
+}
+
+export async function searchNasaImagesServer(
+  query: string,
+  limit = 8,
+  options: OpenverseServerOptions = {}
+): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
+  const safeLimit = Math.min(20, Math.max(1, limit));
+  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  if (!cleanQuery) {
+    return { ok: false, items: [], status: 400, error: "Le paramètre 'query' est requis." };
+  }
+
+  const cacheKey = `nasa::${safeLimit}::${cleanQuery.toLowerCase()}`;
+  const cached = getCachedProviderResults(cacheKey);
+  if (cached) {
+    return { ok: true, items: cached };
+  }
+
+  const endpoint = `https://images-api.nasa.gov/search?q=${encodeURIComponent(cleanQuery)}&media_type=image&page_size=${safeLimit}`;
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+
+  let nasaRes: SafeFetchResponse;
+  try {
+    nasaRes = await fetchWithValidatedRedirects(endpoint, {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 5,
+      allowedPorts: [443],
+      allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+      headers: {
+        'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+        Accept: 'application/json',
+      },
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+  } catch (err) {
+    if (err instanceof SafeFetchError) {
+      return { ok: false, items: [], status: err.statusCode, error: err.message };
+    }
+    return {
+      ok: false,
+      items: [],
+      status: 502,
+      error: `Erreur réseau NASA : ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!nasaRes.ok) {
+    return {
+      ok: false,
+      items: [],
+      status: nasaRes.status >= 400 && nasaRes.status < 600 ? nasaRes.status : 502,
+      error: `Erreur API NASA : HTTP ${nasaRes.status}`,
+    };
+  }
+
+  const retrievedAt = new Date().toISOString();
+  const payload = (await nasaRes.json()) as {
+    collection?: {
+      items?: Array<{
+        href?: string;
+        data?: Array<{
+          nasa_id?: string;
+          title?: string;
+          description?: string;
+          center?: string;
+          photographer?: string;
+          date_created?: string;
+          keywords?: string[];
+          location?: string;
+          media_type?: string;
+        }>;
+        links?: Array<{
+          href?: string;
+          rel?: string;
+          render?: string;
+          width?: number;
+          height?: number;
+        }>;
+      }>;
+    };
+  };
+
+  const items: NormalizedMediaItem[] = (payload.collection?.items || [])
+    .map((entry): NormalizedMediaItem | null => {
+      const meta = entry.data?.[0];
+      const previewLink =
+        entry.links?.find((l) => l.rel === 'preview' && typeof l.href === 'string') ||
+        entry.links?.find((l) => l.render === 'image' && typeof l.href === 'string');
+      const rawImgUrl = previewLink?.href?.trim() || '';
+      if (!rawImgUrl || !/^https?:\/\//i.test(rawImgUrl)) return null;
+
+      const nasaId = (meta?.nasa_id || rawImgUrl).trim();
+      const title = cleanHtml(meta?.title || 'Archive NASA');
+      const description = cleanHtml(meta?.description || title);
+      const author = cleanHtml(meta?.photographer || meta?.center || 'NASA') || 'NASA';
+      const tags = Array.isArray(meta?.keywords)
+        ? meta.keywords.map((k) => cleanHtml(String(k))).filter(Boolean)
+        : [];
+      const width = typeof previewLink?.width === 'number' ? previewLink.width : 1280;
+      const height = typeof previewLink?.height === 'number' ? previewLink.height : 853;
 
       return {
-        provider: 'wikimedia',
-        mediaId,
-        id: mediaId,
-        title: cleanTitle,
-        type: isVideo ? 'video' : 'image',
-        mediaType: isVideo ? 'video' : 'image',
-        url: info.url,
-        thumbnail: info.thumburl || info.url,
-        author: artist,
-        license,
-        licenseUrl,
-        attribution: `${isVideo ? 'Vidéo' : 'Photo'} : ${artist} / ${license} / Wikimedia Commons`,
-        sourceUrl,
-        editorialUseAllowed: isWikimediaEditorialAllowed(license),
-        description: desc,
-        width: info.width,
-        height: info.height,
-        source: 'Wikimedia Commons',
+        provider: 'nasa',
+        mediaId: `nasa-${nasaId}`,
+        id: `nasa-${nasaId}`,
+        title,
+        description,
+        type: 'image',
+        mediaType: 'image',
+        url: rawImgUrl,
+        thumbnail: rawImgUrl,
+        author,
+        license: 'Public Domain',
+        licenseUrl: 'https://www.nasa.gov/multimedia/guidelines/index.html',
+        attribution: 'NASA • Public Domain',
+        sourceUrl: `https://images.nasa.gov/details/${encodeURIComponent(nasaId)}`,
+        editorialUseAllowed: true,
+        width,
+        height,
+        source: 'NASA',
         retrievedAt,
         mediaCategory: 'documentary_archival',
-        ...(capturedAt ? { capturedAt } : {}),
-        ...(publishedAt ? { publishedAt } : {}),
-        ...(rawCategories.length > 0 ? { tags: rawCategories } : {}),
-        ...(locationHint ? { locationHint } : {}),
+        ...(meta?.date_created ? { capturedAt: meta.date_created, publishedAt: meta.date_created } : {}),
+        ...(tags.length > 0 ? { tags: Array.from(new Set(tags)) } : {}),
+        ...(meta?.location ? { locationHint: cleanHtml(meta.location) } : {}),
       };
     })
     .filter((item): item is NormalizedMediaItem => Boolean(item));
 
   setCachedProviderResults(cacheKey, items);
   return { ok: true, items };
+}
+
+interface LocalEntityVaultManifestEntry {
+  key: string;
+  label: string;
+  aliases: string[];
+  entityType?: 'who' | 'where';
+  mediaRole?: 'documentary-photo' | 'leader-portrait';
+  url: string;
+  thumbnail?: string;
+  width?: number;
+  height?: number;
+  provider?: MediaProviderId;
+  author?: string;
+  license?: string;
+  licenseUrl?: string;
+  source?: string;
+  sourceUrl?: string;
+  attribution?: string;
+}
+
+function normalizeEntityKeyServer(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function lookupLocalEntityVaultServer(
+  entityName: string,
+  manifestPath = path.resolve(process.cwd(), 'public', 'assets', 'entities', 'manifest.json')
+): NormalizedMediaItem[] {
+  const normQuery = normalizeEntityKeyServer(entityName);
+  if (!normQuery || !fs.existsSync(manifestPath)) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      entities?: LocalEntityVaultManifestEntry[];
+    };
+    const entries = Array.isArray(raw.entities) ? raw.entities : [];
+    const retrievedAt = new Date().toISOString();
+    const matched: NormalizedMediaItem[] = [];
+    for (const entry of entries) {
+      const candidates = [entry.key, entry.label, ...(entry.aliases || [])]
+        .map(normalizeEntityKeyServer)
+        .filter(Boolean);
+      const isHit = candidates.some(
+        (c) => c === normQuery || (normQuery.length >= 4 && (c.includes(normQuery) || normQuery.includes(c)))
+      );
+      if (!isHit) continue;
+      const provider: MediaProviderId = entry.provider || 'wikimedia';
+      const license = entry.license || 'Public Domain';
+      const author = entry.author || 'Archives institutionnelles';
+      const source = entry.source || 'Wikimedia Commons';
+      matched.push({
+        provider,
+        mediaId: `local-vault-${entry.key}`,
+        id: `local-vault-${entry.key}`,
+        title: entry.label,
+        description: `${entry.label} — référentiel local vérifié`,
+        type: 'image',
+        mediaType: 'image',
+        url: entry.url,
+        thumbnail: entry.thumbnail || entry.url,
+        author,
+        license,
+        licenseUrl: entry.licenseUrl || 'https://creativecommons.org/publicdomain/zero/1.0/',
+        attribution: entry.attribution || `${source} • ${author} • ${license}`,
+        sourceUrl: entry.sourceUrl || entry.url,
+        editorialUseAllowed: true,
+        width: entry.width || 1200,
+        height: entry.height || 800,
+        source,
+        retrievedAt,
+        mediaCategory: 'documentary_archival',
+        mediaRole: entry.mediaRole || (entry.entityType === 'who' ? 'leader-portrait' : 'documentary-photo'),
+        tags: [entry.label, ...(entry.aliases || [])],
+      });
+    }
+    return matched;
+  } catch {
+    return [];
+  }
 }
 
 export async function searchPixabayServer(
@@ -1531,6 +2006,48 @@ export async function handleMediaRequest(
     return true;
   }
 
+  if (fullUrl.pathname === '/api/media/nasa') {
+    if (req.method !== 'GET') {
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
+      return true;
+    }
+
+    const query = (fullUrl.searchParams.get('query') || '').trim();
+    const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '8', 10)));
+    if (!query) {
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
+      return true;
+    }
+
+    try {
+      const result = await searchNasaImagesServer(query, limit);
+      if (!result.ok) {
+        sendJsonError(res, result.status || 502, result.error || 'Erreur API NASA.');
+        return true;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: true, query, count: result.items.length, items: result.items }));
+    } catch (err: unknown) {
+      console.error('[NASA Search] Error:', err);
+      sendJsonError(res, 502, 'Erreur lors de la recherche NASA.');
+    }
+    return true;
+  }
+
   if (fullUrl.pathname === '/api/media/search') {
     if (req.method !== 'GET') {
       sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
@@ -1550,7 +2067,9 @@ export async function handleMediaRequest(
       return true;
     }
     const query = (fullUrl.searchParams.get('query') || '').trim();
-    if (!query) {
+    const entityParam = (fullUrl.searchParams.get('entity') || '').trim();
+    const archetypeParam = (fullUrl.searchParams.get('archetype') || '').trim().toUpperCase();
+    if (!query && !entityParam) {
       sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
@@ -1563,13 +2082,24 @@ export async function handleMediaRequest(
         p === 'unsplash' ||
         p === 'europeana' ||
         p === 'openverse' ||
-        p === 'wikimedia'
+        p === 'wikimedia' ||
+        p === 'nasa'
       );
 
-    const requestedProviders: MediaProviderId[] =
+    const isSpaceOrScienceQuery =
+      archetypeParam === 'TECH_SCIENCE_SOCIETY' ||
+      /\b(nasa|espace|spatial|fus[eé]e|satellite|orbite|climat|m[eé]t[eé]o|ast[eé]ro[iï]de|lune|mars|t[eé]lescope|aviation|a[eé]ronautique|astronomie|soleil|oc[eé]an|atmosphere)\b/i.test(
+        query
+      );
+
+    const baseProviders: MediaProviderId[] =
       rawProviders.length > 0
         ? Array.from(new Set(rawProviders))
-        : ['pixabay', 'unsplash', 'europeana', 'openverse', 'wikimedia'];
+        : ['pixabay', 'unsplash', 'europeana', 'openverse', 'wikimedia', ...(isSpaceOrScienceQuery ? (['nasa'] as const) : [])];
+    const requestedProviders: MediaProviderId[] =
+      rawProviders.length > 0 && isSpaceOrScienceQuery && !baseProviders.includes('nasa')
+        ? [...baseProviders, 'nasa']
+        : baseProviders;
 
     const rawType = fullUrl.searchParams.get('type');
     const mediaTypeFilter: 'image' | 'video' | 'all' =
@@ -1598,8 +2128,21 @@ export async function handleMediaRequest(
     }
 
     const perProviderLists: NormalizedMediaItem[][] = [];
-    await Promise.all(
-      activeProviders.map(async (provider) => {
+    const entityVaultItems = entityParam ? lookupLocalEntityVaultServer(entityParam) : [];
+    if (entityVaultItems.length > 0) {
+      perProviderLists.push(entityVaultItems);
+    }
+
+    await Promise.all([
+      ...(entityParam && mediaTypeFilter !== 'video'
+        ? [
+            searchWikipediaEntityMediaServer(entityParam).then((r) => {
+              if (r.items.length > 0) perProviderLists.push(r.items);
+            }),
+          ]
+        : []),
+      ...activeProviders.map(async (provider) => {
+        if (!query) return;
         if (provider === 'pixabay') {
           const r = await searchPixabayServer(query, {
             type: mediaTypeFilter,
@@ -1665,9 +2208,22 @@ export async function handleMediaRequest(
             ...(r.error ? { error: r.error } : {}),
           };
           if (filtered.length > 0) perProviderLists.push(filtered);
+        } else if (provider === 'nasa') {
+          if (mediaTypeFilter === 'video') {
+            providerStatus.nasa = { configured: true, ok: true, count: 0 };
+            return;
+          }
+          const r = await searchNasaImagesServer(query, limitPerProvider);
+          providerStatus.nasa = {
+            configured: true,
+            ok: r.ok,
+            count: r.items.length,
+            ...(r.error ? { error: r.error } : {}),
+          };
+          if (r.items.length > 0) perProviderLists.push(r.items);
         }
-      })
-    );
+      }),
+    ]);
 
     // Round-robin interleave across providers for visual diversity
     const interleaved: NormalizedMediaItem[] = [];
@@ -1687,7 +2243,7 @@ export async function handleMediaRequest(
     res.end(
       JSON.stringify({
         success: true,
-        query,
+        query: query || entityParam,
         count: interleaved.length,
         items: interleaved,
         providers: status,

@@ -1140,11 +1140,19 @@ function attachDocumentaryMediaToScene(
     item.provider === "generated" ||
     item.provenance === "AI_RECONSTRUCTION" ||
     item.generatedByAi === true;
+  const structuredOpenSourceAttr =
+    (item.provider === "wikimedia" || item.provider === "nasa") &&
+    item.attribution?.includes("•")
+      ? item.attribution.trim()
+      : undefined;
   const attribution =
+    structuredOpenSourceAttr ||
     item.source ||
     (item.provider === "wikimedia"
       ? "Wikimedia Commons"
-      : item.attribution || undefined);
+      : item.provider === "nasa"
+        ? "NASA"
+        : item.attribution || undefined);
   return {
     ...scene,
     mediaUrl: item.url,
@@ -1581,6 +1589,7 @@ export async function generateManuscriptFromInput(
           providers: options.mediaProviders,
           facts: normalizedFacts,
           visualRequirements: preliminaryHrPlan.requirements,
+          storyArchetype,
           usedExactKeys: options.usedExactKeys,
           usedNearKeys: options.usedNearKeys,
           skipSegmentIndices: skipHrIndices,
@@ -2321,6 +2330,7 @@ export async function generateManuscriptFromInput(
         providers: options.mediaProviders,
         facts: normalizedFacts,
         visualRequirements: preliminaryVisualPlan.requirements,
+        storyArchetype,
         usedExactKeys: options.usedExactKeys,
         usedNearKeys: options.usedNearKeys,
         skipSegmentIndices: skipSlotIndices,
@@ -2796,6 +2806,7 @@ export async function generateManuscriptFromInput(
       providers: options.mediaProviders,
       facts: normalizedFacts,
       visualRequirements: preliminaryVisualPlan.requirements,
+      storyArchetype,
       usedExactKeys: options.usedExactKeys,
       usedNearKeys: options.usedNearKeys,
       storyId: projectId,
@@ -3828,6 +3839,7 @@ export async function generateScriptFromCombinedResearch(
           providers: options.mediaProviders,
           facts: combinedFacts,
           visualRequirements: preliminaryCombinedPlan.requirements,
+          storyArchetype: combinedStoryArchetype,
           usedExactKeys: options.usedExactKeys,
           usedNearKeys: options.usedNearKeys,
           skipSegmentIndices: skipCombinedIndices,

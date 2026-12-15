@@ -40,6 +40,27 @@ export interface FramedMediaBounds {
   isSplit: boolean;
 }
 
+export function formatSceneMediaAttribution(
+  mediaAttribution?: string | null,
+  mediaLicense?: string | null,
+  sourceLabel?: string | null
+): string {
+  const rawAttr = (mediaAttribution || "").trim();
+  const rawSource = (sourceLabel || "").trim();
+  const rawLicense = (mediaLicense || "").trim();
+  if (rawAttr && rawAttr.includes("•")) {
+    return rawAttr;
+  }
+  const primary = rawAttr || rawSource;
+  if (primary && rawLicense) {
+    if (primary.toLowerCase().includes(rawLicense.toLowerCase())) {
+      return primary;
+    }
+    return `${primary} · ${rawLicense}`;
+  }
+  return primary || rawLicense || "";
+}
+
 function drawCoverImageInRect(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
@@ -47,7 +68,8 @@ function drawCoverImageInRect(
   ry: number,
   rw: number,
   rh: number,
-  zoomScale: number
+  zoomScale: number,
+  panProgress = 0.5
 ): void {
   const iw = img.naturalWidth || rw;
   const ih = img.naturalHeight || rh;
@@ -61,8 +83,13 @@ function drawCoverImageInRect(
   } else {
     drawH = drawW / Math.max(0.01, imgRatio);
   }
-  const dx = rx + (rw - drawW) / 2;
-  const dy = ry + (rh - drawH) / 2;
+  const maxPanX = Math.max(0, (drawW - rw) / 2);
+  const maxPanY = Math.max(0, (drawH - rh) / 2);
+  const panShiftX = (panProgress - 0.5) * 0.65 * maxPanX;
+  const panShiftY = (0.5 - panProgress) * 0.45 * maxPanY;
+
+  const dx = rx + (rw - drawW) / 2 + panShiftX;
+  const dy = ry + (rh - drawH) / 2 + panShiftY;
   try {
     ctx.drawImage(img, dx, dy, drawW, drawH);
   } catch {
@@ -167,9 +194,12 @@ export function drawFramedDocumentaryMedia(
 
   const styleTokens = getEditorialStyleTokens(stylePreset);
   const fontFamily = styleTokens.subtitle.fontFamily;
-  const isLeaderPortrait = mediaRole === "leader-portrait";
   const hasSecondary = Boolean(secondaryImage && secondaryImage.naturalWidth > 0);
   const isSplit = hasSecondary || mediaRole === "split-comparison";
+  const isPortraitRatio =
+    primaryImage.naturalWidth > 0 &&
+    primaryImage.naturalHeight > primaryImage.naturalWidth * 1.05;
+  const isLeaderPortrait = !isSplit && (mediaRole === "leader-portrait" || isPortraitRatio);
 
   const defaultTop =
     safeZone.top + Math.round(canvasHeight * (isVertical ? 0.145 : 0.165));
@@ -272,7 +302,8 @@ export function drawFramedDocumentaryMedia(
   }
 
   const radius = isLeaderPortrait ? frameW / 2 : 12;
-  const motionZoom = 1.015 + progress * 0.03;
+  const clampedProgress = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  const motionZoom = 1.0 + clampedProgress * 0.07;
 
   // 2. Drop shadow + clipped photo / split / circular portrait fill
   ctx.save();
@@ -304,7 +335,16 @@ export function drawFramedDocumentaryMedia(
     ctx.beginPath();
     ctx.rect(frameX, frameY, halfW, frameH);
     ctx.clip();
-    drawCoverImageInRect(ctx, primaryImage, frameX, frameY, halfW, frameH, motionZoom);
+    drawCoverImageInRect(
+      ctx,
+      primaryImage,
+      frameX,
+      frameY,
+      halfW,
+      frameH,
+      motionZoom,
+      clampedProgress
+    );
     ctx.restore();
 
     ctx.save();
@@ -318,7 +358,8 @@ export function drawFramedDocumentaryMedia(
       frameY,
       frameW - halfW,
       frameH,
-      motionZoom
+      motionZoom,
+      clampedProgress
     );
     ctx.restore();
 
@@ -330,7 +371,16 @@ export function drawFramedDocumentaryMedia(
     ctx.lineTo(frameX + halfW, frameY + frameH);
     ctx.stroke();
   } else {
-    drawCoverImageInRect(ctx, primaryImage, frameX, frameY, frameW, frameH, motionZoom);
+    drawCoverImageInRect(
+      ctx,
+      primaryImage,
+      frameX,
+      frameY,
+      frameW,
+      frameH,
+      motionZoom,
+      clampedProgress
+    );
   }
   ctx.restore();
 
@@ -363,19 +413,25 @@ export function drawFramedDocumentaryMedia(
     });
   }
 
-  // 5. Compact source/license attribution pill directly attached below frame
+  // 5. Compact source/license attribution pill directly below frame corner (strictly above subtitles)
   const cleanAttr = (attributionText || "").trim();
   if (cleanAttr) {
-    const attrY = Math.min(bottomBound - 22, frameY + frameH + 8);
-    const attrX = isLeaderPortrait
+    const estPillH = Math.round(badgeFontSize + Math.max(4, Math.round(badgeFontSize * 0.35)) * 2);
+    const attrY = Math.max(topBound, Math.min(bottomBound - estPillH - 2, frameY + frameH + 8));
+    const maxAttrW = Math.max(180, Math.min(safeZone.width, Math.max(frameW, 320)));
+    const rawAttrX = isLeaderPortrait
       ? Math.max(safeZone.left, frameX + frameW / 2 - Math.min(safeZone.width * 0.45, 160) / 2)
       : frameX;
+    const attrX = Math.max(
+      safeZone.left,
+      Math.min(rawAttrX, safeZone.right - Math.min(maxAttrW, safeZone.width))
+    );
     drawCompactPill(
       ctx,
       cleanAttr,
       attrX,
       attrY,
-      Math.max(180, Math.min(safeZone.right - attrX, Math.max(frameW, 240))),
+      Math.min(maxAttrW, safeZone.right - attrX),
       badgeFontSize,
       fontFamily,
       {

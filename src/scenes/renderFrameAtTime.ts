@@ -807,12 +807,11 @@ export function renderFrameAtTime(
   );
   const sceneAttributionText =
     sceneMediaSpec && scenePrimaryImg && scenePrimaryImg.naturalWidth > 0
-      ? [
-          sceneMediaSpec.mediaAttribution?.trim() || sceneMediaSpec.sourceLabel?.trim() || "",
-          sceneMediaSpec.mediaLicense?.trim() || "",
-        ]
-          .filter(Boolean)
-          .join(" · ")
+      ? formatSceneMediaAttribution(
+          sceneMediaSpec.mediaAttribution,
+          sceneMediaSpec.mediaLicense,
+          sceneMediaSpec.sourceLabel
+        )
       : "";
   const hasPhotoAttribution = hasActiveMediaRender || isLegacyPhotoBackdrop;
   if (legalBadge && hasPhotoAttribution) {

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800">
+  <defs>
+    <radialGradient id="space" cx="50%" cy="40%" r="65%">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#020617"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="800" fill="url(#space)"/>
+  <circle cx="600" cy="350" r="185" fill="#1D4ED8" stroke="#E2E8F0" stroke-width="4"/>
+  <ellipse cx="600" cy="350" rx="260" ry="62" transform="rotate(-18 600 350)" fill="none" stroke="#EF4444" stroke-width="10"/>
+  <polygon points="560,460 600,190 640,460" fill="#F8FAFC"/>
+  <g fill="#F8FAFC">
+    <circle cx="210" cy="170" r="3"/>
+    <circle cx="320" cy="240" r="4"/>
+    <circle cx="940" cy="180" r="3"/>
+    <circle cx="880" cy="290" r="4"/>
+    <circle cx="240" cy="460" r="3"/>
+    <circle cx="990" cy="430" r="3"/>
+  </g>
+  <rect x="0" y="615" width="1200" height="185" fill="#0F172A"/>
+  <text x="600" y="705" text-anchor="middle" font-family="system-ui, sans-serif" font-size="38" font-weight="800" fill="#F8FAFC" letter-spacing="3">NASA · CENTRE SPATIAL &amp; OBSERVATION</text>
+</svg>

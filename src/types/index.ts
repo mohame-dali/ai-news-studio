@@ -589,6 +589,7 @@ export const mediaProviderIdEnum = z.enum([
   "europeana",
   "openverse",
   "wikimedia",
+  "nasa",
   "generated",
 ]);
 

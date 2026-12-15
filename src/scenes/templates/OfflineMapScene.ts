@@ -12,7 +12,10 @@ import {
   getFlagPaletteForCountry,
 } from "./geoFlagPalettes";
 import { drawPressClippingCard } from "./pressClippingCard";
-import { drawFramedDocumentaryMedia } from "./framedMediaOverlay";
+import {
+  drawFramedDocumentaryMedia,
+  formatSceneMediaAttribution,
+} from "./framedMediaOverlay";
 import type { OfflineMapSceneSpec, SceneRenderContext, SceneTemplateRenderer } from "../types";
 
 interface CountryProps {
@@ -705,11 +708,11 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
 
     // 7. Framed Documentary Photo / 2-Panel Split / Circular Leader Portrait with leader line to map pin
     if (context.backgroundImage && context.backgroundImage.naturalWidth > 0) {
-      const attrParts = [
-        spec.mediaAttribution?.trim() || spec.sourceLabel?.trim() || "",
-        spec.mediaLicense?.trim() || "",
-      ].filter(Boolean);
-      const attributionText = Array.from(new Set(attrParts)).join(" · ");
+      const attributionText = formatSceneMediaAttribution(
+        spec.mediaAttribution,
+        spec.mediaLicense,
+        spec.sourceLabel
+      );
       const isAiGenerated =
         spec.provenance === "AI_RECONSTRUCTION" ||
         Boolean(spec.isAiGenerated) ||

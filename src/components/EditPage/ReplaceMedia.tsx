@@ -95,6 +95,7 @@ const PROVIDER_LABELS: Record<MediaProviderId, { label: string; color: string }>
   europeana: { label: "Europeana", color: "purple" },
   openverse: { label: "Openverse", color: "cyan" },
   wikimedia: { label: "Wikimedia", color: "blue" },
+  nasa: { label: "NASA", color: "volcano" },
   generated: { label: "Génération IA", color: "gold" },
 };
 
@@ -143,6 +144,7 @@ export const ReplaceMedia: React.FC<Props> = ({
   const [providerStatus, setProviderStatus] = useState<MediaProviderStatus>({
     openverse: true,
     wikimedia: true,
+    nasa: true,
     pixabay: false,
     unsplash: false,
     europeana: false,

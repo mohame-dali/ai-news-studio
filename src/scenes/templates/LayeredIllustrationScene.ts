@@ -4,7 +4,10 @@ import {
 } from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
 import { drawPressClippingCard } from "./pressClippingCard";
-import { drawFramedDocumentaryMedia } from "./framedMediaOverlay";
+import {
+  drawFramedDocumentaryMedia,
+  formatSceneMediaAttribution,
+} from "./framedMediaOverlay";
 import type {
   LayeredIllustrationSceneSpec,
   SceneRenderContext,
@@ -303,9 +306,15 @@ function drawCoverPhotoBackdrop(
     renderH = width / imgRatio;
   }
 
-  const scale = 1.02 + progress * 0.05;
+  const clampedProgress = clamp(Number.isFinite(progress) ? progress : 0, 0, 1);
+  const scale = 1.0 + clampedProgress * 0.07;
+  const maxPanX = Math.max(0, (renderW * scale - width) / 2);
+  const maxPanY = Math.max(0, (renderH * scale - height) / 2);
+  const panX = (clampedProgress - 0.5) * 0.6 * maxPanX;
+  const panY = (0.5 - clampedProgress) * 0.4 * maxPanY;
+
   ctx.save();
-  ctx.translate(width / 2, height / 2);
+  ctx.translate(width / 2 + panX, height / 2 + panY);
   ctx.scale(scale, scale);
   try {
     ctx.drawImage(img, -renderW / 2, -renderH / 2, renderW, renderH);
@@ -638,11 +647,11 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
 
     // 4. Framed Documentary Photo / 2-Panel Split / Circular Leader Portrait Overlay
     if (useFramedOverlay && backgroundImage) {
-      const attrParts = [
-        spec.mediaAttribution?.trim() || spec.sourceLabel?.trim() || "",
-        spec.mediaLicense?.trim() || "",
-      ].filter(Boolean);
-      const attributionText = Array.from(new Set(attrParts)).join(" · ");
+      const attributionText = formatSceneMediaAttribution(
+        spec.mediaAttribution,
+        spec.mediaLicense,
+        spec.sourceLabel
+      );
       const isAiGenerated =
         spec.provenance === "AI_RECONSTRUCTION" ||
         Boolean(spec.isAiGenerated) ||

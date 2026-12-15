@@ -24,6 +24,7 @@ import type {
   MediaProviderId,
   PersistedExtractedFact,
   SegmentVisualRequirement,
+  StoryVisualArchetype,
   StoryVisualPlan,
 } from "@/types";
 
@@ -32,6 +33,7 @@ export type { MediaAsset, MediaProviderId };
 export interface MediaProviderStatus {
   openverse: boolean;
   wikimedia: boolean;
+  nasa?: boolean;
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
@@ -120,6 +122,7 @@ const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
   europeana: "Europeana",
   openverse: "Openverse",
   wikimedia: "Wikimedia Commons",
+  nasa: "NASA",
   generated: "Reconstitution visuelle (IA)",
 };
 
@@ -141,6 +144,7 @@ function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
   ) {
     return "generated";
   }
+  if (src.includes("nasa") || url.includes("nasa.gov") || url.includes("nasa_centre_spatial")) return "nasa";
   if (src.includes("pixabay") || url.includes("pixabay.com")) return "pixabay";
   if (src.includes("unsplash") || url.includes("unsplash.com")) return "unsplash";
   if (src.includes("europeana") || url.includes("europeana.eu")) return "europeana";
@@ -267,6 +271,7 @@ function mapApiItemToMediaResult(
     ...(typeof item.mediaCategory === "string" && item.mediaCategory.trim()
       ? { mediaCategory: item.mediaCategory as MediaCategory }
       : {}),
+    ...(item.mediaRole ? { mediaRole: item.mediaRole } : {}),
   };
 }
 
@@ -532,6 +537,7 @@ export async function getMediaProvidersStatus(): Promise<MediaProviderStatus> {
       return {
         openverse: true,
         wikimedia: true,
+        nasa: true,
         pixabay: false,
         unsplash: false,
         europeana: false,
@@ -547,6 +553,7 @@ export async function getMediaProvidersStatus(): Promise<MediaProviderStatus> {
   return {
     openverse: true,
     wikimedia: true,
+    nasa: true,
     pixabay: false,
     unsplash: false,
     europeana: false,
@@ -712,29 +719,63 @@ export async function searchEuropeanaMedia(
   }
 }
 
+export async function searchNasaMedia(query: string, limit = 8): Promise<MediaResult[]> {
+  if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
+  const cacheKeyQuery = `${cleanQuery}::${limit}`;
+
+  try {
+    const cached = await getCachedMediaSearch<MediaResult>("nasa", cacheKeyQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/nasa?query=${encodeURIComponent(cleanQuery)}&limit=${limit}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.items) || data.items.length === 0) {
+      return [];
+    }
+
+    const mapped = (data.items as any[]).map((item) => mapApiItemToMediaResult(item, "nasa"));
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("nasa", cacheKeyQuery, mapped);
+    }
+    return mapped;
+  } catch (err) {
+    console.warn("[MediaService] NASA search failed:", err);
+    return [];
+  }
+}
+
 export async function searchUnifiedMedia(
   query: string,
   options: {
     providers?: MediaProviderId[];
     type?: "image" | "video" | "all";
     limit?: number;
+    entity?: string;
+    archetype?: StoryVisualArchetype;
   } = {}
 ): Promise<{
   items: MediaResult[];
   providers?: MediaProviderStatus;
   providerStatus?: Record<string, { configured: boolean; ok: boolean; count: number; error?: string }>;
 }> {
-  if (!query || !query.trim()) {
+  if ((!query || !query.trim()) && (!options.entity || !options.entity.trim())) {
     return { items: [] };
   }
-  const cleanQuery = query.trim();
+  const cleanQuery = (query || "").trim();
+  const cleanEntity = (options.entity || "").trim();
   const providers =
     options.providers && options.providers.length > 0
       ? options.providers
       : (["pixabay", "unsplash", "europeana", "openverse", "wikimedia"] as MediaProviderId[]);
   const type = options.type || "all";
   const limit = options.limit || 6;
-  const cacheKey = `${providers.slice().sort().join(",")}::${type}::${limit}::${cleanQuery}`;
+  const cacheKey = `${providers.slice().sort().join(",")}::${type}::${limit}::${options.archetype || ""}::${cleanEntity}::${cleanQuery}`;
 
   try {
     const cached = await getCachedMediaSearch<MediaResult>("unified", cacheKey);
@@ -743,7 +784,16 @@ export async function searchUnifiedMedia(
       return { items: cached, providers: status };
     }
 
-    const endpoint = `/api/media/search?query=${encodeURIComponent(cleanQuery)}&providers=${encodeURIComponent(providers.join(","))}&type=${type}&limit=${limit}`;
+    const params = new URLSearchParams({
+      query: cleanQuery || cleanEntity,
+      providers: providers.join(","),
+      type,
+      limit: String(limit),
+    });
+    if (cleanEntity) params.set("entity", cleanEntity);
+    if (options.archetype) params.set("archetype", options.archetype);
+
+    const endpoint = `/api/media/search?${params.toString()}`;
     const res = await fetch(endpoint);
     if (!res.ok) {
       return { items: [] };
@@ -876,6 +926,151 @@ const DEFAULT_AUTOMATED_PROVIDERS: MediaProviderId[] = [
   "unsplash",
 ];
 
+const NASA_TOPIC_PATTERN =
+  /\b(nasa|espace|spatial|fus[eé]e|satellite|orbite|climat|m[eé]t[eé]o|ast[eé]ro[iï]de|lune|mars|t[eé]lescope|aviation|a[eé]ronautique|astronomie|soleil|oc[eé]an|atmosph[eè]re)\b/i;
+
+export interface LocalEntityVaultEntry {
+  key: string;
+  label: string;
+  aliases: string[];
+  entityType?: "who" | "where";
+  mediaRole?: "documentary-photo" | "leader-portrait";
+  url: string;
+  thumbnail?: string;
+  width?: number;
+  height?: number;
+  provider?: MediaProviderId;
+  author?: string;
+  license?: string;
+  licenseUrl?: string;
+  source?: string;
+  sourceUrl?: string;
+  attribution?: string;
+}
+
+export interface LocalEntityVaultManifest {
+  schemaVersion?: string;
+  entities: LocalEntityVaultEntry[];
+}
+
+let cachedLocalEntityVault: LocalEntityVaultManifest | null = null;
+
+function normalizeVaultEntityKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function resetLocalEntityVaultCacheForTesting(): void {
+  cachedLocalEntityVault = null;
+}
+
+export async function loadLocalEntityVaultManifest(
+  manifestOverride?: LocalEntityVaultManifest
+): Promise<LocalEntityVaultManifest> {
+  if (manifestOverride) return manifestOverride;
+  if (cachedLocalEntityVault) return cachedLocalEntityVault;
+
+  if (typeof window === "undefined" && typeof process !== "undefined" && Boolean(process.versions?.node)) {
+    try {
+      const nodeFsMod = "node:" + "fs";
+      const nodePathMod = "node:" + "path";
+      const fs = await import(/* @vite-ignore */ nodeFsMod);
+      const path = await import(/* @vite-ignore */ nodePathMod);
+      const manifestPath = path.resolve(process.cwd(), "public", "assets", "entities", "manifest.json");
+      if (fs.existsSync(manifestPath)) {
+        const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as LocalEntityVaultManifest;
+        if (Array.isArray(parsed?.entities)) {
+          cachedLocalEntityVault = parsed;
+          return parsed;
+        }
+      }
+    } catch {
+      // Fallback to fetch if Node fs read fails
+    }
+  }
+
+  try {
+    const res = await fetch("/assets/entities/manifest.json");
+    if (res.ok) {
+      const parsed = (await res.json()) as LocalEntityVaultManifest;
+      if (Array.isArray(parsed?.entities)) {
+        cachedLocalEntityVault = parsed;
+        return parsed;
+      }
+    }
+  } catch {
+    // Offline/non-browser environments without manifest route gracefully yield empty vault
+  }
+
+  return { entities: [] };
+}
+
+export async function lookupLocalEntityVault(
+  entities: string[],
+  options: { manifestOverride?: LocalEntityVaultManifest } = {}
+): Promise<MediaResult[]> {
+  const normalizedQueries = Array.from(
+    new Set(entities.map(normalizeVaultEntityKey).filter((k) => k.length >= 2))
+  );
+  if (normalizedQueries.length === 0) return [];
+
+  const manifest = await loadLocalEntityVaultManifest(options.manifestOverride);
+  if (!Array.isArray(manifest.entities) || manifest.entities.length === 0) return [];
+
+  const matched: MediaResult[] = [];
+  const seenUrls = new Set<string>();
+  const retrievedAt = new Date().toISOString();
+
+  for (const entry of manifest.entities) {
+    const candidates = [entry.key, entry.label, ...(entry.aliases || [])]
+      .map(normalizeVaultEntityKey)
+      .filter(Boolean);
+    const isHit = normalizedQueries.some((q) =>
+      candidates.some((c) => c === q || (q.length >= 4 && (c.includes(q) || q.includes(c))))
+    );
+    if (!isHit || !entry.url || seenUrls.has(entry.url)) continue;
+    seenUrls.add(entry.url);
+
+    const provider: MediaProviderId = entry.provider || "wikimedia";
+    const license = entry.license || "Public Domain";
+    const author = entry.author || "Archives institutionnelles";
+    const source = entry.source || PROVIDER_DISPLAY_NAMES[provider];
+    const attribution = entry.attribution || `${source} • ${author} • ${license}`;
+
+    matched.push({
+      id: `local-vault-${entry.key}`,
+      mediaId: `local-vault-${entry.key}`,
+      provider,
+      type: "image",
+      mediaType: "image",
+      url: entry.url,
+      thumbnail: entry.thumbnail || entry.url,
+      width: entry.width || 1200,
+      height: entry.height || 800,
+      author,
+      license,
+      licenseUrl: entry.licenseUrl || "https://creativecommons.org/publicdomain/zero/1.0/",
+      source,
+      sourceUrl: entry.sourceUrl || entry.url,
+      attribution,
+      editorialUseAllowed: true,
+      title: entry.label,
+      description: `${entry.label} — référentiel local vérifié`,
+      retrievedAt,
+      mediaCategory: "documentary_archival",
+      mediaRole: entry.mediaRole || (entry.entityType === "who" ? "leader-portrait" : "documentary-photo"),
+      tags: [entry.label, ...(entry.aliases || [])],
+    });
+  }
+
+  return matched;
+}
+
 function dedupeMediaCandidatePool(items: MediaResult[]): MediaResult[] {
   const seenUrls = new Set<string>();
   const out: MediaResult[] = [];
@@ -897,38 +1092,93 @@ function dedupeMediaCandidatePool(items: MediaResult[]): MediaResult[] {
   return out;
 }
 
+function extractSegmentEntityNames(
+  text: string,
+  facts?: PersistedExtractedFact[],
+  req?: SegmentVisualRequirement
+): string[] {
+  const rawEntities: string[] = [
+    ...(req?.requiredEntities || []),
+    ...(facts || []).flatMap((f) => [f.who || "", f.where || ""]),
+  ];
+  const capMatches =
+    text.match(/\b([A-ZÀ-Ö][A-Za-zÀ-ÖØ-öø-ÿ0-9'’-]{2,}(?:\s+[A-ZÀ-Ö][A-Za-zÀ-ÖØ-öø-ÿ0-9'’-]{2,})*)/g) ||
+    [];
+  for (const m of capMatches) {
+    rawEntities.push(m);
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entity of rawEntities) {
+    const clean = entity.replace(/\s+/g, " ").trim();
+    const norm = normalizeVaultEntityKey(clean);
+    if (!clean || norm.length < 3 || FRENCH_STOP_WORDS.has(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(clean);
+  }
+  return out.slice(0, 6);
+}
+
 async function acquireMultiProviderMediaCandidates(
   queries: string[],
   options: {
     providers?: MediaProviderId[];
     type?: "image" | "video" | "all";
     limit?: number;
+    storyArchetype?: StoryVisualArchetype;
+    entityNames?: string[];
+    entityVaultManifest?: LocalEntityVaultManifest;
   } = {}
 ): Promise<MediaResult[]> {
   const cleanQueries = Array.from(
     new Set(queries.map((q) => q.trim()).filter((q) => q.length >= 2))
   ).slice(0, 3);
-  if (cleanQueries.length === 0) return [];
+  const entityNames = (options.entityNames || []).map((e) => e.trim()).filter(Boolean);
+  if (cleanQueries.length === 0 && entityNames.length === 0) return [];
 
-  const providers =
+  const vaultMatches =
+    entityNames.length > 0
+      ? await lookupLocalEntityVault(entityNames, {
+          manifestOverride: options.entityVaultManifest,
+        })
+      : [];
+
+  const shouldIncludeNasa =
+    options.storyArchetype === "TECH_SCIENCE_SOCIETY" ||
+    cleanQueries.some((q) => NASA_TOPIC_PATTERN.test(q)) ||
+    entityNames.some((e) => NASA_TOPIC_PATTERN.test(e));
+
+  const baseProviders =
     options.providers && options.providers.length > 0
       ? options.providers.filter((p) => p !== "generated")
       : DEFAULT_AUTOMATED_PROVIDERS;
+  const providers: MediaProviderId[] =
+    shouldIncludeNasa && !baseProviders.includes("nasa")
+      ? [...baseProviders, "nasa"]
+      : baseProviders;
   const limit = options.limit ?? 6;
   const mediaType = options.type || "image";
+  const primaryEntity = entityNames[0];
 
-  const collected: MediaResult[] = [];
+  const collected: MediaResult[] = [...vaultMatches];
 
-  for (const q of cleanQueries) {
+  for (let qi = 0; qi < cleanQueries.length; qi++) {
+    const q = cleanQueries[qi];
     const unified = await searchUnifiedMedia(q, {
       providers,
       type: mediaType,
       limit,
+      entity: qi === 0 ? primaryEntity : undefined,
+      archetype: options.storyArchetype,
     });
     if (unified.items.length > 0) {
       collected.push(...unified.items);
       const hasDocumentary = collected.some(
-        (c) => c.provider === "wikimedia" || c.mediaCategory === "documentary_archival"
+        (c) =>
+          c.provider === "wikimedia" ||
+          c.provider === "nasa" ||
+          c.mediaCategory === "documentary_archival"
       );
       if (collected.length >= limit && hasDocumentary) break;
     }
@@ -955,6 +1205,8 @@ export interface AutomatedArticleMediaOptions {
   providers?: MediaProviderId[];
   facts?: PersistedExtractedFact[];
   visualRequirement?: SegmentVisualRequirement;
+  storyArchetype?: StoryVisualArchetype;
+  entityVaultManifest?: LocalEntityVaultManifest;
   usedExactKeys?: ReadonlySet<string>;
   usedNearKeys?: ReadonlySet<string>;
   continuityEntities?: string[];
@@ -965,7 +1217,7 @@ export interface AutomatedArticleMediaOptions {
 
 /**
  * Fetches the best evidence-evaluated image for an article using multi-provider
- * search (Wikimedia, Openverse, Europeana, Pixabay, Unsplash) with Openverse fallback.
+ * search (Wikimedia, NASA, Openverse, Europeana, Pixabay, Unsplash) + local Entity Vault.
  */
 export async function fetchMediaForArticle(
   title: string,
@@ -978,11 +1230,19 @@ export async function fetchMediaForArticle(
     keywords.join(" "),
     keywords.length > 1 ? keywords[0] : "",
   ];
+  const entityNames = extractSegmentEntityNames(
+    `${title} ${text.slice(0, 250)}`,
+    options.facts,
+    options.visualRequirement
+  );
 
   const results = await acquireMultiProviderMediaCandidates(queryCandidates, {
     providers: options.providers,
     type: "image",
     limit: 8,
+    storyArchetype: options.storyArchetype,
+    entityNames,
+    entityVaultManifest: options.entityVaultManifest,
   });
   if (results.length === 0) return null;
 
@@ -1020,6 +1280,8 @@ export interface SegmentMediaAcquisitionOptions {
   facts?: PersistedExtractedFact[];
   visualRequirements?: SegmentVisualRequirement[];
   visualPlan?: StoryVisualPlan;
+  storyArchetype?: StoryVisualArchetype;
+  entityVaultManifest?: LocalEntityVaultManifest;
   usedExactKeys?: Set<string>;
   usedNearKeys?: Set<string>;
   continuityEntities?: string[];
@@ -1094,11 +1356,15 @@ export async function fetchMediaCollectionForSegments(
       fallbackQuery,
       ...(articleKeywords.length > 0 ? [articleKeywords.join(" ")] : []),
     ];
+    const entityNames = extractSegmentEntityNames(`${title} ${sentence}`, options.facts, req);
 
     const mediaList = await acquireMultiProviderMediaCandidates(segmentQueries, {
       providers: options.providers,
       type: "image",
       limit: 6,
+      storyArchetype: options.storyArchetype || options.visualPlan?.storyArchetype,
+      entityNames,
+      entityVaultManifest: options.entityVaultManifest,
     });
 
     if (mediaList.length === 0) {

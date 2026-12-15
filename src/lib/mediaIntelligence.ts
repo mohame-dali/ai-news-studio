@@ -299,7 +299,8 @@ export function classifyMediaCandidateCategory(
     .trim();
 
   if (
-    /\.svg(?:\?|$)/i.test(candidate.url || "") ||
+    (/\.svg(?:\?|$)/i.test(candidate.url || "") &&
+      !(candidate.url || "").startsWith("/assets/entities/")) ||
     /\b(infographic|infographie|chart|graphique|timeline|frise)\b/i.test(combinedText)
   ) {
     return EXPLANATORY_MEDIA_CUE_PATTERN.test(combinedText)
@@ -313,6 +314,7 @@ export function classifyMediaCandidateCategory(
 
   if (
     candidate.provider === "wikimedia" ||
+    candidate.provider === "nasa" ||
     candidate.provider === "europeana" ||
     candidate.provenance === "VERIFIED_PRESS" ||
     candidate.provenance === "PUBLIC_DATA"
@@ -394,7 +396,7 @@ export function evaluateMediaCandidateEvidence(
       !licenseRights.commercialUseRestricted &&
       !licenseRights.noDerivativesRestriction &&
       (isFreeEditorialProviderLicense(licenseText) ||
-        /^creative commons\s+(?:cc0|by(?:\s|$|-sa)|attribution(?:\s|$))/i.test(
+        /^creative commons\s+(?:cc0|zero|by(?:\s|$|-sa)|attribution(?:\s|$))/i.test(
           normLicense
         ))
     : false;
@@ -892,7 +894,8 @@ export function evaluateMediaCandidateEvidence(
     (epistemicSpeculativeStockBlocked ? 30 : 0);
 
   const providerTierBonus =
-    candidate.provider === "wikimedia" && mediaCategory === "documentary_archival"
+    (candidate.provider === "wikimedia" || candidate.provider === "nasa") &&
+    mediaCategory === "documentary_archival"
       ? 6
       : mediaCategory === "documentary_archival"
         ? 3
@@ -969,7 +972,10 @@ function getDocumentaryProviderPriority(
   candidate: MediaEvidenceCandidateInput,
   evaluation: MediaEvidenceEvaluation
 ): number {
-  if (candidate.provider === "wikimedia" && evaluation.mediaCategory === "documentary_archival") {
+  if (
+    (candidate.provider === "wikimedia" || candidate.provider === "nasa") &&
+    evaluation.mediaCategory === "documentary_archival"
+  ) {
     return 4;
   }
   if (evaluation.mediaCategory === "documentary_archival") {
@@ -985,10 +991,26 @@ function getDocumentaryProviderPriority(
 }
 
 export function inferDocumentaryMediaRole(
-  candidate: MediaEvidenceCandidateInput,
+  candidate: MediaEvidenceCandidateInput & {
+    mediaRole?: "documentary-photo" | "split-comparison" | "leader-portrait";
+  },
   facts?: PersistedExtractedFact[],
   segmentText?: string
 ): "leader-portrait" | "documentary-photo" {
+  if (candidate.mediaRole === "leader-portrait") {
+    return "leader-portrait";
+  }
+
+  // Portrait orientation (height noticeably exceeds width) -> circular portrait badge framing
+  if (
+    typeof candidate.width === "number" &&
+    typeof candidate.height === "number" &&
+    candidate.width > 0 &&
+    candidate.height > candidate.width * 1.05
+  ) {
+    return "leader-portrait";
+  }
+
   const candidateNorm = normalizeTermText(
     [
       candidate.title || "",
