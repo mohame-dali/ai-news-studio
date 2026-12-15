@@ -24,6 +24,7 @@ import {
 } from "@/services/ollamaClient";
 import {
   DurationOption,
+  EditionBroadcastStyle,
   HybridEditorialFormatMode,
   MediastackQuotaStatus,
   NewsGroupItem,
@@ -32,6 +33,10 @@ import {
   WorldNewsQuotaStatus,
   normalizeNewsCategory,
 } from "@/types";
+import {
+  ONE_MINUTE_BRIEF_EDITION_TITLE,
+  TOP_5_24H_EDITION_TITLE,
+} from "@/lib/editorialIntelligence";
 import { useGlobalState } from "@/state/globalState";
 import {
   getProjectList,
@@ -70,6 +75,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [newsItems, setNewsItems] = useState<RankedNewsItem[]>([]);
   const [suggestedIds, setSuggestedIds] = useState<string[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [broadcastStyle, setBroadcastStyle] = useState<EditionBroadcastStyle>("DEEP_EXPLAINER");
   const [editionTitle, setEditionTitle] = useState(
     () => `Édition du ${new Date().toLocaleDateString("fr-FR")}`
   );
@@ -350,6 +356,25 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     setSelectedIds((prev) => prev.filter((itemId) => itemId !== id));
   };
 
+  const handleBroadcastStyleChange = (nextStyle: EditionBroadcastStyle) => {
+    setBroadcastStyle(nextStyle);
+    const defaultDaily = `Édition du ${new Date().toLocaleDateString("fr-FR")}`;
+    const isDefaultTitle =
+      !editionTitle.trim() ||
+      editionTitle === defaultDaily ||
+      editionTitle === TOP_5_24H_EDITION_TITLE ||
+      editionTitle === ONE_MINUTE_BRIEF_EDITION_TITLE;
+    if (isDefaultTitle) {
+      setEditionTitle(
+        nextStyle === "TOP_5_24H"
+          ? TOP_5_24H_EDITION_TITLE
+          : nextStyle === "ONE_MINUTE_BRIEF"
+            ? ONE_MINUTE_BRIEF_EDITION_TITLE
+            : defaultDaily
+      );
+    }
+  };
+
   const handleCreateDailyEdition = async () => {
     if (selectedStories.length === 0) {
       message.warning("Sélectionnez au moins un sujet avant de créer l'édition.");
@@ -375,6 +400,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         prompt,
         durationOption,
         editionTitle,
+        broadcastStyle,
         onProgress: setEditionProgress,
         generateStory: async (story, baseConfig, idx, total, storyOptions) => {
           return generateManuscriptFromInput("web", { url: story.link }, baseConfig, {
@@ -738,6 +764,8 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             maxStories={MAX_EDITION_STORIES}
             editionTitle={editionTitle}
             onEditionTitleChange={setEditionTitle}
+            broadcastStyle={broadcastStyle}
+            onBroadcastStyleChange={handleBroadcastStyleChange}
             onMoveStory={handleMoveStory}
             onRemoveStory={handleRemoveStory}
             onClearAll={() => setSelectedIds([])}

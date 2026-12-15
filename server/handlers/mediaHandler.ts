@@ -13,6 +13,12 @@ import {
   requireStudioAccessAuth,
   sendJsonError,
 } from '../security.ts';
+import {
+  SafeFetchError,
+  fetchWithValidatedRedirects,
+  type DnsLookupFn,
+  type SafeFetchResponse,
+} from '../safeFetch.ts';
 
 export type MediaProviderId =
   | 'pixabay'
@@ -96,8 +102,32 @@ const providerSearchCache = new Map<
   }
 >();
 
+export const OPENVERSE_TIMEOUT_MS = 8_000;
+export const OPENVERSE_COOLDOWN_MS = 60_000;
+
 let openverseQueue: Promise<void> = Promise.resolve();
 let lastOpenverseRequestAt = 0;
+let openverseCooldownUntil = 0;
+let openverseCooldownWarned = false;
+
+export function isOpenverseCooldownActive(now = Date.now()): boolean {
+  return now < openverseCooldownUntil;
+}
+
+export function resetOpenverseCooldownForTesting(): void {
+  openverseCooldownUntil = 0;
+  openverseCooldownWarned = false;
+}
+
+function activateOpenverseCooldown(reason: string): void {
+  const now = Date.now();
+  const alreadyActive = now < openverseCooldownUntil;
+  openverseCooldownUntil = now + OPENVERSE_COOLDOWN_MS;
+  if (!alreadyActive || !openverseCooldownWarned) {
+    openverseCooldownWarned = true;
+    console.warn(`[Openverse] Fast-fail (${reason}) — mode dégradé activé pour 60 s.`);
+  }
+}
 
 function sanitizeMediaError(raw: string, secrets: Array<string | undefined>): string {
   let clean = raw;
@@ -151,6 +181,7 @@ export function getMediaProvidersStatus(): MediaProviderStatus {
 export function resetMediaProviderCachesForTesting(): void {
   providerSearchCache.clear();
   lastOpenverseRequestAt = 0;
+  resetOpenverseCooldownForTesting();
 }
 
 function getCachedProviderResults(cacheKey: string): NormalizedMediaItem[] | null {
@@ -167,27 +198,102 @@ function setCachedProviderResults(cacheKey: string, items: NormalizedMediaItem[]
   providerSearchCache.set(cacheKey, { items, timestamp: Date.now() });
 }
 
-function fetchOpenverseQueued(url: string): Promise<Response> {
-  const request = openverseQueue.then(async () => {
-    for (let attempt = 0; attempt <= 2; attempt++) {
-      const delay = Math.max(0, 1000 - (Date.now() - lastOpenverseRequestAt));
-      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+export interface OpenverseServerOptions {
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupFn;
+}
+
+function isOpenverseTimeoutOrAbortError(err: unknown): boolean {
+  if (err instanceof SafeFetchError) {
+    return err.code === 'TIMEOUT' || err.statusCode === 504;
+  }
+  if (err instanceof Error) {
+    return (
+      err.name === 'TimeoutError' ||
+      err.name === 'AbortError' ||
+      /timeout|timed out|aborted/i.test(err.message)
+    );
+  }
+  if (typeof err === 'object' && err !== null && 'name' in err) {
+    const name = String((err as { name?: unknown }).name || '');
+    return name === 'TimeoutError' || name === 'AbortError';
+  }
+  return false;
+}
+
+async function fetchOpenverseQueued(
+  url: string,
+  options: OpenverseServerOptions = {}
+): Promise<{ degraded: true; reason: string } | { degraded: false; response: SafeFetchResponse }> {
+  if (isOpenverseCooldownActive()) {
+    return { degraded: true, reason: 'cooldown actif' };
+  }
+
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : OPENVERSE_TIMEOUT_MS;
+
+  const task = openverseQueue.then(
+    async (): Promise<
+      { degraded: true; reason: string } | { degraded: false; response: SafeFetchResponse }
+    > => {
+      if (isOpenverseCooldownActive()) {
+        return { degraded: true, reason: 'cooldown actif' };
+      }
+
+      if (lastOpenverseRequestAt > 0) {
+        const delay = Math.max(0, 1000 - (Date.now() - lastOpenverseRequestAt));
+        if (delay > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+        if (isOpenverseCooldownActive()) {
+          return { degraded: true, reason: 'cooldown actif' };
+        }
+      }
       lastOpenverseRequestAt = Date.now();
 
-      const response = await fetch(url, {
-        headers: {
-          'User-Agent': 'AINewsStudio/1.0 (contact@example.com)',
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (response.status !== 429 || attempt === 2) return response;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      try {
+        const response = await fetchWithValidatedRedirects(url, {
+          timeoutMs: effectiveTimeoutMs,
+          perHopTimeoutMs: effectiveTimeoutMs,
+          maxBytes: 2 * 1024 * 1024,
+          maxRedirects: 5,
+          allowedPorts: [443],
+          allowedHosts: ['api.openverse.org'],
+          headers: {
+            'User-Agent': 'AINewsStudio/1.0 (contact@example.com)',
+            Accept: 'application/json',
+          },
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+        });
+
+        if (response.status === 429 || response.status >= 500) {
+          const reason = `HTTP ${response.status}`;
+          activateOpenverseCooldown(reason);
+          return { degraded: true, reason };
+        }
+
+        return { degraded: false, response };
+      } catch (err) {
+        if (isOpenverseTimeoutOrAbortError(err)) {
+          const reason =
+            err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')
+              ? err.name
+              : 'TimeoutError';
+          activateOpenverseCooldown(reason);
+          return { degraded: true, reason };
+        }
+        throw err;
+      }
     }
-    throw new Error('Échec inattendu de la requête Openverse.');
-  });
-  openverseQueue = request.then(() => undefined, () => undefined);
-  return request;
+  );
+  openverseQueue = task.then(() => undefined, () => undefined);
+  return task;
 }
 
 function cleanHtml(htmlStr: string): string {
@@ -321,21 +427,78 @@ function isWikimediaEditorialAllowed(license: string): boolean {
 
 export async function searchOpenverseServer(
   query: string,
-  limit = 5
-): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
+  limit = 5,
+  options: OpenverseServerOptions = {}
+): Promise<{
+  ok: boolean;
+  degraded?: boolean;
+  items: NormalizedMediaItem[];
+  results?: NormalizedMediaItem[];
+  status?: number;
+  error?: string;
+}> {
   const safeLimit = Math.min(20, Math.max(1, limit));
   const cacheKey = `openverse::${safeLimit}::${query.toLowerCase()}`;
   const cached = getCachedProviderResults(cacheKey);
   if (cached) {
-    return { ok: true, items: cached };
+    return { ok: true, items: cached, results: cached };
+  }
+
+  if (isOpenverseCooldownActive()) {
+    return {
+      ok: false,
+      degraded: true,
+      items: [],
+      results: [],
+      status: 200,
+      error: 'Openverse temporairement en refroidissement (mode dégradé).',
+    };
   }
 
   const endpoint = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&license=cc0,pdm,by&license_type=commercial,modification&page_size=${safeLimit}&filter_dead=true`;
-  const openverseRes = await fetchOpenverseQueued(endpoint);
+  let queuedResult: Awaited<ReturnType<typeof fetchOpenverseQueued>>;
+  try {
+    queuedResult = await fetchOpenverseQueued(endpoint, options);
+  } catch (err) {
+    if (err instanceof SafeFetchError) {
+      return {
+        ok: false,
+        degraded: false,
+        items: [],
+        results: [],
+        status: err.statusCode,
+        error: err.message,
+      };
+    }
+    const reason = err instanceof Error ? err.name || 'NetworkError' : 'NetworkError';
+    activateOpenverseCooldown(reason);
+    return {
+      ok: false,
+      degraded: true,
+      items: [],
+      results: [],
+      status: 200,
+      error: `Openverse indisponible (${reason}).`,
+    };
+  }
+
+  if (queuedResult.degraded) {
+    return {
+      ok: false,
+      degraded: true,
+      items: [],
+      results: [],
+      status: 200,
+      error: `Openverse indisponible (${queuedResult.reason}).`,
+    };
+  }
+
+  const openverseRes = queuedResult.response;
   if (!openverseRes.ok) {
     return {
       ok: false,
       items: [],
+      results: [],
       status: openverseRes.status === 429 ? 429 : 502,
       error: `Erreur API Openverse : HTTP ${openverseRes.status}`,
     };
@@ -411,7 +574,7 @@ export async function searchOpenverseServer(
     .sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
 
   setCachedProviderResults(cacheKey, items);
-  return { ok: true, items };
+  return { ok: true, items, results: items };
 }
 
 export async function searchWikimediaServer(
@@ -1146,6 +1309,22 @@ export async function handleMediaRequest(
 
     try {
       const result = await searchOpenverseServer(query, limit);
+      if (result.degraded) {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: true,
+            degraded: true,
+            query,
+            count: 0,
+            item: null,
+            items: [],
+            results: [],
+          })
+        );
+        return true;
+      }
       if (!result.ok) {
         sendJsonError(res, result.status || 502, result.error || 'Erreur API Openverse.');
         return true;
@@ -1153,10 +1332,32 @@ export async function handleMediaRequest(
       const item = result.items[0] || null;
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: true, query, count: result.items.length, item, items: result.items }));
+      res.end(
+        JSON.stringify({
+          success: true,
+          query,
+          count: result.items.length,
+          item,
+          items: result.items,
+          results: result.items,
+        })
+      );
     } catch (err: unknown) {
-      console.error('[Openverse Proxy] Erreur de communication avec l’API :', err);
-      sendJsonError(res, 502, 'Erreur de communication avec le fournisseur Openverse.');
+      const errMsg = err instanceof Error ? err.message : 'Erreur réseau Openverse';
+      console.warn(`[Openverse Proxy] Fast-fail (${errMsg})`);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: true,
+          degraded: true,
+          query,
+          count: 0,
+          item: null,
+          items: [],
+          results: [],
+        })
+      );
     }
     return true;
   }
@@ -1383,7 +1584,7 @@ export async function handleMediaRequest(
 
     const providerStatus: Record<
       string,
-      { configured: boolean; ok: boolean; count: number; error?: string }
+      { configured: boolean; ok: boolean; degraded?: boolean; count: number; error?: string }
     > = {};
     for (const p of requestedProviders) {
       if (!status[p]) {
@@ -1445,7 +1646,8 @@ export async function handleMediaRequest(
           const r = await searchOpenverseServer(query, limitPerProvider);
           providerStatus.openverse = {
             configured: true,
-            ok: r.ok,
+            ok: !r.degraded && r.ok,
+            ...(r.degraded ? { degraded: true } : {}),
             count: r.items.length,
             ...(r.error ? { error: r.error } : {}),
           };

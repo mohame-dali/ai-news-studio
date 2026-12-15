@@ -3,7 +3,12 @@ import { Alert, Button, Form, Input, Modal, Progress, Radio, Switch, Typography,
 import { DownloadOutlined, FileProtectOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
-import { recordPlayerVideo, encodeFrameSequenceBundle, ExportProgress } from "@/services/videoExportRecorder";
+import {
+  prepareExportSession,
+  renderPreparedBatchesSequentially,
+  renderPreparedSinglePass,
+  ExportProgress,
+} from "@/services/videoExportRecorder";
 import {
   buildSynchronizedAudioOnlyExport,
   syncEditionAudioTimeline,
@@ -354,8 +359,8 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         return;
       }
 
-      // 1. Real client-side canvas rendering & deterministic audio mix
-      const result = await recordPlayerVideo(
+      // 1. Prepare export session (preload media, decode/measure TTS, build shared timeline + WAV)
+      const session = await prepareExportSession(
         processedManuscripts,
         config?.config?.player,
         {
@@ -375,7 +380,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       // Persist any measured AudioBuffer durations & verify post-measurement approval integrity
       let finalApprovedTabs: Tab[] = revalidatedTabs;
       const measuredBuffers: Record<string, { duration: number }> = {};
-      result.cues.forEach((cue) => {
+      session.cues.forEach((cue) => {
         if (cue.audioBuffer && cue.audioBuffer.duration > 0) {
           measuredBuffers[`${cue.tabIndex}:${cue.segmentId}`] = cue.audioBuffer;
         }
@@ -410,7 +415,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       );
 
       setExportProgress({
-        percent: 95,
+        percent: 23,
         message: "Vérification serveur de l'approbation et des droits médias...",
       });
 
@@ -439,59 +444,158 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       }
 
       const authorization = authJson.authorization;
-      const authorizedBundleBlob = encodeFrameSequenceBundle({
-        fps: result.fps,
-        width: result.width,
-        height: result.height,
-        expectedDuration: result.totalMixedDuration,
-        frameFormat: "jpeg",
-        audioWavBlob: result.audioWavBlob,
-        frameBlobs: result.frameBlobs,
-        authMetadata: {
-          generationId: authorization.generationId,
-          approvalFingerprint: authorization.approvalFingerprint,
-          mediaRightsFingerprint: authorization.mediaRightsFingerprint,
-          aiReviewFingerprint: authorization.aiReviewFingerprint,
-          nonce: authorization.nonce,
-        },
-      });
+      const authMetadata = {
+        generationId: authorization.generationId,
+        approvalFingerprint: authorization.approvalFingerprint,
+        mediaRightsFingerprint: authorization.mediaRightsFingerprint,
+        aiReviewFingerprint: authorization.aiReviewFingerprint,
+        nonce: authorization.nonce,
+      };
+      const authHeaderStr = JSON.stringify(authorization);
 
-      let finalBlob = authorizedBundleBlob;
+      let finalBlob: Blob;
       const finalFilename = `${values.title || "video-actualite"}-${values.exportType.toLowerCase()}.mp4`;
-      const expectedDuration = result.totalMixedDuration > 0 ? result.totalMixedDuration : 10;
+      const expectedDuration = session.totalMixedDuration > 0 ? session.totalMixedDuration : 10;
 
-      try {
-        setExportProgress({
-          percent: 96,
-          message: "Muxage serveur FFmpeg (séquence d'images + audio WAV -> MP4 H.264/AAC)...",
-        });
-
-        const transcodeRes = await fetch("/api/transcode", {
-          method: "POST",
-          headers: {
-            "Content-Type": authorizedBundleBlob.type || "application/x-ainews-frame-sequence",
-            "X-Expected-Duration": String(expectedDuration),
-            [EXPORT_AUTH_HEADER]: JSON.stringify(authorization),
-          },
-          body: authorizedBundleBlob,
-        });
-
-        if (!transcodeRes.ok) {
-          const errorBody = await transcodeRes.json().catch(() => null);
-          throw new Error(errorBody?.error || `HTTP ${transcodeRes.status}`);
-        }
-        finalBlob = await transcodeRes.blob();
-        if (finalBlob.type !== "video/mp4" || finalBlob.size === 0) {
-          throw new Error("La réponse du serveur n’est pas un MP4 valide.");
-        }
-      } catch (transcodeErr) {
-        console.error("[FFmpeg Transcode Request Error]:", transcodeErr);
-        message.error(
-          transcodeErr instanceof Error
-            ? transcodeErr.message
-            : "Échec de la conversion MP4. Veuillez vérifier que FFmpeg est installé."
+      if (session.plan.strategy === "single_pass") {
+        // Fast single-pass render & transcode for exports <= 55s / single-story
+        const authorizedBundleBlob = await renderPreparedSinglePass(
+          session,
+          authMetadata,
+          (prog) => setExportProgress(prog)
         );
-        return;
+        try {
+          setExportProgress({
+            percent: 96,
+            message: "Muxage serveur FFmpeg (séquence d'images + audio WAV -> MP4 H.264/AAC)...",
+          });
+
+          const transcodeRes = await fetch("/api/transcode", {
+            method: "POST",
+            headers: {
+              "Content-Type": authorizedBundleBlob.type || "application/x-ainews-frame-sequence",
+              "X-Expected-Duration": String(expectedDuration),
+              [EXPORT_AUTH_HEADER]: authHeaderStr,
+            },
+            body: authorizedBundleBlob,
+          });
+
+          if (!transcodeRes.ok) {
+            const errorBody = await transcodeRes.json().catch(() => null);
+            throw new Error(errorBody?.error || `HTTP ${transcodeRes.status}`);
+          }
+          finalBlob = await transcodeRes.blob();
+          if (finalBlob.type !== "video/mp4" || finalBlob.size === 0) {
+            throw new Error("La réponse du serveur n’est pas un MP4 valide.");
+          }
+        } catch (transcodeErr) {
+          console.error("[FFmpeg Transcode Request Error]:", transcodeErr);
+          message.error(
+            transcodeErr instanceof Error
+              ? transcodeErr.message
+              : "Échec de la conversion MP4. Veuillez vérifier que FFmpeg est installé."
+          );
+          return;
+        }
+      } else {
+        // Multi-story (> 55s): render/upload one batch/story at a time, then concat with loudnorm on server
+        let activeBatchId: string | null = null;
+        try {
+          setExportProgress({
+            percent: 24,
+            message: `Initialisation de l'export multi-sujets (${session.plan.batches.length} lots)...`,
+          });
+
+          const startRes = await fetch("/api/transcode/batch/start", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              [EXPORT_AUTH_HEADER]: authHeaderStr,
+            },
+            body: JSON.stringify({
+              totalBatches: session.plan.batches.length,
+              expectedTotalDuration: expectedDuration,
+              ...authMetadata,
+            }),
+          });
+          const startJson = (await startRes.json().catch(() => null)) as {
+            success?: boolean;
+            batchId?: string;
+            error?: string;
+          } | null;
+
+          if (!startRes.ok || !startJson?.success || !startJson.batchId) {
+            throw new Error(startJson?.error || `HTTP ${startRes.status}`);
+          }
+          activeBatchId = startJson.batchId;
+
+          await renderPreparedBatchesSequentially(
+            session,
+            authMetadata,
+            async (bundleBlob, batch) => {
+              const segRes = await fetch("/api/transcode/batch/segment", {
+                method: "POST",
+                headers: {
+                  "Content-Type": bundleBlob.type || "application/x-ainews-frame-sequence",
+                  "X-Expected-Duration": String(batch.durationSec),
+                  "X-Transcode-Batch-Id": activeBatchId!,
+                  "X-Transcode-Batch-Index": String(batch.batchIndex),
+                  [EXPORT_AUTH_HEADER]: authHeaderStr,
+                },
+                body: bundleBlob,
+              });
+              if (!segRes.ok) {
+                const segErr = await segRes.json().catch(() => null);
+                throw new Error(segErr?.error || `HTTP ${segRes.status}`);
+              }
+            },
+            (prog) => setExportProgress(prog)
+          );
+
+          setExportProgress({
+            percent: 96,
+            message: "Assemblage FFmpeg des séquences & normalisation audio EBU R128...",
+          });
+
+          const finalizeRes = await fetch("/api/transcode/batch/finalize", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Transcode-Batch-Id": activeBatchId,
+              [EXPORT_AUTH_HEADER]: authHeaderStr,
+            },
+            body: JSON.stringify({ batchId: activeBatchId }),
+          });
+          if (!finalizeRes.ok) {
+            const finErr = await finalizeRes.json().catch(() => null);
+            throw new Error(finErr?.error || `HTTP ${finalizeRes.status}`);
+          }
+          finalBlob = await finalizeRes.blob();
+          if (finalBlob.type !== "video/mp4" || finalBlob.size === 0) {
+            throw new Error("La réponse du serveur n’est pas un MP4 valide.");
+          }
+          activeBatchId = null;
+        } catch (batchErr) {
+          if (activeBatchId) {
+            void fetch("/api/transcode/batch/abort", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Transcode-Batch-Id": activeBatchId,
+                [EXPORT_AUTH_HEADER]: authHeaderStr,
+              },
+              body: JSON.stringify({ batchId: activeBatchId }),
+              keepalive: true,
+            }).catch(() => undefined);
+          }
+          console.error("[FFmpeg Batch Transcode Request Error]:", batchErr);
+          message.error(
+            batchErr instanceof Error
+              ? batchErr.message
+              : "Échec de l'assemblage MP4 multi-sujets."
+          );
+          return;
+        }
       }
 
       const finalUrl = URL.createObjectURL(finalBlob);

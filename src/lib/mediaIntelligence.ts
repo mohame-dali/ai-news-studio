@@ -49,6 +49,12 @@ const EXPLANATORY_MEDIA_CUE_PATTERN =
 const DOCUMENTARY_PRESS_CUE_PATTERN =
   /\b(presse|journalis|reportage|conference\s*de\s*presse|assemblee|parlement|ministere|tribunal|gare|centrale|usine|manifestation|sommet|reunion|signature|palais|aeroport|port|hopital|chantier|archive)\b/i;
 
+const GENERIC_STOCK_REJECT_PATTERN =
+  /\b(abstract|abstract\s*art|fond\s*abstrait|handshake|shaking\s*hands|poignee\s*de\s*main|office\s*meeting|business\s*meeting|corporate\s*office|reunion\s+de\s+bureau|teamwork|business\s*people|corporate\s*team|happy\s*employees|desk\s+laptop\s+coffee|stock\s*photo)\b/i;
+
+const PORTRAIT_CUE_PATTERN =
+  /\b(portrait|headshot|official\s*portrait|portrait\s*officiel|face|visage|president|presidente|ministre|premier\s*ministre|prime\s*minister|chancelier|chanceliere|chancellor|maire|mayor|senateur|depute|dirigeant|leader|diplomate|gouverneur|pdg|ceo)\b/i;
+
 export interface MediaEvidenceCandidateInput {
   id?: string | number;
   mediaId?: string;
@@ -534,14 +540,24 @@ export function evaluateMediaCandidateEvidence(
     }
   }
 
-  // 2. Event / subject relevance
-  const queryTerms = Array.from(
+  // 2. Event / subject relevance (grounding against query, segment, title, and verified facts who/where/what)
+  const factEntityTerms = (context.facts || []).flatMap((f) => [
+    ...tokenizeEvidenceTerms(f.who),
+    ...tokenizeEvidenceTerms(f.where),
+    ...tokenizeEvidenceTerms(f.fact),
+  ]);
+  const whoWhereWhatTerms = Array.from(
     new Set([
+      ...(context.visualRequirement?.requiredEntities || []).flatMap((e) =>
+        tokenizeEvidenceTerms(e)
+      ),
+      ...factEntityTerms,
       ...(context.queryTokens || []).flatMap((q) => tokenizeEvidenceTerms(q)),
       ...tokenizeEvidenceTerms(context.segmentText),
       ...tokenizeEvidenceTerms(context.articleTitle),
     ])
   );
+  const queryTerms = whoWhereWhatTerms;
   let matchedTermsCount = 0;
   let strongTitleTagMatches = 0;
   for (const qt of queryTerms) {
@@ -565,6 +581,29 @@ export function evaluateMediaCandidateEvidence(
   } else if (candidateTokens.length === 0) {
     eventSubjectRelevance = 40;
     reasons.push("Métadonnées descriptives insuffisantes pour vérifier le sujet.");
+  }
+
+  const isGenericStockProvider =
+    candidate.provider === "pixabay" ||
+    candidate.provider === "unsplash" ||
+    mediaCategory === "thematic_stock";
+  const genericStockRejected = GENERIC_STOCK_REJECT_PATTERN.test(candidateNormCorpus);
+  if (genericStockRejected) {
+    eventSubjectRelevance = Math.max(0, eventSubjectRelevance - 48);
+    reasons.push(
+      "Visuel générique ou abstrait rejeté (poignée de main, réunion de bureau ou fond abstrait)."
+    );
+  }
+  const genericStockZeroOverlap =
+    isGenericStockProvider &&
+    candidateTokens.length > 0 &&
+    (queryTerms.length > 0 || expectedEntities.length > 0) &&
+    matchedTermsCount === 0 &&
+    matchedEntities.length === 0;
+  if (genericStockZeroOverlap) {
+    reasons.push(
+      "Image stock générique rejetée : aucun chevauchement avec les entités vérifiées (qui/où/quoi)."
+    );
   }
 
   if (LOW_QUALITY_STOCK_PATTERN.test(candidateNormCorpus)) {
@@ -667,19 +706,21 @@ export function evaluateMediaCandidateEvidence(
   // 5 & 6. Visual requirement compatibility + documentary vs thematic suitability
   let visualRequirementCompatibility = 75;
   let documentarySuitability =
-    mediaCategory === "documentary_archival"
-      ? 95
-      : mediaCategory === "explanatory_illustration"
-        ? 72
-        : mediaCategory === "map_or_data_viz"
-          ? 70
-          : 55;
+    candidate.provider === "wikimedia"
+      ? 98
+      : mediaCategory === "documentary_archival"
+        ? 94
+        : mediaCategory === "explanatory_illustration"
+          ? 72
+          : mediaCategory === "map_or_data_viz"
+            ? 70
+            : 48;
 
   const isThematicIllustrationOnly = mediaCategory === "thematic_stock";
 
   if (requiresDocumentaryProof) {
     if (mediaCategory === "documentary_archival") {
-      documentarySuitability = 96;
+      documentarySuitability = candidate.provider === "wikimedia" ? 99 : 95;
       visualRequirementCompatibility = 94;
     } else if (mediaCategory === "thematic_stock") {
       documentarySuitability = 32;
@@ -762,8 +803,8 @@ export function evaluateMediaCandidateEvidence(
     }
   }
 
-  // 8. Resolution & usability
-  const minWidth = context.minWidth ?? 400;
+  // 8. Resolution & usability (strict >= 640px width threshold when dimensions are present)
+  const minWidth = context.minWidth ?? 640;
   const minHeight = context.minHeight ?? 300;
   let resolutionUsability = 70;
   let tooSmall = false;
@@ -779,6 +820,10 @@ export function evaluateMediaCandidateEvidence(
     } else {
       resolutionUsability = 78;
     }
+  } else if (hasWidth && candidate.width! < minWidth) {
+    resolutionUsability = 15;
+    tooSmall = true;
+    reasons.push(`Largeur insuffisante (${candidate.width}px < ${minWidth}px).`);
   }
 
   // 9. Rights & provenance completeness
@@ -846,6 +891,15 @@ export function evaluateMediaCandidateEvidence(
     (severeTemporalConflict ? 30 : 0) +
     (epistemicSpeculativeStockBlocked ? 30 : 0);
 
+  const providerTierBonus =
+    candidate.provider === "wikimedia" && mediaCategory === "documentary_archival"
+      ? 6
+      : mediaCategory === "documentary_archival"
+        ? 3
+        : isGenericStockProvider
+          ? -5
+          : 0;
+
   // Weighted overall evidence score
   const rawWeighted =
     eventSubjectRelevance * 0.25 +
@@ -856,7 +910,8 @@ export function evaluateMediaCandidateEvidence(
     documentarySuitability * 0.11 +
     aspectRatioFit * 0.08 +
     resolutionUsability * 0.05 +
-    rightsProvenanceScore * 0.05 -
+    rightsProvenanceScore * 0.05 +
+    providerTierBonus -
     deduplicationPenalty * 0.45 -
     contradictionPenalty;
 
@@ -869,6 +924,8 @@ export function evaluateMediaCandidateEvidence(
     !tooSmall &&
     !extremeBanner &&
     !zeroSubjectMismatch &&
+    !genericStockRejected &&
+    !genericStockZeroOverlap &&
     !severeGeoConflict &&
     !severeTemporalConflict &&
     !strictDocBlocked &&
@@ -908,6 +965,60 @@ export function evaluateMediaCandidateEvidence(
   };
 }
 
+function getDocumentaryProviderPriority(
+  candidate: MediaEvidenceCandidateInput,
+  evaluation: MediaEvidenceEvaluation
+): number {
+  if (candidate.provider === "wikimedia" && evaluation.mediaCategory === "documentary_archival") {
+    return 4;
+  }
+  if (evaluation.mediaCategory === "documentary_archival") {
+    return 3;
+  }
+  if (!evaluation.isThematicIllustrationOnly) {
+    return 2;
+  }
+  if (candidate.provider === "openverse") {
+    return 1;
+  }
+  return 0;
+}
+
+export function inferDocumentaryMediaRole(
+  candidate: MediaEvidenceCandidateInput,
+  facts?: PersistedExtractedFact[],
+  segmentText?: string
+): "leader-portrait" | "documentary-photo" {
+  const candidateNorm = normalizeTermText(
+    [
+      candidate.title || "",
+      candidate.description || "",
+      ...(candidate.tags || []),
+      candidate.url || "",
+    ].join(" ")
+  );
+  if (PORTRAIT_CUE_PATTERN.test(candidateNorm)) {
+    return "leader-portrait";
+  }
+
+  // Also check if candidate explicitly names a person/leader found in facts.who or segment
+  const whoValues = (facts || [])
+    .map((f) => (f.who || "").trim())
+    .filter((w) => w.length >= 4);
+  for (const who of whoValues) {
+    const tokens = tokenizeEvidenceTerms(who);
+    if (
+      tokens.length >= 2 &&
+      tokens.every((tok) => candidateNorm.includes(tok)) &&
+      PORTRAIT_CUE_PATTERN.test(normalizeTermText(`${who} ${segmentText || ""}`))
+    ) {
+      return "leader-portrait";
+    }
+  }
+
+  return "documentary-photo";
+}
+
 export function rankMediaCandidatesWithEvidence<T extends MediaEvidenceCandidateInput>(
   candidates: T[],
   context: MediaEvidenceContext = {}
@@ -918,7 +1029,22 @@ export function rankMediaCandidatesWithEvidence<T extends MediaEvidenceCandidate
       evaluation: evaluateMediaCandidateEvidence(item, context),
     }))
     .filter((entry) => entry.evaluation.accepted)
-    .sort((a, b) => b.evaluation.overallScore - a.evaluation.overallScore);
+    .sort((a, b) => {
+      const docA = a.evaluation.mediaCategory === "documentary_archival";
+      const docB = b.evaluation.mediaCategory === "documentary_archival";
+      // Verified documentary/Wikimedia photos always take precedence over generic thematic stock
+      if (docA !== docB) {
+        if (docB && a.evaluation.isThematicIllustrationOnly) return 1;
+        if (docA && b.evaluation.isThematicIllustrationOnly) return -1;
+      }
+      if (b.evaluation.overallScore !== a.evaluation.overallScore) {
+        return b.evaluation.overallScore - a.evaluation.overallScore;
+      }
+      return (
+        getDocumentaryProviderPriority(b.item, b.evaluation) -
+        getDocumentaryProviderPriority(a.item, a.evaluation)
+      );
+    });
 }
 
 /**

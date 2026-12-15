@@ -6,6 +6,7 @@ import {
   DirectorRhythmPattern,
   DossierClaimEntry,
   DurationOption,
+  EditionBroadcastStyle,
   EditorialCausalLink,
   EditorialEpistemicStatus,
   EditorialImpactedGroup,
@@ -2749,3 +2750,462 @@ export function recomputeTabEditorialIntelligence(
     durationOption: tab.durationOption || tab.manuscript?.meta?.durationOption || "standard",
   });
 }
+
+// ============================================================================
+// P3.4b High-Retention Broadcast Edition Format Shaping
+// ============================================================================
+
+export const TOP_5_24H_EDITION_TITLE =
+  "Les 5 infos qu'il ne fallait pas rater ces dernières 24 heures";
+
+export const ONE_MINUTE_BRIEF_EDITION_TITLE =
+  "L'actualité mondiale en 1 minute";
+
+export const UNVERIFIED_CLAIM_DISCLOSURE_FR =
+  "Cette information n'a pas été vérifiée de manière indépendante.";
+
+export function countSpokenWords(text: string): number {
+  return (text || "")
+    .replace(/<[^>]+>/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+}
+
+function buildGeoAnchoredOpening(
+  rawText: string,
+  dossier: TraceableResearchDossier,
+  facts: PersistedExtractedFact[]
+): string {
+  const cleaned = cleanSpokenClause(rawText);
+  if (!cleaned) return "";
+  if (/^\s*(?:En|À|Au|Aux)\s+[A-ZÀ-ÖØ-Þ]/i.test(cleaned)) {
+    return cleaned;
+  }
+  const cue = buildDirectorCueForSegment({
+    segmentText: cleaned,
+    role: "HOOK",
+    dossier,
+    facts,
+  });
+  const anchor = cue.geoAnchor?.trim();
+  if (!anchor) return cleaned;
+  const anchorNorm = normalizeText(anchor.replace(/^(?:En|À|Au|Aux)\s+/i, ""));
+  if (anchorNorm && normalizeText(cleaned).startsWith(anchorNorm)) {
+    return cleaned;
+  }
+  const firstToken = cleaned.split(/\s+/)[0] || "";
+  const keepUpper =
+    /^[A-ZÀ-ÖØ-Þ]{2,}/.test(firstToken) ||
+    /^(?:France|Europe|Paris|Bruxelles|Washington|Londres|Berlin|Francfort|Ukraine|Russie|Chine|Israël|Gaza|Iran|INSEE|BCE|ONU|OTAN|UE|FMI|OMS)\b/.test(
+      cleaned
+    );
+  const body = keepUpper ? cleaned : cleaned.charAt(0).toLowerCase() + cleaned.slice(1);
+  return `${anchor}, ${body}`;
+}
+
+export function trimTextToWordCap(
+  text: string,
+  maxWords: number,
+  options: { preservePrefix?: string; minWords?: number } = {}
+): string {
+  const words = (text || "").trim().split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return text.trim();
+  const minW = Math.max(4, Math.min(options.minWords ?? 6, maxWords));
+  const trimmed = trimFrenchSentenceSafely(text, maxWords, {
+    softSlack: 0,
+    minWords: minW,
+  });
+  if (countSpokenWords(trimmed) <= maxWords) {
+    return trimmed;
+  }
+  const slice = words.slice(0, maxWords).join(" ").replace(/[,;:\-–—]+$/g, "").trim();
+  return /[.?!…]$/.test(slice) ? slice : `${slice}.`;
+}
+
+export interface HighRetentionBeatDraft {
+  role: EditorialNarrativeBeatRole;
+  label: string;
+  text: string;
+  factIds: string[];
+  sourceIds: string[];
+  minSec: number;
+  maxSec: number;
+}
+
+export interface HighRetentionStoryScriptResult {
+  broadcastStyle: EditionBroadcastStyle;
+  beats: HighRetentionBeatDraft[];
+  totalWords: number;
+  estimatedDurationSec: number;
+  hasVerificationDisclosure: boolean;
+  upcomingBeatIncluded: boolean;
+}
+
+/**
+ * Deterministically builds grounded, non-overlapping spoken beats calibrated for:
+ * - TOP_5_24H: [Geo-anchor + core event] -> [Exact figure/mechanism] -> [Grounded contextual multiplier or human/market stake],
+ *   targeted to 40–55 spoken words per story (~18s/story, ~90s total across 5 stories).
+ * - ONE_MINUTE_BRIEF: concise 1–2 beat broadcast summary tailored to its share of the 145–170 total word budget,
+ *   including verbatim verification disclosure when `claimsRequiringVerification` is present and a grounded
+ *   `À suivre aujourd'hui` closing beat when upcoming verified events exist.
+ */
+export function buildHighRetentionStoryBeats(params: {
+  dossier: TraceableResearchDossier;
+  reasoning: EditorialReasoningAnalysis;
+  broadcastStyle: EditionBroadcastStyle;
+  claimsRequiringVerification?: string[];
+  targetStoryWords?: number;
+  isFinalStory?: boolean;
+  upcomingVerifiedEvents?: string[];
+}): HighRetentionStoryScriptResult {
+  const {
+    dossier,
+    reasoning,
+    broadcastStyle,
+    claimsRequiringVerification = [],
+    targetStoryWords,
+    isFinalStory = false,
+    upcomingVerifiedEvents = [],
+  } = params;
+
+  const facts = dossier.facts;
+  const usedFactNorms = new Set<string>();
+  const usedTexts: string[] = [];
+
+  const isDistinctCandidate = (cand: string): boolean => {
+    const clean = cleanSpokenClause(cand);
+    if (!clean) return false;
+    const norm = normalizeText(clean);
+    if (!norm || usedFactNorms.has(norm)) return false;
+    return !usedTexts.some((prev) => computeJaccardOverlap(prev, clean) >= 0.68);
+  };
+
+  const markUsed = (text: string, sourceFactText?: string) => {
+    const clean = cleanSpokenClause(text);
+    if (clean) {
+      usedTexts.push(clean);
+      usedFactNorms.add(normalizeText(clean));
+    }
+    if (sourceFactText) {
+      usedFactNorms.add(normalizeText(sourceFactText));
+    }
+  };
+
+  if (broadcastStyle === "ONE_MINUTE_BRIEF") {
+    const hasUnverifiedClaims = claimsRequiringVerification.length > 0;
+    const disclosureWords = hasUnverifiedClaims
+      ? countSpokenWords(UNVERIFIED_CLAIM_DISCLOSURE_FR)
+      : 0;
+
+    const upcomingCandidate = isFinalStory
+      ? upcomingVerifiedEvents.find((e) => Boolean(e && e.trim().length >= 8)) ||
+        reasoning.uncertaintyAndNextSteps.pendingDecisionsOrDeadlines[0]
+      : undefined;
+
+    const storyBudget = Math.max(22, Math.min(44, targetStoryWords ?? 30));
+    const coreBudget = Math.max(
+      14,
+      storyBudget - disclosureWords - (upcomingCandidate ? 11 : 0)
+    );
+
+    const leadRaw = reasoning.centralStory.mostImportantFact || facts[0]?.fact || dossier.title;
+    const anchoredLead = buildGeoAnchoredOpening(leadRaw, dossier, facts);
+    const mainText = trimTextToWordCap(
+      composeNaturalSpokenBeat([anchoredLead, leadRaw], Math.min(22, coreBudget), {
+        maxSentenceWords: 16,
+      }) || anchoredLead,
+      Math.min(22, coreBudget),
+      { minWords: 8 }
+    );
+    markUsed(mainText, leadRaw);
+
+    const beats: HighRetentionBeatDraft[] = [
+      {
+        role: "WHAT_HAPPENED",
+        label: "ESSENTIEL",
+        text: mainText,
+        factIds: reasoning.centralStory.mostImportantFactId
+          ? [reasoning.centralStory.mostImportantFactId]
+          : facts[0]?.id
+            ? [facts[0].id]
+            : [],
+        sourceIds: facts[0]?.sourceId ? [facts[0].sourceId] : [],
+        minSec: 4.5,
+        maxSec: 8.5,
+      },
+    ];
+
+    const remainingCoreBudget = coreBudget - countSpokenWords(mainText);
+    if (remainingCoreBudget >= 8) {
+      const secondaryFact =
+        facts.find((f) => isDistinctCandidate(f.fact)) ||
+        facts.find((f) => normalizeText(f.fact) !== normalizeText(leadRaw) && isDistinctCandidate(f.fact));
+      const impactTextCand =
+        (isDistinctCandidate(reasoning.consequencesAndImpact.mechanismToPublicImpact) &&
+        !reasoning.consequencesAndImpact.mechanismToPublicImpact.startsWith("Impact direct non") &&
+        !reasoning.consequencesAndImpact.mechanismToPublicImpact.startsWith("Les sources disponibles")
+          ? reasoning.consequencesAndImpact.mechanismToPublicImpact
+          : undefined) || secondaryFact?.fact;
+
+      if (impactTextCand) {
+        const secondaryLine = trimTextToWordCap(
+          composeNaturalSpokenBeat([impactTextCand], remainingCoreBudget, {
+            maxSentenceWords: remainingCoreBudget,
+          }) || cleanSpokenClause(impactTextCand),
+          remainingCoreBudget,
+          { minWords: 6 }
+        );
+        if (secondaryLine && countSpokenWords(secondaryLine) >= 5 && isDistinctCandidate(secondaryLine)) {
+          markUsed(secondaryLine, impactTextCand);
+          beats.push({
+            role: "CONCRETE_IMPACT",
+            label: "IMPACT",
+            text: secondaryLine,
+            factIds: secondaryFact?.id ? [secondaryFact.id] : [],
+            sourceIds: secondaryFact?.sourceId ? [secondaryFact.sourceId] : [],
+            minSec: 3.0,
+            maxSec: 6.5,
+          });
+        }
+      }
+    }
+
+    if (hasUnverifiedClaims) {
+      const targetIdx = beats.length > 1 ? 1 : 0;
+      beats[targetIdx] = {
+        ...beats[targetIdx],
+        text: `${beats[targetIdx].text.replace(/\s+$/, "")} ${UNVERIFIED_CLAIM_DISCLOSURE_FR}`.trim(),
+        maxSec: beats[targetIdx].maxSec + 3.5,
+      };
+    }
+
+    let upcomingBeatIncluded = false;
+    if (upcomingCandidate) {
+      const trimmedUpcoming = trimTextToWordCap(
+        cleanSpokenClause(upcomingCandidate) || upcomingCandidate.trim(),
+        10,
+        { minWords: 5 }
+      );
+      if (trimmedUpcoming) {
+        const upcomingBody =
+          /^[A-ZÀ-ÖØ-Þ]{2,}/.test(trimmedUpcoming)
+            ? trimmedUpcoming
+            : trimmedUpcoming.charAt(0).toLowerCase() + trimmedUpcoming.slice(1);
+        const upcomingText = `À suivre aujourd'hui : ${upcomingBody}`;
+        const upcomingFact = facts.find(
+          (f) => normalizeText(f.fact) === normalizeText(upcomingCandidate)
+        );
+        beats.push({
+          role: "WHAT_HAPPENS_NEXT",
+          label: "À SUIVRE AUJOURD'HUI",
+          text: upcomingText,
+          factIds: upcomingFact?.id ? [upcomingFact.id] : [],
+          sourceIds: upcomingFact?.sourceId ? [upcomingFact.sourceId] : [],
+          minSec: 3.5,
+          maxSec: 6.0,
+        });
+        upcomingBeatIncluded = true;
+      }
+    }
+
+    const totalWords = beats.reduce((sum, b) => sum + countSpokenWords(b.text), 0);
+    const estimatedDurationSec = Math.round((totalWords / 2.65 + beats.length * 0.25) * 10) / 10;
+
+    return {
+      broadcastStyle,
+      beats,
+      totalWords,
+      estimatedDurationSec,
+      hasVerificationDisclosure: hasUnverifiedClaims,
+      upcomingBeatIncluded,
+    };
+  }
+
+  // TOP_5_24H or fallback structured 3-beat format (40–55 spoken words per story)
+  const targetStoryMin = 40;
+  const targetStoryMax = 55;
+
+  // Beat 1: [Geo-anchor + core event]
+  const rawLeadFact =
+    reasoning.centralStory.mostImportantFact || facts[0]?.fact || dossier.title;
+  const beat1Lead = buildGeoAnchoredOpening(rawLeadFact, dossier, facts);
+  let beat1Text =
+    composeNaturalSpokenBeat([beat1Lead], 17, { maxSentenceWords: 17 }) ||
+    trimTextToWordCap(beat1Lead, 17);
+  markUsed(beat1Text, rawLeadFact);
+  const beat1Fact =
+    facts.find((f) => normalizeText(f.fact) === normalizeText(rawLeadFact)) || facts[0];
+
+  // Beat 2: [Exact figure/mechanism]
+  const numericOrMechanismCandidates: Array<{ text: string; fact?: PersistedExtractedFact }> = [];
+  for (const link of reasoning.causalAnalysis.links) {
+    if (link.mechanism && isDistinctCandidate(link.mechanism)) {
+      const fMatch = facts.find((f) => f.id && link.supportingFactIds.includes(f.id));
+      numericOrMechanismCandidates.push({ text: link.mechanism, fact: fMatch });
+    }
+  }
+  for (const f of facts) {
+    if ((f.number || (f.numbers && f.numbers.length > 0) || /\d/.test(f.fact)) && isDistinctCandidate(f.fact)) {
+      numericOrMechanismCandidates.push({ text: f.fact, fact: f });
+    }
+  }
+  for (const ctx of [
+    ...reasoning.background.legalOrInstitutionalContext,
+    ...reasoning.background.priorEventsOrDecisions,
+  ]) {
+    if (isDistinctCandidate(ctx)) {
+      numericOrMechanismCandidates.push({ text: ctx });
+    }
+  }
+  for (const f of facts) {
+    if (isDistinctCandidate(f.fact)) {
+      numericOrMechanismCandidates.push({ text: f.fact, fact: f });
+    }
+  }
+
+  const chosenBeat2 = numericOrMechanismCandidates[0];
+  let beat2Text = chosenBeat2
+    ? composeNaturalSpokenBeat([chosenBeat2.text], 18, { maxSentenceWords: 18 }) ||
+      trimTextToWordCap(cleanSpokenClause(chosenBeat2.text), 18)
+    : "";
+  if (beat2Text && !isDistinctCandidate(beat2Text)) {
+    beat2Text = "";
+  }
+  if (beat2Text) {
+    markUsed(beat2Text, chosenBeat2?.text);
+  }
+
+  // Beat 3: [Grounded contextual multiplier or human/market stake]
+  const stakeCandidates: Array<{ text: string; fact?: PersistedExtractedFact }> = [];
+  for (const group of reasoning.consequencesAndImpact.affectedGroups) {
+    if (group.description && isDistinctCandidate(group.description)) {
+      const fMatch = facts.find((f) => f.id && group.factIds.includes(f.id));
+      stakeCandidates.push({ text: group.description, fact: fMatch });
+    }
+  }
+  if (
+    reasoning.consequencesAndImpact.mechanismToPublicImpact &&
+    !reasoning.consequencesAndImpact.mechanismToPublicImpact.startsWith("Impact direct non") &&
+    !reasoning.consequencesAndImpact.mechanismToPublicImpact.startsWith("Les sources disponibles") &&
+    isDistinctCandidate(reasoning.consequencesAndImpact.mechanismToPublicImpact)
+  ) {
+    stakeCandidates.push({ text: reasoning.consequencesAndImpact.mechanismToPublicImpact });
+  }
+  if (
+    reasoning.overlookedDimension.grounded &&
+    isDistinctCandidate(reasoning.overlookedDimension.explanation)
+  ) {
+    stakeCandidates.push({ text: reasoning.overlookedDimension.explanation });
+  }
+  for (const nextItem of reasoning.uncertaintyAndNextSteps.pendingDecisionsOrDeadlines) {
+    if (isDistinctCandidate(nextItem)) {
+      stakeCandidates.push({ text: nextItem });
+    }
+  }
+  for (const f of facts) {
+    if (isDistinctCandidate(f.fact)) {
+      stakeCandidates.push({ text: f.fact, fact: f });
+    }
+  }
+
+  const chosenBeat3 = stakeCandidates[0];
+  let beat3Text = chosenBeat3
+    ? composeNaturalSpokenBeat([chosenBeat3.text], 18, { maxSentenceWords: 18 }) ||
+      trimTextToWordCap(cleanSpokenClause(chosenBeat3.text), 18)
+    : "";
+  if (beat3Text && !isDistinctCandidate(beat3Text)) {
+    beat3Text = "";
+  }
+  if (beat3Text) {
+    markUsed(beat3Text, chosenBeat3?.text);
+  }
+
+  const draftBeats: HighRetentionBeatDraft[] = [
+    {
+      role: "HOOK",
+      label: "FAIT & LIEU",
+      text: beat1Text,
+      factIds: beat1Fact?.id ? [beat1Fact.id] : [],
+      sourceIds: beat1Fact?.sourceId ? [beat1Fact.sourceId] : [],
+      minSec: 4.5,
+      maxSec: 6.5,
+    },
+  ];
+  if (beat2Text) {
+    draftBeats.push({
+      role: "WHY_HOW",
+      label: "CHIFFRES & MÉCANISME",
+      text: beat2Text,
+      factIds: chosenBeat2?.fact?.id ? [chosenBeat2.fact.id] : [],
+      sourceIds: chosenBeat2?.fact?.sourceId ? [chosenBeat2.fact.sourceId] : [],
+      minSec: 5.0,
+      maxSec: 7.0,
+    });
+  }
+  if (beat3Text) {
+    draftBeats.push({
+      role: "CONCRETE_IMPACT",
+      label: "ENJEU & PORTÉE",
+      text: beat3Text,
+      factIds: chosenBeat3?.fact?.id ? [chosenBeat3.fact.id] : [],
+      sourceIds: chosenBeat3?.fact?.sourceId ? [chosenBeat3.fact.sourceId] : [],
+      minSec: 5.0,
+      maxSec: 7.0,
+    });
+  }
+
+  // Grounded expansion if under 40 words and additional unused verified facts remain (never invent filler!)
+  let currentTotalWords = draftBeats.reduce((sum, b) => sum + countSpokenWords(b.text), 0);
+  if (currentTotalWords < targetStoryMin) {
+    for (const extraFact of facts) {
+      if (currentTotalWords >= 44) break;
+      if (!isDistinctCandidate(extraFact.fact)) continue;
+      const needed = Math.min(18, targetStoryMax - currentTotalWords);
+      if (needed < 6) break;
+      const extraLine = trimTextToWordCap(cleanSpokenClause(extraFact.fact), needed, { minWords: 5 });
+      if (!extraLine || !isDistinctCandidate(extraLine)) continue;
+      markUsed(extraLine, extraFact.fact);
+      const targetIdx = draftBeats.length > 1 ? draftBeats.length - 1 : 0;
+      draftBeats[targetIdx] = {
+        ...draftBeats[targetIdx],
+        text: `${draftBeats[targetIdx].text} ${extraLine}`.trim(),
+        factIds: Array.from(
+          new Set([...draftBeats[targetIdx].factIds, ...(extraFact.id ? [extraFact.id] : [])])
+        ),
+      };
+      currentTotalWords = draftBeats.reduce((sum, b) => sum + countSpokenWords(b.text), 0);
+    }
+  }
+
+  // Tight cap if over 55 words: trim longest trailing beat cleanly while preserving complete sentences
+  currentTotalWords = draftBeats.reduce((sum, b) => sum + countSpokenWords(b.text), 0);
+  if (currentTotalWords > targetStoryMax) {
+    let excess = currentTotalWords - targetStoryMax;
+    for (let i = draftBeats.length - 1; i >= 0 && excess > 0; i--) {
+      const bWords = countSpokenWords(draftBeats[i].text);
+      const minKeep = i === 0 ? 11 : 10;
+      if (bWords <= minKeep) continue;
+      const targetCap = Math.max(minKeep, bWords - excess);
+      const shortened = trimTextToWordCap(draftBeats[i].text, targetCap, { minWords: minKeep });
+      const removed = bWords - countSpokenWords(shortened);
+      if (removed > 0) {
+        draftBeats[i] = { ...draftBeats[i], text: shortened };
+        excess -= removed;
+      }
+    }
+  }
+
+  const finalTotalWords = draftBeats.reduce((sum, b) => sum + countSpokenWords(b.text), 0);
+  const estimatedDurationSec = Math.round((finalTotalWords / 2.55 + draftBeats.length * 0.35) * 10) / 10;
+
+  return {
+    broadcastStyle,
+    beats: draftBeats,
+    totalWords: finalTotalWords,
+    estimatedDurationSec,
+    hasVerificationDisclosure: false,
+    upcomingBeatIncluded: false,
+  };
+}
+

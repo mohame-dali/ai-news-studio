@@ -432,6 +432,13 @@ export type HybridEditorialFormatMode = z.infer<typeof hybridEditorialFormatMode
 export const resolvedStoryFormatEnum = z.enum(["DAILY_NEWS", "EXPLAINER"]);
 export type ResolvedStoryFormat = z.infer<typeof resolvedStoryFormatEnum>;
 
+export const editionBroadcastStyleEnum = z.enum([
+  "TOP_5_24H",
+  "ONE_MINUTE_BRIEF",
+  "DEEP_EXPLAINER",
+]);
+export type EditionBroadcastStyle = z.infer<typeof editionBroadcastStyleEnum>;
+
 export const storyFormatDecisionSignalsSchema = z.object({
   storyImportance: z.number().min(0).max(100),
   noveltyUrgency: z.number().min(0).max(100),
@@ -828,6 +835,14 @@ export const quoteSceneSchema = z.object({
   badgeLabel: z.string().optional(),
 });
 
+export const mediaRoleEnum = z.enum([
+  "documentary-photo",
+  "split-comparison",
+  "leader-portrait",
+]);
+
+export type SceneMediaRole = z.infer<typeof mediaRoleEnum>;
+
 export const offlineMapSceneSchema = z.object({
   ...baseSceneFields,
   type: z.literal("offline-map"),
@@ -842,6 +857,14 @@ export const offlineMapSceneSchema = z.object({
   conflictLabel: z.string().optional(),
   dateLabel: z.string().optional(),
   pressCard: directorPressCardSchema.optional(),
+  mediaUrl: z.string().optional(),
+  photoUrl: z.string().optional(),
+  secondaryMediaUrl: z.string().optional(),
+  mediaRole: mediaRoleEnum.optional(),
+  mediaAttribution: z.string().optional(),
+  mediaLicense: z.string().optional(),
+  isAiGenerated: z.boolean().optional(),
+  aiProvenance: z.string().optional(),
 });
 
 export const d3ChartDatumSchema = z.object({
@@ -909,6 +932,13 @@ export const layeredIllustrationSceneSchema = z.object({
   layers: z.array(illustrationLayerSchema),
   pressCard: directorPressCardSchema.optional(),
   photoUrl: z.string().optional(),
+  mediaUrl: z.string().optional(),
+  secondaryMediaUrl: z.string().optional(),
+  mediaRole: mediaRoleEnum.optional(),
+  mediaAttribution: z.string().optional(),
+  mediaLicense: z.string().optional(),
+  isAiGenerated: z.boolean().optional(),
+  aiProvenance: z.string().optional(),
 });
 
 export const kineticTypeSceneSchema = z.object({
@@ -1255,6 +1285,7 @@ export const manuscriptSchema = z.object({
     uniquId: z.string().optional(),
     durationOption: z.enum(["court", "standard", "long"]).optional(),
     editorialFormat: editorialFormatIdEnum.optional(),
+    broadcastStyle: editionBroadcastStyleEnum.optional(),
     storyFormatMode: hybridEditorialFormatModeEnum.optional(),
     appliedStoryFormat: resolvedStoryFormatEnum.optional(),
     voice: z.string().optional(),
@@ -1467,6 +1498,7 @@ export interface EditionMetadata {
   editionDate?: string;
   editionTitle?: string;
   editorialFormat?: EditorialFormatId;
+  broadcastStyle?: EditionBroadcastStyle;
   storyCount?: number;
   selectedCategories?: NewsCategory[];
   worldRoundupKicker?: string;
@@ -1573,6 +1605,7 @@ export interface NewsGroupItem {
   independenceScore?: number;
   hasOfficialSource?: boolean;
   wireEchoCount?: number;
+  claimsRequiringVerification?: string[];
 }
 
 export interface RankedNewsItem extends NewsGroupItem {
@@ -1759,6 +1792,7 @@ export type Tab = {
   editionMediaWarnings?: EditionMediaDeduplicationWarning[];
   storyFormatMode?: HybridEditorialFormatMode;
   appliedStoryFormat?: ResolvedStoryFormat;
+  broadcastStyle?: EditionBroadcastStyle;
   youtubeDossier?: TranscriptDossier;
   researchState?: StoryResearchState;
   scriptProvenance?: ScriptProvenance;

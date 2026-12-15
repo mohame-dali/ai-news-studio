@@ -10,6 +10,7 @@ import {
 } from "@/lib/indexedDbStorage";
 import {
   buildMediaCandidateDeduplicationKeys,
+  inferDocumentaryMediaRole,
   selectBestCandidateWithDeduplication,
 } from "@/lib/mediaIntelligence";
 import type {
@@ -110,6 +111,7 @@ export interface MediaResult {
   locationHint?: string;
   mediaCategory?: MediaCategory;
   mediaEvaluation?: MediaEvidenceEvaluation;
+  mediaRole?: "documentary-photo" | "split-comparison" | "leader-portrait";
 }
 
 const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
@@ -925,7 +927,10 @@ async function acquireMultiProviderMediaCandidates(
     });
     if (unified.items.length > 0) {
       collected.push(...unified.items);
-      if (collected.length >= limit) break;
+      const hasDocumentary = collected.some(
+        (c) => c.provider === "wikimedia" || c.mediaCategory === "documentary_archival"
+      );
+      if (collected.length >= limit && hasDocumentary) break;
     }
   }
 
@@ -1004,6 +1009,7 @@ export async function fetchMediaForArticle(
     fitScore: selected.evaluation.overallScore,
     mediaCategory: selected.evaluation.mediaCategory,
     mediaEvaluation: selected.evaluation,
+    mediaRole: inferDocumentaryMediaRole(selected.item, options.facts, text),
   };
 }
 
@@ -1136,6 +1142,7 @@ export async function fetchMediaCollectionForSegments(
       fitScore: selected.evaluation.overallScore,
       mediaCategory: selected.evaluation.mediaCategory,
       mediaEvaluation: selected.evaluation,
+      mediaRole: inferDocumentaryMediaRole(selected.item, options.facts, sentence),
     });
   }
 

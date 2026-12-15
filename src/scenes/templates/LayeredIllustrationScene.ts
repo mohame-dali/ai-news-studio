@@ -4,6 +4,7 @@ import {
 } from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
 import { drawPressClippingCard } from "./pressClippingCard";
+import { drawFramedDocumentaryMedia } from "./framedMediaOverlay";
 import type {
   LayeredIllustrationSceneSpec,
   SceneRenderContext,
@@ -346,8 +347,16 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
 
     const activePressCard = spec.pressCard || context.segment.directorCue?.pressCard;
     const hasPhoto = Boolean(backgroundImage && backgroundImage.naturalWidth > 0);
+    const hasSecondaryPhoto = Boolean(
+      context.secondaryBackgroundImage && context.secondaryBackgroundImage.naturalWidth > 0
+    );
+    const useFramedOverlay = Boolean(
+      hasPhoto &&
+        (spec.mediaRole || hasSecondaryPhoto || spec.mediaUrl)
+    );
+    const useFullBleedBackdrop = hasPhoto && !useFramedOverlay;
 
-    // 1. Studio atmospheric gradient backdrop OR verified documentary photo
+    // 1. Studio atmospheric gradient backdrop OR verified documentary full-bleed photo
     const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
     bgGrad.addColorStop(0, palette.stops[0]);
     bgGrad.addColorStop(0.52, palette.stops[1]);
@@ -355,7 +364,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, width, height);
 
-    if (hasPhoto && backgroundImage) {
+    if (useFullBleedBackdrop && backgroundImage) {
       drawCoverPhotoBackdrop(ctx, backgroundImage, width, height, progress);
     }
 
@@ -587,11 +596,14 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
     });
 
     // 3. Documentary Press Clipping Card (with yellow keyword marker highlights) OR crisp scene title
+    let framedTopY = safeZone.top + Math.round(safeZone.height * (isVertical ? 0.16 : 0.18));
     if (activePressCard) {
-      const topY = hasPhoto
+      const topY = useFullBleedBackdrop
         ? safeZone.top + Math.round(safeZone.height * (isVertical ? 0.14 : 0.16))
-        : safeZone.top + Math.round(safeZone.height * (isVertical ? 0.21 : 0.22));
-      drawPressClippingCard(ctx, {
+        : useFramedOverlay
+          ? safeZone.top + Math.round(safeZone.height * (isVertical ? 0.13 : 0.15))
+          : safeZone.top + Math.round(safeZone.height * (isVertical ? 0.21 : 0.22));
+      const pressCardBounds = drawPressClippingCard(ctx, {
         pressCard: activePressCard,
         safeZone,
         width,
@@ -601,7 +613,9 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         cleanCaption,
         stylePreset,
         topY,
+        compact: useFramedOverlay,
       });
+      framedTopY = pressCardBounds.bottom + 14;
     } else if (cached.titleLines.length > 0) {
       ctx.save();
       ctx.fillStyle = theme.text.primary;
@@ -618,6 +632,40 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         );
       });
       ctx.restore();
+      framedTopY =
+        cached.titleY + cached.titleLines.length * cached.titleFontSize * 1.2 + 16;
+    }
+
+    // 4. Framed Documentary Photo / 2-Panel Split / Circular Leader Portrait Overlay
+    if (useFramedOverlay && backgroundImage) {
+      const attrParts = [
+        spec.mediaAttribution?.trim() || spec.sourceLabel?.trim() || "",
+        spec.mediaLicense?.trim() || "",
+      ].filter(Boolean);
+      const attributionText = Array.from(new Set(attrParts)).join(" · ");
+      const isAiGenerated =
+        spec.provenance === "AI_RECONSTRUCTION" ||
+        Boolean(spec.isAiGenerated) ||
+        Boolean(spec.aiProvenance);
+
+      drawFramedDocumentaryMedia(ctx, {
+        primaryImage: backgroundImage,
+        secondaryImage: context.secondaryBackgroundImage,
+        mediaRole: spec.mediaRole,
+        safeZone,
+        canvasWidth: width,
+        canvasHeight: height,
+        isVertical,
+        progress,
+        stylePreset,
+        attributionText: attributionText || undefined,
+        isAiGenerated,
+        aiDisclosureText:
+          spec.aiProvenance?.trim() || (isAiGenerated ? "Illustration IA" : undefined),
+        minTopY: framedTopY,
+        maxBottomY: safeZone.bottom - 14,
+        compactInset: Boolean(activePressCard),
+      });
     }
   },
 };

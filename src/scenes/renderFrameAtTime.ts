@@ -355,11 +355,20 @@ export function renderFrameAtTime(
   const resolvedScene = rawResolvedScene
     ? sanitizeSceneForCaptionParity(rawResolvedScene, cleanCaption)
     : null;
-  const layeredBgImg =
-    resolvedScene?.type === "layered-illustration" && resolvedScene.photoUrl
-      ? loadedImages?.get(resolvedScene.photoUrl) ??
-        (mediaUrl === resolvedScene.photoUrl ? imgElem : null)
+  const sceneMediaSpec =
+    resolvedScene?.type === "offline-map" || resolvedScene?.type === "layered-illustration"
+      ? resolvedScene
       : null;
+  const scenePrimaryUrl = sceneMediaSpec
+    ? sceneMediaSpec.mediaUrl || sceneMediaSpec.photoUrl
+    : undefined;
+  const sceneSecondaryUrl = sceneMediaSpec?.secondaryMediaUrl;
+  const scenePrimaryImg = scenePrimaryUrl
+    ? loadedImages?.get(scenePrimaryUrl) ?? (mediaUrl === scenePrimaryUrl ? imgElem : null)
+    : null;
+  const sceneSecondaryImg = sceneSecondaryUrl
+    ? loadedImages?.get(sceneSecondaryUrl) ?? null
+    : null;
 
   const scopedKey = `${slot.tabIndex}:${slot.segmentId}`;
   const rawRuntimeWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);
@@ -445,7 +454,8 @@ export function renderFrameAtTime(
     showChannelLogo: showLogo,
     channelLogoUrl: resolvedChannelLogoUrl,
     channelLogoImage: effectiveChannelLogo,
-    backgroundImage: layeredBgImg,
+    backgroundImage: scenePrimaryImg,
+    secondaryBackgroundImage: sceneSecondaryImg,
     totalStories,
     activeStoryIndex,
     activeStoryProgress,
@@ -780,8 +790,31 @@ export function renderFrameAtTime(
 
   // 9. Bottom-left legal attribution badge (preserving P0-A safe-area separation)
   const legalBadge = formatMediaAttributionText(activeMedia);
-  const hasPhotoAttribution =
-    hasActiveMediaRender || Boolean(layeredBgImg && layeredBgImg.naturalWidth > 0);
+  const sceneHasFramedOverlay = Boolean(
+    sceneMediaSpec &&
+      scenePrimaryImg &&
+      scenePrimaryImg.naturalWidth > 0 &&
+      (sceneMediaSpec.type === "offline-map" ||
+        sceneMediaSpec.mediaRole ||
+        (sceneSecondaryImg && sceneSecondaryImg.naturalWidth > 0) ||
+        sceneMediaSpec.mediaUrl)
+  );
+  const isLegacyPhotoBackdrop = Boolean(
+    !sceneHasFramedOverlay &&
+      resolvedScene?.type === "layered-illustration" &&
+      scenePrimaryImg &&
+      scenePrimaryImg.naturalWidth > 0
+  );
+  const sceneAttributionText =
+    sceneMediaSpec && scenePrimaryImg && scenePrimaryImg.naturalWidth > 0
+      ? [
+          sceneMediaSpec.mediaAttribution?.trim() || sceneMediaSpec.sourceLabel?.trim() || "",
+          sceneMediaSpec.mediaLicense?.trim() || "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
+  const hasPhotoAttribution = hasActiveMediaRender || isLegacyPhotoBackdrop;
   if (legalBadge && hasPhotoAttribution) {
     drawMediaAttributionBadge(ctx, {
       canvasWidth: width,
@@ -801,7 +834,11 @@ export function renderFrameAtTime(
     renderSpec,
     resolvedScene,
     hasActiveMediaRender,
-    attributionText: hasPhotoAttribution ? legalBadge : "",
+    attributionText: hasPhotoAttribution
+      ? legalBadge
+      : sceneHasFramedOverlay
+        ? legalBadge || sceneAttributionText
+        : "",
     subtitleBox: renderedSubtitleBox,
     transitionState,
   };

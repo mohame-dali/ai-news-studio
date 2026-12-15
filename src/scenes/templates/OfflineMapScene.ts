@@ -12,6 +12,7 @@ import {
   getFlagPaletteForCountry,
 } from "./geoFlagPalettes";
 import { drawPressClippingCard } from "./pressClippingCard";
+import { drawFramedDocumentaryMedia } from "./framedMediaOverlay";
 import type { OfflineMapSceneSpec, SceneRenderContext, SceneTemplateRenderer } from "../types";
 
 interface CountryProps {
@@ -258,7 +259,7 @@ function drawCalloutPill(
   stylePreset?: EditorialStylePresetId,
   minTopY?: number,
   maxBottomY?: number
-): void {
+): { x: number; y: number; width: number; height: number } {
   const styleTokens = getEditorialStyleTokens(stylePreset);
   const fontSize = Math.max(15, Math.round(safeZone.width * (isVertical ? 0.036 : 0.022)));
   const subFontSize = Math.max(12, Math.round(fontSize * 0.72));
@@ -323,6 +324,7 @@ function drawCalloutPill(
     );
   }
   ctx.restore();
+  return { x: boxX, y: boxY, width: boxW, height: boxH };
 }
 
 function drawDateStampPill(
@@ -687,7 +689,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
         ? Math.round(height * 0.37)
         : safeZone.bottom - 12;
 
-    drawCalloutPill(
+    const calloutRect = drawCalloutPill(
       ctx,
       sx,
       sy,
@@ -700,5 +702,39 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       minPillTopY,
       maxPillBottomY
     );
+
+    // 7. Framed Documentary Photo / 2-Panel Split / Circular Leader Portrait with leader line to map pin
+    if (context.backgroundImage && context.backgroundImage.naturalWidth > 0) {
+      const attrParts = [
+        spec.mediaAttribution?.trim() || spec.sourceLabel?.trim() || "",
+        spec.mediaLicense?.trim() || "",
+      ].filter(Boolean);
+      const attributionText = Array.from(new Set(attrParts)).join(" · ");
+      const isAiGenerated =
+        spec.provenance === "AI_RECONSTRUCTION" ||
+        Boolean(spec.isAiGenerated) ||
+        Boolean(spec.aiProvenance);
+
+      drawFramedDocumentaryMedia(ctx, {
+        primaryImage: context.backgroundImage,
+        secondaryImage: context.secondaryBackgroundImage,
+        mediaRole: spec.mediaRole,
+        safeZone,
+        canvasWidth: width,
+        canvasHeight: height,
+        isVertical,
+        progress,
+        stylePreset,
+        pinPt: [sx, sy],
+        attributionText: attributionText || undefined,
+        isAiGenerated,
+        aiDisclosureText:
+          spec.aiProvenance?.trim() || (isAiGenerated ? "Illustration IA" : undefined),
+        minTopY: minPillTopY,
+        maxBottomY: maxPillBottomY,
+        avoidRect: calloutRect,
+        compactInset: true,
+      });
+    }
   },
 };

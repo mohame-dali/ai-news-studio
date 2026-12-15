@@ -1,16 +1,19 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {
   EXPORT_AUTH_HEADER,
+  type ExportAuthorization,
   type ExportFrameBundleMetadata,
 } from '../../src/lib/exportAuthorization.ts';
 import {
   BadJsonBodyError,
   PayloadTooLargeError,
   acquireTranscodeSlot,
+  constantTimeEqualStrings,
   enforcePerIpRateLimit,
   getConfiguredHourlyQuota,
   parseExportAuthorizationHeader,
@@ -32,6 +35,9 @@ const ALLOWED_FRAME_FORMATS = new Set(['jpeg', 'png', 'webp']);
 export const DEFAULT_FFMPEG_TIMEOUT_MS = 120_000;
 export const DEFAULT_SIGKILL_DELAY_MS = 2_000;
 const DEFAULT_FFPROBE_TIMEOUT_MS = 20_000;
+export const EXPORT_LOUDNORM_FILTER = 'loudnorm=I=-14:TP=-1.5:LRA=11';
+const BATCH_SESSION_TTL_MS = 15 * 60 * 1000;
+const MAX_BATCH_COUNT = 32;
 
 export class TranscodeValidationError extends Error {
   statusCode = 400;
@@ -582,6 +588,7 @@ export async function muxFrameSequenceToMp4(params: {
   outputPath: string;
   fps: number;
   expectedDuration: number;
+  skipAudioLoudnorm?: boolean;
   timeoutMs?: number;
   sigkillDelayMs?: number;
   abortSignal?: AbortSignal;
@@ -626,8 +633,7 @@ export async function muxFrameSequenceToMp4(params: {
     'aac',
     '-b:a',
     '192k',
-    '-af',
-    'loudnorm=I=-14:LRA=7:TP=-1',
+    ...(params.skipAudioLoudnorm ? [] : ['-af', EXPORT_LOUDNORM_FILTER]),
     '-shortest',
     '-movflags',
     '+faststart',
@@ -675,6 +681,106 @@ export async function muxFrameSequenceToMp4(params: {
   return { outputPath: params.outputPath, probe };
 }
 
+/**
+ * Concatenates per-story H.264/AAC MP4 segments using FFmpeg concat demuxer
+ * (forward-slash normalized Windows-safe paths) and applies unified broadcast
+ * EBU R128 loudness normalization (`loudnorm=I=-14:TP=-1.5:LRA=11`).
+ */
+export async function concatMp4SegmentsWithLoudnorm(params: {
+  segmentPaths: string[];
+  concatFilePath: string;
+  outputPath: string;
+  expectedDuration?: number;
+  timeoutMs?: number;
+  sigkillDelayMs?: number;
+  abortSignal?: AbortSignal;
+}): Promise<{
+  outputPath: string;
+  concatFileContent: string;
+  probe: Awaited<ReturnType<typeof probeMedia>>;
+}> {
+  if (!Array.isArray(params.segmentPaths) || params.segmentPaths.length === 0) {
+    throw new TranscodeValidationError('Aucun segment vidéo à assembler.');
+  }
+
+  const concatFileContent =
+    params.segmentPaths.map((segPath) => formatFfmpegConcatLine(segPath)).join('\n') + '\n';
+  await fs.promises.writeFile(params.concatFilePath, concatFileContent, 'utf8');
+
+  const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
+  const ffmpegTimeoutMs =
+    params.timeoutMs ?? getPositiveEnvInt('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS);
+  const sigkillDelayMs =
+    params.sigkillDelayMs ?? getPositiveEnvInt('FFMPEG_SIGKILL_DELAY_MS', DEFAULT_SIGKILL_DELAY_MS);
+
+  const ffmpegArgs = [
+    '-y',
+    '-f',
+    'concat',
+    '-safe',
+    '0',
+    '-i',
+    normalizeFfmpegPath(params.concatFilePath),
+    '-c:v',
+    'copy',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k',
+    '-af',
+    EXPORT_LOUDNORM_FILTER,
+    '-movflags',
+    '+faststart',
+    normalizeFfmpegPath(params.outputPath),
+  ];
+
+  console.log(
+    `[FFmpeg Batch Concat] Assembling ${params.segmentPaths.length} segments with ${EXPORT_LOUDNORM_FILTER}`
+  );
+  const ffmpegResult = await activeCommandRunner(ffmpegPath, ffmpegArgs, {
+    timeoutMs: ffmpegTimeoutMs,
+    sigkillDelayMs,
+    abortSignal: params.abortSignal,
+  });
+
+  if (
+    ffmpegResult.timedOut ||
+    ffmpegResult.signal === 'SIGTERM' ||
+    ffmpegResult.signal === 'SIGKILL'
+  ) {
+    throw new TranscodeTimeoutError('Délai dépassé lors de l’assemblage final FFmpeg.');
+  }
+  if (ffmpegResult.code !== 0 || !fs.existsSync(params.outputPath)) {
+    throw new Error(
+      `Erreur d’assemblage FFmpeg (code ${ffmpegResult.code}): ${ffmpegResult.stderr.slice(-800)}`
+    );
+  }
+
+  const probe = await probeMedia(params.outputPath, {
+    abortSignal: params.abortSignal,
+  });
+  const hasH264 = probe.streams.some(
+    (stream) => stream.codec_type === 'video' && stream.codec_name === 'h264'
+  );
+  const hasAac = probe.streams.some(
+    (stream) => stream.codec_type === 'audio' && stream.codec_name === 'aac'
+  );
+  if (!probe.formatName.split(',').includes('mp4') || !hasH264 || !hasAac) {
+    throw new Error('La sortie assemblée n’est pas un MP4 H.264/AAC.');
+  }
+  if (
+    typeof params.expectedDuration === 'number' &&
+    params.expectedDuration > 0 &&
+    Math.abs(probe.duration - params.expectedDuration) > 1.5
+  ) {
+    throw new Error(
+      `Durée MP4 finale invalide : ${probe.duration.toFixed(2)} s au lieu de ${params.expectedDuration.toFixed(2)} s.`
+    );
+  }
+
+  return { outputPath: params.outputPath, concatFileContent, probe };
+}
+
 function extractFrameBundleMeta(
   header: FrameSequenceHeader
 ): Partial<ExportFrameBundleMetadata> {
@@ -697,13 +803,123 @@ function streamFileToResponse(filePath: string, res: ServerResponse): Promise<vo
   });
 }
 
+interface TranscodeBatchSession {
+  batchId: string;
+  workDir: string;
+  totalBatches: number;
+  expectedTotalDuration: number;
+  authorization: ExportAuthorization;
+  segments: Map<number, { path: string; duration: number }>;
+  createdAt: number;
+  expiresAt: number;
+  finalized: boolean;
+}
+
+const activeBatchSessions = new Map<string, TranscodeBatchSession>();
+
+async function destroyBatchSession(batchId: string): Promise<void> {
+  const session = activeBatchSessions.get(batchId);
+  if (!session) return;
+  activeBatchSessions.delete(batchId);
+  await fs.promises.rm(session.workDir, { recursive: true, force: true }).catch(() => undefined);
+}
+
+async function pruneExpiredBatchSessions(nowMs = Date.now()): Promise<void> {
+  for (const [batchId, session] of activeBatchSessions.entries()) {
+    if (session.expiresAt <= nowMs) {
+      await destroyBatchSession(batchId);
+    }
+  }
+}
+
+export async function resetTranscodeBatchSessionsForTesting(): Promise<void> {
+  const ids = Array.from(activeBatchSessions.keys());
+  for (const id of ids) {
+    await destroyBatchSession(id);
+  }
+}
+
+function matchesBatchAuthorization(
+  rawHeader: string | undefined,
+  sessionAuth: ExportAuthorization,
+  bundleMeta?: Partial<ExportFrameBundleMetadata>
+): { ok: true } | { ok: false; statusCode: number; error: string } {
+  const token = parseExportAuthorizationHeader(rawHeader);
+  if (!token) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Jeton d’autorisation d’export manquant ou malformé.',
+    };
+  }
+  const tokenMatchesSession =
+    constantTimeEqualStrings(token.signature, sessionAuth.signature) &&
+    constantTimeEqualStrings(token.nonce, sessionAuth.nonce) &&
+    constantTimeEqualStrings(token.generationId, sessionAuth.generationId) &&
+    constantTimeEqualStrings(token.approvalFingerprint, sessionAuth.approvalFingerprint) &&
+    constantTimeEqualStrings(token.mediaRightsFingerprint, sessionAuth.mediaRightsFingerprint) &&
+    constantTimeEqualStrings(token.aiReviewFingerprint, sessionAuth.aiReviewFingerprint);
+
+  if (!tokenMatchesSession) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Le jeton d’autorisation ne correspond pas à la session d’export active.',
+    };
+  }
+
+  if (bundleMeta) {
+    const metaMatches =
+      typeof bundleMeta.generationId === 'string' &&
+      typeof bundleMeta.approvalFingerprint === 'string' &&
+      typeof bundleMeta.mediaRightsFingerprint === 'string' &&
+      typeof bundleMeta.aiReviewFingerprint === 'string' &&
+      typeof bundleMeta.nonce === 'string' &&
+      constantTimeEqualStrings(sessionAuth.generationId, bundleMeta.generationId) &&
+      constantTimeEqualStrings(
+        sessionAuth.approvalFingerprint,
+        bundleMeta.approvalFingerprint.toLowerCase()
+      ) &&
+      constantTimeEqualStrings(
+        sessionAuth.mediaRightsFingerprint,
+        bundleMeta.mediaRightsFingerprint.toLowerCase()
+      ) &&
+      constantTimeEqualStrings(
+        sessionAuth.aiReviewFingerprint,
+        bundleMeta.aiReviewFingerprint.toLowerCase()
+      ) &&
+      constantTimeEqualStrings(sessionAuth.nonce, bundleMeta.nonce);
+
+    if (!metaMatches) {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'Les empreintes du lot vidéo ne correspondent pas au jeton d’autorisation signé.',
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+interface BatchStartPayload extends Partial<ExportFrameBundleMetadata> {
+  totalBatches?: number;
+  expectedTotalDuration?: number;
+}
+
 export async function handleTranscodeRequest(
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<boolean> {
   if (!req.url) return false;
   const url = new URL(req.url, 'http://127.0.0.1:3000');
-  if (url.pathname !== '/api/transcode') {
+  const isSinglePass = url.pathname === '/api/transcode';
+  const isBatchStart = url.pathname === '/api/transcode/batch/start';
+  const isBatchSegment = url.pathname === '/api/transcode/batch/segment';
+  const isBatchFinalize = url.pathname === '/api/transcode/batch/finalize';
+  const isBatchAbort = url.pathname === '/api/transcode/batch/abort';
+
+  if (!isSinglePass && !isBatchStart && !isBatchSegment && !isBatchFinalize && !isBatchAbort) {
     return false;
   }
 
@@ -716,15 +932,437 @@ export async function handleTranscodeRequest(
     return true;
   }
 
-  const hourlyQuota = getConfiguredHourlyQuota('TRANSCODE_RATE_LIMIT_PER_HOUR', 30);
-  if (!enforcePerIpRateLimit(req, res, 'transcode', hourlyQuota)) {
-    return true;
-  }
+  await pruneExpiredBatchSessions();
 
   const rawExportAuthHeader = req.headers[EXPORT_AUTH_HEADER];
   const exportAuthHeader = Array.isArray(rawExportAuthHeader)
     ? rawExportAuthHeader[0]
     : rawExportAuthHeader;
+
+  if (isBatchStart) {
+    const hourlyQuota = getConfiguredHourlyQuota('TRANSCODE_RATE_LIMIT_PER_HOUR', 30);
+    if (!enforcePerIpRateLimit(req, res, 'transcode', hourlyQuota)) {
+      return true;
+    }
+    if (!parseExportAuthorizationHeader(exportAuthHeader)) {
+      sendJsonError(
+        res,
+        403,
+        'Export vidéo refusé : jeton d’autorisation d’export manquant ou invalide.'
+      );
+      return true;
+    }
+    let payload: BatchStartPayload;
+    try {
+      payload = await readBoundedJsonBody<BatchStartPayload>(req, 65_536);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      sendJsonError(res, 400, 'Corps JSON de session multi-lots invalide.');
+      return true;
+    }
+
+    const totalBatches = Number(payload.totalBatches);
+    const expectedTotalDuration = Number(payload.expectedTotalDuration);
+    if (
+      !Number.isInteger(totalBatches) ||
+      totalBatches < 1 ||
+      totalBatches > MAX_BATCH_COUNT
+    ) {
+      sendJsonError(res, 400, `Nombre de lots invalide (1 à ${MAX_BATCH_COUNT}).`);
+      return true;
+    }
+    if (
+      !Number.isFinite(expectedTotalDuration) ||
+      expectedTotalDuration <= 0 ||
+      expectedTotalDuration > 600
+    ) {
+      sendJsonError(res, 400, 'Durée totale attendue invalide.');
+      return true;
+    }
+
+    const authCheck = verifyAndConsumeExportAuthorization(exportAuthHeader, {
+      generationId: payload.generationId,
+      approvalFingerprint: payload.approvalFingerprint,
+      mediaRightsFingerprint: payload.mediaRightsFingerprint,
+      aiReviewFingerprint: payload.aiReviewFingerprint,
+      nonce: payload.nonce,
+    });
+    if (!authCheck.ok) {
+      sendJsonError(res, authCheck.statusCode, authCheck.error);
+      return true;
+    }
+
+    const batchId = crypto.randomUUID();
+    const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ainews-transcode-batch-'));
+    const nowMs = Date.now();
+    activeBatchSessions.set(batchId, {
+      batchId,
+      workDir,
+      totalBatches,
+      expectedTotalDuration,
+      authorization: authCheck.authorization,
+      segments: new Map(),
+      createdAt: nowMs,
+      expiresAt: nowMs + BATCH_SESSION_TTL_MS,
+      finalized: false,
+    });
+
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify({ success: true, batchId, totalBatches }));
+    return true;
+  }
+
+  if (isBatchAbort) {
+    const headerBatchId = req.headers['x-transcode-batch-id'];
+    let batchId = Array.isArray(headerBatchId) ? headerBatchId[0] : headerBatchId;
+    if (!batchId) {
+      try {
+        const body = await readBoundedJsonBody<{ batchId?: string }>(req, 16_384);
+        batchId = body.batchId;
+      } catch {
+        // ignore invalid body on abort
+      }
+    }
+    if (batchId && activeBatchSessions.has(batchId)) {
+      const session = activeBatchSessions.get(batchId)!;
+      const check = matchesBatchAuthorization(exportAuthHeader, session.authorization);
+      if (!check.ok) {
+        sendJsonError(res, check.statusCode, check.error);
+        return true;
+      }
+      await destroyBatchSession(batchId);
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ success: true }));
+    return true;
+  }
+
+  if (isBatchSegment) {
+    const rawBatchId = req.headers['x-transcode-batch-id'];
+    const batchId = (Array.isArray(rawBatchId) ? rawBatchId[0] : rawBatchId)?.trim();
+    const rawBatchIdx = req.headers['x-transcode-batch-index'];
+    const batchIndex = Number(Array.isArray(rawBatchIdx) ? rawBatchIdx[0] : rawBatchIdx);
+
+    const session = batchId ? activeBatchSessions.get(batchId) : undefined;
+    if (!session || session.finalized) {
+      sendJsonError(res, 404, 'Session d’export multi-lots introuvable ou expirée.');
+      return true;
+    }
+    const authMatch = matchesBatchAuthorization(exportAuthHeader, session.authorization);
+    if (!authMatch.ok) {
+      sendJsonError(res, authMatch.statusCode, authMatch.error);
+      return true;
+    }
+    if (
+      !Number.isInteger(batchIndex) ||
+      batchIndex < 0 ||
+      batchIndex >= session.totalBatches
+    ) {
+      await destroyBatchSession(session.batchId);
+      sendJsonError(res, 400, 'Index de lot vidéo invalide.');
+      return true;
+    }
+
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const isAnfs = contentType.includes('application/x-ainews-frame-sequence');
+    const isJson = contentType.includes('application/json');
+    if (!isAnfs && !isJson) {
+      await destroyBatchSession(session.batchId);
+      sendJsonError(
+        res,
+        403,
+        'Format de flux non autorisé : seul un paquet vérifié avec empreintes d’approbation est accepté.'
+      );
+      return true;
+    }
+
+    const maxBodyBytes = Math.min(
+      MAX_TRANSCODE_BODY_BYTES,
+      getPositiveEnvInt(
+        isAnfs ? 'TRANSCODE_MAX_BODY_BYTES' : 'TRANSCODE_MAX_JSON_BYTES',
+        MAX_TRANSCODE_BODY_BYTES
+      )
+    );
+    const contentLengthHeader = req.headers['content-length'];
+    if (typeof contentLengthHeader === 'string' && contentLengthHeader.trim()) {
+      const parsedCl = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(parsedCl) && parsedCl > maxBodyBytes) {
+        await destroyBatchSession(session.batchId);
+        sendJsonError(
+          res,
+          413,
+          'Charge utile de transcodage trop volumineuse (maximum autorisé : 150 Mo).'
+        );
+        return true;
+      }
+    }
+
+    if (!acquireTranscodeSlot()) {
+      sendJsonError(
+        res,
+        429,
+        'Trop de conversions vidéo simultanées (maximum 2). Veuillez patienter avant de relancer.'
+      );
+      return true;
+    }
+
+    const segSubDir = assertConfinedPath(
+      session.workDir,
+      path.join(session.workDir, `seg-work-${String(batchIndex).padStart(4, '0')}`)
+    );
+    await fs.promises.mkdir(segSubDir, { recursive: true });
+    const segmentMp4Path = assertConfinedPath(
+      session.workDir,
+      path.join(session.workDir, `segment-${String(batchIndex).padStart(4, '0')}.mp4`)
+    );
+
+    const abortController = new AbortController();
+    const onReqClose = () => abortController.abort();
+    req.on('close', onReqClose);
+
+    const cleanupSegmentWorkDir = async () => {
+      await fs.promises.rm(segSubDir, { recursive: true, force: true }).catch(() => undefined);
+    };
+
+    try {
+      const headerExpectedDuration = Number(req.headers['x-expected-duration']);
+      let header: FrameSequenceHeader;
+      let framePattern: string;
+      let audioPath: string;
+
+      if (isAnfs) {
+        const parsed = await parseFrameSequenceStreamToWorkDir(req, segSubDir, { maxBodyBytes });
+        header = parsed.header;
+        framePattern = parsed.framePattern;
+        audioPath = parsed.audioPath;
+      } else {
+        const payload = await readBoundedJsonBody<JsonFrameSequencePayload>(req, maxBodyBytes);
+        const written = await writeJsonFrameSequenceToWorkDir(payload, segSubDir);
+        header = written.header;
+        framePattern = written.framePattern;
+        audioPath = written.audioPath;
+      }
+
+      const bundleCheck = matchesBatchAuthorization(
+        exportAuthHeader,
+        session.authorization,
+        extractFrameBundleMeta(header)
+      );
+      if (!bundleCheck.ok) {
+        await cleanupSegmentWorkDir();
+        await destroyBatchSession(session.batchId);
+        sendJsonError(res, bundleCheck.statusCode, bundleCheck.error);
+        return true;
+      }
+
+      const expectedDuration =
+        Number.isFinite(headerExpectedDuration) && headerExpectedDuration > 0
+          ? headerExpectedDuration
+          : header.expectedDuration;
+
+      const { probe } = await muxFrameSequenceToMp4({
+        framePattern,
+        audioPath,
+        outputPath: segmentMp4Path,
+        fps: header.fps,
+        expectedDuration,
+        skipAudioLoudnorm: true,
+        abortSignal: abortController.signal,
+      });
+
+      session.segments.set(batchIndex, { path: segmentMp4Path, duration: probe.duration });
+      session.expiresAt = Date.now() + BATCH_SESSION_TTL_MS;
+
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(
+        JSON.stringify({
+          success: true,
+          batchIndex,
+          duration: probe.duration,
+          receivedCount: session.segments.size,
+          totalBatches: session.totalBatches,
+        })
+      );
+      return true;
+    } catch (err) {
+      console.error('[FFmpeg Batch Segment Error]:', err);
+      await cleanupSegmentWorkDir();
+      await destroyBatchSession(session.batchId);
+      if (
+        err instanceof PayloadTooLargeError ||
+        err instanceof BadJsonBodyError ||
+        err instanceof TranscodeValidationError ||
+        err instanceof TranscodeTimeoutError
+      ) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      sendJsonError(
+        res,
+        500,
+        'Échec de la conversion du lot vidéo sur le serveur.'
+      );
+      return true;
+    } finally {
+      req.off('close', onReqClose);
+      releaseTranscodeSlot();
+      await cleanupSegmentWorkDir();
+    }
+  }
+
+  if (isBatchFinalize) {
+    let batchId: string | undefined;
+    const rawHeaderBatchId = req.headers['x-transcode-batch-id'];
+    batchId = (Array.isArray(rawHeaderBatchId) ? rawHeaderBatchId[0] : rawHeaderBatchId)?.trim();
+    if (!batchId) {
+      try {
+        const body = await readBoundedJsonBody<{ batchId?: string }>(req, 16_384);
+        batchId = body.batchId?.trim();
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+          sendJsonError(res, err.statusCode, err.message);
+          return true;
+        }
+      }
+    }
+
+    const session = batchId ? activeBatchSessions.get(batchId) : undefined;
+    if (!session) {
+      sendJsonError(res, 404, 'Session d’export multi-lots introuvable ou expirée.');
+      return true;
+    }
+
+    const authMatch = matchesBatchAuthorization(exportAuthHeader, session.authorization);
+    if (!authMatch.ok) {
+      sendJsonError(res, authMatch.statusCode, authMatch.error);
+      return true;
+    }
+
+    if (session.finalized) {
+      sendJsonError(res, 409, 'Session d’export déjà finalisée.');
+      return true;
+    }
+
+    const orderedSegmentPaths: string[] = [];
+    for (let i = 0; i < session.totalBatches; i++) {
+      const segInfo = session.segments.get(i);
+      if (!segInfo || !fs.existsSync(segInfo.path)) {
+        await destroyBatchSession(session.batchId);
+        sendJsonError(
+          res,
+          400,
+          `Lot vidéo manquant (${i + 1}/${session.totalBatches}) lors de l’assemblage final.`
+        );
+        return true;
+      }
+      orderedSegmentPaths.push(segInfo.path);
+    }
+
+    if (!acquireTranscodeSlot()) {
+      sendJsonError(
+        res,
+        429,
+        'Trop de conversions vidéo simultanées (maximum 2). Veuillez patienter avant de relancer.'
+      );
+      return true;
+    }
+
+    session.finalized = true;
+    const concatFilePath = assertConfinedPath(
+      session.workDir,
+      path.join(session.workDir, 'concat.txt')
+    );
+    const finalOutputPath = assertConfinedPath(
+      session.workDir,
+      path.join(session.workDir, 'final-edition.mp4')
+    );
+    const abortController = new AbortController();
+    const onReqClose = () => abortController.abort();
+    req.on('close', onReqClose);
+
+    try {
+      const { probe } = await concatMp4SegmentsWithLoudnorm({
+        segmentPaths: orderedSegmentPaths,
+        concatFilePath,
+        outputPath: finalOutputPath,
+        expectedDuration: session.expectedTotalDuration,
+        abortSignal: abortController.signal,
+      });
+
+      const stat = await fs.promises.stat(finalOutputPath);
+      console.log(
+        `[FFmpeg Batch Concat] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${orderedSegmentPaths.length} segments)`
+      );
+
+      if (stat.size <= MAX_TRANSCODE_BODY_BYTES) {
+        const mp4Payload = await fs.promises.readFile(finalOutputPath);
+        await destroyBatchSession(session.batchId);
+        if (!res.headersSent) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Content-Length', mp4Payload.length);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader(
+            'Content-Disposition',
+            'attachment; filename="video-actualite-broadcast.mp4"'
+          );
+        }
+        res.end(mp4Payload);
+      } else {
+        if (!res.headersSent) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Content-Length', stat.size);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader(
+            'Content-Disposition',
+            'attachment; filename="video-actualite-broadcast.mp4"'
+          );
+        }
+        await streamFileToResponse(finalOutputPath, res);
+      }
+      return true;
+    } catch (err) {
+      console.error('[FFmpeg Batch Finalize Error]:', err);
+      await destroyBatchSession(session.batchId);
+      if (
+        err instanceof PayloadTooLargeError ||
+        err instanceof BadJsonBodyError ||
+        err instanceof TranscodeValidationError ||
+        err instanceof TranscodeTimeoutError
+      ) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      if (!res.headersSent) {
+        sendJsonError(
+          res,
+          500,
+          'Échec de l’assemblage final MP4 sur le serveur. Réessayez après vérification du projet.'
+        );
+      } else {
+        res.destroy();
+      }
+      return true;
+    } finally {
+      req.off('close', onReqClose);
+      releaseTranscodeSlot();
+      await destroyBatchSession(session.batchId);
+    }
+  }
+
+  const hourlyQuota = getConfiguredHourlyQuota('TRANSCODE_RATE_LIMIT_PER_HOUR', 30);
+  if (!enforcePerIpRateLimit(req, res, 'transcode', hourlyQuota)) {
+    return true;
+  }
 
   if (!parseExportAuthorizationHeader(exportAuthHeader)) {
     sendJsonError(

@@ -3,6 +3,7 @@ import {
   BrandOption,
   Config,
   DurationOption,
+  EditionBroadcastStyle,
   EditionMetadata,
   NewsCategory,
   RankedNewsItem,
@@ -16,9 +17,19 @@ import {
   GenerateManuscriptOptions,
   PAYWALL_PARTIAL_WARNING,
   resolveEffectiveBroadcastCategory,
-  scrapeArticleViaApi,
   storyInvolvesFrance,
+  scrapeArticleViaApi,
 } from "@/lib/articleGenerator";
+import {
+  countSpokenWords,
+  ONE_MINUTE_BRIEF_EDITION_TITLE,
+  recomputeTabEditorialIntelligence,
+  TOP_5_24H_EDITION_TITLE,
+  trimTextToWordCap,
+  UNVERIFIED_CLAIM_DISCLOSURE_FR,
+} from "@/lib/editorialIntelligence";
+import { evaluateScriptQuality } from "@/lib/editorialVerifier";
+import { isCompleteFrenchSentence } from "@/lib/frenchSentenceUtils";
 import { applyEditionMediaDeduplication } from "@/lib/mediaIntelligence";
 import { selectPreferredClusterArticle } from "@/lib/sourceIntelligence";
 
@@ -44,6 +55,74 @@ export const BROADCAST_CATEGORIES: BroadcastNewsCategory[] = [
   "Économie",
   "À ne pas manquer",
 ];
+
+const STORY_DEDUP_STOPWORDS = new Set([
+  "les", "des", "une", "pour", "dans", "avec", "sur", "par", "que", "qui",
+  "est", "sont", "ont", "aux", "du", "de", "la", "le", "un", "et", "en",
+  "au", "ce", "ces", "cette", "plus", "apres", "avant", "selon", "face",
+  "son", "ses", "leur", "leurs", "nous", "vous", "ils", "elles", "mais",
+]);
+
+function normalizeStoryTokens(text: string): Set<string> {
+  const cleaned = text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !STORY_DEDUP_STOPWORDS.has(w));
+  return new Set(cleaned);
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const tok of a) {
+    if (b.has(tok)) inter += 1;
+  }
+  return inter / (a.size + b.size - inter);
+}
+
+/**
+ * Selects up to `maxStories` top stories while filtering out near-duplicate
+ * topics covering the same event across feeds.
+ */
+export function selectNonOverlappingStories(
+  stories: RankedNewsItem[],
+  maxStories = 5,
+  similarityThreshold = 0.45
+): RankedNewsItem[] {
+  const chosen: RankedNewsItem[] = [];
+  const seenIds = new Set<string>();
+  const seenLinks = new Set<string>();
+  const chosenEntries: Array<{ bodyTokens: Set<string>; titleTokens: Set<string> }> = [];
+
+  for (const story of stories) {
+    if (chosen.length >= maxStories) break;
+    if (story.id && seenIds.has(story.id)) continue;
+    if (story.link && seenLinks.has(story.link)) continue;
+
+    const bodyTokens = normalizeStoryTokens(
+      `${story.title || ""} ${story.summary || story.contentSnippet || story.description || ""}`
+    );
+    const titleTokens = normalizeStoryTokens(story.title || "");
+    const overlapsExisting = chosenEntries.some((existing) => {
+      if (jaccardSimilarity(bodyTokens, existing.bodyTokens) >= similarityThreshold) return true;
+      if (titleTokens.size >= 3 && jaccardSimilarity(titleTokens, existing.titleTokens) >= 0.36) {
+        return true;
+      }
+      return false;
+    });
+    if (overlapsExisting) continue;
+
+    chosen.push(story);
+    if (story.id) seenIds.add(story.id);
+    if (story.link) seenLinks.add(story.link);
+    chosenEntries.push({ bodyTokens, titleTokens });
+  }
+
+  return chosen;
+}
 
 function mapNewsCategoryToBroadcast(cat: NewsCategory): BroadcastNewsCategory {
   switch (cat) {
@@ -153,6 +232,8 @@ export function buildStoryTabFromResult(
     result.storyFormatMode || result.manuscript.meta.storyFormatMode || "AUTO";
   const resolvedAppliedFormat =
     result.appliedStoryFormat || result.manuscript.meta.appliedStoryFormat;
+  const resolvedBroadcastStyle =
+    result.broadcastStyle || result.manuscript.meta.broadcastStyle;
 
   const uniqueId = `tab-${result.projectId}-${orderIndex}-${Date.now()}`;
   const cleanedManuscript = {
@@ -163,6 +244,7 @@ export function buildStoryTabFromResult(
       uniqueId,
       storyFormatMode: resolvedStoryFormatMode,
       ...(resolvedAppliedFormat ? { appliedStoryFormat: resolvedAppliedFormat } : {}),
+      ...(resolvedBroadcastStyle ? { broadcastStyle: resolvedBroadcastStyle } : {}),
       sources: [
         ...(result.manuscript.meta.sources || []),
         ...clusterArticles
@@ -239,6 +321,7 @@ export function buildStoryTabFromResult(
     storyOrder: orderIndex + 1,
     storyFormatMode: resolvedStoryFormatMode,
     ...(resolvedAppliedFormat ? { appliedStoryFormat: resolvedAppliedFormat } : {}),
+    ...(resolvedBroadcastStyle ? { broadcastStyle: resolvedBroadcastStyle } : {}),
     editorialBeats: result.editorialBeats,
     ...(result.editorialIntelligence
       ? { editorialIntelligence: result.editorialIntelligence }
@@ -263,12 +346,187 @@ export function buildStoryTabFromResult(
   };
 }
 
+function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
+  const MIN_WORDS = 145;
+  const MAX_WORDS = 170;
+  const updated = tabs.map((tab) => ({
+    ...tab,
+    manuscript: {
+      ...tab.manuscript,
+      segments: tab.manuscript.segments.map((seg) => ({
+        ...seg,
+        texts: seg.texts ? seg.texts.map((t) => ({ ...t })) : seg.texts,
+      })),
+    },
+  }));
+
+  const countTotal = () =>
+    updated.reduce(
+      (sum, tab) =>
+        sum +
+        tab.manuscript.segments.reduce(
+          (sSum, seg) => sSum + countSpokenWords(seg.text || ""),
+          0
+        ),
+      0
+    );
+
+  const isProtectedSegment = (text: string) =>
+    text.includes(UNVERIFIED_CLAIM_DISCLOSURE_FR) ||
+    text.startsWith("À suivre aujourd'hui");
+
+  const syncTabSnapshots = (tab: Tab) => {
+    const newTexts = tab.manuscript.segments.map((s) => s.text || "");
+    tab.originalScriptSnapshot = newTexts;
+    if (tab.revisions && tab.revisions.length > 0) {
+      tab.revisions = [
+        {
+          ...tab.revisions[0],
+          snapshotTexts: newTexts,
+        },
+        ...tab.revisions.slice(1),
+      ];
+    }
+    const facts = tab.sourceMetadata?.facts || [];
+    const quality = evaluateScriptQuality(
+      tab.manuscript.segments,
+      tab.originalArticle,
+      facts,
+      { isSensitive: Boolean(tab.isSensitive) }
+    );
+    tab.manuscript.meta = {
+      ...tab.manuscript.meta,
+      scriptQuality: quality,
+    };
+    if (tab.sourceMetadata) {
+      tab.sourceMetadata = {
+        ...tab.sourceMetadata,
+        scriptQuality: quality,
+      };
+    }
+    const ei = recomputeTabEditorialIntelligence(tab);
+    if (ei) {
+      tab.editorialIntelligence = ei;
+      tab.manuscript.meta.editorialIntelligence = ei;
+    }
+  };
+
+  // Trim gently if total spoken words exceed MAX_WORDS
+  let total = countTotal();
+  const touchedTabs = new Set<number>();
+  let guard = 0;
+  while (total > MAX_WORDS && guard < 40) {
+    guard += 1;
+    let bestTabIdx = -1;
+    let bestSegIdx = -1;
+    let bestWords = 0;
+
+    updated.forEach((tab, tIdx) => {
+      tab.manuscript.segments.forEach((seg, sIdx) => {
+        const txt = seg.text || "";
+        if (isProtectedSegment(txt)) return;
+        const wc = countSpokenWords(txt);
+        if (wc > 10 && wc > bestWords) {
+          bestWords = wc;
+          bestTabIdx = tIdx;
+          bestSegIdx = sIdx;
+        }
+      });
+    });
+
+    if (bestTabIdx < 0 || bestSegIdx < 0) break;
+
+    const seg = updated[bestTabIdx].manuscript.segments[bestSegIdx];
+    const currentText = seg.text || "";
+    const targetCap = Math.max(9, bestWords - Math.min(4, total - MAX_WORDS));
+    let shortened = trimTextToWordCap(currentText, targetCap, { minWords: 9 });
+    if (shortened === currentText && targetCap > 9) {
+      shortened = trimTextToWordCap(currentText, targetCap - 2, { minWords: 8 });
+    }
+    const newWords = countSpokenWords(shortened);
+    if (newWords >= bestWords || !isCompleteFrenchSentence(shortened)) break;
+
+    seg.text = shortened;
+    if (seg.texts && seg.texts[0]) {
+      seg.texts[0].text = shortened;
+      seg.texts[0].displayText = shortened;
+    }
+    const duration = Math.max(3.2, Math.round((newWords / 2.65 + 0.3) * 10) / 10);
+    const start = seg.start ?? 0;
+    seg.end = Math.round((start + duration) * 10) / 10;
+    touchedTabs.add(bestTabIdx);
+    total = countTotal();
+  }
+
+  // Expand cleanly from grounded unused facts if under MIN_WORDS (zero invented filler)
+  guard = 0;
+  while (total < MIN_WORDS && guard < 25) {
+    guard += 1;
+    let expandedOne = false;
+    for (let tIdx = 0; tIdx < updated.length && total < MIN_WORDS; tIdx++) {
+      const tab = updated[tIdx];
+      const facts = tab.sourceMetadata?.facts || [];
+      if (facts.length === 0) continue;
+      const existingJoined = tab.manuscript.segments
+        .map((s) => (s.text || "").toLowerCase())
+        .join(" ");
+
+      const unusedFact = facts.find((f) => {
+        const cleanFact = (f.fact || "").trim();
+        if (countSpokenWords(cleanFact) < 5) return false;
+        const factWords = normalizeStoryTokens(cleanFact);
+        if (factWords.size === 0) return false;
+        const existingWords = normalizeStoryTokens(existingJoined);
+        return jaccardSimilarity(factWords, existingWords) < 0.45;
+      });
+      if (!unusedFact) continue;
+
+      const maxAdd = Math.min(14, 165 - total);
+      if (maxAdd < 6) break;
+      const addon = trimTextToWordCap(unusedFact.fact, maxAdd, { minWords: 5 });
+      if (!addon || !isCompleteFrenchSentence(addon)) continue;
+
+      const targetSegIdx = tab.manuscript.segments.findIndex(
+        (s) => !isProtectedSegment(s.text || "")
+      );
+      if (targetSegIdx < 0) continue;
+      const seg = tab.manuscript.segments[targetSegIdx];
+      const base = (seg.text || "").trim();
+      const baseWithoutClosure = base.startsWith(UNVERIFIED_CLAIM_DISCLOSURE_FR)
+        ? base
+        : base.replace(UNVERIFIED_CLAIM_DISCLOSURE_FR, "").trim();
+      const combined = base.includes(UNVERIFIED_CLAIM_DISCLOSURE_FR)
+        ? `${baseWithoutClosure} ${addon} ${UNVERIFIED_CLAIM_DISCLOSURE_FR}`.trim()
+        : `${base} ${addon}`.trim();
+      seg.text = combined;
+      if (seg.texts && seg.texts[0]) {
+        seg.texts[0].text = combined;
+        seg.texts[0].displayText = combined;
+      }
+      if (unusedFact.id) {
+        seg.sourceFactIds = Array.from(new Set([...(seg.sourceFactIds || []), unusedFact.id]));
+      }
+      touchedTabs.add(tIdx);
+      total = countTotal();
+      expandedOne = true;
+    }
+    if (!expandedOne) break;
+  }
+
+  for (const tIdx of touchedTabs) {
+    syncTabSnapshots(updated[tIdx]);
+  }
+
+  return updated;
+}
+
 export async function assembleDailyEdition(params: {
   stories: RankedNewsItem[];
   brand?: BrandOption;
   prompt?: string;
   durationOption?: DurationOption;
   editionTitle?: string;
+  broadcastStyle?: EditionBroadcastStyle;
   generateStory?: (
     story: RankedNewsItem,
     config: Config,
@@ -284,6 +542,7 @@ export async function assembleDailyEdition(params: {
     prompt,
     durationOption = "standard",
     editionTitle,
+    broadcastStyle,
     generateStory,
     onProgress,
   } = params;
@@ -298,14 +557,32 @@ export async function assembleDailyEdition(params: {
   }
   baseConfig.manuscript.script_prompt = prompt || brand.scriptPrompt || baseConfig.manuscript.script_prompt;
 
-  const broadcastCategories = assignBroadcastCategories(stories);
-  const internationalCount = stories.filter((story, idx) => {
+  const targetStories =
+    broadcastStyle === "TOP_5_24H" || broadcastStyle === "ONE_MINUTE_BRIEF"
+      ? selectNonOverlappingStories(stories, 5)
+      : stories;
+
+  const basePerStoryWords =
+    broadcastStyle === "ONE_MINUTE_BRIEF"
+      ? Math.max(24, Math.min(42, Math.floor(158 / Math.max(1, targetStories.length))))
+      : broadcastStyle === "TOP_5_24H"
+        ? 48
+        : undefined;
+
+  const broadcastCategories = assignBroadcastCategories(targetStories);
+  const internationalCount = targetStories.filter((story, idx) => {
     if (broadcastCategories[idx] === "International") return true;
     const rawCat = normalizeNewsCategory(story.category || story.region);
     return story.broadcastCategory === "International" || rawCat === "international";
   }).length;
   const worldRoundupKicker =
-    internationalCount >= 2 ? "GÉOPOLITIQUE • 24 HEURES DANS LE MONDE" : undefined;
+    broadcastStyle === "TOP_5_24H"
+      ? "TOP 5 • 24 HEURES DANS LE MONDE"
+      : broadcastStyle === "ONE_MINUTE_BRIEF"
+        ? "MONDE EN 1 MINUTE"
+        : internationalCount >= 2
+          ? "GÉOPOLITIQUE • 24 HEURES DANS LE MONDE"
+          : undefined;
   const succeededTabs: Tab[] = [];
   const failedStories: FailedEditionStory[] = [];
   const selectedCategories: NewsCategory[] = [];
@@ -313,14 +590,17 @@ export async function assembleDailyEdition(params: {
   const usedExactKeys = new Set<string>();
   const usedNearKeys = new Set<string>();
 
-  const teaseStoryTitle = stories.length >= 2 ? stories[stories.length - 1]?.title : undefined;
+  const teaseStoryTitle =
+    targetStories.length >= 2 ? targetStories[targetStories.length - 1]?.title : undefined;
 
-  for (let i = 0; i < stories.length; i++) {
-    const story = stories[i];
+  for (let i = 0; i < targetStories.length; i++) {
+    const story = targetStories[i];
     const storyNumber = i + 1;
     const broadcastCategory = broadcastCategories[i];
 
-    onProgress?.(`Sujet ${storyNumber}/${stories.length} (${broadcastCategory}) : ${story.title.slice(0, 52)}...`);
+    onProgress?.(
+      `Sujet ${storyNumber}/${targetStories.length} (${broadcastCategory}) : ${story.title.slice(0, 52)}...`
+    );
 
     if (!story.link) {
       failedStories.push({
@@ -441,6 +721,12 @@ export async function assembleDailyEdition(params: {
       const storyOptions: GenerateManuscriptOptions = {
         durationOption,
         editorialFormat: "LE_JOUR_EN_CLAIR",
+        ...(broadcastStyle ? { broadcastStyle } : {}),
+        ...(typeof basePerStoryWords === "number" ? { targetStoryWords: basePerStoryWords } : {}),
+        ...(story.claimsRequiringVerification && story.claimsRequiringVerification.length > 0
+          ? { claimsRequiringVerification: story.claimsRequiringVerification }
+          : {}),
+        isFinalEditionStory: i === targetStories.length - 1,
         storyFormatMode: "AUTO",
         storyNumber,
         broadcastCategory,
@@ -448,17 +734,17 @@ export async function assembleDailyEdition(params: {
         worldRoundupKicker: i === 0 ? worldRoundupKicker : undefined,
         isWorldRoundup: internationalCount >= 2,
         teaseStoryTitle: i === 0 ? teaseStoryTitle : undefined,
-        includePunchyClosing: i === stories.length - 1,
+        includePunchyClosing: i === targetStories.length - 1,
         usedExactKeys,
         usedNearKeys,
         overrideArticle,
         onProgress: (stepMsg) => {
-          onProgress?.(`Sujet ${storyNumber}/${stories.length} : ${stepMsg}`);
+          onProgress?.(`Sujet ${storyNumber}/${targetStories.length} : ${stepMsg}`);
         },
       };
 
       const result = generateStory
-        ? await generateStory(story, baseConfig, i, stories.length, storyOptions)
+        ? await generateStory(story, baseConfig, i, targetStories.length, storyOptions)
         : await generateManuscriptFromInput("web", { url: story.link }, baseConfig, storyOptions);
 
       const tab = buildStoryTabFromResult(
@@ -491,17 +777,27 @@ export async function assembleDailyEdition(params: {
   }
 
   const deduplicated = applyEditionMediaDeduplication(succeededTabs);
-  const finalTabs = deduplicated.tabs;
+  const finalTabs =
+    broadcastStyle === "ONE_MINUTE_BRIEF" && deduplicated.tabs.length >= 4
+      ? calibrateOneMinuteBriefTabs(deduplicated.tabs)
+      : deduplicated.tabs;
 
   const nowIso = new Date().toISOString();
   const formattedDate = new Date().toLocaleDateString("fr-FR");
-  const finalTitle = editionTitle?.trim() || `Édition du ${formattedDate}`;
+  const defaultTitle =
+    broadcastStyle === "TOP_5_24H"
+      ? TOP_5_24H_EDITION_TITLE
+      : broadcastStyle === "ONE_MINUTE_BRIEF"
+        ? ONE_MINUTE_BRIEF_EDITION_TITLE
+        : `Édition du ${formattedDate}`;
+  const finalTitle = editionTitle?.trim() || defaultTitle;
 
   const editionMeta: EditionMetadata = {
     isDailyEdition: true,
     editionDate: nowIso,
     editionTitle: finalTitle,
     editorialFormat: "LE_JOUR_EN_CLAIR",
+    ...(broadcastStyle ? { broadcastStyle } : {}),
     storyCount: finalTabs.length,
     selectedCategories,
     ...(worldRoundupKicker ? { worldRoundupKicker } : {}),

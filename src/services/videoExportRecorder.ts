@@ -48,6 +48,9 @@ import type { ExportFrameBundleMetadata } from "@/lib/exportAuthorization";
 
 export const ANFS_MAGIC = "ANFS";
 export const ANFS_MIME_TYPE = "application/x-ainews-frame-sequence";
+export const MULTI_PASS_DURATION_THRESHOLD_SEC = 55;
+export const MULTI_PASS_FRAME_THRESHOLD = 1650;
+export const MAX_BATCH_SEGMENT_FRAMES = 1650;
 
 export interface ExportOptions {
   title: string;
@@ -81,6 +84,46 @@ export interface ExportAudioSchedule {
   cues: EditionAudioCue[];
   scheduledCues: ScheduledExportCue[];
   totalMixedDuration: number;
+}
+
+export interface EditionExportBatch {
+  batchIndex: number;
+  tabIndices: number[];
+  startFrame: number;
+  endFrame: number;
+  frameCount: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+export interface EditionExportPlan {
+  strategy: "single_pass" | "segmented_concat";
+  totalDuration: number;
+  totalFrames: number;
+  fps: number;
+  batches: EditionExportBatch[];
+}
+
+export interface PreparedExportSession {
+  width: number;
+  height: number;
+  fps: number;
+  totalMixedDuration: number;
+  totalFrames: number;
+  audioSchedule: ExportAudioSchedule;
+  syncedManuscripts: ProcessedManuscript[];
+  cues: EditionAudioCue[];
+  timelineSpec: TimelineSpec;
+  fullAudioWavBlob: Blob;
+  plan: EditionExportPlan;
+  playerConfig: PlayerConfig | undefined;
+  options: ExportOptions;
+  ttsWordsMap: Map<string, TtsWord[]>;
+  preloadedImages: Map<string, HTMLImageElement | null>;
+  preloadedVideos: Map<string, HTMLVideoElement | null>;
+  preloadedLogo: HTMLImageElement | null;
+  preloadedChannelLogo: HTMLImageElement | null;
 }
 
 function preloadImage(url: string): Promise<HTMLImageElement | null> {
@@ -248,6 +291,107 @@ export function encodeSilentWavBlob(
 }
 
 /**
+ * Slices a RIFF/WAVE PCM Blob accurately over [startSec, endSec) without
+ * decoding/re-encoding through WebAudio, keeping byte offsets block-aligned.
+ */
+export async function sliceWavBlobByTimeRange(
+  wavBlob: Blob,
+  startSec: number,
+  endSec: number
+): Promise<Blob> {
+  const buf = await wavBlob.arrayBuffer();
+  if (buf.byteLength < 44) {
+    return encodeSilentWavBlob(Math.max(0.1, endSec - startSec));
+  }
+
+  const bytes = new Uint8Array(buf);
+  const view = new DataView(buf);
+
+  const readTag = (offset: number) =>
+    String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3]
+    );
+
+  if (readTag(0) !== "RIFF" || readTag(8) !== "WAVE") {
+    return encodeSilentWavBlob(Math.max(0.1, endSec - startSec));
+  }
+
+  let audioFormat = 1;
+  let numChannels = 1;
+  let sampleRate = 24000;
+  let byteRate = 48000;
+  let blockAlign = 2;
+  let bitsPerSample = 16;
+  let dataOffset = -1;
+  let dataLength = 0;
+
+  let cursor = 12;
+  while (cursor + 8 <= buf.byteLength) {
+    const chunkId = readTag(cursor);
+    const chunkSize = view.getUint32(cursor + 4, true);
+    const bodyStart = cursor + 8;
+    if (chunkId === "fmt " && chunkSize >= 16 && bodyStart + 16 <= buf.byteLength) {
+      audioFormat = view.getUint16(bodyStart, true);
+      numChannels = view.getUint16(bodyStart + 2, true);
+      sampleRate = view.getUint32(bodyStart + 4, true);
+      byteRate = view.getUint32(bodyStart + 8, true);
+      blockAlign = Math.max(1, view.getUint16(bodyStart + 12, true));
+      bitsPerSample = view.getUint16(bodyStart + 14, true);
+    } else if (chunkId === "data") {
+      dataOffset = bodyStart;
+      dataLength = Math.min(chunkSize, buf.byteLength - bodyStart);
+      break;
+    }
+    cursor = bodyStart + chunkSize + (chunkSize % 2);
+  }
+
+  if (dataOffset < 0 || dataLength <= 0 || byteRate <= 0) {
+    return encodeSilentWavBlob(Math.max(0.1, endSec - startSec), sampleRate || 24000);
+  }
+
+  const clampedStart = Math.max(0, startSec);
+  const clampedEnd = Math.max(clampedStart + 0.02, endSec);
+  const rawByteStart = Math.floor((clampedStart * byteRate) / blockAlign) * blockAlign;
+  const rawByteEnd = Math.ceil((clampedEnd * byteRate) / blockAlign) * blockAlign;
+
+  const sliceStart = Math.min(dataLength, Math.max(0, rawByteStart));
+  const sliceEnd = Math.min(dataLength, Math.max(sliceStart, rawByteEnd));
+  const pcmSlice = bytes.subarray(dataOffset + sliceStart, dataOffset + sliceEnd);
+
+  // Guarantee non-empty valid WAV body (> 44 bytes) even if slice hits exact end boundary
+  const effectivePcm =
+    pcmSlice.length > 0 ? pcmSlice : new Uint8Array(Math.max(blockAlign * 16, 64));
+
+  const outBuf = new ArrayBuffer(44 + effectivePcm.length);
+  const outView = new DataView(outBuf);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      outView.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, "RIFF");
+  outView.setUint32(4, 36 + effectivePcm.length, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  outView.setUint32(16, 16, true);
+  outView.setUint16(20, audioFormat, true);
+  outView.setUint16(22, numChannels, true);
+  outView.setUint32(24, sampleRate, true);
+  outView.setUint32(28, byteRate, true);
+  outView.setUint16(32, blockAlign, true);
+  outView.setUint16(34, bitsPerSample, true);
+  writeStr(36, "data");
+  outView.setUint32(40, effectivePcm.length, true);
+
+  new Uint8Array(outBuf, 44).set(effectivePcm);
+  return new Blob([outBuf], { type: "audio/wav" });
+}
+
+/**
  * Packages an exact WAV audio track + ordered frame blobs into the streaming
  * ANFS binary container consumed by `POST /api/transcode`.
  */
@@ -327,6 +471,117 @@ export function prepareExportAudioSchedule(
     cues: timeline.cues,
     scheduledCues,
     totalMixedDuration,
+  };
+}
+
+/**
+ * Pure export partition planner:
+ * - Single-story exports <= 55s stay on the fast single-pass `/api/transcode` path.
+ * - Multi-story editions or renders exceeding 55s (> 1,650 frames @ 30fps) partition
+ *   per-story (or into <= MAX_BATCH_SEGMENT_FRAMES contiguous windows) so browser RAM
+ *   holds only one story's JPEG frames at a time and server FFmpeg concats all MP4s cleanly.
+ */
+export function planEditionExportBatches(
+  cues: EditionAudioCue[],
+  fps = DEFAULT_RENDER_FPS,
+  options: { storyCount?: number; maxBatchFrames?: number } = {}
+): EditionExportPlan {
+  const maxBatchFrames = Math.min(
+    MAX_BATCH_SEGMENT_FRAMES,
+    Math.max(30, options.maxBatchFrames ?? MAX_BATCH_SEGMENT_FRAMES)
+  );
+  const totalDuration = cues.length > 0 ? cues[cues.length - 1].end : 10;
+  const totalFrames = Math.max(1, Math.round(totalDuration * fps));
+
+  const uniqueTabIndices = Array.from(new Set(cues.map((c) => c.tabIndex))).sort((a, b) => a - b);
+  const storyCount = Math.max(options.storyCount ?? 0, uniqueTabIndices.length, 1);
+
+  const needsSegmentedExport =
+    (totalDuration > MULTI_PASS_DURATION_THRESHOLD_SEC ||
+      totalFrames > MULTI_PASS_FRAME_THRESHOLD) &&
+    (storyCount > 1 || totalFrames > maxBatchFrames);
+
+  if (!needsSegmentedExport && totalFrames <= maxBatchFrames) {
+    return {
+      strategy: "single_pass",
+      totalDuration,
+      totalFrames,
+      fps,
+      batches: [
+        {
+          batchIndex: 0,
+          tabIndices: uniqueTabIndices.length > 0 ? uniqueTabIndices : [0],
+          startFrame: 0,
+          endFrame: totalFrames,
+          frameCount: totalFrames,
+          startSec: 0,
+          endSec: totalFrames / fps,
+          durationSec: totalFrames / fps,
+        },
+      ],
+    };
+  }
+
+  // Group contiguous frame windows cleanly per story tab
+  const batches: EditionExportBatch[] = [];
+  if (uniqueTabIndices.length > 1) {
+    let cursorFrame = 0;
+    for (let idx = 0; idx < uniqueTabIndices.length; idx++) {
+      const tabIdx = uniqueTabIndices[idx];
+      const tabCues = cues.filter((c) => c.tabIndex === tabIdx);
+      const isLastTab = idx === uniqueTabIndices.length - 1;
+      const tabEndSec = tabCues[tabCues.length - 1]?.end ?? (cursorFrame + 1) / fps;
+      const targetEndFrame = isLastTab
+        ? totalFrames
+        : Math.min(totalFrames - (uniqueTabIndices.length - 1 - idx), Math.max(cursorFrame + 1, Math.round(tabEndSec * fps)));
+
+      // If a single story itself exceeds maxBatchFrames, slice cleanly into contiguous sub-batches
+      let localStart = cursorFrame;
+      while (localStart < targetEndFrame) {
+        const localEnd = Math.min(targetEndFrame, localStart + maxBatchFrames);
+        const startSec = localStart / fps;
+        const endSec = localEnd / fps;
+        batches.push({
+          batchIndex: batches.length,
+          tabIndices: [tabIdx],
+          startFrame: localStart,
+          endFrame: localEnd,
+          frameCount: localEnd - localStart,
+          startSec,
+          endSec,
+          durationSec: endSec - startSec,
+        });
+        localStart = localEnd;
+      }
+      cursorFrame = targetEndFrame;
+    }
+  } else {
+    let localStart = 0;
+    const onlyTab = uniqueTabIndices[0] ?? 0;
+    while (localStart < totalFrames) {
+      const localEnd = Math.min(totalFrames, localStart + maxBatchFrames);
+      const startSec = localStart / fps;
+      const endSec = localEnd / fps;
+      batches.push({
+        batchIndex: batches.length,
+        tabIndices: [onlyTab],
+        startFrame: localStart,
+        endFrame: localEnd,
+        frameCount: localEnd - localStart,
+        startSec,
+        endSec,
+        durationSec: endSec - startSec,
+      });
+      localStart = localEnd;
+    }
+  }
+
+  return {
+    strategy: "segmented_concat",
+    totalDuration,
+    totalFrames,
+    fps,
+    batches,
   };
 }
 
@@ -488,26 +743,16 @@ async function buildDeterministicExportAudioWav(params: {
  * Executes a deterministic frame-sequence render + WAV audio generation via the shared
  * `renderFrameAtTime` contract, ready for server-side `/api/transcode` MP4 muxing.
  */
-export async function recordPlayerVideo(
+/**
+ * Preloads media assets, decodes/measures TTS + custom audio, computes the shared P0-C
+ * timeline and WAV master audio track, and builds the single-pass vs. segmented export plan.
+ */
+export async function prepareExportSession(
   manuscripts: ProcessedManuscript[],
   playerConfig: PlayerConfig | undefined,
   options: ExportOptions,
   onProgress?: (progress: ExportProgress) => void
-): Promise<{
-  blob: Blob;
-  url: string;
-  filename: string;
-  totalMixedDuration: number;
-  syncedManuscripts: ProcessedManuscript[];
-  cues: EditionAudioCue[];
-  timelineSpec: TimelineSpec;
-  frameCount: number;
-  fps: number;
-  width: number;
-  height: number;
-  audioWavBlob: Blob;
-  frameBlobs: Blob[];
-}> {
+): Promise<PreparedExportSession> {
   const isVertical = options.exportType === "Vertical";
   const width = isVertical ? 1080 : 1920;
   const height = isVertical ? 1920 : 1080;
@@ -515,7 +760,6 @@ export async function recordPlayerVideo(
 
   onProgress?.({ percent: 5, message: "Préparation des visuels et médias..." });
 
-  // 1. Preload image & video B-roll assets across manuscripts
   const preloadedImages = new Map<string, HTMLImageElement | null>();
   const preloadedVideos = new Map<string, HTMLVideoElement | null>();
 
@@ -538,10 +782,25 @@ export async function recordPlayerVideo(
           preloadedImages.set(mediaUrl, loaded);
         }
       }
+
+      const sc = seg.scene;
+      if (sc && (sc.type === "offline-map" || sc.type === "layered-illustration")) {
+        const sceneUrls = [sc.mediaUrl, sc.photoUrl, sc.secondaryMediaUrl].filter(
+          (u): u is string =>
+            typeof u === "string" &&
+            u.trim().length > 0 &&
+            !u.startsWith("data:image/svg+xml")
+        );
+        for (const sUrl of sceneUrls) {
+          if (!preloadedImages.has(sUrl)) {
+            const loaded = await preloadImage(sUrl);
+            preloadedImages.set(sUrl, loaded);
+          }
+        }
+      }
     }
   }
 
-  // Preload top-right brand logo & top-left channel logo
   let preloadedLogo: HTMLImageElement | null = null;
   if (options.logo && playerConfig?.logo) {
     preloadedLogo = await preloadImage(playerConfig.logo);
@@ -552,7 +811,6 @@ export async function recordPlayerVideo(
   const preloadedChannelLogo =
     options.logo && channelLogoUrl ? await preloadImage(channelLogoUrl) : null;
 
-  // 2. Decode custom voiceovers and per-segment Edge-TTS AudioBuffers BEFORE scheduling timeline
   const audioBuffersBySegmentId: Record<string, AudioBufferLike> = {};
   const ttsWordsMap = new Map<string, TtsWord[]>();
 
@@ -655,7 +913,6 @@ export async function recordPlayerVideo(
     }
   }
 
-  // 3. Build shared P0-B / P0-C timeline contract
   const audioSchedule = prepareExportAudioSchedule(
     manuscripts,
     audioBuffersBySegmentId,
@@ -663,13 +920,16 @@ export async function recordPlayerVideo(
   );
   const timelineSpec = buildTimelineSpecFromCues(audioSchedule.cues);
   const totalDuration = audioSchedule.totalMixedDuration;
+  const plan = planEditionExportBatches(audioSchedule.cues, fps, {
+    storyCount: manuscripts.length,
+  });
 
   onProgress?.({
     percent: 22,
     message: "Mixage déterministe de la piste audio WAV...",
   });
 
-  const audioWavBlob = await buildDeterministicExportAudioWav({
+  const fullAudioWavBlob = await buildDeterministicExportAudioWav({
     cues: audioSchedule.cues,
     totalDuration,
     includeAudio: options.audio,
@@ -680,40 +940,58 @@ export async function recordPlayerVideo(
     ttsWordsMap,
   });
 
-  // 4. Deterministic Canvas 2D frame-by-frame rendering via shared `renderFrameAtTime`
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d", { alpha: false });
-  if (!ctx) {
-    throw new Error("Impossible d'initialiser le contexte de rendu Canvas 2D.");
-  }
+  return {
+    width,
+    height,
+    fps,
+    totalMixedDuration: totalDuration,
+    totalFrames: plan.totalFrames,
+    audioSchedule,
+    syncedManuscripts: audioSchedule.timeline.manuscripts,
+    cues: audioSchedule.cues,
+    timelineSpec,
+    fullAudioWavBlob,
+    plan,
+    playerConfig,
+    options,
+    ttsWordsMap,
+    preloadedImages,
+    preloadedVideos,
+    preloadedLogo,
+    preloadedChannelLogo,
+  };
+}
 
-  const outgoingCanvas = document.createElement("canvas");
-  outgoingCanvas.width = width;
-  outgoingCanvas.height = height;
-  const outgoingCtx = outgoingCanvas.getContext("2d", { alpha: false });
-
-  const sceneCache = createSceneGeometryCache();
-  const totalFrames = Math.max(1, Math.round(totalDuration * fps));
+async function renderFrameRangeFromPrepared(
+  session: PreparedExportSession,
+  startFrame: number,
+  endFrame: number,
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  outgoingCanvas: HTMLCanvasElement,
+  outgoingCtx: CanvasRenderingContext2D | null,
+  sceneCache: ReturnType<typeof createSceneGeometryCache>,
+  stateRef: { lastRenderedSegIdx: number },
+  onFrameProgress?: (globalFrameIndex: number) => void
+): Promise<Blob[]> {
+  const { width, height, fps, audioSchedule, timelineSpec } = session;
+  const slotBounds = audioSchedule.cues.map((c) => ({
+    globalStart: c.start,
+    globalEnd: c.end,
+  }));
   const frameBlobs: Blob[] = [];
-  let lastRenderedSegIdx = -1;
 
-  for (let frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
+  for (let frameIndex = startFrame; frameIndex < endFrame; frameIndex++) {
     const timeSec = frameIndex / fps;
-    const activeCueIdx = findActiveSlotIndex(
-      audioSchedule.cues.map((c) => ({ globalStart: c.start, globalEnd: c.end })),
-      timeSec
-    );
+    const activeCueIdx = findActiveSlotIndex(slotBounds, timeSec);
 
-    if (activeCueIdx !== lastRenderedSegIdx) {
-      if (lastRenderedSegIdx >= 0 && outgoingCtx) {
+    if (activeCueIdx !== stateRef.lastRenderedSegIdx) {
+      if (stateRef.lastRenderedSegIdx >= 0 && outgoingCtx) {
         outgoingCtx.drawImage(canvas, 0, 0, width, height);
       }
-      lastRenderedSegIdx = activeCueIdx;
+      stateRef.lastRenderedSegIdx = activeCueIdx;
     }
 
-    // Ensure any B-roll HTMLVideoElement seeks deterministically before capture
     if (activeCueIdx >= 0) {
       const activeCue = audioSchedule.cues[activeCueIdx];
       const seg = activeCue.segment;
@@ -725,7 +1003,9 @@ export async function recordPlayerVideo(
         media?.type === "video" ||
         Boolean(mediaUrl && (mediaUrl.includes(".mp4") || mediaUrl.includes(".webm")));
       const videoElem =
-        isVideoMedia && mediaUrl ? preloadedVideos.get(mediaUrl) ?? null : null;
+        isVideoMedia && mediaUrl
+          ? session.preloadedVideos.get(mediaUrl) ?? null
+          : null;
       if (videoElem) {
         await seekVideoToTime(videoElem, Math.max(0, timeSec - activeCue.start));
       }
@@ -738,13 +1018,13 @@ export async function recordPlayerVideo(
       width,
       height,
       fps,
-      playerConfig,
-      showLogo: options.logo,
-      ttsWordsBySegment: ttsWordsMap,
-      loadedImages: preloadedImages,
-      loadedVideos: preloadedVideos,
-      brandLogoImage: preloadedLogo,
-      channelLogoImage: preloadedChannelLogo,
+      playerConfig: session.playerConfig,
+      showLogo: session.options.logo,
+      ttsWordsBySegment: session.ttsWordsMap,
+      loadedImages: session.preloadedImages,
+      loadedVideos: session.preloadedVideos,
+      brandLogoImage: session.preloadedLogo,
+      channelLogoImage: session.preloadedChannelLogo,
       sceneCache,
       outgoingCanvas,
       syncVideoElementTime: false,
@@ -753,19 +1033,56 @@ export async function recordPlayerVideo(
     const frameBlob = await canvasToBlob(canvas, "image/jpeg", 0.92);
     frameBlobs.push(frameBlob);
 
-    if (frameIndex % 4 === 0 || frameIndex === totalFrames - 1) {
-      const percent = Math.min(
-        94,
-        24 + Math.round(((frameIndex + 1) / totalFrames) * 70)
-      );
+    if ((frameIndex - startFrame) % 4 === 0 || frameIndex === endFrame - 1) {
+      onFrameProgress?.(frameIndex);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  return frameBlobs;
+}
+
+/**
+ * Renders an authorized single-pass export bundle (`<= 55s` or single-story).
+ */
+export async function renderPreparedSinglePass(
+  session: PreparedExportSession,
+  authMetadata?: ExportFrameBundleMetadata,
+  onProgress?: (progress: ExportProgress) => void
+): Promise<Blob> {
+  const { width, height, fps, totalFrames, totalMixedDuration } = session;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) {
+    throw new Error("Impossible d'initialiser le contexte de rendu Canvas 2D.");
+  }
+  const outgoingCanvas = document.createElement("canvas");
+  outgoingCanvas.width = width;
+  outgoingCanvas.height = height;
+  const outgoingCtx = outgoingCanvas.getContext("2d", { alpha: false });
+  const sceneCache = createSceneGeometryCache();
+  const stateRef = { lastRenderedSegIdx: -1 };
+
+  const frameBlobs = await renderFrameRangeFromPrepared(
+    session,
+    0,
+    totalFrames,
+    canvas,
+    ctx,
+    outgoingCanvas,
+    outgoingCtx,
+    sceneCache,
+    stateRef,
+    (frameIndex) => {
+      const percent = Math.min(94, 24 + Math.round(((frameIndex + 1) / totalFrames) * 70));
       onProgress?.({
         percent,
         message: `Rendu image par image déterministe (${frameIndex + 1}/${totalFrames} @ ${fps} FPS)...`,
       });
-      // Yield to UI event loop without wall-clock frame jitter
-      await new Promise((resolve) => setTimeout(resolve, 0));
     }
-  }
+  );
 
   onProgress?.({
     percent: 95,
@@ -776,9 +1093,177 @@ export async function recordPlayerVideo(
     fps,
     width,
     height,
-    expectedDuration: totalDuration,
+    expectedDuration: totalMixedDuration,
     frameFormat: "jpeg",
-    audioWavBlob,
+    audioWavBlob: session.fullAudioWavBlob,
+    frameBlobs,
+    authMetadata,
+  });
+  frameBlobs.length = 0;
+  return bundleBlob;
+}
+
+/**
+ * Renders a long (> 55s) multi-story edition one story/batch at a time,
+ * uploading each ANFS batch sequentially and immediately clearing `frameBlobs`
+ * from memory so only one batch's frames reside in browser RAM at once.
+ */
+export async function renderPreparedBatchesSequentially(
+  session: PreparedExportSession,
+  authMetadata: ExportFrameBundleMetadata,
+  onBatchBundleReady: (bundleBlob: Blob, batch: EditionExportBatch) => Promise<void>,
+  onProgress?: (progress: ExportProgress) => void
+): Promise<void> {
+  const { width, height, fps, totalFrames, plan } = session;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) {
+    throw new Error("Impossible d'initialiser le contexte de rendu Canvas 2D.");
+  }
+  const outgoingCanvas = document.createElement("canvas");
+  outgoingCanvas.width = width;
+  outgoingCanvas.height = height;
+  const outgoingCtx = outgoingCanvas.getContext("2d", { alpha: false });
+  const sceneCache = createSceneGeometryCache();
+  const stateRef = { lastRenderedSegIdx: -1 };
+
+  for (let bIdx = 0; bIdx < plan.batches.length; bIdx++) {
+    const batch = plan.batches[bIdx];
+    const batchLabel = `lot ${bIdx + 1}/${plan.batches.length}`;
+
+    const frameBlobs = await renderFrameRangeFromPrepared(
+      session,
+      batch.startFrame,
+      batch.endFrame,
+      canvas,
+      ctx,
+      outgoingCanvas,
+      outgoingCtx,
+      sceneCache,
+      stateRef,
+      (frameIndex) => {
+        const percent = Math.min(
+          92,
+          24 + Math.round(((frameIndex + 1) / totalFrames) * 68)
+        );
+        onProgress?.({
+          percent,
+          message: `Rendu ${batchLabel} (${frameIndex + 1}/${totalFrames} @ ${fps} FPS)...`,
+        });
+      }
+    );
+
+    const slicedWavBlob = await sliceWavBlobByTimeRange(
+      session.fullAudioWavBlob,
+      batch.startSec,
+      batch.endSec
+    );
+
+    const bundleBlob = encodeFrameSequenceBundle({
+      fps,
+      width,
+      height,
+      expectedDuration: batch.durationSec,
+      frameFormat: "jpeg",
+      audioWavBlob: slicedWavBlob,
+      frameBlobs,
+      authMetadata,
+    });
+
+    // Release frame JPEG buffers immediately before awaiting next upload/story
+    frameBlobs.length = 0;
+
+    onProgress?.({
+      percent: Math.min(95, 24 + Math.round(((batch.endFrame) / totalFrames) * 71)),
+      message: `Envoi & encodage serveur du ${batchLabel}...`,
+    });
+
+    await onBatchBundleReady(bundleBlob, batch);
+  }
+}
+
+/**
+ * Executes a deterministic frame-sequence render + WAV audio generation via the shared
+ * `renderFrameAtTime` contract, ready for server-side `/api/transcode` MP4 muxing.
+ */
+export async function recordPlayerVideo(
+  manuscripts: ProcessedManuscript[],
+  playerConfig: PlayerConfig | undefined,
+  options: ExportOptions,
+  onProgress?: (progress: ExportProgress) => void
+): Promise<{
+  blob: Blob;
+  url: string;
+  filename: string;
+  totalMixedDuration: number;
+  syncedManuscripts: ProcessedManuscript[];
+  cues: EditionAudioCue[];
+  timelineSpec: TimelineSpec;
+  frameCount: number;
+  fps: number;
+  width: number;
+  height: number;
+  audioWavBlob: Blob;
+  frameBlobs: Blob[];
+}> {
+  const session = await prepareExportSession(
+    manuscripts,
+    playerConfig,
+    options,
+    onProgress
+  );
+
+  const canvas = document.createElement("canvas");
+  canvas.width = session.width;
+  canvas.height = session.height;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) {
+    throw new Error("Impossible d'initialiser le contexte de rendu Canvas 2D.");
+  }
+
+  const outgoingCanvas = document.createElement("canvas");
+  outgoingCanvas.width = session.width;
+  outgoingCanvas.height = session.height;
+  const outgoingCtx = outgoingCanvas.getContext("2d", { alpha: false });
+
+  const sceneCache = createSceneGeometryCache();
+  const stateRef = { lastRenderedSegIdx: -1 };
+  const frameBlobs = await renderFrameRangeFromPrepared(
+    session,
+    0,
+    session.totalFrames,
+    canvas,
+    ctx,
+    outgoingCanvas,
+    outgoingCtx,
+    sceneCache,
+    stateRef,
+    (frameIndex) => {
+      const percent = Math.min(
+        94,
+        24 + Math.round(((frameIndex + 1) / session.totalFrames) * 70)
+      );
+      onProgress?.({
+        percent,
+        message: `Rendu image par image déterministe (${frameIndex + 1}/${session.totalFrames} @ ${session.fps} FPS)...`,
+      });
+    }
+  );
+
+  onProgress?.({
+    percent: 95,
+    message: "Empaquetage de la séquence d'images pour muxage FFmpeg...",
+  });
+
+  const bundleBlob = encodeFrameSequenceBundle({
+    fps: session.fps,
+    width: session.width,
+    height: session.height,
+    expectedDuration: session.totalMixedDuration,
+    frameFormat: "jpeg",
+    audioWavBlob: session.fullAudioWavBlob,
     frameBlobs,
   });
   const url = URL.createObjectURL(bundleBlob);
@@ -788,15 +1273,15 @@ export async function recordPlayerVideo(
     blob: bundleBlob,
     url,
     filename,
-    totalMixedDuration: totalDuration,
-    syncedManuscripts: audioSchedule.timeline.manuscripts,
-    cues: audioSchedule.cues,
-    timelineSpec,
+    totalMixedDuration: session.totalMixedDuration,
+    syncedManuscripts: session.syncedManuscripts,
+    cues: session.cues,
+    timelineSpec: session.timelineSpec,
     frameCount: frameBlobs.length,
-    fps,
-    width,
-    height,
-    audioWavBlob,
+    fps: session.fps,
+    width: session.width,
+    height: session.height,
+    audioWavBlob: session.fullAudioWavBlob,
     frameBlobs,
   };
 }

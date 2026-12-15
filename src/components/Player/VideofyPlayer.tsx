@@ -278,6 +278,30 @@ export const VideofyPlayer: React.FC<Props> = ({
       }
     }
 
+    for (const m of manuscripts || []) {
+      for (const seg of m?.segments || []) {
+        const sc = seg.scene;
+        if (!sc || (sc.type !== "offline-map" && sc.type !== "layered-illustration")) {
+          continue;
+        }
+        const sceneUrls = [sc.mediaUrl, sc.photoUrl, sc.secondaryMediaUrl].filter(
+          (u): u is string =>
+            typeof u === "string" &&
+            u.trim().length > 0 &&
+            !u.startsWith("data:image/svg+xml")
+        );
+        for (const sUrl of sceneUrls) {
+          if (!loadedImagesRef.current.has(sUrl)) {
+            loadedImagesRef.current.set(sUrl, null);
+            loadImg(sUrl, (img) => {
+              loadedImagesRef.current.set(sUrl, img);
+              bump();
+            });
+          }
+        }
+      }
+    }
+
     const brandLogoUrl = playerConfig?.logo?.trim();
     if (brandLogoUrl) {
       loadImg(brandLogoUrl, (img) => {

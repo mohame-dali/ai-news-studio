@@ -3,6 +3,7 @@ import {
   BroadcastNewsCategory,
   CameraMovement,
   Config,
+  EditionBroadcastStyle,
   EditionMediaDeduplicationWarning,
   EditorialBeats,
   EditorialFormatId,
@@ -50,8 +51,10 @@ import {
   analyzeEditorialResearch,
   buildDirectorCueForSegment,
   buildEditorialIntelligenceBundle,
+  buildHighRetentionStoryBeats,
   buildTraceableResearchDossier,
   composeNaturalSpokenBeat,
+  countSpokenWords,
   hasManualScriptEdits,
   recomputeTabEditorialIntelligence,
   type TraceableResearchDossier,
@@ -272,6 +275,10 @@ export interface GenerateManuscriptOptions {
   durationOption?: "court" | "standard" | "long";
   onProgress?: (message: string) => void;
   editorialFormat?: EditorialFormatId;
+  broadcastStyle?: EditionBroadcastStyle;
+  targetStoryWords?: number;
+  claimsRequiringVerification?: string[];
+  isFinalEditionStory?: boolean;
   storyFormatMode?: HybridEditorialFormatMode;
   storyNumber?: number;
   newsCategory?: NewsCategory;
@@ -1061,68 +1068,86 @@ Réponds UNIQUEMENT en JSON strict :
 function buildMainMediaFromOpenverse(
   openverseItem: MediaResult | null | undefined,
   index: number,
-  fallbackTitle: string,
-  orientation: MediaOrientation = "portrait"
-): MediaAssetType {
-  if (openverseItem?.url) {
-    return {
-      type: "image",
-      url: openverseItem.url,
-      byline: openverseItem.attribution,
-      author: openverseItem.author,
-      license: openverseItem.license,
-      licenseUrl: openverseItem.licenseUrl,
-      licenseValidated: false,
-      source: openverseItem.source || "Openverse",
-      provider: openverseItem.provider || "openverse",
-      ...(openverseItem.mediaId ? { mediaId: openverseItem.mediaId } : {}),
-      ...(openverseItem.sourceUrl ? { sourceUrl: openverseItem.sourceUrl } : {}),
-      ...(typeof openverseItem.editorialUseAllowed === "boolean"
-        ? { editorialUseAllowed: openverseItem.editorialUseAllowed }
-        : { editorialUseAllowed: true }),
-      ...(typeof openverseItem.fitScore === "number"
-        ? { fitScore: openverseItem.fitScore }
-        : {}),
-      ...(openverseItem.publishedAt ? { publishedAt: openverseItem.publishedAt } : {}),
-      ...(openverseItem.capturedAt ? { capturedAt: openverseItem.capturedAt } : {}),
-      ...(openverseItem.retrievedAt ? { retrievedAt: openverseItem.retrievedAt } : {}),
-      ...(Array.isArray(openverseItem.tags) && openverseItem.tags.length > 0
-        ? { tags: openverseItem.tags }
-        : {}),
-      ...(openverseItem.locationHint ? { locationHint: openverseItem.locationHint } : {}),
-      ...(openverseItem.mediaCategory ? { mediaCategory: openverseItem.mediaCategory } : {}),
-      ...(openverseItem.mediaEvaluation
-        ? { mediaEvaluation: openverseItem.mediaEvaluation }
-        : {}),
-      description: openverseItem.description || openverseItem.title || fallbackTitle,
-      imageAsset: {
-        id: `img-openverse-${index}-${Date.now()}`,
-        size: { width: openverseItem.width || 1200, height: openverseItem.height || 800 },
-      },
-      hotspot: {
-        x: 200,
-        y: 100,
-        width: 800,
-        height: 600,
-        x_norm: 0.16,
-        y_norm: 0.12,
-        width_norm: 0.66,
-        height_norm: 0.75,
-      },
-    };
+  fallbackTitle: string
+): MediaAssetType | undefined {
+  if (!openverseItem?.url || openverseItem.url.startsWith("data:image/svg+xml")) {
+    return undefined;
   }
 
-  const fbW = orientation === "landscape" ? 1920 : 1080;
-  const fbH = orientation === "landscape" ? 1080 : 1920;
   return {
     type: "image",
-    url: `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='${fbW}' height='${fbH}'><rect width='100%' height='100%' fill='%230f172a'/></svg>`,
-    byline: "Rédaction AI News Studio",
-    description: fallbackTitle,
+    url: openverseItem.url,
+    byline: openverseItem.attribution,
+    author: openverseItem.author,
+    license: openverseItem.license,
+    licenseUrl: openverseItem.licenseUrl,
+    licenseValidated: false,
+    source: openverseItem.source || "Openverse",
+    provider: openverseItem.provider || "openverse",
+    ...(openverseItem.mediaId ? { mediaId: openverseItem.mediaId } : {}),
+    ...(openverseItem.sourceUrl ? { sourceUrl: openverseItem.sourceUrl } : {}),
+    ...(typeof openverseItem.editorialUseAllowed === "boolean"
+      ? { editorialUseAllowed: openverseItem.editorialUseAllowed }
+      : { editorialUseAllowed: true }),
+    ...(typeof openverseItem.fitScore === "number"
+      ? { fitScore: openverseItem.fitScore }
+      : {}),
+    ...(openverseItem.publishedAt ? { publishedAt: openverseItem.publishedAt } : {}),
+    ...(openverseItem.capturedAt ? { capturedAt: openverseItem.capturedAt } : {}),
+    ...(openverseItem.retrievedAt ? { retrievedAt: openverseItem.retrievedAt } : {}),
+    ...(Array.isArray(openverseItem.tags) && openverseItem.tags.length > 0
+      ? { tags: openverseItem.tags }
+      : {}),
+    ...(openverseItem.locationHint ? { locationHint: openverseItem.locationHint } : {}),
+    ...(openverseItem.mediaCategory ? { mediaCategory: openverseItem.mediaCategory } : {}),
+    ...(openverseItem.mediaEvaluation
+      ? { mediaEvaluation: openverseItem.mediaEvaluation }
+      : {}),
+    description: openverseItem.description || openverseItem.title || fallbackTitle,
     imageAsset: {
-      id: `img-fallback-${index}`,
-      size: { width: fbW, height: fbH },
+      id: `img-openverse-${index}-${Date.now()}`,
+      size: { width: openverseItem.width || 1200, height: openverseItem.height || 800 },
     },
+    hotspot: {
+      x: 200,
+      y: 100,
+      width: 800,
+      height: 600,
+      x_norm: 0.16,
+      y_norm: 0.12,
+      width_norm: 0.66,
+      height_norm: 0.75,
+    },
+  };
+}
+
+function attachDocumentaryMediaToScene(
+  scene: NewsSceneSpec | undefined,
+  item: MediaResult | null | undefined
+): NewsSceneSpec | undefined {
+  if (!scene || !item?.url || item.url.startsWith("data:image/svg+xml")) {
+    return scene;
+  }
+  if (scene.type !== "offline-map" && scene.type !== "layered-illustration") {
+    return scene;
+  }
+  const isAi =
+    item.provider === "generated" ||
+    item.provenance === "AI_RECONSTRUCTION" ||
+    item.generatedByAi === true;
+  const attribution =
+    item.source ||
+    (item.provider === "wikimedia"
+      ? "Wikimedia Commons"
+      : item.attribution || undefined);
+  return {
+    ...scene,
+    mediaUrl: item.url,
+    photoUrl: item.url,
+    ...(item.mediaRole ? { mediaRole: item.mediaRole } : {}),
+    ...(attribution ? { mediaAttribution: attribution } : {}),
+    ...(item.license ? { mediaLicense: item.license } : {}),
+    ...(isAi ? { isAiGenerated: true, aiProvenance: "Illustration IA" } : {}),
   };
 }
 
@@ -1141,6 +1166,7 @@ export async function generateManuscriptFromInput(
   editorialIntelligence?: EditorialIntelligenceBundle;
   visualPlan?: StoryVisualPlan;
   broadcastCategory?: BroadcastNewsCategory;
+  broadcastStyle?: EditionBroadcastStyle;
   storyFormatMode?: HybridEditorialFormatMode;
   appliedStoryFormat?: ResolvedStoryFormat;
 }> {
@@ -1473,6 +1499,275 @@ export async function generateManuscriptFromInput(
   const mediaOrientation: MediaOrientation =
     options.orientation ||
     (config?.exportDefaults?.exportType === "Horizontal" ? "landscape" : "portrait");
+
+  const broadcastStyle: EditionBroadcastStyle | undefined = options.broadcastStyle;
+
+  // ============================================================================
+  // P3.4b HIGH-RETENTION EDITION FORMATS (TOP_5_24H & ONE_MINUTE_BRIEF)
+  // ============================================================================
+  if (broadcastStyle === "TOP_5_24H" || broadcastStyle === "ONE_MINUTE_BRIEF") {
+    options.onProgress?.(
+      broadcastStyle === "TOP_5_24H"
+        ? "Rédaction Top 5 · 24h (~90s)"
+        : "Rédaction Brief 1 minute"
+    );
+
+    const hrResult = buildHighRetentionStoryBeats({
+      dossier: traceableDossier,
+      reasoning,
+      broadcastStyle,
+      claimsRequiringVerification: options.claimsRequiringVerification,
+      targetStoryWords: options.targetStoryWords,
+      isFinalStory: Boolean(options.isFinalEditionStory),
+      upcomingVerifiedEvents: reasoning.uncertaintyAndNextSteps.pendingDecisionsOrDeadlines,
+    });
+
+    const hrRoleToSlotType: Record<EditorialNarrativeBeatRole, SegmentSlotType> = {
+      HOOK: "HOOK",
+      WHAT_HAPPENED: "QUOI",
+      CONTEXT: "POURQUOI",
+      WHY_HOW: "POURQUOI",
+      QUOTES: "QUOI",
+      WHO_IS_AFFECTED: "FRANCE",
+      CONCRETE_IMPACT: "FRANCE",
+      WHAT_HAPPENS_NEXT: "OUTRO",
+      VIGILANCE: "OUTRO",
+    };
+
+    const sentences = hrResult.beats.map((b) => b.text);
+    const draftHrSegments: SegmentType[] = hrResult.beats.map((beat, index) => ({
+      id: `${storyNumber || 1}-${broadcastStyle.toLowerCase()}-${index + 1}`,
+      type: "segment",
+      mood: index === 0 ? "dramatic" : "neutral",
+      style: "bottom",
+      cameraMovement: index % 2 === 0 ? "zoom-in" : "pan-right",
+      text: beat.text,
+      texts: [{ type: "text", line_id: index + 1, text: beat.text }],
+      category: broadcastCategory,
+      slotType: hrRoleToSlotType[beat.role] || "QUOI",
+      narrativeRole: beat.role,
+      sourceFactIds: beat.factIds,
+    }));
+
+    const preliminaryHrPlan = buildStoryVisualPlan({
+      segments: draftHrSegments,
+      title,
+      facts: normalizedFacts,
+      reasoning,
+      storyFormat: "DAILY_NEWS",
+      isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+      category: broadcastCategory,
+      storyArchetype,
+      isWorldRoundup,
+    });
+
+    const hrDedupWarnings: EditionMediaDeduplicationWarning[] = [];
+    const skipHrIndices = new Set(
+      hrResult.beats
+        .map((_b, idx) => (idx === 0 ? -1 : idx))
+        .filter((idx) => idx >= 0)
+    );
+
+    let hrMediaList: (MediaResult | null)[] = [];
+    if (!options.mediaProviders || options.mediaProviders.length > 0) {
+      try {
+        hrMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
+          orientation: mediaOrientation,
+          providers: options.mediaProviders,
+          facts: normalizedFacts,
+          visualRequirements: preliminaryHrPlan.requirements,
+          usedExactKeys: options.usedExactKeys,
+          usedNearKeys: options.usedNearKeys,
+          skipSegmentIndices: skipHrIndices,
+          storyId: projectId,
+          segmentIds: draftHrSegments.map((s) => String(s.id)),
+          deduplicationWarningsOut: hrDedupWarnings,
+        });
+      } catch (mediaErr) {
+        console.warn("[ArticleGenerator] Échec media TOP_5_24H / ONE_MINUTE_BRIEF :", mediaErr);
+      }
+    }
+
+    const wordsPerSec = broadcastStyle === "ONE_MINUTE_BRIEF" ? 2.65 : 2.55;
+    let currentTime = 0;
+    let prevHrSceneType: NewsSceneSpec["type"] | undefined;
+    const hrSegments: SegmentType[] = hrResult.beats.map((beat, index) => {
+      const words = countSpokenWords(beat.text);
+      const rawSec = words / wordsPerSec + 0.3;
+      const segDuration = Math.max(
+        beat.minSec,
+        Math.min(beat.maxSec, Math.round(rawSec * 10) / 10)
+      );
+      const start = Math.round(currentTime * 10) / 10;
+      const end = Math.round((currentTime + segDuration) * 10) / 10;
+      currentTime = end;
+
+      const slotType = hrRoleToSlotType[beat.role] || "QUOI";
+      const directorCue = buildDirectorCueForSegment({
+        segmentText: beat.text,
+        role: beat.role,
+        factIds: beat.factIds,
+        sourceIds: beat.sourceIds,
+        dossier: traceableDossier,
+        facts: normalizedFacts,
+      });
+
+      const mediaItem = index === 0 ? hrMediaList[index] : null;
+      const hasArchival = Boolean(mediaItem?.url);
+      const mainMedia = buildMainMediaFromOpenverse(mediaItem, index, title);
+      const routedScene = !hasArchival
+        ? routeSemanticSceneForSegment({
+            caption: beat.text,
+            facts: normalizedFacts,
+            category: broadcastCategory,
+            slotType,
+            hasFittedExternalMedia: false,
+            title,
+            storyFormat: "DAILY_NEWS",
+            isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+            causalLinks: reasoning.causalAnalysis.links,
+            affectedGroups: reasoning.consequencesAndImpact.affectedGroups,
+            unknownOrDisputedCauses: reasoning.causalAnalysis.unknownOrDisputedCauses,
+            directorCue,
+            storyArchetype,
+            previousSceneType: prevHrSceneType,
+            isWorldRoundup,
+          }) || {
+            type: "kinetic-type" as const,
+            provenance: "ORIGINAL_GRAPHIC" as const,
+            kicker: beat.label,
+            headline: "",
+            highlightWords:
+              directorCue.kineticWords.length > 0
+                ? directorCue.kineticWords.slice(0, 3)
+                : pickHighlightWords(beat.text),
+            alignment: "center" as const,
+          }
+        : undefined;
+      const scene = attachDocumentaryMediaToScene(routedScene, mediaItem);
+      prevHrSceneType = !hasArchival && scene ? scene.type : undefined;
+
+      return {
+        id: `${storyNumber || 1}-${broadcastStyle.toLowerCase()}-${index + 1}`,
+        type: "segment",
+        mood: index === 0 ? "dramatic" : isSensitive ? "neutral" : "hopeful",
+        style: "bottom",
+        cameraMovement: index % 2 === 0 ? "zoom-in" : "pan-right",
+        text: beat.text,
+        texts: [
+          {
+            type: "text",
+            line_id: index + 1,
+            text: beat.text,
+            who: "default",
+            start,
+            end,
+            displayText: beat.text,
+          },
+        ],
+        ...(mainMedia ? { mainMedia, images: [mainMedia] } : {}),
+        ...(scene ? { scene } : {}),
+        category: broadcastCategory,
+        storyNumber,
+        sourceDate: formattedSourceDate,
+        slotType,
+        slotLabel: makeSlotLabel(storyNumber, broadcastCategory, beat.label),
+        narrativeRole: beat.role,
+        sourceFactIds: beat.factIds,
+        directorCue,
+        start,
+        end,
+      };
+    });
+
+    const builtHrPlan = buildStoryVisualPlan({
+      segments: hrSegments,
+      title,
+      facts: normalizedFacts,
+      reasoning,
+      storyFormat: "DAILY_NEWS",
+      isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+      category: broadcastCategory,
+      storyArchetype,
+      isWorldRoundup,
+    });
+    const visualPlan: StoryVisualPlan =
+      hrDedupWarnings.length > 0
+        ? { ...builtHrPlan, editionMediaWarnings: hrDedupWarnings }
+        : builtHrPlan;
+    const plannedSegments = attachAdvisoryVisualPlanToSegments(hrSegments, visualPlan);
+
+    const hrBeats: EditorialBeats = {
+      quoi: hrResult.beats[0]?.text || "",
+      pourquoi: hrResult.beats.find((b) => b.role === "WHY_HOW")?.text || "",
+      pourLaFrance: hrResult.beats.find((b) => b.role === "CONCRETE_IMPACT")?.text || "",
+    };
+
+    const scriptQuality = evaluateScriptQuality(plannedSegments, sourceArticle, normalizedFacts, {
+      isSensitive,
+    });
+    const editorialIntelligence = buildEditorialIntelligenceBundle({
+      dossier: traceableDossier,
+      segments: plannedSegments,
+      reasoning,
+      generatorMode: "deterministic",
+      fallbackUsed: false,
+      sourceArticle,
+      scriptQuality,
+      durationOption,
+    });
+
+    const manuscript: ManuscriptType = {
+      meta: {
+        title,
+        pubdate: pubdate || new Date().toISOString(),
+        byline,
+        articleUrl: projectId,
+        uniqueId: `tab-${projectId}-${Date.now()}`,
+        durationOption,
+        editorialFormat: options.editorialFormat,
+        broadcastStyle,
+        storyFormatMode,
+        appliedStoryFormat: "DAILY_NEWS",
+        isSensitive,
+        scriptQuality,
+        editorialIntelligence,
+        visualPlan,
+        sources: sourceUrl ? [{ name: publisher || "Source originale", url: sourceUrl }] : [],
+        audio: {
+          src: "/assets/voice-sample.wav",
+        },
+      },
+      segments: plannedSegments,
+      media: plannedSegments.map((s) => s.mainMedia!).filter(Boolean),
+    };
+
+    const sourceMetadata: TabSourceMetadata = {
+      facts: normalizedFacts,
+      extractedAt: new Date().toISOString(),
+      sourceTitle: title,
+      scriptQuality,
+      editorialIntelligence,
+      ...(sourceUrl ? { sourceUrl } : {}),
+      ...(accessStatus ? { accessStatus } : {}),
+      ...(canonicalPublisher ? { canonicalPublisher } : {}),
+    };
+
+    return {
+      projectId,
+      manuscript,
+      sourceArticle,
+      facts: normalizedFacts,
+      sourceMetadata,
+      editorialBeats: hrBeats,
+      editorialIntelligence,
+      visualPlan,
+      broadcastCategory,
+      broadcastStyle,
+      storyFormatMode,
+      appliedStoryFormat: "DAILY_NEWS",
+    };
+  }
 
   // ============================================================================
   // LE JOUR EN CLAIR — High-Retention TikTok Script & Multi-Segment Pacing
@@ -2042,8 +2337,9 @@ export async function generateManuscriptFromInput(
 
       const openverseItem = slot.preferArchivalMedia ? openverseMediaList[index] : null;
       const hasArchival = Boolean(openverseItem?.url);
-      const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title, mediaOrientation);
-      const scene = slot.sceneFactory(hasArchival, previousSceneType);
+      const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title);
+      const rawScene = slot.sceneFactory(hasArchival, previousSceneType);
+      const scene = attachDocumentaryMediaToScene(rawScene, openverseItem);
       previousSceneType = !hasArchival && scene ? scene.type : undefined;
 
       return {
@@ -2064,8 +2360,7 @@ export async function generateManuscriptFromInput(
             displayText: slot.text,
           },
         ],
-        mainMedia,
-        images: [mainMedia],
+        ...(mainMedia ? { mainMedia, images: [mainMedia] } : {}),
         scene,
         category: broadcastCategory,
         storyNumber,
@@ -2561,7 +2856,7 @@ export async function generateManuscriptFromInput(
     });
     const openverseItem = openverseMediaList[index];
     const hasArchival = Boolean(openverseItem?.url);
-    const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title, mediaOrientation);
+    const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title);
     const semanticScene = !hasArchival
       ? routeSemanticSceneForSegment({
           caption: beat.text,
@@ -2601,8 +2896,7 @@ export async function generateManuscriptFromInput(
           displayText: beat.text,
         },
       ],
-      mainMedia,
-      images: [mainMedia],
+      ...(mainMedia ? { mainMedia, images: [mainMedia] } : {}),
       ...(semanticScene ? { scene: semanticScene } : {}),
       category: broadcastCategory,
       storyNumber,
@@ -3556,11 +3850,14 @@ export async function generateScriptFromCombinedResearch(
     const mainMedia = buildMainMediaFromOpenverse(
       openverseItem,
       index,
-      title,
-      mediaOrientation
+      title
     );
     const shouldOmitShadowingScene =
       hasArchival && beat.slotType === "QUOI" && beat.narrativeRole === "WHAT_HAPPENED";
+    const resolvedCombinedScene =
+      !shouldOmitShadowingScene && beat.scene
+        ? attachDocumentaryMediaToScene(beat.scene, openverseItem)
+        : undefined;
 
     return {
       id: `${storyNumber || 1}-research-${beat.slotType.toLowerCase()}-${index + 1}`,
@@ -3580,9 +3877,8 @@ export async function generateScriptFromCombinedResearch(
           displayText: beat.text,
         },
       ],
-      mainMedia,
-      images: [mainMedia],
-      ...(!shouldOmitShadowingScene && beat.scene ? { scene: beat.scene } : {}),
+      ...(mainMedia ? { mainMedia, images: [mainMedia] } : {}),
+      ...(resolvedCombinedScene ? { scene: resolvedCombinedScene } : {}),
       category: broadcastCategory,
       storyNumber,
       sourceDate: formattedSourceDate,

@@ -676,7 +676,13 @@ export function evaluateScriptQuality(
       if (isNonSensitiveClosingQuestion || isEmptyFutureDisclaimer) {
         return;
       }
-      const sigTokens = extractSignificantTokens(segText);
+      const textWithoutDisclaimer = segText
+        .replace(/cette information n['’]a pas [ée]t[ée] v[ée]rifi[ée]e de mani[èe]re ind[ée]pendante\.?/gi, "")
+        .trim();
+      if (!textWithoutDisclaimer) {
+        return;
+      }
+      const sigTokens = extractSignificantTokens(textWithoutDisclaimer);
       if (sigTokens.length >= 3) {
         const overlapCount = sigTokens.filter((t) => sourceTokenSet.has(t)).length;
         if (overlapCount === 0) {

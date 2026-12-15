@@ -218,7 +218,7 @@ export function scoreMediaCandidateFit(
   }
 
   // Resolution adequacy
-  const minWidth = context.minWidth ?? 400;
+  const minWidth = context.minWidth ?? 640;
   const minHeight = context.minHeight ?? 300;
   const hasWidth = typeof candidate.width === "number" && Number.isFinite(candidate.width) && candidate.width > 0;
   const hasHeight = typeof candidate.height === "number" && Number.isFinite(candidate.height) && candidate.height > 0;
@@ -237,6 +237,10 @@ export function scoreMediaCandidateFit(
     } else {
       resolutionScore = 78;
     }
+  } else if (hasWidth && candidate.width! < minWidth) {
+    resolutionScore = 15;
+    tooSmall = true;
+    reasons.push(`Largeur insuffisante (${candidate.width}px < ${minWidth}px).`);
   }
 
   // Aspect ratio fit

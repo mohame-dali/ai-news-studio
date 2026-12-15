@@ -495,6 +495,7 @@ export function buildSceneRenderContext(params: {
   channelLogoUrl?: string;
   channelLogoImage?: HTMLImageElement | null;
   backgroundImage?: HTMLImageElement | null;
+  secondaryBackgroundImage?: HTMLImageElement | null;
   totalStories?: number;
   activeStoryIndex?: number;
   activeStoryProgress?: number;
@@ -535,6 +536,7 @@ export function buildSceneRenderContext(params: {
     channelLogoUrl: params.channelLogoUrl ?? params.playerConfig?.channelLogoUrl,
     channelLogoImage: params.channelLogoImage,
     backgroundImage: params.backgroundImage,
+    secondaryBackgroundImage: params.secondaryBackgroundImage,
     totalStories: params.totalStories,
     activeStoryIndex: params.activeStoryIndex,
     activeStoryProgress: params.activeStoryProgress,
@@ -594,9 +596,15 @@ export function renderVisualSceneFrame(
   }
 
   const chromeOffset = drawBroadcastTvChrome(ctx, context);
+  const effectiveProvenance =
+    spec.provenance === "AI_RECONSTRUCTION" ||
+    ("isAiGenerated" in spec && spec.isAiGenerated) ||
+    ("aiProvenance" in spec && Boolean(spec.aiProvenance))
+      ? "AI_RECONSTRUCTION"
+      : spec.provenance;
   drawProvenanceDisclosureBadge(
     ctx,
-    spec.provenance,
+    effectiveProvenance,
     context.safeZone,
     context.width,
     spec.sourceLabel,

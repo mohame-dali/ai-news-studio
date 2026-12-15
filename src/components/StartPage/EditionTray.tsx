@@ -1,5 +1,5 @@
 import React, { FC, useEffect, useMemo, useState } from "react";
-import { Alert, Button, Card, Empty, Flex, Input, Space, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from "antd";
 import {
   ArrowDownOutlined,
   ArrowUpOutlined,
@@ -11,7 +11,7 @@ import {
   ThunderboltOutlined,
   WarningFilled,
 } from "@ant-design/icons";
-import { NewsCategory, RankedNewsItem, normalizeNewsCategory } from "@/types";
+import { EditionBroadcastStyle, NewsCategory, RankedNewsItem, normalizeNewsCategory } from "@/types";
 import { checkOllamaHealth, OllamaHealthStatus } from "@/services/ollamaClient";
 import { CATEGORY_META } from "./NewsroomQueue";
 
@@ -20,6 +20,8 @@ interface Props {
   maxStories?: number;
   editionTitle: string;
   onEditionTitleChange: (title: string) => void;
+  broadcastStyle?: EditionBroadcastStyle;
+  onBroadcastStyleChange?: (style: EditionBroadcastStyle) => void;
   onMoveStory: (index: number, direction: "up" | "down") => void;
   onRemoveStory: (id: string) => void;
   onClearAll: () => void;
@@ -28,11 +30,31 @@ interface Props {
   progressText?: string;
 }
 
+const BROADCAST_STYLE_OPTIONS: Array<{ value: EditionBroadcastStyle; label: string; hint: string }> = [
+  {
+    value: "DEEP_EXPLAINER",
+    label: "Édition détaillée (~5 sujets)",
+    hint: "Structure complète multi-beats pour chaque sujet sélectionné.",
+  },
+  {
+    value: "TOP_5_24H",
+    label: "Top 5 — Dernières 24 heures (~90 s)",
+    hint: "5 infos distinctes · Fait & lieu → Chiffre/mécanisme → Enjeu (40–55 mots/sujet).",
+  },
+  {
+    value: "ONE_MINUTE_BRIEF",
+    label: "Monde en 1 minute (~60 s)",
+    hint: "Briefing serré 145–170 mots · transparence des sources & à suivre.",
+  },
+];
+
 export const EditionTray: FC<Props> = ({
   selectedStories,
   maxStories = 5,
   editionTitle,
   onEditionTitleChange,
+  broadcastStyle = "DEEP_EXPLAINER",
+  onBroadcastStyleChange,
   onMoveStory,
   onRemoveStory,
   onClearAll,
@@ -65,6 +87,11 @@ export const EditionTray: FC<Props> = ({
     }
     return counts;
   }, [selectedStories]);
+
+  const activeStyleMeta = useMemo(
+    () => BROADCAST_STYLE_OPTIONS.find((opt) => opt.value === broadcastStyle) || BROADCAST_STYLE_OPTIONS[0],
+    [broadcastStyle]
+  );
 
   return (
     <Card
@@ -123,12 +150,33 @@ export const EditionTray: FC<Props> = ({
 
         <div>
           <Typography.Text strong className="text-xs block mb-1">
+            Format de diffusion
+          </Typography.Text>
+          <Select<EditionBroadcastStyle>
+            value={broadcastStyle}
+            onChange={(val) => onBroadcastStyleChange?.(val)}
+            disabled={generating}
+            className="w-full"
+            aria-label="Format de diffusion de l'édition"
+            options={BROADCAST_STYLE_OPTIONS.map((opt) => ({
+              value: opt.value,
+              label: opt.label,
+            }))}
+          />
+          <Typography.Text type="secondary" className="text-[11px] block mt-1 leading-snug">
+            {activeStyleMeta.hint}
+          </Typography.Text>
+        </div>
+
+        <div>
+          <Typography.Text strong className="text-xs block mb-1">
             Titre de l&apos;édition quotidienne
           </Typography.Text>
-          <Input
+          <Input.TextArea
             value={editionTitle}
             onChange={(e) => onEditionTitleChange(e.target.value)}
             placeholder={`Édition du ${new Date().toLocaleDateString("fr-FR")}`}
+            autoSize={{ minRows: 1, maxRows: 2 }}
             disabled={generating}
           />
         </div>
