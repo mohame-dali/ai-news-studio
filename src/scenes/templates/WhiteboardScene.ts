@@ -5,6 +5,7 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
+import { getSocialSafeZoneGrid } from "../renderSpec";
 import type {
   SceneRenderContext,
   SceneTemplateRenderer,
@@ -56,7 +57,8 @@ function hashSegmentSeed(segmentId: string, explicitSeed?: number): number {
 }
 
 function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
+  const safe = Number.isFinite(v) ? v : min;
+  return Math.max(min, Math.min(max, safe));
 }
 
 function easeOutBack(t: number): number {
@@ -101,39 +103,35 @@ function buildWhiteboardScene(
   spec: WhiteboardSceneSpec,
   context: SceneRenderContext
 ): CachedWhiteboardScene {
-  const { safeZone, isVertical, segmentId, cleanCaption, stylePreset } = context;
+  const { width, height, safeZone, isVertical, segmentId, stylePreset } = context;
+  const stage = getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
   const paperStyle = spec.paperStyle ?? "grid";
   const palette = getPaperPalette(paperStyle, stylePreset);
   const baseSeed = hashSegmentSeed(segmentId, spec.seed);
   const gen = rough.generator();
 
-  const chromeHeadroom = Math.round(
-    isVertical
-      ? Math.max(76, safeZone.height * 0.115)
-      : Math.max(54, safeZone.height * 0.105)
-  );
   const headlineText = (spec.headline || spec.title || "").trim();
   const headlineFontSize = Math.round(
-    clamp(safeZone.width * (isVertical ? 0.056 : 0.038), 22, 52)
+    clamp(stage.width * (isVertical ? 0.056 : 0.038), 22, 52)
   );
   const labelFontSize = Math.round(
-    clamp(safeZone.width * (isVertical ? 0.036 : 0.024), 14, 30)
+    clamp(stage.width * (isVertical ? 0.036 : 0.024), 14, 30)
   );
 
   ctx.save();
   ctx.font = `800 ${headlineFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
   const headlineLines = headlineText
-    ? wrapCanvasLines(ctx, headlineText, safeZone.width * 0.94).slice(0, 2)
+    ? wrapCanvasLines(ctx, headlineText, stage.width * 0.94).slice(0, 2)
     : [];
 
-  const headlineX = safeZone.left;
-  const headlineY = safeZone.top + chromeHeadroom;
+  const headlineX = stage.left;
+  const headlineY = stage.top + 12;
   const headlineBlockH = headlineLines.length * headlineFontSize * 1.2;
 
   const headlineUnderline: Drawable[] = [];
   if (headlineLines.length > 0) {
     const underlineWidth = Math.min(
-      safeZone.width * 0.88,
+      stage.width * 0.88,
       Math.max(...headlineLines.map((l) => ctx.measureText(l).width)) + 16
     );
     const uy = headlineY + headlineBlockH + 4;
@@ -148,13 +146,13 @@ function buildWhiteboardScene(
     );
   }
 
-  // Subtle decorative hand-drawn corner frame inside safeZone
+  // Subtle decorative hand-drawn corner frame inside primaryStage
   const frameDrawables: Drawable[] = [
     gen.rectangle(
-      safeZone.left - 8,
+      stage.left - 8,
       headlineY - 12,
-      safeZone.width + 16,
-      safeZone.bottom - (headlineY - 12),
+      stage.width + 16,
+      stage.bottom - (headlineY - 12),
       {
         seed: baseSeed + 7,
         stroke:
@@ -173,12 +171,12 @@ function buildWhiteboardScene(
   const calloutFontSize = Math.max(12, Math.round(labelFontSize * 0.84));
   const calloutPadX = Math.round(calloutFontSize * 0.85);
   const calloutPadY = Math.round(calloutFontSize * 0.55);
-  const calloutX = safeZone.left + 4;
-  const calloutW = Math.max(100, safeZone.width - 8);
+  const calloutX = stage.left + 4;
+  const calloutW = Math.max(100, stage.width - 8);
 
   let calloutLines: string[] = [];
   let calloutH = 0;
-  let calloutY = safeZone.bottom - 10;
+  let calloutY = stage.bottom - 10;
   let calloutFrame: Drawable | null = null;
   if (hasCallout) {
     const combinedCallout = calloutTerm && calloutDef
@@ -187,7 +185,7 @@ function buildWhiteboardScene(
     ctx.font = `700 ${calloutFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
     calloutLines = wrapCanvasLines(ctx, combinedCallout, Math.max(80, calloutW - calloutPadX * 2)).slice(0, 2);
     calloutH = calloutPadY * 2 + Math.max(1, calloutLines.length) * calloutFontSize * 1.26;
-    calloutY = safeZone.bottom - calloutH - 8;
+    calloutY = stage.bottom - calloutH - 8;
     calloutFrame = gen.rectangle(calloutX, calloutY, calloutW, calloutH, {
       seed: baseSeed + 19,
       stroke: spec.accentColor || palette.inkHighlight,
@@ -200,12 +198,12 @@ function buildWhiteboardScene(
     });
   }
 
-  // Sketch plot box below headline (and above optional callout inside safeZone)
+  // Sketch plot box below headline (and above optional callout inside primaryStage)
   const sketchTop = headlineY + headlineBlockH + (headlineLines.length > 0 ? 28 : 8);
-  const sketchBottom = hasCallout ? calloutY - 12 : safeZone.bottom - 10;
+  const sketchBottom = hasCallout ? calloutY - 12 : stage.bottom - 10;
   const sketchH = Math.max(140, sketchBottom - sketchTop);
-  const sketchLeft = safeZone.left;
-  const sketchW = safeZone.width;
+  const sketchLeft = stage.left;
+  const sketchW = stage.width;
 
   const rawElements =
     spec.elements.length > 0

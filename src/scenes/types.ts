@@ -81,6 +81,8 @@ export interface SceneRenderContext {
   totalStories?: number;
   activeStoryIndex?: number;
   activeStoryProgress?: number;
+  worldRoundupHeadlines?: string[];
+  worldRoundupDate?: string;
 }
 
 export interface SceneTemplateRenderer<

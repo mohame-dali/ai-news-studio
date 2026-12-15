@@ -293,6 +293,8 @@ export interface GenerateManuscriptOptions {
   includeColdOpenHook?: boolean;
   worldRoundupKicker?: string;
   isWorldRoundup?: boolean;
+  worldRoundupHeadlines?: string[];
+  worldRoundupDateStamp?: string;
   teaseStoryTitle?: string;
   includePunchyClosing?: boolean;
   orientation?: MediaOrientation;
@@ -1629,7 +1631,45 @@ export async function generateManuscriptFromInput(
       const mediaItem = index === 0 ? hrMediaList[index] : null;
       const hasArchival = Boolean(mediaItem?.url);
       const mainMedia = buildMainMediaFromOpenverse(mediaItem, index, title);
-      const routedScene = !hasArchival
+      const isHrWorldRoundupOpener =
+        index === 0 &&
+        Boolean(options.includeColdOpenHook) &&
+        (isWorldRoundup || Boolean(options.worldRoundupKicker));
+      const hrRoundupBadge =
+        broadcastStyle === "TOP_5_24H"
+          ? "TOP 5 • MONDE"
+          : broadcastStyle === "ONE_MINUTE_BRIEF"
+            ? "FLASH MONDE"
+            : "GÉOPOLITIQUE";
+      const hrRoundupDateStamp =
+        options.worldRoundupDateStamp ||
+        (sourceArticle.pubdate && !Number.isNaN(Date.parse(sourceArticle.pubdate))
+          ? new Date(sourceArticle.pubdate).toLocaleDateString("fr-FR")
+          : undefined);
+      const hrRoundupHeadlines = (options.worldRoundupHeadlines || [])
+        .map((h) => h.trim())
+        .filter(Boolean)
+        .slice(0, 3);
+      const routedScene = isHrWorldRoundupOpener
+        ? {
+            type: "kinetic-type" as const,
+            provenance: "ORIGINAL_GRAPHIC" as const,
+            kicker: options.worldRoundupKicker || beat.label,
+            headline: "",
+            highlightWords:
+              directorCue.kineticWords.length > 0
+                ? directorCue.kineticWords.slice(0, 3)
+                : pickHighlightWords(beat.text),
+            alignment: "center" as const,
+            worldRoundup: {
+              badge: hrRoundupBadge,
+              accentNumber: "24",
+              accentLabel: "HEURES",
+              ...(hrRoundupDateStamp ? { dateStamp: hrRoundupDateStamp } : {}),
+              ...(hrRoundupHeadlines.length > 0 ? { headlines: hrRoundupHeadlines } : {}),
+            },
+          }
+        : !hasArchival
         ? routeSemanticSceneForSegment({
             caption: beat.text,
             facts: normalizedFacts,
@@ -1658,7 +1698,9 @@ export async function generateManuscriptFromInput(
             alignment: "center" as const,
           }
         : undefined;
-      const scene = attachDocumentaryMediaToScene(routedScene, mediaItem);
+      const scene = isHrWorldRoundupOpener
+        ? routedScene
+        : attachDocumentaryMediaToScene(routedScene, mediaItem);
       prevHrSceneType = !hasArchival && scene ? scene.type : undefined;
 
       return {
@@ -1844,6 +1886,26 @@ export async function generateManuscriptFromInput(
       const coldOpenKicker =
         options.worldRoundupKicker ||
         (broadcastCategory ? `LE JOUR EN CLAIR · ${broadcastCategory.toUpperCase()}` : "LE JOUR EN CLAIR");
+      const isWorldRoundupScene = Boolean(
+        options.isWorldRoundup ||
+          (options.worldRoundupKicker &&
+            /24 heures|g[ée]opolitique|monde/i.test(options.worldRoundupKicker))
+      );
+      const roundupBadge =
+        options.broadcastStyle === "TOP_5_24H"
+          ? "TOP 5 • MONDE"
+          : options.broadcastStyle === "ONE_MINUTE_BRIEF"
+            ? "FLASH MONDE"
+            : "GÉOPOLITIQUE";
+      const roundupDateStamp =
+        options.worldRoundupDateStamp ||
+        (sourceArticle.pubdate && !Number.isNaN(Date.parse(sourceArticle.pubdate))
+          ? new Date(sourceArticle.pubdate).toLocaleDateString("fr-FR")
+          : undefined);
+      const roundupHeadlines = (options.worldRoundupHeadlines || [])
+        .map((h) => h.trim())
+        .filter(Boolean)
+        .slice(0, 3);
       plannedSlots.push({
         slotType: "HOOK",
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "ACCROCHE 0-3s"),
@@ -1867,6 +1929,17 @@ export async function generateManuscriptFromInput(
               ? hookCue.kineticWords.slice(0, 3)
               : pickHighlightWords(synthesized.hook),
           alignment: "center",
+          ...(isWorldRoundupScene
+            ? {
+                worldRoundup: {
+                  badge: roundupBadge,
+                  accentNumber: "24",
+                  accentLabel: "HEURES",
+                  ...(roundupDateStamp ? { dateStamp: roundupDateStamp } : {}),
+                  ...(roundupHeadlines.length > 0 ? { headlines: roundupHeadlines } : {}),
+                },
+              }
+            : {}),
         }),
       });
     }

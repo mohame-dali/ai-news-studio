@@ -22,6 +22,7 @@ import {
   wrapCanvasLines,
 } from "./kineticTypography";
 import {
+  getSocialSafeZoneGrid,
   isDuplicateOrPrefixOverlay,
   sanitizeSceneForCaptionParity,
 } from "./renderSpec";
@@ -135,6 +136,7 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
     const styleTokens = getEditorialStyleTokens(stylePreset);
     const theme = styleTokens.theme;
     const isE24 = stylePreset === "e24-modern";
+    const stage = getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
 
     drawEditorialBackdrop(ctx, width, height, isDramatic, stylePreset);
 
@@ -145,8 +147,8 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
         : cleanCaption.match(NUMBER_UNIT_REGEX)?.[1] || "100 %");
 
     const pulse = 1.0 + Math.sin(progress * Math.PI) * (isE24 ? 0.025 : 0.04);
-    const centerX = safeZone.left + safeZone.width / 2;
-    const centerY = safeZone.top + safeZone.height * 0.42;
+    const centerX = stage.left + stage.width / 2;
+    const centerY = stage.top + stage.height * 0.44;
 
     ctx.save();
     ctx.translate(centerX, centerY);
@@ -156,9 +158,11 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
     const tagText =
       spec.badgeLabel || (isDramatic ? "⚠️ CHIFFRE MARQUANT" : "📊 LE CHIFFRE CLÉ");
     ctx.font = `800 ${tagFontSize}px ${styleTokens.subtitle.fontFamily}`;
-    const tagW = Math.min(safeZone.width * 0.9, ctx.measureText(tagText).width + tagFontSize * 2);
+    const tagW = Math.min(stage.width * 0.9, ctx.measureText(tagText).width + tagFontSize * 2);
     const tagH = tagFontSize * 1.8;
-    const tagY = -(isVertical ? width * 0.16 : width * 0.1);
+    const rawTagY = -(isVertical ? width * 0.16 : width * 0.1);
+    const minLocalTagY = (stage.top + 16 - centerY) / pulse;
+    const tagY = Math.max(minLocalTagY, rawTagY);
     const tagRadius = isE24 ? styleTokens.cards.badgeRadius : tagH / 2;
 
     ctx.fillStyle = isE24
@@ -182,16 +186,16 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
     ctx.fillStyle = theme.text.primary;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(tagText, 0, tagY + tagH / 2);
+    ctx.fillText(tagText, 0, tagY + tagH / 2, tagW - 16);
 
     const numFontSize = Math.round(isVertical ? width * 0.19 : width * 0.13);
     ctx.font = `900 ${numFontSize}px ${styleTokens.subtitle.fontFamily}`;
     ctx.lineJoin = "round";
     ctx.lineWidth = Math.round(width * 0.024);
     ctx.strokeStyle = "#000000";
-    ctx.strokeText(formattedNumber, 0, 0);
+    ctx.strokeText(formattedNumber, 0, 0, stage.width * 0.92);
     ctx.fillStyle = spec.accentColor || (isE24 ? "#FDFAF3" : theme.accent.highlightYellow);
-    ctx.fillText(formattedNumber, 0, 0);
+    ctx.fillText(formattedNumber, 0, 0, stage.width * 0.92);
     ctx.restore();
 
     const rawContextBody = spec.contextText || spec.subtitle || "";
@@ -212,12 +216,16 @@ const bigNumberRenderer: SceneTemplateRenderer<BigNumberSceneSpec> = {
       const contextLines = cache.get(
         segmentId,
         `big-number-lines:${stylePreset}:${contextBody}:${width}x${height}`,
-        () => wrapCanvasLines(ctx, contextBody, safeZone.width * 0.94).slice(0, 2)
+        () => wrapCanvasLines(ctx, contextBody, stage.width * 0.94).slice(0, 2)
       );
       const lineH = ctxFontSize * 1.35;
-      const startY = centerY + Math.round(isVertical ? width * 0.12 : width * 0.09);
+      const maxStartY = stage.bottom - contextLines.length * lineH - 12;
+      const startY = Math.min(
+        maxStartY,
+        centerY + Math.round(isVertical ? width * 0.12 : width * 0.09)
+      );
       contextLines.forEach((line, idx) => {
-        ctx.fillText(line, centerX, startY + idx * lineH);
+        ctx.fillText(line, centerX, startY + idx * lineH, stage.width * 0.96);
       });
       ctx.restore();
     }
@@ -241,11 +249,12 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
     const styleTokens = getEditorialStyleTokens(stylePreset);
     const theme = styleTokens.theme;
     const isE24 = stylePreset === "e24-modern";
+    const stage = getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
 
     drawEditorialBackdrop(ctx, width, height, isDramatic, stylePreset);
 
-    const centerX = safeZone.left + safeZone.width / 2;
-    const topAnchor = safeZone.top + safeZone.height * 0.18;
+    const centerX = stage.left + stage.width / 2;
+    const topAnchor = stage.top + stage.height * 0.14;
 
     ctx.save();
     ctx.font = `bold ${Math.round(width * 0.32)}px Georgia, serif`;
@@ -259,7 +268,7 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
     const tagFontSize = Math.round(isVertical ? width * 0.03 : width * 0.02);
     const tagText = spec.badgeLabel || "💬 DÉCLARATION";
     ctx.font = `800 ${tagFontSize}px ${styleTokens.subtitle.fontFamily}`;
-    const tagW = Math.min(safeZone.width * 0.9, ctx.measureText(tagText).width + tagFontSize * 2);
+    const tagW = Math.min(stage.width * 0.9, ctx.measureText(tagText).width + tagFontSize * 2);
     const tagH = tagFontSize * 1.8;
     const tagY = topAnchor;
     const tagRadius = isE24 ? styleTokens.cards.badgeRadius : tagH / 2;
@@ -273,7 +282,7 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
     ctx.stroke();
 
     ctx.fillStyle = spec.accentColor || theme.accent.brightBlue;
-    ctx.fillText(tagText, centerX, tagY + tagH / 2);
+    ctx.fillText(tagText, centerX, tagY + tagH / 2, tagW - 16);
 
     const qFontSize = Math.round(isVertical ? width * 0.046 : width * 0.028);
     ctx.font = `italic 700 ${qFontSize}px ${isE24 ? styleTokens.subtitle.fontFamily : "Georgia, -apple-system, sans-serif"}`;
@@ -284,12 +293,12 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
     const qLines = cache.get(
       segmentId,
       `quote-lines:${stylePreset}:${spec.quote}:${width}x${height}`,
-      () => wrapCanvasLines(ctx, `« ${spec.quote} »`, safeZone.width * 0.94).slice(0, 4)
+      () => wrapCanvasLines(ctx, `« ${spec.quote} »`, stage.width * 0.94).slice(0, 4)
     );
     const qLineH = qFontSize * 1.4;
     const qStartY = tagY + tagH + qFontSize * 1.2;
     qLines.forEach((line, idx) => {
-      ctx.fillText(line, centerX, qStartY + idx * qLineH);
+      ctx.fillText(line, centerX, qStartY + idx * qLineH, stage.width * 0.96);
     });
 
     if (spec.speaker) {
@@ -297,7 +306,8 @@ const quoteRenderer: SceneTemplateRenderer<QuoteSceneSpec> = {
       ctx.font = `700 ${attrFontSize}px ${styleTokens.subtitle.fontFamily}`;
       ctx.fillStyle = theme.text.muted;
       const attrText = spec.role ? `${spec.speaker} · ${spec.role}` : spec.speaker;
-      ctx.fillText(attrText, centerX, qStartY + qLines.length * qLineH + attrFontSize);
+      const attrY = Math.min(stage.bottom - attrFontSize - 10, qStartY + qLines.length * qLineH + attrFontSize);
+      ctx.fillText(attrText, centerX, attrY, stage.width * 0.94);
     }
 
     ctx.restore();
@@ -319,6 +329,7 @@ const actuDirectRenderer: SceneTemplateRenderer<ActuDirectSceneSpec> = {
   render(ctx, spec, context) {
     const { width, height, isDramatic, safeZone, stylePreset } = context;
     const styleTokens = getEditorialStyleTokens(stylePreset);
+    const stage = getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
     drawEditorialBackdrop(ctx, width, height, isDramatic, stylePreset);
 
     ctx.save();
@@ -328,8 +339,9 @@ const actuDirectRenderer: SceneTemplateRenderer<ActuDirectSceneSpec> = {
     ctx.textBaseline = "middle";
     ctx.fillText(
       spec.watermark || "ACTU DIRECT",
-      safeZone.left + safeZone.width / 2,
-      safeZone.top + safeZone.height * 0.42
+      stage.left + stage.width / 2,
+      stage.top + stage.height * 0.45,
+      stage.width * 0.95
     );
     ctx.restore();
   },
@@ -499,6 +511,8 @@ export function buildSceneRenderContext(params: {
   totalStories?: number;
   activeStoryIndex?: number;
   activeStoryProgress?: number;
+  worldRoundupHeadlines?: string[];
+  worldRoundupDate?: string;
   stylePreset?: EditorialStylePresetId;
 }): SceneRenderContext {
   const segmentDuration = Math.max(0.1, params.segmentEnd - params.segmentStart);
@@ -540,6 +554,8 @@ export function buildSceneRenderContext(params: {
     totalStories: params.totalStories,
     activeStoryIndex: params.activeStoryIndex,
     activeStoryProgress: params.activeStoryProgress,
+    worldRoundupHeadlines: params.worldRoundupHeadlines,
+    worldRoundupDate: params.worldRoundupDate,
   };
 }
 

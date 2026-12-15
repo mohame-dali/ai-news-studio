@@ -949,6 +949,15 @@ export const kineticTypeSceneSchema = z.object({
   headline: z.string(),
   highlightWords: z.array(z.string()).optional(),
   alignment: z.enum(["center", "left"]).optional(),
+  worldRoundup: z
+    .object({
+      badge: z.string().optional(),
+      accentNumber: z.string().optional(),
+      accentLabel: z.string().optional(),
+      dateStamp: z.string().optional(),
+      headlines: z.array(z.string()).optional(),
+    })
+    .optional(),
 });
 
 export const actuDirectSceneSchema = z.object({

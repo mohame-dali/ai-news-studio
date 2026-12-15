@@ -718,6 +718,14 @@ export async function assembleDailyEdition(params: {
         }
       }
 
+      const editionDateStamp = new Date().toLocaleDateString("fr-FR");
+      const worldRoundupHeadlines =
+        i === 0 && internationalCount >= 2 && targetStories.length >= 2
+          ? targetStories
+              .slice(0, 3)
+              .map((s) => s.title)
+              .filter(Boolean)
+          : undefined;
       const storyOptions: GenerateManuscriptOptions = {
         durationOption,
         editorialFormat: "LE_JOUR_EN_CLAIR",
@@ -733,6 +741,7 @@ export async function assembleDailyEdition(params: {
         includeColdOpenHook: i === 0,
         worldRoundupKicker: i === 0 ? worldRoundupKicker : undefined,
         isWorldRoundup: internationalCount >= 2,
+        ...(worldRoundupHeadlines ? { worldRoundupHeadlines, worldRoundupDateStamp: editionDateStamp } : {}),
         teaseStoryTitle: i === 0 ? teaseStoryTitle : undefined,
         includePunchyClosing: i === targetStories.length - 1,
         usedExactKeys,

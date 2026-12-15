@@ -1,6 +1,8 @@
 import {
   getEditorialStyleTokens,
+  getSafeZoneRect,
   resolveEditorialStylePresetId,
+  type SafeZoneRect,
 } from "@/config/motionConfig";
 import {
   type AudioBufferLookup,
@@ -211,16 +213,41 @@ export function sanitizeSceneForCaptionParity(
           highlightsChanged = true;
         }
       }
+      let nextWorldRoundup = scene.worldRoundup;
+      let roundupChanged = false;
+      if (scene.worldRoundup?.headlines) {
+        const filteredTickers = scene.worldRoundup.headlines
+          .map((item) => (item || "").replace(/\s+/g, " ").trim())
+          .filter(
+            (item) =>
+              item.length > 0 &&
+              !isDuplicateOrPrefixOverlay(item, spokenText) &&
+              !isOverlayOverlappingSpoken(item, spokenText)
+          )
+          .slice(0, 3);
+        if (
+          filteredTickers.length !== scene.worldRoundup.headlines.length ||
+          filteredTickers.some((t, idx) => t !== scene.worldRoundup?.headlines?.[idx])
+        ) {
+          nextWorldRoundup = {
+            ...scene.worldRoundup,
+            headlines: filteredTickers,
+          };
+          roundupChanged = true;
+        }
+      }
       if (
         nextHeadline !== scene.headline ||
         conciseKicker !== scene.kicker ||
-        highlightsChanged
+        highlightsChanged ||
+        roundupChanged
       ) {
         return {
           ...scene,
           kicker: conciseKicker,
           headline: nextHeadline,
           ...(nextHighlightWords !== undefined ? { highlightWords: nextHighlightWords } : {}),
+          ...(nextWorldRoundup !== undefined ? { worldRoundup: nextWorldRoundup } : {}),
         };
       }
       return scene;
@@ -415,6 +442,90 @@ export function sanitizeSceneForCaptionParity(
 
 export const DEFAULT_RENDER_FPS = 30;
 export const DEFAULT_HOTSPOT: Hotspot = { x: 0.5, y: 0.5, scale: 1 };
+
+export interface SocialSafeZoneGrid {
+  safeZone: SafeZoneRect;
+  topHeader: SafeZoneRect;
+  primaryStage: SafeZoneRect;
+  subtitleZone: SafeZoneRect;
+  maxContentRightX: number;
+}
+
+function makeZoneRect(left: number, top: number, right: number, bottom: number): SafeZoneRect {
+  const safeRight = Math.max(left + 1, right);
+  const safeBottom = Math.max(top + 1, bottom);
+  return {
+    left,
+    top,
+    right: safeRight,
+    bottom: safeBottom,
+    width: safeRight - left,
+    height: safeBottom - top,
+  };
+}
+
+/**
+ * Computes the strict 9:16 social safe-zone vertical grid (scaled proportionally
+ * for any canvas dimension, keeping x <= 960px on 1080x1920):
+ * - topHeader:    y 90..280   (channel badge, story/category pill, disclosure)
+ * - primaryStage: y 300..1480 (maps, framed media, press cards, charts, big-number, opener)
+ * - subtitleZone: y 1520..1740 (exclusively reserved for spoken subtitles)
+ */
+export function getSocialSafeZoneGrid(
+  canvasWidth: number,
+  canvasHeight: number,
+  safeZoneOverride?: SafeZoneRect
+): SocialSafeZoneGrid {
+  const safeZone = safeZoneOverride ?? getSafeZoneRect(canvasWidth, canvasHeight);
+  const isVertical = canvasHeight >= canvasWidth;
+
+  const maxSocialRightX = isVertical
+    ? Math.round(canvasWidth * (960 / 1080))
+    : safeZone.right;
+  const maxContentRightX = Math.min(safeZone.right, maxSocialRightX);
+  const left = safeZone.left;
+
+  if (isVertical) {
+    const headerTop = Math.max(safeZone.top, Math.round(canvasHeight * (90 / 1920)));
+    const headerBottom = Math.min(safeZone.bottom, Math.round(canvasHeight * (280 / 1920)));
+
+    const stageTop = Math.max(safeZone.top, Math.round(canvasHeight * (300 / 1920)));
+    const stageBottom = Math.min(safeZone.bottom, Math.round(canvasHeight * (1480 / 1920)));
+
+    const subTop = Math.max(stageBottom + 16, Math.round(canvasHeight * (1520 / 1920)));
+    const subBottom = Math.max(
+      subTop + 40,
+      Math.min(safeZone.bottom, Math.round(canvasHeight * (1740 / 1920)))
+    );
+
+    return {
+      safeZone: makeZoneRect(left, safeZone.top, maxContentRightX, safeZone.bottom),
+      topHeader: makeZoneRect(left, headerTop, maxContentRightX, headerBottom),
+      primaryStage: makeZoneRect(left, stageTop, maxContentRightX, stageBottom),
+      subtitleZone: makeZoneRect(left, subTop, maxContentRightX, subBottom),
+      maxContentRightX,
+    };
+  }
+
+  // Landscape 16:9 proportional bands intersected with safeZone
+  const headerTop = safeZone.top;
+  const headerBottom = Math.min(
+    safeZone.bottom,
+    Math.max(headerTop + 60, Math.round(canvasHeight * 0.21))
+  );
+  const stageTop = Math.max(safeZone.top, headerBottom + Math.round(canvasHeight * 0.015));
+  const stageBottom = Math.min(safeZone.bottom, Math.round(canvasHeight * 0.78));
+  const subTop = Math.max(stageBottom + 12, Math.round(canvasHeight * 0.79));
+  const subBottom = Math.max(subTop + 40, safeZone.bottom);
+
+  return {
+    safeZone: makeZoneRect(left, safeZone.top, maxContentRightX, safeZone.bottom),
+    topHeader: makeZoneRect(left, headerTop, maxContentRightX, headerBottom),
+    primaryStage: makeZoneRect(left, stageTop, maxContentRightX, stageBottom),
+    subtitleZone: makeZoneRect(left, subTop, maxContentRightX, subBottom),
+    maxContentRightX,
+  };
+}
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0.5;

@@ -15,8 +15,24 @@ import { drawPressClippingCard } from "./pressClippingCard";
 import {
   drawFramedDocumentaryMedia,
   formatSceneMediaAttribution,
+  computeLeaderLineProgress,
 } from "./framedMediaOverlay";
+import { getSocialSafeZoneGrid } from "../renderSpec";
 import type { OfflineMapSceneSpec, SceneRenderContext, SceneTemplateRenderer } from "../types";
+
+/**
+ * Deterministic Flag-to-Terrain dissolve curve on segment `progress`:
+ * - [0.00 -> 0.35]: full crisp flag/accent opacity (0.88)
+ * - [0.35 -> 0.75]: smooth dissolve (0.88 -> 0.28) revealing underlying terrain
+ * - [0.75 -> 1.00]: settled terrain translucency (0.28) with crisp #FFFFFF outline
+ */
+export function computeFlagTerrainDissolveAlpha(progress: number): number {
+  const p = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  if (p <= 0.35) return 0.88;
+  if (p >= 0.75) return 0.28;
+  const t = (p - 0.35) / 0.4;
+  return 0.88 - t * (0.88 - 0.28);
+}
 
 interface CountryProps {
   name: string;
@@ -136,10 +152,10 @@ function buildCachedMapGeometry(
   );
   const isMiddleSubtitle = context.segment.style === "middle";
   const mapCenterY = hasPressCard
-    ? height * 0.56
+    ? height * 0.54
     : isMiddleSubtitle
     ? height * 0.28
-    : height * 0.46;
+    : height * 0.45;
 
   // Globe overview framing ONLY when explicitly marked as a multi-story world roundup
   const isGlobeMode =
@@ -333,7 +349,7 @@ function drawCalloutPill(
 function drawDateStampPill(
   ctx: CanvasRenderingContext2D,
   dateLabel: string,
-  safeZone: SceneRenderContext["safeZone"],
+  stage: SceneRenderContext["safeZone"],
   width: number,
   isVertical: boolean,
   stylePreset?: EditorialStylePresetId
@@ -347,9 +363,9 @@ function drawDateStampPill(
 
   ctx.save();
   ctx.font = `700 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
-  const pillW = Math.min(safeZone.width * 0.45, ctx.measureText(clean).width + padX * 2);
-  const pillX = safeZone.right - pillW;
-  const pillY = safeZone.top + Math.round(fontSize * 3.1);
+  const pillW = Math.min(stage.width * 0.45, ctx.measureText(clean).width + padX * 2);
+  const pillX = stage.right - pillW;
+  const pillY = stage.top + 8;
 
   ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
   ctx.beginPath();
@@ -477,13 +493,12 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       ctx.stroke(cached.franceRegionsPath);
     }
 
-    // Clipped country polygon with national flag fill + optional crimson conflict overlay + white border
+    // Clipped country polygon with national flag dissolve (0.88 -> 0.28) + crisp white border
     if (cached.highlightedCountryPath) {
       const flagPalette = getFlagPaletteForCountry(
         cached.highlightedCountryIso2 ?? undefined
       );
-      const flagEase = 1 - Math.pow(1 - Math.min(1, progress * 1.45), 3);
-      const flagAlpha = 0.28 + flagEase * 0.52;
+      const flagAlpha = computeFlagTerrainDissolveAlpha(progress);
 
       if (flagPalette && cached.highlightedCountryBounds) {
         ctx.save();
@@ -505,12 +520,15 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
         }
         ctx.restore();
       } else {
+        ctx.save();
+        ctx.globalAlpha = flagAlpha;
         ctx.fillStyle = spec.conflictTint
-          ? "rgba(217, 43, 43, 0.45)"
+          ? "#D92B2B"
           : isE24
-          ? "rgba(51, 35, 196, 0.52)"
-          : "rgba(44, 79, 227, 0.46)";
+          ? "#3323C4"
+          : "#2C4FE3";
         ctx.fill(cached.highlightedCountryPath);
+        ctx.restore();
       }
 
       // Crisp white country border
@@ -577,13 +595,24 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     const beaconRed = "#D92B2B";
     const pinAccent = spec.accentColor || beaconRed;
 
-    // 4. White-ringed red beacon marker
-    const pulse = (progress * 2) % 1;
+    // 4. Deterministic dual pulsing radar rings + white-ringed red beacon marker
+    const stageGrid = getSocialSafeZoneGrid(width, height, safeZone);
+    const stage = stageGrid.primaryStage;
+    const clampedProgress = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+    const pulse1 = (clampedProgress * 2.2) % 1;
+    const pulse2 = (clampedProgress * 2.2 + 0.5) % 1;
+
     ctx.save();
-    ctx.strokeStyle = `rgba(217, 43, 43, ${(1 - pulse) * 0.85})`;
+    ctx.strokeStyle = `rgba(217, 43, 43, ${(1 - pulse1) * 0.85})`;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.arc(sx, sy, 12 + pulse * 36, 0, Math.PI * 2);
+    ctx.arc(sx, sy, 12 + pulse1 * 42, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(255, 255, 255, ${(1 - pulse2) * 0.52})`;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 12 + pulse2 * 42, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.fillStyle = "rgba(217, 43, 43, 0.28)";
@@ -599,7 +628,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     ctx.strokeStyle = "#FFFFFF";
     ctx.stroke();
 
-    // Optional secondary endpoint pin + dark city pill
+    // Optional secondary endpoint pin + dark city pill inside primaryStage
     if (cached.secondaryPt && eased > 0.2) {
       const [dx, dy] = toScreen(cached.secondaryPt);
       ctx.fillStyle = spec.conflictTint ? beaconRed : theme.accent.brightBlue;
@@ -611,16 +640,19 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       ctx.stroke();
 
       if (spec.secondaryLabel) {
-        const sFont = Math.max(12, Math.round(safeZone.width * 0.026));
+        const sFont = Math.max(12, Math.round(stage.width * 0.026));
         const secText = spec.secondaryLabel.toUpperCase();
         ctx.font = `800 ${sFont}px ${styleTokens.subtitle.fontFamily}`;
         const secW = ctx.measureText(secText).width + sFont * 1.3;
         const secH = sFont * 1.7;
         const secX = Math.max(
-          safeZone.left,
-          Math.min(dx - secW / 2, safeZone.right - secW)
+          stage.left,
+          Math.min(dx - secW / 2, stage.right - secW)
         );
-        const secY = Math.min(safeZone.bottom - secH - 8, dy + 12);
+        const secY = Math.max(
+          stage.top,
+          Math.min(stage.bottom - secH - 8, dy + 12)
+        );
         ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
         ctx.beginPath();
         ctx.roundRect(secX, secY, secW, secH, 8);
@@ -636,28 +668,62 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     }
     ctx.restore();
 
-    // 5. Documentary Press Clipping Card (upper canvas) + Date Stamp
-    let minPillTopY = safeZone.top + Math.round(safeZone.width * 0.08);
+    // 5. Documentary Press Clipping Card (upper primaryStage) + animated leader line + Date Stamp
+    let minPillTopY = stage.top + 8;
+    const hasBackdropPhoto = Boolean(
+      context.backgroundImage && context.backgroundImage.naturalWidth > 0
+    );
     if (activePressCard) {
       const cardBounds = drawPressClippingCard(ctx, {
         pressCard: activePressCard,
-        safeZone,
+        safeZone: stage,
         width,
         height,
         isVertical,
-        progress,
+        progress: clampedProgress,
         cleanCaption,
         stylePreset,
+        topY: stage.top + 8,
         compact: true,
       });
       minPillTopY = cardBounds.bottom + 14;
+
+      if (!hasBackdropPhoto) {
+        const lineT = computeLeaderLineProgress(clampedProgress);
+        const lineEase = 1 - Math.pow(1 - lineT, 2);
+        if (lineEase > 0.01) {
+          const targetX = Math.max(
+            cardBounds.x + 24,
+            Math.min(sx, cardBounds.x + cardBounds.width - 24)
+          );
+          const targetY = cardBounds.bottom;
+          const endX = sx + (targetX - sx) * lineEase;
+          const endY = sy + (targetY - sy) * lineEase;
+
+          ctx.save();
+          ctx.shadowColor = "rgba(2, 6, 23, 0.7)";
+          ctx.shadowBlur = 6;
+          ctx.strokeStyle = "#FFFFFF";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(endX, endY);
+          ctx.stroke();
+
+          ctx.fillStyle = "#FFFFFF";
+          ctx.beginPath();
+          ctx.arc(endX, endY, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
     } else {
       const effectiveDate = spec.dateLabel || context.sourceDate;
       if (effectiveDate) {
         drawDateStampPill(
           ctx,
           effectiveDate,
-          safeZone,
+          stage,
           width,
           isVertical,
           stylePreset
@@ -665,7 +731,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       }
     }
 
-    // 6. Dark rounded primary city pill inside safeZone
+    // 6. Dark rounded primary city pill inside primaryStage
     const primaryLabel = (
       spec.placeName ||
       spec.title ||
@@ -689,8 +755,8 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
 
     const maxPillBottomY =
       context.segment.style === "middle"
-        ? Math.round(height * 0.37)
-        : safeZone.bottom - 12;
+        ? Math.min(stage.bottom - 12, Math.round(height * 0.37))
+        : stage.bottom - 12;
 
     const calloutRect = drawCalloutPill(
       ctx,
@@ -699,7 +765,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       primaryLabel,
       coordSub,
       pinAccent,
-      safeZone,
+      stage,
       isVertical,
       stylePreset,
       minPillTopY,
@@ -707,7 +773,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     );
 
     // 7. Framed Documentary Photo / 2-Panel Split / Circular Leader Portrait with leader line to map pin
-    if (context.backgroundImage && context.backgroundImage.naturalWidth > 0) {
+    if (hasBackdropPhoto && context.backgroundImage) {
       const attributionText = formatSceneMediaAttribution(
         spec.mediaAttribution,
         spec.mediaLicense,
@@ -722,11 +788,11 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
         primaryImage: context.backgroundImage,
         secondaryImage: context.secondaryBackgroundImage,
         mediaRole: spec.mediaRole,
-        safeZone,
+        safeZone: stage,
         canvasWidth: width,
         canvasHeight: height,
         isVertical,
-        progress,
+        progress: clampedProgress,
         stylePreset,
         pinPt: [sx, sy],
         attributionText: attributionText || undefined,

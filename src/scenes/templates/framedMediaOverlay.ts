@@ -3,6 +3,7 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import type { SceneMediaRole } from "@/types";
+import { getSocialSafeZoneGrid } from "../renderSpec";
 import type { SafeZoneRect } from "../types";
 
 export interface FramedMediaOverlayOptions {
@@ -38,6 +39,14 @@ export interface FramedMediaBounds {
   height: number;
   isCircular: boolean;
   isSplit: boolean;
+}
+
+/**
+ * Computes deterministic leader-line draw progress across [0.0 -> 0.25].
+ */
+export function computeLeaderLineProgress(progress: number): number {
+  if (!Number.isFinite(progress) || progress <= 0) return 0;
+  return Math.max(0, Math.min(1, progress / 0.25));
 }
 
 export function formatSceneMediaAttribution(
@@ -201,34 +210,35 @@ export function drawFramedDocumentaryMedia(
     primaryImage.naturalHeight > primaryImage.naturalWidth * 1.05;
   const isLeaderPortrait = !isSplit && (mediaRole === "leader-portrait" || isPortraitRatio);
 
-  const defaultTop =
-    safeZone.top + Math.round(canvasHeight * (isVertical ? 0.145 : 0.165));
-  const defaultBottom =
-    safeZone.bottom - Math.round(canvasHeight * (isVertical ? 0.035 : 0.04));
-  const topBound = Math.max(safeZone.top + 40, minTopY ?? defaultTop);
-  const bottomBound = Math.max(topBound + 110, maxBottomY ?? defaultBottom);
+  const grid = getSocialSafeZoneGrid(canvasWidth, canvasHeight, safeZone);
+  const stage = grid.primaryStage;
+  const topBound = Math.max(stage.top, minTopY ?? stage.top + 8);
+  const bottomBound = Math.max(
+    topBound + 110,
+    Math.min(stage.bottom, maxBottomY ?? stage.bottom - 12)
+  );
   const availH = Math.max(100, bottomBound - topBound);
 
-  let frameX = safeZone.left;
+  let frameX = stage.left;
   let frameY = topBound;
-  let frameW = safeZone.width;
+  let frameW = stage.width;
   let frameH = availH;
 
   if (isLeaderPortrait) {
     const baseDiam = Math.min(
-      safeZone.width * (compactInset ? (isVertical ? 0.34 : 0.24) : isVertical ? 0.42 : 0.28),
+      stage.width * (compactInset ? (isVertical ? 0.34 : 0.24) : isVertical ? 0.42 : 0.28),
       availH * 0.72
     );
     const diam = Math.round(Math.max(92, Math.min(isVertical ? 320 : 280, baseDiam)));
     frameW = diam;
     frameH = diam;
 
-    const pinOnLeft = pinPt ? pinPt[0] < safeZone.left + safeZone.width * 0.5 : false;
+    const pinOnLeft = pinPt ? pinPt[0] < stage.left + stage.width * 0.5 : false;
     frameX = pinOnLeft
-      ? Math.round(safeZone.right - diam - 10)
+      ? Math.round(stage.right - diam - 10)
       : compactInset
-        ? Math.round(safeZone.left + 10)
-        : Math.round(safeZone.left + (safeZone.width - diam) / 2);
+        ? Math.round(stage.left + 10)
+        : Math.round(stage.left + (stage.width - diam) / 2);
 
     const preferLower =
       avoidRect && avoidRect.y < topBound + availH * 0.48
@@ -240,19 +250,19 @@ export function drawFramedDocumentaryMedia(
     );
   } else if (compactInset) {
     const widthRatio = isSplit ? (isVertical ? 0.84 : 0.56) : isVertical ? 0.54 : 0.38;
-    frameW = Math.round(Math.min(safeZone.width * 0.92, safeZone.width * widthRatio));
+    frameW = Math.round(Math.min(stage.width * 0.92, stage.width * widthRatio));
     const aspectRatio = isSplit ? 0.56 : 0.68;
     frameH = Math.round(
       Math.max(104, Math.min(availH * 0.68, frameW * aspectRatio))
     );
 
     if (isSplit) {
-      frameX = Math.round(safeZone.left + (safeZone.width - frameW) / 2);
+      frameX = Math.round(stage.left + (stage.width - frameW) / 2);
     } else {
-      const pinOnLeft = pinPt ? pinPt[0] < safeZone.left + safeZone.width * 0.5 : true;
+      const pinOnLeft = pinPt ? pinPt[0] < stage.left + stage.width * 0.5 : true;
       frameX = pinOnLeft
-        ? Math.round(safeZone.right - frameW - 6)
-        : Math.round(safeZone.left + 6);
+        ? Math.round(stage.right - frameW - 6)
+        : Math.round(stage.left + 6);
     }
 
     const pinUpper = pinPt ? pinPt[1] < topBound + availH * 0.5 : true;
@@ -265,44 +275,51 @@ export function drawFramedDocumentaryMedia(
     );
   } else {
     frameW = Math.round(
-      Math.min(safeZone.width * (isVertical ? 0.94 : 0.72), canvasWidth * 0.88)
+      Math.min(stage.width * (isVertical ? 0.94 : 0.72), canvasWidth * 0.88)
     );
     const aspectRatio = isSplit ? (isVertical ? 0.58 : 0.5) : isVertical ? 0.62 : 0.54;
     frameH = Math.round(
       Math.max(130, Math.min(availH * 0.78, frameW * aspectRatio))
     );
-    frameX = Math.round(safeZone.left + (safeZone.width - frameW) / 2);
+    frameX = Math.round(stage.left + (stage.width - frameW) / 2);
     frameY = Math.round(
       topBound + Math.max(6, (availH - frameH - 28) * 0.42)
     );
   }
 
-  // 1. Thin white connector line from map pin to framed documentary media
+  const clampedProgress = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+
+  // 1. Animated 2px white leader line from map pin to framed documentary media (0.0 -> 0.25)
   if (pinPt && Number.isFinite(pinPt[0]) && Number.isFinite(pinPt[1])) {
     const [targetX, targetY] = computeClosestBorderPoint(
       pinPt,
       { x: frameX, y: frameY, width: frameW, height: frameH },
       isLeaderPortrait
     );
-    ctx.save();
-    ctx.shadowColor = "rgba(2, 6, 23, 0.7)";
-    ctx.shadowBlur = 6;
-    ctx.strokeStyle = "#FFFFFF";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(pinPt[0], pinPt[1]);
-    ctx.lineTo(targetX, targetY);
-    ctx.stroke();
+    const lineT = computeLeaderLineProgress(clampedProgress);
+    const lineEase = 1 - Math.pow(1 - lineT, 2);
+    if (lineEase > 0.01) {
+      const endX = pinPt[0] + (targetX - pinPt[0]) * lineEase;
+      const endY = pinPt[1] + (targetY - pinPt[1]) * lineEase;
+      ctx.save();
+      ctx.shadowColor = "rgba(2, 6, 23, 0.7)";
+      ctx.shadowBlur = 6;
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(pinPt[0], pinPt[1]);
+      ctx.lineTo(endX, endY);
+      ctx.stroke();
 
-    ctx.fillStyle = "#FFFFFF";
-    ctx.beginPath();
-    ctx.arc(targetX, targetY, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+      ctx.fillStyle = "#FFFFFF";
+      ctx.beginPath();
+      ctx.arc(endX, endY, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   const radius = isLeaderPortrait ? frameW / 2 : 12;
-  const clampedProgress = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
   const motionZoom = 1.0 + clampedProgress * 0.07;
 
   // 2. Drop shadow + clipped photo / split / circular portrait fill
@@ -413,25 +430,25 @@ export function drawFramedDocumentaryMedia(
     });
   }
 
-  // 5. Compact source/license attribution pill directly below frame corner (strictly above subtitles)
+  // 5. Compact source/license attribution pill directly below frame corner (strictly inside primaryStage)
   const cleanAttr = (attributionText || "").trim();
   if (cleanAttr) {
     const estPillH = Math.round(badgeFontSize + Math.max(4, Math.round(badgeFontSize * 0.35)) * 2);
     const attrY = Math.max(topBound, Math.min(bottomBound - estPillH - 2, frameY + frameH + 8));
-    const maxAttrW = Math.max(180, Math.min(safeZone.width, Math.max(frameW, 320)));
+    const maxAttrW = Math.max(180, Math.min(stage.width, Math.max(frameW, 320)));
     const rawAttrX = isLeaderPortrait
-      ? Math.max(safeZone.left, frameX + frameW / 2 - Math.min(safeZone.width * 0.45, 160) / 2)
+      ? Math.max(stage.left, frameX + frameW / 2 - Math.min(stage.width * 0.45, 160) / 2)
       : frameX;
     const attrX = Math.max(
-      safeZone.left,
-      Math.min(rawAttrX, safeZone.right - Math.min(maxAttrW, safeZone.width))
+      stage.left,
+      Math.min(rawAttrX, stage.right - Math.min(maxAttrW, stage.width))
     );
     drawCompactPill(
       ctx,
       cleanAttr,
       attrX,
       attrY,
-      Math.min(maxAttrW, safeZone.right - attrX),
+      Math.min(maxAttrW, stage.right - attrX),
       badgeFontSize,
       fontFamily,
       {

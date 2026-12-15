@@ -5,6 +5,7 @@ import {
 import type { DirectorPressCard } from "@/types";
 import { wrapCanvasLines } from "../kineticTypography";
 import {
+  getSocialSafeZoneGrid,
   isDuplicateOrPrefixOverlay,
   isOverlayOverlappingSpoken,
 } from "../renderSpec";
@@ -32,6 +33,27 @@ export interface PressClippingCardBounds {
   bottom: number;
 }
 
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
+}
+
+/**
+ * Deterministic left-to-right highlighter sweep across segment progress 0.15 -> 0.65.
+ * Each matched highlight word sweeps sequentially across that 0.50 progress window.
+ */
+export function computeHighlighterSweepProgress(
+  progress: number,
+  tokenIndex = 0,
+  totalTokens = 1
+): number {
+  const p = clamp01(progress);
+  if (p < 0.15) return 0;
+  const globalSweep = clamp01((p - 0.15) / 0.5);
+  const count = Math.max(1, totalTokens);
+  const idx = Math.max(0, Math.min(count - 1, tokenIndex));
+  return clamp01(globalSweep * count - idx);
+}
+
 function normalizeHighlightToken(raw: string): string {
   return raw
     .toLowerCase()
@@ -56,6 +78,24 @@ function buildHighlightTokenSet(highlightWords: string[] | undefined): Set<strin
   return set;
 }
 
+function countMatchedTokensInLines(
+  lines: string[],
+  highlightTokens: Set<string>
+): number {
+  if (highlightTokens.size === 0) return 0;
+  let count = 0;
+  for (const line of lines) {
+    for (const token of line.split(/(\s+)/)) {
+      if (!token || /^\s+$/.test(token)) continue;
+      const norm = normalizeHighlightToken(token);
+      if (norm && highlightTokens.has(norm)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
 function drawHighlightedTextLine(
   ctx: CanvasRenderingContext2D,
   line: string,
@@ -63,7 +103,9 @@ function drawHighlightedTextLine(
   y: number,
   lineHeight: number,
   highlightTokens: Set<string>,
-  markerAlpha: number,
+  progress: number,
+  entranceAlpha: number,
+  tokenCursorRef: { index: number; total: number },
   textColor: string
 ): void {
   const tokens = line.split(/(\s+)/);
@@ -79,21 +121,40 @@ function drawHighlightedTextLine(
 
     const norm = normalizeHighlightToken(token);
     if (norm && highlightTokens.has(norm)) {
-      ctx.save();
-      ctx.globalAlpha = markerAlpha;
-      ctx.fillStyle = "#FACC15";
+      const localSweep = computeHighlighterSweepProgress(
+        progress,
+        tokenCursorRef.index,
+        tokenCursorRef.total
+      );
+      tokenCursorRef.index += 1;
+
       const padX = Math.max(2, lineHeight * 0.08);
       const markerH = lineHeight * 0.84;
       const markerY = y - markerH * 0.04;
-      ctx.beginPath();
-      ctx.roundRect(
-        cursorX - padX,
-        markerY,
-        tokenW + padX * 2,
-        markerH,
-        Math.max(3, lineHeight * 0.16)
-      );
-      ctx.fill();
+      const fullW = tokenW + padX * 2;
+      const radius = Math.max(3, lineHeight * 0.16);
+
+      ctx.save();
+      ctx.fillStyle = "#FACC15";
+      if (localSweep > 0.005) {
+        ctx.globalAlpha = 0.55 * entranceAlpha;
+        const sweepW = Math.max(4, fullW * localSweep);
+        ctx.beginPath();
+        ctx.roundRect(cursorX - padX, markerY, sweepW, markerH, radius);
+        ctx.fill();
+      } else {
+        // Subtle lead-in tip prior to the 0.15->0.65 sweep window
+        ctx.globalAlpha = 0.2 * entranceAlpha;
+        ctx.beginPath();
+        ctx.roundRect(
+          cursorX - padX,
+          markerY + markerH * 0.72,
+          Math.max(4, fullW * 0.08),
+          Math.max(3, markerH * 0.24),
+          radius
+        );
+        ctx.fill();
+      }
       ctx.restore();
     }
 
@@ -104,9 +165,9 @@ function drawHighlightedTextLine(
 }
 
 /**
- * Draws a crisp documentary white press clipping card in the upper safe zone with
- * publisher badge, date stamp, non-duplicated headline/excerpt, and soft #FACC15
- * highlighter marks behind `pressCard.highlightWords`.
+ * Draws a crisp documentary white press clipping card in the primary visual stage with
+ * publisher badge, date stamp, non-duplicated headline/excerpt, and left-to-right animated
+ * yellow highlighter sweep (`rgba(250, 204, 21, 0.55)`) behind `pressCard.highlightWords`.
  */
 export function drawPressClippingCard(
   ctx: CanvasRenderingContext2D,
@@ -116,6 +177,7 @@ export function drawPressClippingCard(
     pressCard,
     safeZone,
     width,
+    height,
     isVertical,
     progress,
     cleanCaption,
@@ -125,19 +187,19 @@ export function drawPressClippingCard(
     compact = false,
   } = options;
 
+  const grid = getSocialSafeZoneGrid(width, height, safeZone);
+  const stage = grid.primaryStage;
   const styleTokens = getEditorialStyleTokens(stylePreset);
   const fontFamily = styleTokens.subtitle.fontFamily;
-  const eased = 1 - Math.pow(1 - Math.max(0, Math.min(1, progress * 2.4)), 3);
+  const clampedProgress = clamp01(progress);
+  const eased = 1 - Math.pow(1 - Math.min(1, clampedProgress * 2.4), 3);
   const entranceAlpha = Math.max(0.18, eased);
   const slideY = Math.round((1 - eased) * 14);
 
-  const defaultTopOffset = Math.round(
-    isVertical ? Math.max(108, safeZone.height * 0.145) : Math.max(76, safeZone.height * 0.15)
-  );
-  const cardTop = (topY ?? safeZone.top + defaultTopOffset) + slideY;
+  const cardTop = Math.max(stage.top, topY ?? stage.top + Math.round(stage.height * 0.015)) + slideY;
   const targetRatio = maxWidthRatio ?? (isVertical ? 0.94 : 0.72);
-  const cardW = Math.min(safeZone.width, Math.round(safeZone.width * targetRatio));
-  const cardX = Math.round(safeZone.left + (safeZone.width - cardW) / 2);
+  const cardW = Math.min(stage.width, Math.round(stage.width * targetRatio));
+  const cardX = Math.round(stage.left + (stage.width - cardW) / 2);
 
   const padX = Math.round(
     Math.max(16, Math.min(28, width * (isVertical ? 0.024 : 0.015)))
@@ -198,6 +260,10 @@ export function drawPressClippingCard(
       excerptBlockH +
       (tagsRowH > 0 ? Math.round(padY * 0.6) + tagsRowH : 0)
   );
+  const clampedCardTop = Math.max(
+    stage.top,
+    Math.min(cardTop, Math.max(stage.top, stage.bottom - cardH - 12))
+  );
 
   ctx.globalAlpha = entranceAlpha;
   ctx.shadowColor = "rgba(2, 6, 23, 0.34)";
@@ -207,7 +273,7 @@ export function drawPressClippingCard(
   const radius = stylePreset === "e24-modern" ? 14 : 16;
   ctx.fillStyle = "#FAF8F5";
   ctx.beginPath();
-  ctx.roundRect(cardX, cardTop, cardW, cardH, radius);
+  ctx.roundRect(cardX, clampedCardTop, cardW, cardH, radius);
   ctx.fill();
 
   ctx.shadowBlur = 0;
@@ -219,11 +285,11 @@ export function drawPressClippingCard(
   // Top crimson editorial rule
   ctx.fillStyle = "#D92B2B";
   ctx.beginPath();
-  ctx.roundRect(cardX + padX, cardTop + 4, Math.min(84, innerW * 0.28), 4, 2);
+  ctx.roundRect(cardX + padX, clampedCardTop + 4, Math.min(84, innerW * 0.28), 4, 2);
   ctx.fill();
 
   // Header Row: Publisher Pill + Date Stamp
-  const headerY = cardTop + padY;
+  const headerY = clampedCardTop + padY;
   ctx.font = `800 ${pubFontSize}px ${fontFamily}`;
   const pubTextW = ctx.measureText(pubLabel).width;
   const pubPadX = Math.round(pubFontSize * 0.72);
@@ -267,7 +333,14 @@ export function drawPressClippingCard(
   }
 
   const highlightTokens = buildHighlightTokenSet(pressCard.highlightWords);
-  const markerAlpha = Math.min(0.68, Math.max(0.25, progress * 2.2));
+  const totalHighlightTokens =
+    countMatchedTokensInLines(headlineLines, highlightTokens) +
+    countMatchedTokensInLines(excerptLines, highlightTokens);
+  const tokenCursorRef = {
+    index: 0,
+    total: Math.max(1, totalHighlightTokens),
+  };
+
   let cursorY = headerY + headerH + Math.round(padY * 0.6);
 
   if (headlineLines.length > 0) {
@@ -282,7 +355,9 @@ export function drawPressClippingCard(
         cursorY + idx * headlineLineH,
         headlineFontSize,
         highlightTokens,
-        markerAlpha,
+        clampedProgress,
+        entranceAlpha,
+        tokenCursorRef,
         "#0F172A"
       );
     });
@@ -292,19 +367,34 @@ export function drawPressClippingCard(
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     let tagX = cardX + padX;
-    for (const tag of fallbackTags) {
+    fallbackTags.forEach((tag, tagIdx) => {
       const cleanTag = tag.trim();
-      if (!cleanTag) continue;
+      if (!cleanTag) return;
       const tW = ctx.measureText(cleanTag).width + pubFontSize * 1.2;
-      if (tagX + tW > cardX + cardW - padX) break;
+      if (tagX + tW > cardX + cardW - padX) return;
+      const localSweep = computeHighlighterSweepProgress(
+        clampedProgress,
+        tagIdx,
+        fallbackTags.length
+      );
+      ctx.save();
       ctx.fillStyle = "#FACC15";
-      ctx.beginPath();
-      ctx.roundRect(tagX, cursorY, tW, tagsRowH * 0.85, 6);
-      ctx.fill();
+      if (localSweep > 0.005) {
+        ctx.globalAlpha = 0.55 * entranceAlpha;
+        ctx.beginPath();
+        ctx.roundRect(tagX, cursorY, Math.max(6, tW * localSweep), tagsRowH * 0.85, 6);
+        ctx.fill();
+      } else {
+        ctx.globalAlpha = 0.2 * entranceAlpha;
+        ctx.beginPath();
+        ctx.roundRect(tagX, cursorY + tagsRowH * 0.65, Math.max(6, tW * 0.1), 4, 2);
+        ctx.fill();
+      }
+      ctx.restore();
       ctx.fillStyle = "#0F172A";
       ctx.fillText(cleanTag, tagX + pubFontSize * 0.6, cursorY + tagsRowH * 0.43);
       tagX += tW + 8;
-    }
+    });
     cursorY += tagsRowH;
   }
 
@@ -321,7 +411,9 @@ export function drawPressClippingCard(
         cursorY + idx * excerptLineH,
         excerptFontSize,
         highlightTokens,
-        markerAlpha,
+        clampedProgress,
+        entranceAlpha,
+        tokenCursorRef,
         "#334155"
       );
     });
@@ -331,9 +423,9 @@ export function drawPressClippingCard(
 
   return {
     x: cardX,
-    y: cardTop,
+    y: clampedCardTop,
     width: cardW,
     height: cardH,
-    bottom: cardTop + cardH,
+    bottom: clampedCardTop + cardH,
   };
 }

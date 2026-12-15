@@ -3,6 +3,7 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
+import { getSocialSafeZoneGrid } from "../renderSpec";
 import { drawPressClippingCard } from "./pressClippingCard";
 import {
   drawFramedDocumentaryMedia,
@@ -50,7 +51,8 @@ const SHAPE_DEPTH_ORDER: Record<IllustrationLayer["shape"], number> = {
 };
 
 function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
+  const safe = Number.isFinite(v) ? v : min;
+  return Math.max(min, Math.min(max, safe));
 }
 
 function getBackdropStops(
@@ -139,32 +141,28 @@ function buildCachedLayeredScene(
   spec: LayeredIllustrationSceneSpec,
   context: SceneRenderContext
 ): CachedLayeredScene {
-  const { safeZone, isVertical, isDramatic, stylePreset } = context;
+  const { width, height, safeZone, isVertical, isDramatic, stylePreset } = context;
+  const stage = getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
   const styleTokens = getEditorialStyleTokens(stylePreset);
   const palette = getBackdropStops(spec, isDramatic, stylePreset);
 
-  const chromeHeadroom = Math.round(
-    isVertical
-      ? Math.max(82, safeZone.height * 0.125)
-      : Math.max(58, safeZone.height * 0.115)
-  );
   const titleFontSize = Math.round(
-    clamp(safeZone.width * (isVertical ? 0.048 : 0.032), 18, 42)
+    clamp(stage.width * (isVertical ? 0.048 : 0.032), 18, 42)
   );
 
   ctx.save();
   ctx.font = `800 ${titleFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
   const titleText = (spec.title || "").trim();
   const titleLines = titleText
-    ? wrapCanvasLines(ctx, titleText, safeZone.width * 0.94).slice(0, 2)
+    ? wrapCanvasLines(ctx, titleText, stage.width * 0.94).slice(0, 2)
     : [];
 
-  const titleX = safeZone.left;
-  const titleY = safeZone.top + chromeHeadroom;
+  const titleX = stage.left;
+  const titleY = stage.top + 8;
   const titleBlockH = titleLines.length * titleFontSize * 1.2;
 
-  const stageTop = titleY + titleBlockH + (titleLines.length > 0 ? 18 : 6);
-  const stageHeight = Math.max(160, safeZone.bottom - stageTop);
+  const stageTop = titleY + titleBlockH + (titleLines.length > 0 ? 14 : 4);
+  const stageHeight = Math.max(160, stage.bottom - stageTop);
 
   const rawLayers: IllustrationLayer[] =
     spec.layers.length > 0
@@ -213,8 +211,8 @@ function buildCachedLayeredScene(
     ({ layer, depthOrder }) => {
       const baseScale = clamp(layer.scale ?? 1, 0.4, 2.4);
       const speed = clamp(layer.parallaxSpeed ?? (0.25 + depthOrder * 0.25), 0, 2.5);
-      const baseX = safeZone.left + clamp(layer.xNorm, 0.05, 0.95) * safeZone.width;
-      const baseY = stageTop + clamp(layer.yNorm, 0.08, 0.94) * stageHeight;
+      const baseX = stage.left + clamp(layer.xNorm ?? 0.5, 0.05, 0.95) * stage.width;
+      const baseY = stageTop + clamp(layer.yNorm ?? 0.42, 0.08, 0.94) * stageHeight;
 
       const resolvedColor =
         layer.color ||
@@ -233,11 +231,11 @@ function buildCachedLayeredScene(
           : styleTokens.cards.cardBg);
 
       const fontSize = Math.round(
-        clamp(safeZone.width * (isVertical ? 0.033 : 0.021), 13, 28)
+        clamp(stage.width * (isVertical ? 0.033 : 0.021), 13, 28)
       );
       ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
 
-      const maxLabelW = safeZone.width * 0.56;
+      const maxLabelW = stage.width * 0.56;
       const labelLines = layer.label
         ? wrapCanvasLines(ctx, layer.label, maxLabelW).slice(0, 2)
         : [];
@@ -245,7 +243,7 @@ function buildCachedLayeredScene(
         labelLines.length > 0
           ? Math.max(...labelLines.map((l) => ctx.measureText(l).width))
           : 0;
-      const badgeWidth = Math.min(safeZone.width * 0.74, textW + fontSize * 1.9);
+      const badgeWidth = Math.min(stage.width * 0.74, textW + fontSize * 1.9);
       const badgeHeight = Math.max(
         fontSize * 1.9,
         labelLines.length * fontSize * 1.25 + fontSize * 0.7
@@ -396,9 +394,8 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
       buildCachedLayeredScene(ctx, spec, context)
     );
 
-    // 2. Render each layer back-to-front with subtle depth parallax
-    // When a documentary press card or verified photo is active, skip overlapping text badges
-    // and let the crisp white press card carry the headline + yellow highlights.
+    // 2. Render each layer back-to-front with subtle depth parallax inside primaryStage
+    const stage = getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
     cached.layers.forEach((item) => {
       const { layer } = item;
       if (
@@ -412,16 +409,16 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
       }
 
       const parallaxX =
-        (progress - 0.5) * safeZone.width * 0.08 * item.parallaxSpeed;
+        (progress - 0.5) * stage.width * 0.08 * item.parallaxSpeed;
       const parallaxY =
-        Math.sin(progress * Math.PI) * safeZone.height * 0.014 * item.parallaxSpeed;
+        Math.sin(progress * Math.PI) * stage.height * 0.014 * item.parallaxSpeed;
       const cx = item.baseX + parallaxX;
       const cy = item.baseY + parallaxY;
 
       ctx.save();
 
       if (layer.shape === "sky") {
-        const radius = safeZone.width * 0.44 * item.scale;
+        const radius = stage.width * 0.44 * item.scale;
         const orb = ctx.createRadialGradient(cx, cy, 8, cx, cy, radius);
         orb.addColorStop(0, item.resolvedColor);
         orb.addColorStop(0.55, "rgba(56, 189, 248, 0.14)");
@@ -456,7 +453,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         ctx.lineWidth = 2;
         ctx.stroke();
       } else if (layer.shape === "silhouette" && item.silhouettePath) {
-        const unitScale = safeZone.width * 0.0042 * item.scale;
+        const unitScale = stage.width * 0.0042 * item.scale;
         ctx.save();
         ctx.translate(cx, cy);
         ctx.scale(unitScale, unitScale);
@@ -469,7 +466,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         ctx.stroke(item.silhouettePath);
         ctx.restore();
       } else if (layer.shape === "prop" && item.propPath) {
-        const unitScale = safeZone.width * 0.0028 * item.scale;
+        const unitScale = stage.width * 0.0028 * item.scale;
         ctx.save();
         ctx.translate(cx, cy);
         ctx.scale(unitScale, unitScale);
@@ -484,13 +481,13 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
       } else if (layer.shape === "badge" && item.labelLines.length > 0) {
         const bx = clamp(
           cx - item.badgeWidth / 2,
-          safeZone.left,
-          safeZone.right - item.badgeWidth
+          stage.left,
+          stage.right - item.badgeWidth
         );
         const by = clamp(
           cy - item.badgeHeight / 2,
-          safeZone.top + 60,
-          safeZone.bottom - item.badgeHeight
+          stage.top + 8,
+          stage.bottom - item.badgeHeight
         );
 
         ctx.shadowColor = styleTokens.cards.shadowColor;
@@ -523,27 +520,27 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
       } else if (layer.shape === "caption-tag" && item.labelLines.length > 0) {
         const bx = clamp(
           cx - item.badgeWidth / 2,
-          safeZone.left,
-          safeZone.right - item.badgeWidth
+          stage.left,
+          stage.right - item.badgeWidth
         );
         const by = clamp(
           cy - item.badgeHeight / 2,
-          safeZone.top + 64,
-          safeZone.bottom - item.badgeHeight
+          stage.top + 8,
+          stage.bottom - item.badgeHeight
         );
 
         ctx.strokeStyle = palette.accent;
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(cx, by + item.badgeHeight);
-        ctx.lineTo(cx, Math.min(safeZone.bottom, by + item.badgeHeight + 22));
+        ctx.lineTo(cx, Math.min(stage.bottom, by + item.badgeHeight + 22));
         ctx.stroke();
 
         ctx.fillStyle = palette.accent;
         ctx.beginPath();
         ctx.arc(
           cx,
-          Math.min(safeZone.bottom, by + item.badgeHeight + 22),
+          Math.min(stage.bottom, by + item.badgeHeight + 22),
           5,
           0,
           Math.PI * 2
@@ -582,9 +579,9 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         item.labelLines.length > 0
       ) {
         const captionY = clamp(
-          cy + safeZone.width * 0.14 * item.scale,
-          safeZone.top + 80,
-          safeZone.bottom - item.fontSize * 2.2
+          cy + stage.width * 0.14 * item.scale,
+          stage.top + 16,
+          stage.bottom - item.fontSize * 2.2
         );
         ctx.fillStyle = theme.text.secondary;
         ctx.font = `700 ${item.fontSize}px ${styleTokens.subtitle.fontFamily}`;
@@ -595,7 +592,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         item.labelLines.forEach((lineText, lIdx) => {
           ctx.fillText(
             lineText,
-            clamp(cx, safeZone.left + 80, safeZone.right - 80),
+            clamp(cx, stage.left + 80, stage.right - 80),
             captionY + lIdx * item.fontSize * 1.25
           );
         });
@@ -605,16 +602,12 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
     });
 
     // 3. Documentary Press Clipping Card (with yellow keyword marker highlights) OR crisp scene title
-    let framedTopY = safeZone.top + Math.round(safeZone.height * (isVertical ? 0.16 : 0.18));
+    let framedTopY = stage.top + 8;
     if (activePressCard) {
-      const topY = useFullBleedBackdrop
-        ? safeZone.top + Math.round(safeZone.height * (isVertical ? 0.14 : 0.16))
-        : useFramedOverlay
-          ? safeZone.top + Math.round(safeZone.height * (isVertical ? 0.13 : 0.15))
-          : safeZone.top + Math.round(safeZone.height * (isVertical ? 0.21 : 0.22));
+      const topY = stage.top + 8;
       const pressCardBounds = drawPressClippingCard(ctx, {
         pressCard: activePressCard,
-        safeZone,
+        safeZone: stage,
         width,
         height,
         isVertical,
@@ -661,7 +654,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         primaryImage: backgroundImage,
         secondaryImage: context.secondaryBackgroundImage,
         mediaRole: spec.mediaRole,
-        safeZone,
+        safeZone: stage,
         canvasWidth: width,
         canvasHeight: height,
         isVertical,
@@ -672,7 +665,7 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         aiDisclosureText:
           spec.aiProvenance?.trim() || (isAiGenerated ? "Illustration IA" : undefined),
         minTopY: framedTopY,
-        maxBottomY: safeZone.bottom - 14,
+        maxBottomY: stage.bottom - 14,
         compactInset: Boolean(activePressCard),
       });
     }

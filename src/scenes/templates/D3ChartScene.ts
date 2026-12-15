@@ -7,6 +7,7 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { wrapCanvasLines } from "../kineticTypography";
+import { getSocialSafeZoneGrid } from "../renderSpec";
 import type {
   D3ChartSceneSpec,
   SceneRenderContext,
@@ -168,22 +169,17 @@ function buildD3ChartGeometry(
   spec: D3ChartSceneSpec,
   context: SceneRenderContext
 ): CachedD3ChartGeometry {
-  const { safeZone, isVertical, stylePreset } = context;
+  const { width, height, safeZone, isVertical, stylePreset } = context;
+  const stage = getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
   const theme = getEditorialStyleTokens(stylePreset).theme;
   const items = spec.data.length > 0 ? spec.data : [{ label: "Donnée", value: 100 }];
 
-  const chromeHeadroom = Math.round(
-    isVertical
-      ? Math.max(78, safeZone.height * 0.115)
-      : Math.max(54, safeZone.height * 0.105)
-  );
-
   const titleFontSize = Math.round(
-    clamp(safeZone.width * (isVertical ? 0.052 : 0.034), 20, 48)
+    clamp(stage.width * (isVertical ? 0.052 : 0.034), 20, 48)
   );
   const subtitleFontSize = Math.round(titleFontSize * 0.64);
   const labelFontSize = Math.round(
-    clamp(safeZone.width * (isVertical ? 0.032 : 0.022), 13, 28)
+    clamp(stage.width * (isVertical ? 0.032 : 0.022), 13, 28)
   );
   const valueFontSize = Math.round(labelFontSize * 1.05);
   const noteFontSize = Math.round(Math.max(12, labelFontSize * 0.78));
@@ -191,27 +187,27 @@ function buildD3ChartGeometry(
   ctx.save();
   ctx.font = `800 ${titleFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
   const titleLines = spec.title
-    ? wrapCanvasLines(ctx, spec.title, safeZone.width * 0.96).slice(0, 2)
+    ? wrapCanvasLines(ctx, spec.title, stage.width * 0.96).slice(0, 2)
     : [];
 
   ctx.font = `600 ${subtitleFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
   const subtitleLines = spec.subtitle
-    ? wrapCanvasLines(ctx, spec.subtitle, safeZone.width * 0.96).slice(0, 2)
+    ? wrapCanvasLines(ctx, spec.subtitle, stage.width * 0.96).slice(0, 2)
     : [];
 
   ctx.font = `600 ${noteFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
   const noteLines = spec.note
-    ? wrapCanvasLines(ctx, spec.note, safeZone.width * 0.96).slice(0, 2)
+    ? wrapCanvasLines(ctx, spec.note, stage.width * 0.96).slice(0, 2)
     : [];
 
-  const titleStartY = safeZone.top + chromeHeadroom;
+  const titleStartY = stage.top + 8;
   const titleBlockH = titleLines.length * titleFontSize * 1.2;
   const subtitleStartY = titleStartY + titleBlockH + (titleLines.length > 0 ? 6 : 0);
   const subtitleBlockH = subtitleLines.length * subtitleFontSize * 1.25;
 
   const noteBlockH =
     noteLines.length > 0 ? noteLines.length * noteFontSize * 1.28 + 12 : 0;
-  const noteStartY = safeZone.bottom - noteBlockH + 8;
+  const noteStartY = stage.bottom - noteBlockH - 4;
 
   const calloutTerm = spec.callout?.term?.trim() || "";
   const calloutDef = spec.callout?.definition?.trim() || "";
@@ -219,8 +215,8 @@ function buildD3ChartGeometry(
   const calloutFontSize = Math.max(12, Math.round(labelFontSize * 0.84));
   const calloutPadX = Math.round(calloutFontSize * 0.85);
   const calloutPadY = Math.round(calloutFontSize * 0.55);
-  const plotX = safeZone.left + Math.round(safeZone.width * 0.02);
-  const plotW = Math.max(120, safeZone.width * 0.96);
+  const plotX = stage.left + Math.round(stage.width * 0.02);
+  const plotW = Math.max(120, stage.width * 0.96);
 
   let calloutLines: string[] = [];
   let calloutH = 0;

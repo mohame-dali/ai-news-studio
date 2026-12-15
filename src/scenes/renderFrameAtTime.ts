@@ -39,6 +39,7 @@ import {
 import {
   buildSegmentRenderSpec,
   DEFAULT_RENDER_FPS,
+  getSocialSafeZoneGrid,
   sanitizeSceneForCaptionParity,
   type RenderSpec,
   type TimelineSpec,
@@ -263,6 +264,7 @@ export function renderFrameAtTime(
   const effectiveStylePreset = resolveEditorialStylePresetId(stylePreset, playerConfig);
   const styleTokens = getEditorialStyleTokens(effectiveStylePreset);
   const isE24Style = effectiveStylePreset === "e24-modern";
+  const socialGrid = getSocialSafeZoneGrid(width, height);
 
   const slots = resolveTimelineSlots(manuscripts, timelineSpec);
   const segIdx = findActiveSlotIndex(slots, timeSec);
@@ -434,6 +436,31 @@ export function renderFrameAtTime(
     Math.min(1, (clampedTime - storyStart) / Math.max(0.1, storyEnd - storyStart))
   );
 
+  const internationalStoriesCount = manuscripts.filter(
+    (m) =>
+      /international/i.test(String(m?.segments?.[0]?.category || "")) ||
+      Boolean(m?.meta?.visualPlan?.isWorldRoundup)
+  ).length;
+  const isOpenerWorldRoundup =
+    slot.tabIndex === 0 &&
+    slot.segmentIndex === 0 &&
+    manuscripts.length >= 2 &&
+    (internationalStoriesCount >= 2 ||
+      Boolean(parentManuscript?.meta?.visualPlan?.isWorldRoundup) ||
+      (resolvedScene?.type === "kinetic-type" && Boolean(resolvedScene.worldRoundup)));
+  const worldRoundupHeadlines = isOpenerWorldRoundup
+    ? manuscripts
+        .slice(0, 3)
+        .map((m) => (m?.meta?.title || "").trim())
+        .filter(Boolean)
+    : undefined;
+  const worldRoundupDate = isOpenerWorldRoundup
+    ? slot.sourceDate ||
+      (parentManuscript?.meta?.pubdate && !Number.isNaN(Date.parse(parentManuscript.meta.pubdate))
+        ? new Date(parentManuscript.meta.pubdate).toLocaleDateString("fr-FR")
+        : undefined)
+    : undefined;
+
   const sceneContext = buildSceneRenderContext({
     segmentId: slot.segmentId,
     segment: enrichedSegment,
@@ -460,6 +487,8 @@ export function renderFrameAtTime(
     totalStories,
     activeStoryIndex,
     activeStoryProgress,
+    worldRoundupHeadlines,
+    worldRoundupDate,
   });
 
   const isActiveAiMedia = isAiReconstructionMedia(activeMedia);
@@ -779,13 +808,22 @@ export function renderFrameAtTime(
     }
   });
 
-  // 8. Top-right brand logo
-  if (showLogo && brandLogoImage && brandLogoImage.naturalWidth > 0) {
-    const logoH = height * 0.045;
-    const logoW =
-      (brandLogoImage.naturalWidth / brandLogoImage.naturalHeight) * logoH;
-    const logoX = width - barMargin - logoW;
-    const logoY = barTop + barHeight + height * 0.02;
+  // 8. Top-right brand logo (clamped inside strict 9:16 topHeader social safe zone, never mirrored)
+  if (showLogo && brandLogoImage && brandLogoImage.naturalWidth > 0 && brandLogoImage.naturalHeight > 0) {
+    const headerZone = socialGrid.topHeader;
+    const maxLogoH = Math.min(height * 0.045, headerZone.height * 0.48);
+    const rawLogoW = (brandLogoImage.naturalWidth / brandLogoImage.naturalHeight) * maxLogoH;
+    const maxLogoW = headerZone.width * 0.28;
+    const logoW = Math.min(maxLogoW, rawLogoW);
+    const logoH =
+      rawLogoW > maxLogoW
+        ? (brandLogoImage.naturalHeight / brandLogoImage.naturalWidth) * logoW
+        : maxLogoH;
+    const logoX = headerZone.right - logoW;
+    const logoY = Math.max(
+      headerZone.top,
+      Math.min(headerZone.bottom - logoH, barTop + barHeight + height * 0.02)
+    );
     ctx.drawImage(brandLogoImage, logoX, logoY, logoW, logoH);
   }
 

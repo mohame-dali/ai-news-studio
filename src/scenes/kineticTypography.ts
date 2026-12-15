@@ -18,7 +18,9 @@ import type { SceneProvenance } from "@/types";
 import type { KineticTypeSceneSpec, SceneRenderContext } from "./types";
 import {
   clampConciseKickerWords,
+  getSocialSafeZoneGrid,
   isDuplicateOrPrefixOverlay,
+  isOverlayOverlappingSpoken,
 } from "./renderSpec";
 
 export interface SubtitleRenderOptions {
@@ -116,9 +118,11 @@ export function drawKineticSubtitles(
 
   if (sub.layoutMode === "per-line-pills") {
     const safeZone = getSafeZoneRect(canvasWidth, canvasHeight);
+    const socialGrid = getSocialSafeZoneGrid(canvasWidth, canvasHeight, safeZone);
+    const subtitleBand = socialGrid.subtitleZone;
     const maxSafeBoxHeight = safeZone.height * (isVertical ? 0.44 : 0.48);
     const displayText = sub.uppercase ? trimmed.toUpperCase() : trimmed;
-    const maxCandidateWidth = Math.min(safeZone.width * 0.94, canvasWidth * 0.78);
+    const maxCandidateWidth = Math.min(subtitleBand.width * 0.94, canvasWidth * 0.78);
 
     ctx.save();
     let effectiveFontSize = fontSize;
@@ -128,7 +132,9 @@ export function drawKineticSubtitles(
     let lineGap = Math.max(4, Math.round(effectiveFontSize * sub.lineGapRatio));
     let allLines: string[] = [];
 
-    for (const scaleFactor of [1, 0.9, 0.82, 0.74]) {
+    const scaleFactors = isVertical && placement === "bottom" ? [1, 0.9, 0.82, 0.72] : [1, 0.9, 0.82, 0.74];
+    for (let sIdx = 0; sIdx < scaleFactors.length; sIdx++) {
+      const scaleFactor = scaleFactors[sIdx];
       effectiveFontSize = Math.max(18, Math.round(fontSize * scaleFactor));
       padX = Math.round(effectiveFontSize * sub.pillPadXRatio);
       padY = Math.round(effectiveFontSize * sub.pillPadYRatio);
@@ -147,7 +153,11 @@ export function drawKineticSubtitles(
       );
       const totalH =
         allLines.length * pillH + Math.max(0, allLines.length - 1) * lineGap;
+      const fitsSubtitleBand =
+        !(isVertical && placement === "bottom") || totalH <= subtitleBand.height;
+      const isLastScale = sIdx === scaleFactors.length - 1;
       if (
+        (fitsSubtitleBand || isLastScale) &&
         (allLines.length <= sub.maxLines || totalH <= maxSafeBoxHeight) &&
         allLines.length <= Math.max(sub.maxLines, 6)
       ) {
@@ -189,25 +199,28 @@ export function drawKineticSubtitles(
     }
 
     const pillWidths = visibleLines.map((line) =>
-      Math.min(safeZone.width, Math.ceil(ctx.measureText(line).width) + padX * 2)
+      Math.min(subtitleBand.width, Math.ceil(ctx.measureText(line).width) + padX * 2)
     );
     const widestPill = pillWidths.reduce((acc, w) => Math.max(acc, w), 0);
     const desiredBoxHeight =
       visibleLines.length * pillH + Math.max(0, visibleLines.length - 1) * lineGap;
 
-    const rawX = safeZone.left;
-    let rawY = canvasHeight * sub.bottomAnchorRatio - desiredBoxHeight;
+    const rawX = subtitleBand.left;
+    let rawY =
+      Math.min(subtitleBand.bottom, canvasHeight * sub.bottomAnchorRatio) - desiredBoxHeight;
     if (placement === "top") {
       rawY = safeZone.top + Math.round(canvasHeight * 0.04);
     } else if (placement === "middle") {
       rawY = (canvasHeight - desiredBoxHeight) / 2;
+    } else if (desiredBoxHeight <= subtitleBand.height) {
+      rawY = Math.max(subtitleBand.top, Math.min(subtitleBand.bottom - desiredBoxHeight, rawY));
     }
 
     const safeBox = fitTextBoxToSafeArea(
       {
         x: rawX,
         y: rawY,
-        width: widestPill,
+        width: Math.min(widestPill, subtitleBand.width),
         height: desiredBoxHeight,
       },
       canvasWidth,
@@ -276,6 +289,8 @@ export function drawKineticSubtitles(
 
   // Default "cartouche" layout ("Le Jour en Clair")
   const safeZone = getSafeZoneRect(canvasWidth, canvasHeight);
+  const socialGrid = getSocialSafeZoneGrid(canvasWidth, canvasHeight, safeZone);
+  const subtitleBand = socialGrid.subtitleZone;
   const maxSafeBoxHeight = safeZone.height * (isVertical ? 0.44 : 0.48);
 
   ctx.save();
@@ -285,7 +300,9 @@ export function drawKineticSubtitles(
   let padX = effectiveFontSize * sub.pillPadXRatio;
   let allLines: string[] = [];
 
-  for (const scaleFactor of [1, 0.9, 0.82, 0.74]) {
+  const scaleFactors = isVertical && placement === "bottom" ? [1, 0.9, 0.82, 0.72] : [1, 0.9, 0.82, 0.74];
+  for (let sIdx = 0; sIdx < scaleFactors.length; sIdx++) {
+    const scaleFactor = scaleFactors[sIdx];
     effectiveFontSize = Math.max(18, Math.round(fontSize * scaleFactor));
     lineHeight = effectiveFontSize * sub.lineHeightRatio;
     padY = effectiveFontSize * sub.pillPadYRatio;
@@ -293,7 +310,7 @@ export function drawKineticSubtitles(
     ctx.font = `${sub.fontWeight} ${effectiveFontSize}px ${sub.fontFamily}`;
     const maxCandidateWidth = Math.max(
       140,
-      Math.min(safeZone.width - padX * 2, canvasWidth * 0.85 - padX * 2)
+      Math.min(subtitleBand.width - padX * 2, canvasWidth * 0.85 - padX * 2)
     );
     const effectiveMaxChars =
       scaleFactor < 1
@@ -301,7 +318,11 @@ export function drawKineticSubtitles(
         : sub.maxCharsPerLine;
     allLines = wrapCanvasLines(ctx, trimmed, maxCandidateWidth, effectiveMaxChars);
     const totalH = allLines.length * lineHeight + padY * 2;
+    const fitsSubtitleBand =
+      !(isVertical && placement === "bottom") || totalH <= subtitleBand.height;
+    const isLastScale = sIdx === scaleFactors.length - 1;
     if (
+      (fitsSubtitleBand || isLastScale) &&
       (allLines.length <= sub.maxLines || totalH <= maxSafeBoxHeight) &&
       allLines.length <= Math.max(sub.maxLines, 6)
     ) {
@@ -347,14 +368,17 @@ export function drawKineticSubtitles(
     widestLine = Math.max(widestLine, ctx.measureText(line).width);
   }
 
-  const desiredBoxWidth = Math.min(safeZone.width, canvasWidth * 0.9, widestLine + padX * 2);
+  const desiredBoxWidth = Math.min(subtitleBand.width, canvasWidth * 0.9, widestLine + padX * 2);
   const desiredBoxHeight = visibleLines.length * lineHeight + padY * 2;
-  const rawX = (canvasWidth - desiredBoxWidth) / 2;
-  let rawY = canvasHeight * sub.bottomAnchorRatio - desiredBoxHeight;
+  const rawX = subtitleBand.left + (subtitleBand.width - desiredBoxWidth) / 2;
+  let rawY =
+    Math.min(subtitleBand.bottom, canvasHeight * sub.bottomAnchorRatio) - desiredBoxHeight;
   if (placement === "top") {
     rawY = canvasHeight * 0.14;
   } else if (placement === "middle") {
     rawY = (canvasHeight - desiredBoxHeight) / 2;
+  } else if (desiredBoxHeight <= subtitleBand.height) {
+    rawY = Math.max(subtitleBand.top, Math.min(subtitleBand.bottom - desiredBoxHeight, rawY));
   }
 
   const safeBox = fitTextBoxToSafeArea(
@@ -926,22 +950,31 @@ export function drawBroadcastTvChrome(
       ? channelLogoImage
       : getCachedChannelLogo(resolvedLogoUrl);
 
+  const estimatedCanvasHeight = isVertical
+    ? Math.max(safeZone.bottom + safeZone.top, Math.round(width * (1920 / 1080)))
+    : Math.max(safeZone.bottom + safeZone.top, Math.round(width * (1080 / 1920)));
+  const headerZone = getSocialSafeZoneGrid(
+    width,
+    estimatedCanvasHeight,
+    safeZone
+  ).topHeader;
+
   const fontSize = Math.max(13, Math.round(width * (isVertical ? 0.023 : 0.014)));
   const brandFontSize = Math.max(11, Math.round(width * (isVertical ? 0.0195 : 0.012)));
   const brandPillH = Math.round(brandFontSize * 1.9);
   const brandPadX = Math.round(brandFontSize * 0.78);
-  const row1Y = safeZone.top + Math.round(brandFontSize * 0.2);
+  const row1Y = headerZone.top + Math.round(brandFontSize * 0.15);
 
-  let maxRowBottom = safeZone.top;
+  let maxRowBottom = headerZone.top;
 
   ctx.save();
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
 
   // Row 1 (Top-Left 9:16 Safe Zone): Optional local/configured Channel Logo + "LE JOUR EN CLAIR" broadcast badge
-  let row1CursorX = safeZone.left;
+  let row1CursorX = headerZone.left;
   if (logoImg && logoImg.naturalWidth > 0 && logoImg.naturalHeight > 0) {
-    const maxLogoW = safeZone.width * motionConfig.logoMaxWidthSafeAreaRatio;
+    const maxLogoW = headerZone.width * motionConfig.logoMaxWidthSafeAreaRatio;
     const rawLogoW = (logoImg.naturalWidth / logoImg.naturalHeight) * brandPillH;
     const logoW = Math.min(maxLogoW, rawLogoW);
     const logoH =
@@ -967,7 +1000,7 @@ export function drawBroadcastTvChrome(
     const accentH = Math.round(brandPillH * 0.54);
     const accentGap = Math.round(brandFontSize * 0.52);
     const titleW = ctx.measureText(broadcastTitle).width;
-    const maxRemainingW = Math.max(60, safeZone.right - row1CursorX);
+    const maxRemainingW = Math.max(60, headerZone.right - row1CursorX);
     const badgeW = Math.min(maxRemainingW, brandPadX * 2 + accentW + accentGap + titleW);
 
     ctx.fillStyle = branding.badgeBg;
@@ -1006,10 +1039,10 @@ export function drawBroadcastTvChrome(
     row1RightOccupiedX = row1CursorX + badgeW;
   }
 
-  // Row 1 Right (inside Safe Zone): 5-story segmented broadcast progress indicator
+  // Row 1 Right (inside Top Safe Header <= 960px): 5-story segmented broadcast progress indicator
   if (typeof totalStories === "number" && totalStories > 1) {
     const storyLayout = computeStoryProgressIndicatorLayout({
-      safeZone,
+      safeZone: headerZone,
       canvasWidth: width,
       isVertical,
       totalStories,
@@ -1031,15 +1064,15 @@ export function drawBroadcastTvChrome(
 
   if (!catInfo && !hasStoryNum && !cleanDate) {
     ctx.restore();
-    return Math.max(0, maxRowBottom - safeZone.top + Math.round(fontSize * 0.4));
+    return Math.max(0, Math.min(headerZone.bottom, maxRowBottom) - safeZone.top + Math.round(fontSize * 0.25));
   }
 
   const tv = styleTokens.theme.tvChrome;
-  const pillH = Math.round(fontSize * 1.9);
+  const pillH = Math.round(fontSize * 1.85);
   const pillRadius = isE24 ? tv.radius : pillH / 2;
   const padX = Math.round(fontSize * 0.85);
-  const baseY = maxRowBottom + Math.round(fontSize * 0.36);
-  let cursorX = safeZone.left;
+  const baseY = maxRowBottom + Math.round(fontSize * 0.28);
+  let cursorX = headerZone.left;
   maxRowBottom = baseY;
 
   if (catInfo || hasStoryNum) {
@@ -1055,7 +1088,7 @@ export function drawBroadcastTvChrome(
     const dotSize = Math.round(fontSize * 0.45);
     const dotGap = Math.round(fontSize * 0.55);
     const textW = ctx.measureText(textPart).width;
-    const pillW = Math.min(safeZone.width * 0.82, padX * 2 + dotSize + dotGap + textW);
+    const pillW = Math.min(headerZone.width * 0.82, padX * 2 + dotSize + dotGap + textW);
 
     ctx.fillStyle = tv.pillBg;
     ctx.beginPath();
@@ -1084,23 +1117,23 @@ export function drawBroadcastTvChrome(
     ctx.fillText(textPart, cursorX + padX + dotSize + dotGap, baseY + pillH / 2 + 0.5);
     ctx.restore();
 
-    cursorX += pillW + Math.round(fontSize * 0.6);
+    cursorX += pillW + Math.round(fontSize * 0.55);
     maxRowBottom = Math.max(maxRowBottom, baseY + pillH);
   }
 
   if (cleanDate) {
-    const dateFontSize = Math.max(11, Math.round(fontSize * 0.82));
-    const datePadX = Math.round(dateFontSize * 0.75);
-    const datePillH = Math.round(dateFontSize * 1.85);
+    const dateFontSize = Math.max(11, Math.round(fontSize * 0.8));
+    const datePadX = Math.round(dateFontSize * 0.72);
+    const datePillH = Math.round(dateFontSize * 1.8);
     const dateRadius = isE24 ? tv.radius : datePillH / 2;
     ctx.font = `600 ${dateFontSize}px ${styleTokens.subtitle.fontFamily}`;
-    const dateW = Math.min(safeZone.width * 0.65, ctx.measureText(cleanDate).width + datePadX * 2);
+    const dateW = Math.min(headerZone.width * 0.65, ctx.measureText(cleanDate).width + datePadX * 2);
 
-    const fitsSameRow = cursorX + dateW <= safeZone.right;
-    const dateX = fitsSameRow ? cursorX : safeZone.left;
+    const fitsSameRow = cursorX + dateW <= headerZone.right;
+    const dateX = fitsSameRow ? cursorX : headerZone.left;
     const dateY = fitsSameRow
       ? baseY + (pillH - datePillH) / 2
-      : maxRowBottom + Math.round(fontSize * 0.45);
+      : Math.min(headerZone.bottom - datePillH, maxRowBottom + Math.round(fontSize * 0.24));
 
     ctx.fillStyle = tv.sourceDateBg;
     ctx.beginPath();
@@ -1123,11 +1156,14 @@ export function drawBroadcastTvChrome(
   }
 
   ctx.restore();
-  return Math.max(0, maxRowBottom - safeZone.top + Math.round(fontSize * 0.45));
+  return Math.max(
+    0,
+    Math.min(headerZone.bottom, maxRowBottom) - safeZone.top + Math.round(fontSize * 0.25)
+  );
 }
 
 /**
- * Mandatory editorial disclosure pill rendered inside the 9:16 safe zone
+ * Mandatory editorial disclosure pill rendered inside the 9:16 top-safe header
  * whenever a scene uses AI-assisted visual reconstruction.
  */
 export function drawProvenanceDisclosureBadge(
@@ -1148,9 +1184,17 @@ export function drawProvenanceDisclosureBadge(
   if (!label) return;
 
   const isVertical = canvasWidth <= 1200;
-  const fontSize = Math.max(13, Math.round(canvasWidth * (isVertical ? 0.022 : 0.014)));
-  const padX = fontSize * 0.85;
-  const padY = fontSize * 0.45;
+  const maxSocialRight = isVertical
+    ? Math.min(safeZone.right, Math.round(canvasWidth * (960 / 1080)))
+    : safeZone.right;
+  const effectiveWidth = Math.max(80, maxSocialRight - safeZone.left);
+  const maxHeaderBottom = isVertical
+    ? Math.min(safeZone.bottom, Math.round((canvasWidth * 1920) / 1080 * (280 / 1920)))
+    : safeZone.bottom;
+
+  const fontSize = Math.max(12, Math.round(canvasWidth * (isVertical ? 0.02 : 0.014)));
+  const padX = fontSize * 0.8;
+  const padY = fontSize * 0.4;
 
   ctx.save();
   ctx.font = `700 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
@@ -1159,10 +1203,13 @@ export function drawProvenanceDisclosureBadge(
 
   const displayLabel = isAi ? `ⓘ ${label}` : label;
   const textWidth = ctx.measureText(displayLabel).width;
-  const badgeW = Math.min(safeZone.width * 0.86, textWidth + padX * 2);
+  const badgeW = Math.min(effectiveWidth * 0.86, textWidth + padX * 2);
   const badgeH = fontSize + padY * 2;
   const badgeX = safeZone.left;
-  const badgeY = safeZone.top + Math.max(Math.round(fontSize * 0.4), topOffsetPx);
+  const badgeY = Math.min(
+    Math.max(safeZone.top, maxHeaderBottom - badgeH),
+    safeZone.top + Math.max(Math.round(fontSize * 0.35), topOffsetPx)
+  );
   const radius = resolvedPreset === "e24-modern" ? styleTokens.cards.badgeRadius : badgeH / 2;
 
   ctx.fillStyle = isAi ? disclosure.background : styleTokens.theme.tvChrome.sourceDateBg;
@@ -1186,7 +1233,9 @@ export function drawProvenanceDisclosureBadge(
 }
 
 /**
- * Full-frame kinetic typography stage ("kinetic-type" template) constrained to safeZone.
+ * Full-frame kinetic typography stage ("kinetic-type" template) constrained to
+ * the primary 9:16 social safe-zone stage, including the Dynamic World-Roundup
+ * Opener Card for multi-story editions.
  */
 export function drawKineticHeadlineStage(
   ctx: CanvasRenderingContext2D,
@@ -1196,6 +1245,8 @@ export function drawKineticHeadlineStage(
   const { width, height, safeZone, progress, isDramatic, cache, segmentId, stylePreset, cleanCaption } = context;
   const styleTokens = getEditorialStyleTokens(stylePreset);
   const theme = styleTokens.theme;
+  const socialGrid = getSocialSafeZoneGrid(width, height, safeZone);
+  const stage = socialGrid.primaryStage;
 
   const stops = isDramatic ? theme.backdrop.dramaticStops : theme.backdrop.neutralStops;
   const bg = ctx.createLinearGradient(0, 0, width, height);
@@ -1212,11 +1263,210 @@ export function drawKineticHeadlineStage(
     !cleanHeadline || isDuplicateOrPrefixOverlay(cleanHeadline, cleanCaption);
 
   const baseFontSize = Math.round(
-    safeZone.width * (context.isVertical ? 0.088 : 0.056)
+    stage.width * (context.isVertical ? 0.088 : 0.056)
   );
-  const kickerSize = Math.max(22, Math.round(baseFontSize * 0.34));
+  const kickerSize = Math.max(20, Math.round(baseFontSize * 0.34));
+
+  const roundup = spec.worldRoundup;
+  const candidateTickers = (
+    roundup?.headlines ??
+    context.worldRoundupHeadlines ??
+    []
+  )
+    .map((h) => (h || "").replace(/\s+/g, " ").trim())
+    .filter(
+      (h) =>
+        h.length > 0 &&
+        !isDuplicateOrPrefixOverlay(h, cleanCaption) &&
+        !isOverlayOverlappingSpoken(h, cleanCaption)
+    )
+    .slice(0, 3);
+  const isWorldRoundupOpener =
+    Boolean(roundup) ||
+    ((context.worldRoundupHeadlines?.length ?? 0) >= 2 &&
+      /24 heures|g[ée]opolitique|monde/i.test(spec.kicker || ""));
 
   ctx.save();
+
+  if (suppressHeadline && isWorldRoundupOpener) {
+    const entryEase = easeOutCubic(clamp01(progress / 0.25));
+    const badgeLabel = (roundup?.badge || "GÉOPOLITIQUE").toUpperCase();
+    const accentNumber = (roundup?.accentNumber || "24").trim();
+    const accentLabel = (roundup?.accentLabel || "HEURES").toUpperCase();
+    const dateStamp = (
+      roundup?.dateStamp ||
+      context.worldRoundupDate ||
+      context.sourceDate ||
+      ""
+    ).trim();
+
+    const cardPadX = Math.round(stage.width * 0.045);
+    const cardW = stage.width;
+    const cardX = stage.left;
+    const centerX = cardX + cardW / 2;
+
+    // 1. Top broadcast badge pill ("GÉOPOLITIQUE")
+    const badgeFontSize = Math.max(16, Math.round(stage.width * 0.028));
+    ctx.font = `900 ${badgeFontSize}px ${styleTokens.subtitle.fontFamily}`;
+    const badgePadX = Math.round(badgeFontSize * 0.9);
+    const badgeH = Math.round(badgeFontSize * 2.0);
+    const badgeW = Math.min(cardW * 0.82, ctx.measureText(badgeLabel).width + badgePadX * 2);
+    const badgeX = centerX - badgeW / 2;
+    const contentTopY = stage.top + Math.round(stage.height * (context.isVertical ? 0.08 : 0.05));
+    const badgeY = contentTopY + (1 - entryEase) * 16;
+
+    ctx.globalAlpha = entryEase;
+    ctx.fillStyle = theme.accent.primary;
+    ctx.beginPath();
+    ctx.roundRect(badgeX, badgeY, badgeW, badgeH, styleTokens.cards.badgeRadius);
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    ctx.stroke();
+
+    ctx.fillStyle = "#FFFFFF";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(badgeLabel, centerX, badgeY + badgeH / 2 + 0.5, badgeW - badgePadX);
+
+    // 2. Hero Lockup: Bold red "24" + white "HEURES"
+    const heroNumSize = Math.round(stage.width * (context.isVertical ? 0.165 : 0.095));
+    const heroWordSize = Math.round(heroNumSize * 0.52);
+    const heroCenterY =
+      badgeY + badgeH + Math.round(heroNumSize * (context.isVertical ? 0.72 : 0.65));
+
+    ctx.save();
+    const scalePop = 0.92 + 0.08 * entryEase;
+    ctx.translate(centerX, heroCenterY);
+    ctx.scale(scalePop, scalePop);
+
+    ctx.font = `900 ${heroNumSize}px ${styleTokens.subtitle.fontFamily}`;
+    const numW = ctx.measureText(accentNumber).width;
+    ctx.font = `900 ${heroWordSize}px ${styleTokens.subtitle.fontFamily}`;
+    const wordW = ctx.measureText(accentLabel).width;
+    const lockupGap = Math.round(heroWordSize * 0.34);
+    const totalLockupW = numW + lockupGap + wordW;
+    const lockupStartX = -totalLockupW / 2;
+
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.font = `900 ${heroNumSize}px ${styleTokens.subtitle.fontFamily}`;
+    ctx.fillStyle = theme.accent.alertRed || "#FF2944";
+    ctx.fillText(accentNumber, lockupStartX, 0);
+
+    ctx.font = `900 ${heroWordSize}px ${styleTokens.subtitle.fontFamily}`;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillText(accentLabel, lockupStartX + numW + lockupGap, heroNumSize * 0.06);
+
+    // Crisp underline sweep under "24 HEURES"
+    const underlineW = Math.min(cardW * 0.76, totalLockupW) * entryEase;
+    ctx.fillStyle = theme.accent.alertRed || "#FF2944";
+    ctx.fillRect(-underlineW / 2, heroNumSize * 0.5, underlineW, 4);
+    ctx.restore();
+
+    let tickerStartY = heroCenterY + heroNumSize * 0.74;
+
+    // 3. Date stamp pill
+    if (dateStamp) {
+      const dateSize = Math.max(15, Math.round(stage.width * 0.024));
+      ctx.font = `700 ${dateSize}px ${styleTokens.subtitle.fontFamily}`;
+      const dPadX = Math.round(dateSize * 0.85);
+      const dH = Math.round(dateSize * 1.9);
+      const dW = Math.min(cardW * 0.7, ctx.measureText(dateStamp).width + dPadX * 2);
+      const dX = centerX - dW / 2;
+      const dY = tickerStartY;
+
+      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+      ctx.beginPath();
+      ctx.roundRect(dX, dY, dW, dH, styleTokens.cards.smallRadius);
+      ctx.fill();
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+      ctx.stroke();
+
+      ctx.fillStyle = "#E2E8F0";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(dateStamp, centerX, dY + dH / 2 + 0.5, dW - dPadX);
+
+      tickerStartY = dY + dH + Math.round(stage.height * 0.032);
+    }
+
+    // 4. Staggered top 3 story headline tickers (strictly constrained inside primaryStage)
+    const remainingH = Math.max(80, stage.bottom - tickerStartY - 12);
+    const tickerGap = Math.max(10, Math.round(stage.height * 0.016));
+    const maxTickerCount = candidateTickers.length;
+    if (maxTickerCount > 0) {
+      const tickerH = Math.min(
+        context.isVertical ? 148 : 88,
+        Math.max(54, Math.floor((remainingH - tickerGap * (maxTickerCount - 1)) / maxTickerCount))
+      );
+      const tickerFontSize = Math.max(15, Math.min(26, Math.round(tickerH * 0.23)));
+      const numBadgeSize = Math.max(30, Math.round(tickerH * 0.44));
+
+      candidateTickers.forEach((headlineText, idx) => {
+        const appearStart = 0.14 + idx * 0.18;
+        const tickerEase = easeOutCubic(clamp01((progress - appearStart) / 0.24));
+        if (tickerEase <= 0.01) return;
+
+        const boxY = tickerStartY + idx * (tickerH + tickerGap);
+        if (boxY + tickerH > stage.bottom) return;
+
+        const slideOffsetX = (1 - tickerEase) * 28;
+        const boxX = cardX + cardPadX + slideOffsetX;
+        const boxW = cardW - cardPadX * 2 - slideOffsetX;
+        if (boxW < 120) return;
+
+        ctx.save();
+        ctx.globalAlpha = tickerEase;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+        ctx.beginPath();
+        ctx.roundRect(boxX, boxY, boxW, tickerH, styleTokens.cards.smallRadius);
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+        ctx.stroke();
+
+        // Story number badge (01, 02, 03)
+        const numBoxX = boxX + Math.round(tickerH * 0.2);
+        const numBoxY = boxY + (tickerH - numBadgeSize) / 2;
+        ctx.fillStyle = idx === 0 ? theme.accent.alertRed : theme.accent.primary;
+        ctx.beginPath();
+        ctx.roundRect(numBoxX, numBoxY, numBadgeSize, numBadgeSize, 6);
+        ctx.fill();
+
+        ctx.fillStyle = "#FFFFFF";
+        ctx.font = `900 ${Math.round(numBadgeSize * 0.46)}px ${styleTokens.subtitle.fontFamily}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(
+          String(idx + 1).padStart(2, "0"),
+          numBoxX + numBadgeSize / 2,
+          numBoxY + numBadgeSize / 2 + 0.5
+        );
+
+        // Headline text clamped to 2 lines
+        const textLeftX = numBoxX + numBadgeSize + Math.round(tickerH * 0.2);
+        const textMaxW = Math.max(80, boxX + boxW - textLeftX - Math.round(tickerH * 0.2));
+        ctx.font = `700 ${tickerFontSize}px ${styleTokens.subtitle.fontFamily}`;
+        const lines = wrapCanvasLines(ctx, headlineText, textMaxW).slice(0, 2);
+        const lineH = tickerFontSize * 1.24;
+        const textStartY =
+          boxY + (tickerH - lines.length * lineH) / 2 + lineH / 2;
+
+        ctx.fillStyle = "#F8FAFC";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        lines.forEach((ln, lIdx) => {
+          ctx.fillText(ln, textLeftX, textStartY + lIdx * lineH, textMaxW);
+        });
+        ctx.restore();
+      });
+    }
+
+    ctx.restore();
+    return;
+  }
 
   if (suppressHeadline) {
     if (conciseKicker) {
@@ -1224,14 +1474,17 @@ export function drawKineticHeadlineStage(
       ctx.font = `800 ${kickerSize}px ${styleTokens.subtitle.fontFamily}`;
       const padX = Math.round(kickerSize * 0.72);
       const padY = Math.round(kickerSize * 0.38);
-      const textW = Math.min(safeZone.width * 0.9, ctx.measureText(kickerLabel).width);
-      const pillW = textW + padX * 2;
+      const textW = Math.min(stage.width * 0.9, ctx.measureText(kickerLabel).width);
+      const pillW = Math.min(stage.width, textW + padX * 2);
       const pillH = kickerSize + padY * 2;
       const pillX =
         align === "left"
-          ? safeZone.left
-          : safeZone.left + (safeZone.width - pillW) / 2;
-      const pillY = safeZone.top + safeZone.height * 0.36 - pillH / 2;
+          ? stage.left
+          : stage.left + (stage.width - pillW) / 2;
+      const pillY = Math.max(
+        stage.top,
+        Math.min(stage.bottom - pillH, stage.top + stage.height * 0.36 - pillH / 2)
+      );
 
       ctx.fillStyle = theme.tvChrome.pillBg || "rgba(15, 23, 42, 0.84)";
       ctx.beginPath();
@@ -1245,14 +1498,14 @@ export function drawKineticHeadlineStage(
       ctx.fillStyle = theme.text.primary;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(kickerLabel, pillX + pillW / 2, pillY + pillH / 2, safeZone.width * 0.88);
+      ctx.fillText(kickerLabel, pillX + pillW / 2, pillY + pillH / 2, stage.width * 0.88);
     }
     ctx.restore();
     return;
   }
 
-  // Fit headline inside upper/center 62% of safeZone so it never collides with bottom subtitles
-  const maxHeadlineHeight = safeZone.height * 0.62;
+  // Fit headline inside primaryStage so it never collides with top header or bottom subtitles
+  const maxHeadlineHeight = stage.height * 0.72;
   let fontSize = baseFontSize;
   let cachedLines: string[] = [];
 
@@ -1262,7 +1515,7 @@ export function drawKineticHeadlineStage(
     cachedLines = cache.get(
       segmentId,
       `kinetic-type:${stylePreset}:${cleanHeadline}:${width}x${height}:s${scale}`,
-      () => wrapCanvasLines(ctx, cleanHeadline, safeZone.width * 0.94)
+      () => wrapCanvasLines(ctx, cleanHeadline, stage.width * 0.94)
     );
     if (cachedLines.length * (fontSize * 1.18) <= maxHeadlineHeight) {
       break;
@@ -1275,15 +1528,22 @@ export function drawKineticHeadlineStage(
 
   const lineHeight = fontSize * 1.18;
   const blockHeight = cachedLines.length * lineHeight;
-  const startY = safeZone.top + Math.max(kickerSize * 1.6, (maxHeadlineHeight - blockHeight) * 0.52);
+  const startY = Math.max(
+    stage.top + (conciseKicker ? kickerSize * 1.8 : 12),
+    stage.top + (stage.height - blockHeight) * 0.45
+  );
 
   if (conciseKicker) {
     ctx.font = `800 ${kickerSize}px ${styleTokens.subtitle.fontFamily}`;
     ctx.fillStyle = spec.accentColor || theme.accent.brightBlue;
     ctx.textAlign = align === "left" ? "left" : "center";
     ctx.textBaseline = "bottom";
-    const kx = align === "left" ? safeZone.left : safeZone.left + safeZone.width / 2;
-    ctx.fillText(conciseKicker.toUpperCase(), kx, startY - kickerSize * 0.55);
+    const kx = align === "left" ? stage.left : stage.left + stage.width / 2;
+    ctx.fillText(
+      conciseKicker.toUpperCase(),
+      kx,
+      Math.max(stage.top + kickerSize, startY - kickerSize * 0.45)
+    );
   }
 
   ctx.font = `900 ${fontSize}px ${styleTokens.subtitle.fontFamily}`;
@@ -1294,13 +1554,16 @@ export function drawKineticHeadlineStage(
     const localProgress = Math.max(0, Math.min(1, (progress - appearStart) / 0.35));
     const eased = 1 - Math.pow(1 - localProgress, 3);
 
-    const lineY = startY + idx * lineHeight + lineHeight / 2 + (1 - eased) * 24;
+    const lineY = Math.min(
+      stage.bottom - lineHeight * 0.45,
+      startY + idx * lineHeight + lineHeight / 2 + (1 - eased) * 24
+    );
     const tokens = line.split(/\s+/u).filter(Boolean);
     const totalLineW = ctx.measureText(line).width;
     let cursorX =
       align === "left"
-        ? safeZone.left
-        : safeZone.left + (safeZone.width - totalLineW) / 2;
+        ? stage.left
+        : stage.left + (stage.width - totalLineW) / 2;
     const spaceW = ctx.measureText(" ").width;
 
     ctx.globalAlpha = eased;
