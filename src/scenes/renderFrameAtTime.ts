@@ -29,6 +29,7 @@ import {
   type SegmentTransitionInput,
   type SegmentTransitionState,
 } from "@/scenes/kineticTypography";
+import { formatSceneMediaAttribution } from "@/scenes/templates/framedMediaOverlay";
 import {
   buildSceneRenderContext,
   renderBroadcastOverlayChrome,

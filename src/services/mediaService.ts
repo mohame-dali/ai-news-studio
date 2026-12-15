@@ -537,7 +537,6 @@ export async function getMediaProvidersStatus(): Promise<MediaProviderStatus> {
       return {
         openverse: true,
         wikimedia: true,
-        nasa: true,
         pixabay: false,
         unsplash: false,
         europeana: false,
@@ -553,7 +552,6 @@ export async function getMediaProvidersStatus(): Promise<MediaProviderStatus> {
   return {
     openverse: true,
     wikimedia: true,
-    nasa: true,
     pixabay: false,
     unsplash: false,
     europeana: false,

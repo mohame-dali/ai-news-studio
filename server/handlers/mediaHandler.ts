@@ -98,7 +98,7 @@ export type OpenverseMediaItem = NormalizedMediaItem;
 export interface MediaProviderStatus {
   openverse: boolean;
   wikimedia: boolean;
-  nasa: boolean;
+  nasa?: boolean;
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
@@ -184,7 +184,6 @@ export function getMediaProvidersStatus(): MediaProviderStatus {
   return {
     openverse: true,
     wikimedia: true,
-    nasa: true,
     pixabay: Boolean(keys.pixabay),
     unsplash: Boolean(keys.unsplash),
     europeana: Boolean(keys.europeana),
@@ -315,6 +314,7 @@ export function cleanWikimediaHtml(htmlStr: string): string {
     .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
     .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
     .replace(/<[^>]*>?/gm, ' ')
+    .replace(/&lt;\/?[a-z][^&]*?&gt;/gi, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -1041,7 +1041,8 @@ export async function searchNasaImagesServer(
       const previewLink =
         entry.links?.find((l) => l.rel === 'preview' && typeof l.href === 'string') ||
         entry.links?.find((l) => l.render === 'image' && typeof l.href === 'string');
-      const rawImgUrl = previewLink?.href?.trim() || '';
+      const rawPreviewHref = previewLink?.href?.trim() || '';
+      const rawImgUrl = rawPreviewHref.replace(/^http:\/\/images-assets\.nasa\.gov\//i, 'https://images-assets.nasa.gov/');
       if (!rawImgUrl || !/^https?:\/\//i.test(rawImgUrl)) return null;
 
       const nasaId = (meta?.nasa_id || rawImgUrl).trim();
@@ -2110,14 +2111,14 @@ export async function handleMediaRequest(
     );
 
     const status = getMediaProvidersStatus();
-    const activeProviders = requestedProviders.filter((p) => status[p]);
+    const activeProviders = requestedProviders.filter((p) => p === 'nasa' || status[p]);
 
     const providerStatus: Record<
       string,
       { configured: boolean; ok: boolean; degraded?: boolean; count: number; error?: string }
     > = {};
     for (const p of requestedProviders) {
-      if (!status[p]) {
+      if (p !== 'nasa' && !status[p]) {
         providerStatus[p] = {
           configured: false,
           ok: false,
@@ -2127,17 +2128,15 @@ export async function handleMediaRequest(
       }
     }
 
-    const perProviderLists: NormalizedMediaItem[][] = [];
     const entityVaultItems = entityParam ? lookupLocalEntityVaultServer(entityParam) : [];
-    if (entityVaultItems.length > 0) {
-      perProviderLists.push(entityVaultItems);
-    }
+    let wikiEntityItems: NormalizedMediaItem[] = [];
+    const providerItemsMap = new Map<MediaProviderId, NormalizedMediaItem[]>();
 
     await Promise.all([
       ...(entityParam && mediaTypeFilter !== 'video'
         ? [
             searchWikipediaEntityMediaServer(entityParam).then((r) => {
-              if (r.items.length > 0) perProviderLists.push(r.items);
+              if (r.items.length > 0) wikiEntityItems = r.items;
             }),
           ]
         : []),
@@ -2154,7 +2153,7 @@ export async function handleMediaRequest(
             count: r.items.length,
             ...(r.error ? { error: r.error } : {}),
           };
-          if (r.items.length > 0) perProviderLists.push(r.items);
+          if (r.items.length > 0) providerItemsMap.set('pixabay', r.items);
         } else if (provider === 'unsplash') {
           if (mediaTypeFilter === 'video') {
             providerStatus.unsplash = { configured: true, ok: true, count: 0 };
@@ -2167,7 +2166,7 @@ export async function handleMediaRequest(
             count: r.items.length,
             ...(r.error ? { error: r.error } : {}),
           };
-          if (r.items.length > 0) perProviderLists.push(r.items);
+          if (r.items.length > 0) providerItemsMap.set('unsplash', r.items);
         } else if (provider === 'europeana') {
           const r = await searchEuropeanaServer(query, { limit: limitPerProvider });
           const filtered =
@@ -2180,7 +2179,7 @@ export async function handleMediaRequest(
             count: filtered.length,
             ...(r.error ? { error: r.error } : {}),
           };
-          if (filtered.length > 0) perProviderLists.push(filtered);
+          if (filtered.length > 0) providerItemsMap.set('europeana', filtered);
         } else if (provider === 'openverse') {
           if (mediaTypeFilter === 'video') {
             providerStatus.openverse = { configured: true, ok: true, count: 0 };
@@ -2194,7 +2193,7 @@ export async function handleMediaRequest(
             count: r.items.length,
             ...(r.error ? { error: r.error } : {}),
           };
-          if (r.items.length > 0) perProviderLists.push(r.items);
+          if (r.items.length > 0) providerItemsMap.set('openverse', r.items);
         } else if (provider === 'wikimedia') {
           const r = await searchWikimediaServer(query, limitPerProvider);
           const filtered =
@@ -2207,7 +2206,7 @@ export async function handleMediaRequest(
             count: filtered.length,
             ...(r.error ? { error: r.error } : {}),
           };
-          if (filtered.length > 0) perProviderLists.push(filtered);
+          if (filtered.length > 0) providerItemsMap.set('wikimedia', filtered);
         } else if (provider === 'nasa') {
           if (mediaTypeFilter === 'video') {
             providerStatus.nasa = { configured: true, ok: true, count: 0 };
@@ -2220,10 +2219,20 @@ export async function handleMediaRequest(
             count: r.items.length,
             ...(r.error ? { error: r.error } : {}),
           };
-          if (r.items.length > 0) perProviderLists.push(r.items);
+          if (r.items.length > 0) providerItemsMap.set('nasa', r.items);
         }
       }),
     ]);
+
+    const perProviderLists: NormalizedMediaItem[][] = [];
+    if (entityVaultItems.length > 0) perProviderLists.push(entityVaultItems);
+    if (wikiEntityItems.length > 0) perProviderLists.push(wikiEntityItems);
+    for (const provider of activeProviders) {
+      const itemsForProvider = providerItemsMap.get(provider);
+      if (itemsForProvider && itemsForProvider.length > 0) {
+        perProviderLists.push(itemsForProvider);
+      }
+    }
 
     // Round-robin interleave across providers for visual diversity
     const interleaved: NormalizedMediaItem[] = [];
