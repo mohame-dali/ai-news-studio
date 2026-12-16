@@ -606,6 +606,143 @@ export function getBroadcastSplitGrid(
   };
 }
 
+export interface KeyStatFlashcardRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  right: number;
+  bottom: number;
+}
+
+export interface KeyStatFlashcardMotion {
+  visible: boolean;
+  alpha: number;
+  slideOffsetY: number;
+  phase: "hidden" | "enter" | "hold" | "exit";
+}
+
+/**
+ * Computes deterministic 3-second "Decisive Stat" Flashcard opacity & slide curve
+ * purely from segment `progress` in `[0, 1]`.
+ * Active strictly within `[0.30, 0.70]`:
+ * - `[0.30..0.36]`: smooth ease-out enter (`alpha` 0 -> 1)
+ * - `[0.36..0.64]`: steady hold (`alpha === 1`, `slideOffsetY === 0`)
+ * - `[0.64..0.70]`: smooth ease-out exit (`alpha` 1 -> 0)
+ * - Outside `[0.30, 0.70]`: strictly `visible: false, alpha: 0`
+ */
+export function computeKeyStatFlashcardMotion(progress: number): KeyStatFlashcardMotion {
+  if (!Number.isFinite(progress) || progress <= 0.30 || progress >= 0.70) {
+    return {
+      visible: false,
+      alpha: 0,
+      slideOffsetY: 0,
+      phase: "hidden",
+    };
+  }
+  if (progress < 0.36) {
+    const t = Math.max(0, Math.min(1, (progress - 0.30) / 0.06));
+    const eased = 1 - Math.pow(1 - t, 3);
+    return {
+      visible: true,
+      alpha: Math.round(eased * 1000) / 1000,
+      slideOffsetY: Math.round((1 - eased) * 12),
+      phase: "enter",
+    };
+  }
+  if (progress <= 0.64) {
+    return {
+      visible: true,
+      alpha: 1,
+      slideOffsetY: 0,
+      phase: "hold",
+    };
+  }
+  const tOut = Math.max(0, Math.min(1, (0.70 - progress) / 0.06));
+  const easedOut = 1 - Math.pow(1 - tOut, 3);
+  return {
+    visible: true,
+    alpha: Math.round(easedOut * 1000) / 1000,
+    slideOffsetY: Math.round((1 - easedOut) * 10),
+    phase: "exit",
+  };
+}
+
+/**
+ * Returns the deterministic non-overlapping bounding box for the "Decisive Stat" HUD card
+ * scaled proportionally from the 1080x1920 reference:
+ * - `"broadcast-split"`: top-right corner of lower documentary viewport (`x: 610..1005`, `y: 1075..1235`)
+ * - `"classic-bottom"`:  upper-left stage (`x: 64..460`, `y: 315..475`), strictly above subtitleZone
+ */
+export function getKeyStatFlashcardRect(
+  canvasWidth: number,
+  canvasHeight: number,
+  layoutMode: EditorialLayoutMode
+): KeyStatFlashcardRect {
+  if (canvasHeight >= canvasWidth) {
+    const scaleX = canvasWidth / 1080;
+    const scaleY = canvasHeight / 1920;
+    if (layoutMode === "broadcast-split") {
+      const x = Math.round(610 * scaleX);
+      const y = Math.round(1075 * scaleY);
+      const right = Math.round(1005 * scaleX);
+      const bottom = Math.round(1235 * scaleY);
+      return {
+        x,
+        y,
+        width: Math.max(40, right - x),
+        height: Math.max(32, bottom - y),
+        right,
+        bottom,
+      };
+    }
+    const x = Math.round(64 * scaleX);
+    const y = Math.round(315 * scaleY);
+    const right = Math.round(460 * scaleX);
+    const bottom = Math.round(475 * scaleY);
+    return {
+      x,
+      y,
+      width: Math.max(40, right - x),
+      height: Math.max(32, bottom - y),
+      right,
+      bottom,
+    };
+  }
+
+  // Landscape 16:9 proportional placement
+  if (layoutMode === "broadcast-split") {
+    const splitGrid = getBroadcastSplitGrid(canvasWidth, canvasHeight);
+    const cardW = Math.round(Math.min(380, splitGrid.lowerViewportZone.width * 0.36));
+    const cardH = Math.round(Math.min(140, splitGrid.lowerViewportZone.height * 0.48));
+    const right = splitGrid.lowerViewportZone.right - 16;
+    const x = Math.max(splitGrid.lowerViewportZone.left + 16, right - cardW);
+    const y = splitGrid.lowerViewportZone.top + 14;
+    return {
+      x,
+      y,
+      width: right - x,
+      height: cardH,
+      right,
+      bottom: y + cardH,
+    };
+  }
+
+  const stage = getSocialSafeZoneGrid(canvasWidth, canvasHeight).primaryStage;
+  const cardW = Math.round(Math.min(380, stage.width * 0.36));
+  const cardH = Math.round(Math.min(140, stage.height * 0.32));
+  const x = stage.left + 12;
+  const y = stage.top + 14;
+  return {
+    x,
+    y,
+    width: cardW,
+    height: cardH,
+    right: x + cardW,
+    bottom: y + cardH,
+  };
+}
+
 export function resolveEffectiveEditorialLayoutMode(params: {
   explicitMode?: EditorialLayoutMode;
   playerConfig?: PlayerConfig;

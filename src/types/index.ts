@@ -404,8 +404,18 @@ export const directorPullQuoteSchema = z.object({
 });
 export type DirectorPullQuote = z.infer<typeof directorPullQuoteSchema>;
 
+export const directorKeyStatCardSchema = z.object({
+  value: z.string().min(1),
+  label: z.string().min(1),
+  source: z.string().optional(),
+});
+export type DirectorKeyStatCard = z.infer<typeof directorKeyStatCardSchema>;
+
 export const segmentDirectorCueSchema = z.object({
   geoAnchor: z.string().optional(),
+  geoBridge: z.string().optional(),
+  impactTag: z.string().optional(),
+  keyStatCard: directorKeyStatCardSchema.optional(),
   kineticWords: z.array(z.string()).max(3),
   mapFocus: directorMapFocusSchema.optional(),
   pressCard: directorPressCardSchema.optional(),
@@ -1368,6 +1378,7 @@ export const manuscriptSchema = z.object({
     scriptQuality: scriptQualityCheckSchema.optional(),
     editorialIntelligence: editorialIntelligenceBundleSchema.optional(),
     visualPlan: storyVisualPlanSchema.optional(),
+    closingSynthesis: z.string().optional(),
     sources: z.array(z.object({ name: z.string(), url: z.string().optional() })).optional(),
     prompt: z.array(z.any()).optional(),
     generatedSegments: z.array(segmentSchema).optional(),
@@ -1579,6 +1590,7 @@ export interface EditionMetadata {
   storyCount?: number;
   selectedCategories?: NewsCategory[];
   worldRoundupKicker?: string;
+  closingSynthesis?: string;
   createdAt?: string;
 }
 

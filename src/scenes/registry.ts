@@ -517,6 +517,7 @@ export function buildSceneRenderContext(params: {
   stylePreset?: EditorialStylePresetId;
   editorialLayoutMode?: EditorialLayoutMode;
   mapViewportRect?: SceneRenderContext["mapViewportRect"];
+  brandLogoLeftX?: number;
 }): SceneRenderContext {
   const segmentDuration = Math.max(0.1, params.segmentEnd - params.segmentStart);
   const segmentTime = Math.max(0, params.currentTime - params.segmentStart);
@@ -561,6 +562,7 @@ export function buildSceneRenderContext(params: {
     worldRoundupDate: params.worldRoundupDate,
     editorialLayoutMode: params.editorialLayoutMode ?? params.playerConfig?.editorialLayoutMode,
     mapViewportRect: params.mapViewportRect,
+    brandLogoLeftX: params.brandLogoLeftX,
   };
 }
 

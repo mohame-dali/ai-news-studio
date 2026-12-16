@@ -15,7 +15,7 @@ import {
   type SafeTextBox,
   type TimedWord,
 } from "@/lib/wordHighlight";
-import type { EditorialLayoutMode, SceneProvenance } from "@/types";
+import type { DirectorKeyStatCard, EditorialLayoutMode, SceneProvenance } from "@/types";
 import type { KineticTypeSceneSpec, SceneRenderContext } from "./types";
 import {
   clampConciseKickerWords,
@@ -23,6 +23,8 @@ import {
   getSocialSafeZoneGrid,
   isDuplicateOrPrefixOverlay,
   isOverlayOverlappingSpoken,
+  type KeyStatFlashcardMotion,
+  type KeyStatFlashcardRect,
 } from "./renderSpec";
 
 export interface SubtitleRenderOptions {
@@ -1054,6 +1056,8 @@ export function drawBroadcastTvChrome(
     | "activeStoryIndex"
     | "activeStoryProgress"
     | "progress"
+    | "segment"
+    | "brandLogoLeftX"
   > & { stylePreset?: EditorialStylePresetId }
 ): number {
   const {
@@ -1070,6 +1074,8 @@ export function drawBroadcastTvChrome(
     activeStoryIndex,
     activeStoryProgress,
     progress,
+    segment,
+    brandLogoLeftX,
     stylePreset,
   } = context;
   const resolvedPreset = resolveEditorialStylePresetId(stylePreset);
@@ -1177,8 +1183,9 @@ export function drawBroadcastTvChrome(
   }
 
   // Row 1 Right (inside Top Safe Header <= 960px): 5-story segmented broadcast progress indicator
+  let storyLayout: StoryProgressIndicatorLayout | null = null;
   if (typeof totalStories === "number" && totalStories > 1) {
-    const storyLayout = computeStoryProgressIndicatorLayout({
+    storyLayout = computeStoryProgressIndicatorLayout({
       safeZone: headerZone,
       canvasWidth: width,
       isVertical,
@@ -1194,6 +1201,62 @@ export function drawBroadcastTvChrome(
     });
     if (storyLayout) {
       drawStoryProgressIndicator(ctx, storyLayout, resolvedPreset);
+    }
+  }
+
+  // Row 1 Center/Right Gap (y: 92..144 on 1080x1920): Tactical Editorial Impact Pill
+  const rawImpactTag = segment?.directorCue?.impactTag?.trim();
+  if (rawImpactTag) {
+    const impactLabel = rawImpactTag.toUpperCase();
+    const gapPx = Math.max(6, Math.round(brandFontSize * 0.45));
+    const leftBound = row1RightOccupiedX + gapPx;
+    const rightBound = Math.min(
+      headerZone.right,
+      storyLayout ? storyLayout.container.x - gapPx : headerZone.right,
+      typeof brandLogoLeftX === "number" ? brandLogoLeftX - gapPx : headerZone.right
+    );
+    const availableGap = rightBound - leftBound;
+    if (availableGap >= 78) {
+      const impFontSize = Math.max(10, Math.round(brandFontSize * 0.84));
+      const impPadX = Math.max(7, Math.round(impFontSize * 0.65));
+      const impBarW = Math.max(3, Math.round(impFontSize * 0.24));
+      const impBarGap = Math.max(5, Math.round(impFontSize * 0.45));
+      ctx.font = `900 ${impFontSize}px ${styleTokens.subtitle.fontFamily}`;
+      const labelW = ctx.measureText(impactLabel).width;
+      const impW = Math.min(availableGap, impPadX * 2 + impBarW + impBarGap + labelW);
+      const impX =
+        storyLayout || typeof brandLogoLeftX === "number"
+          ? Math.max(leftBound, Math.round((leftBound + rightBound - impW) / 2))
+          : Math.max(leftBound, rightBound - impW);
+      const isAlertTag = /(?:MILITAIRE|MILITARY|ESCALAD|عسكري|CHOC|SHOCK|صدمة|CRISE)/i.test(impactLabel);
+      const accentHex = isAlertTag ? styleTokens.theme.accent.alertRed : styleTokens.theme.accent.highlightYellow;
+
+      ctx.fillStyle = "rgba(11, 15, 25, 0.92)";
+      ctx.beginPath();
+      ctx.roundRect(impX, row1Y, impW, brandPillH, styleTokens.cards.smallRadius);
+      ctx.fill();
+
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = isAlertTag ? "rgba(237, 28, 36, 0.68)" : "rgba(250, 204, 21, 0.62)";
+      ctx.stroke();
+
+      const barH = Math.round(brandPillH * 0.52);
+      ctx.fillStyle = accentHex;
+      ctx.beginPath();
+      ctx.roundRect(impX + impPadX, row1Y + (brandPillH - barH) / 2, impBarW, barH, 1.5);
+      ctx.fill();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(impX, row1Y, impW - impPadX * 0.45, brandPillH);
+      ctx.clip();
+      ctx.fillStyle = "#FDFAF3";
+      ctx.fillText(
+        impactLabel,
+        impX + impPadX + impBarW + impBarGap,
+        row1Y + brandPillH / 2 + 0.5
+      );
+      ctx.restore();
     }
   }
 
@@ -1367,6 +1430,101 @@ export function drawProvenanceDisclosureBadge(
   ctx.fillStyle = isAi ? disclosure.foreground : styleTokens.theme.text.secondary;
   ctx.fillText(displayLabel, badgeX + padX, badgeY + badgeH / 2);
   ctx.restore();
+}
+
+/**
+ * Renders the 3-second "Decisive Stat" Tactical HUD Flashcard inside its designated
+ * non-overlapping bounding rect, purely driven by `motion.alpha` and `motion.slideOffsetY`.
+ */
+export function drawKeyStatFlashcard(
+  ctx: CanvasRenderingContext2D,
+  params: {
+    card: DirectorKeyStatCard;
+    rect: KeyStatFlashcardRect;
+    motion: KeyStatFlashcardMotion;
+    stylePreset?: EditorialStylePresetId;
+    impactTag?: string;
+    isDramatic?: boolean;
+  }
+): boolean {
+  const { card, rect, motion, stylePreset, impactTag, isDramatic } = params;
+  if (!card?.value || !card?.label || !motion.visible || motion.alpha <= 0) {
+    return false;
+  }
+
+  const styleTokens = getEditorialStyleTokens(stylePreset);
+  const isCrimson =
+    Boolean(isDramatic) ||
+    /(?:MILITAIRE|MILITARY|ESCALAD|عسكري|CHOC|SHOCK|صدمة)/i.test(impactTag || "");
+  const accentHex = isCrimson
+    ? styleTokens.theme.accent.alertRed
+    : styleTokens.theme.accent.highlightYellow;
+  const borderColor = isCrimson
+    ? "rgba(237, 28, 36, 0.58)"
+    : "rgba(250, 204, 21, 0.54)";
+
+  const x = rect.x;
+  const y = rect.y + motion.slideOffsetY;
+  const w = rect.width;
+  const h = rect.height;
+  const radius = Math.max(8, Math.round(h * 0.08));
+  const barW = Math.max(5, Math.round(w * 0.018));
+  const padX = Math.max(14, Math.round(w * 0.048));
+  const innerX = x + barW + padX;
+  const innerMaxW = Math.max(40, x + w - innerX - Math.round(padX * 0.7));
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, ctx.globalAlpha * motion.alpha));
+
+  // Tactical HUD backdrop
+  ctx.fillStyle = "rgba(11, 15, 25, 0.92)";
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, radius);
+  ctx.fill();
+
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = borderColor;
+  ctx.stroke();
+
+  // Left gold/crimson vertical HUD accent bar
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, radius);
+  ctx.clip();
+  ctx.fillStyle = accentHex;
+  ctx.fillRect(x, y, barW, h);
+  ctx.restore();
+
+  // Micro header + optional source badge
+  const microSize = Math.max(10, Math.round(h * 0.082));
+  ctx.font = `800 ${microSize}px ${styleTokens.subtitle.fontFamily}`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = accentHex;
+  const headerTag = card.source?.trim()
+    ? `CHIFFRE CLÉ • ${card.source.trim().toUpperCase()}`
+    : "CHIFFRE DÉCISIF";
+  ctx.fillText(headerTag, innerX, y + Math.round(h * 0.19), innerMaxW);
+
+  // Bold primary metric value
+  const valSize = Math.max(18, Math.round(h * 0.275));
+  ctx.font = `900 ${valSize}px ${styleTokens.subtitle.fontFamily}`;
+  ctx.fillStyle = "#FDFAF3";
+  ctx.fillText(card.value.trim(), innerX, y + Math.round(h * 0.48), innerMaxW);
+
+  // Concise wrapped contextual label (up to 2 crisp lines)
+  const labelSize = Math.max(11, Math.round(h * 0.105));
+  ctx.font = `600 ${labelSize}px ${styleTokens.subtitle.fontFamily}`;
+  ctx.fillStyle = "#CBD5E1";
+  const labelLines = wrapCanvasLines(ctx, card.label.trim(), innerMaxW).slice(0, 2);
+  const lineH = Math.round(labelSize * 1.24);
+  const labelStartY = y + Math.round(h * 0.72);
+  labelLines.forEach((line, idx) => {
+    ctx.fillText(line, innerX, labelStartY + idx * lineH, innerMaxW);
+  });
+
+  ctx.restore();
+  return true;
 }
 
 /**

@@ -22,7 +22,10 @@ import {
   scrapeArticleViaApi,
 } from "@/lib/articleGenerator";
 import {
+  buildGeographicTransitionBridge,
+  buildGroundedClosingSynthesis,
   countSpokenWords,
+  inferEditorialImpactTag,
   ONE_MINUTE_BRIEF_EDITION_TITLE,
   recomputeTabEditorialIntelligence,
   TOP_5_24H_EDITION_TITLE,
@@ -800,10 +803,93 @@ export async function assembleDailyEdition(params: {
   }
 
   const deduplicated = applyEditionMediaDeduplication(succeededTabs);
-  const finalTabs =
+  const calibratedTabs =
     broadcastStyle === "ONE_MINUTE_BRIEF" && deduplicated.tabs.length >= 4
       ? calibrateOneMinuteBriefTabs(deduplicated.tabs)
       : deduplicated.tabs;
+
+  // P4.2: Attach cross-story geographic transition bridges (`directorCue.geoBridge`) and
+  // derive grounded multi-story closingSynthesis from covered editorial impactTag categories
+  const collectedImpactTags: Array<string | undefined> = [];
+  const finalTabs: Tab[] = calibratedTabs.map((tab, tabIdx) => {
+    const segs = [...tab.manuscript.segments];
+    if (segs.length > 0 && tabIdx > 0) {
+      const prevTab = calibratedTabs[tabIdx - 1];
+      const prevAnchorSeg =
+        prevTab.manuscript.segments[prevTab.manuscript.segments.length - 1] ||
+        prevTab.manuscript.segments[0];
+      const curLeadSeg = segs[0];
+      const bridge = buildGeographicTransitionBridge(
+        prevAnchorSeg
+          ? {
+              text: prevAnchorSeg.text,
+              title: prevTab.manuscript.meta.title,
+              directorCue: prevAnchorSeg.directorCue,
+              facts: prevTab.sourceMetadata?.facts,
+            }
+          : null,
+        {
+          text: curLeadSeg.text,
+          title: tab.manuscript.meta.title,
+          directorCue: curLeadSeg.directorCue,
+          facts: tab.sourceMetadata?.facts,
+        },
+        "fr"
+      );
+      if (bridge && curLeadSeg.directorCue) {
+        segs[0] = {
+          ...curLeadSeg,
+          directorCue: {
+            ...curLeadSeg.directorCue,
+            geoBridge: bridge,
+          },
+        };
+      }
+    }
+
+    for (const seg of segs) {
+      const tag =
+        seg.directorCue?.impactTag ||
+        inferEditorialImpactTag({
+          text: seg.text || "",
+          title: tab.manuscript.meta.title,
+          category: String(seg.category || tab.broadcastCategory || tab.category || ""),
+          facts: tab.sourceMetadata?.facts,
+        });
+      if (tag) collectedImpactTags.push(tag);
+    }
+
+    if (segs === tab.manuscript.segments) {
+      return tab;
+    }
+    return {
+      ...tab,
+      manuscript: {
+        ...tab.manuscript,
+        segments: segs,
+      },
+    };
+  });
+
+  const closingSynthesis = buildGroundedClosingSynthesis({
+    impactTags: collectedImpactTags,
+    language: "fr",
+    storyCount: finalTabs.length,
+  });
+
+  if (closingSynthesis && finalTabs.length > 0) {
+    const lastIdx = finalTabs.length - 1;
+    finalTabs[lastIdx] = {
+      ...finalTabs[lastIdx],
+      manuscript: {
+        ...finalTabs[lastIdx].manuscript,
+        meta: {
+          ...finalTabs[lastIdx].manuscript.meta,
+          closingSynthesis,
+        },
+      },
+    };
+  }
 
   const nowIso = new Date().toISOString();
   const formattedDate = new Date().toLocaleDateString("fr-FR");
@@ -825,6 +911,7 @@ export async function assembleDailyEdition(params: {
     storyCount: finalTabs.length,
     selectedCategories,
     ...(worldRoundupKicker ? { worldRoundupKicker } : {}),
+    ...(closingSynthesis ? { closingSynthesis } : {}),
     createdAt: nowIso,
   };
 

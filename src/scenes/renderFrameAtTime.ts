@@ -25,6 +25,7 @@ import {
 import {
   computeSegmentTransitionState,
   drawBroadcastTvChrome,
+  drawKeyStatFlashcard,
   drawKineticSubtitles,
   drawMediaAttributionBadge,
   drawProvenanceDisclosureBadge,
@@ -44,11 +45,14 @@ import {
 } from "@/scenes/registry";
 import {
   buildSegmentRenderSpec,
+  computeKeyStatFlashcardMotion,
   DEFAULT_RENDER_FPS,
   getBroadcastSplitGrid,
+  getKeyStatFlashcardRect,
   getSocialSafeZoneGrid,
   resolveEffectiveEditorialLayoutMode,
   sanitizeSceneForCaptionParity,
+  type KeyStatFlashcardRect,
   type RenderSpec,
   type TimelineSpec,
 } from "@/scenes/renderSpec";
@@ -103,6 +107,11 @@ export interface RenderFrameResult {
   attributionText: string;
   subtitleBox: SafeTextBox | null;
   transitionState: SegmentTransitionState;
+  keyStatCardRender?: {
+    rendered: boolean;
+    alpha: number;
+    rect: KeyStatFlashcardRect | null;
+  };
 }
 
 interface ResolvedTimelineSlot {
@@ -676,6 +685,18 @@ export function renderFrameAtTime(
         : undefined)
     : undefined;
 
+  const computedBrandLogoLeftX =
+    showLogo && brandLogoImage && brandLogoImage.naturalWidth > 0 && brandLogoImage.naturalHeight > 0
+      ? (() => {
+          const headerZone = socialGrid.topHeader;
+          const maxLogoH = Math.min(height * 0.045, headerZone.height * 0.48);
+          const rawLogoW = (brandLogoImage.naturalWidth / brandLogoImage.naturalHeight) * maxLogoH;
+          const maxLogoW = headerZone.width * 0.28;
+          const logoW = Math.min(maxLogoW, rawLogoW);
+          return headerZone.right - logoW;
+        })()
+      : undefined;
+
   const sceneContext = buildSceneRenderContext({
     segmentId: slot.segmentId,
     segment: enrichedSegment,
@@ -705,7 +726,12 @@ export function renderFrameAtTime(
     worldRoundupHeadlines,
     worldRoundupDate,
     editorialLayoutMode: effectiveLayoutMode,
+    brandLogoLeftX: computedBrandLogoLeftX,
   });
+
+  const keyStatCard = enrichedSegment.directorCue?.keyStatCard;
+  const keyStatMotion = computeKeyStatFlashcardMotion(progress);
+  const keyStatRect = getKeyStatFlashcardRect(width, height, effectiveLayoutMode);
 
   const isActiveAiMedia = isAiReconstructionMedia(activeMedia);
   const overlayDisclosureSpec: NewsSceneSpec | null = isActiveAiMedia
@@ -969,6 +995,19 @@ export function renderFrameAtTime(
       );
     }
 
+    // P4.2 3-second Decisive Stat Flashcard in broadcast-split lower documentary viewport (x: 610..1005, y: 1075..1235)
+    const splitStatRendered =
+      keyStatCard && keyStatMotion.visible && keyStatMotion.alpha > 0
+        ? drawKeyStatFlashcard(ctx, {
+            card: keyStatCard,
+            rect: keyStatRect,
+            motion: keyStatMotion,
+            stylePreset: effectiveStylePreset,
+            impactTag: enrichedSegment.directorCue?.impactTag,
+            isDramatic: sceneContext.isDramatic,
+          })
+        : false;
+
     if (isCutTransition) {
       ctx.restore();
     }
@@ -1110,6 +1149,11 @@ export function renderFrameAtTime(
       attributionText: effectiveSplitAttr,
       subtitleBox: renderedSplitSubBox,
       transitionState,
+      keyStatCardRender: {
+        rendered: splitStatRendered,
+        alpha: splitStatRendered ? keyStatMotion.alpha : 0,
+        rect: splitStatRendered ? keyStatRect : null,
+      },
     };
   }
 
@@ -1335,6 +1379,19 @@ export function renderFrameAtTime(
   ctx.fillStyle = botGrad;
   ctx.fillRect(0, botScrimY, width, botScrimH);
 
+  // P4.2 3-second Decisive Stat Flashcard in classic-bottom upper-left stage (x: 64..460, y: 315..475)
+  const classicStatRendered =
+    keyStatCard && keyStatMotion.visible && keyStatMotion.alpha > 0
+      ? drawKeyStatFlashcard(ctx, {
+          card: keyStatCard,
+          rect: keyStatRect,
+          motion: keyStatMotion,
+          stylePreset: effectiveStylePreset,
+          impactTag: enrichedSegment.directorCue?.impactTag,
+          isDramatic: sceneContext.isDramatic,
+        })
+      : false;
+
   // 5. Kinetic Subtitles (identical across preview & export)
   const textBgColor = isE24Style
     ? styleTokens.subtitle.backgroundColor
@@ -1494,5 +1551,10 @@ export function renderFrameAtTime(
         : "",
     subtitleBox: renderedSubtitleBox,
     transitionState,
+    keyStatCardRender: {
+      rendered: classicStatRendered,
+      alpha: classicStatRendered ? keyStatMotion.alpha : 0,
+      rect: classicStatRendered ? keyStatRect : null,
+    },
   };
 }

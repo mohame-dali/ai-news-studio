@@ -1632,6 +1632,7 @@ export async function generateManuscriptFromInput(
     const wordsPerSec = broadcastStyle === "ONE_MINUTE_BRIEF" ? 2.65 : 2.55;
     let currentTime = 0;
     let prevHrSceneType: NewsSceneSpec["type"] | undefined;
+    let prevHrBeatInput: { text: string; directorCue?: SegmentDirectorCue; category?: string } | null = null;
     const hrSegments: SegmentType[] = hrResult.beats.map((beat, index) => {
       const words = countSpokenWords(beat.text);
       const rawSec = words / wordsPerSec + 0.3;
@@ -1651,7 +1652,14 @@ export async function generateManuscriptFromInput(
         sourceIds: beat.sourceIds,
         dossier: traceableDossier,
         facts: normalizedFacts,
+        category: broadcastCategory,
+        previousBeat: prevHrBeatInput,
       });
+      prevHrBeatInput = {
+        text: beat.text,
+        directorCue,
+        category: broadcastCategory,
+      };
 
       const mediaItem = index === 0 ? hrMediaList[index] : null;
       const hasArchival = Boolean(mediaItem?.url);
@@ -1896,18 +1904,24 @@ export async function generateManuscriptFromInput(
 
     const plannedSlots: PlannedSlot[] = [];
 
+    let prevSlotBeatInput: { text: string; directorCue?: SegmentDirectorCue; category?: string } | null = null;
     const makeSlotDirectorCue = (
       segmentText: string,
       role: EditorialNarrativeBeatRole,
       factIds: string[]
-    ): SegmentDirectorCue =>
-      buildDirectorCueForSegment({
+    ): SegmentDirectorCue => {
+      const cue = buildDirectorCueForSegment({
         segmentText,
         role,
         factIds,
         dossier: traceableDossier,
         facts: normalizedFacts,
+        category: broadcastCategory,
+        previousBeat: prevSlotBeatInput,
       });
+      prevSlotBeatInput = { text: segmentText, directorCue: cue, category: broadcastCategory };
+      return cue;
+    };
 
     if (options.includeColdOpenHook) {
       const hookFactIds = reasoning.narrativePlan.beats[0]?.factIds || [];
@@ -2986,12 +3000,18 @@ export async function generateManuscriptFromInput(
     const end = Math.round((currentTime + segDur) * 10) / 10;
     currentTime = end;
 
+    const prevStandardBeat =
+      index > 0 && chosenBeats[index - 1]
+        ? { text: chosenBeats[index - 1].text, category: broadcastCategory }
+        : null;
     const beatDirectorCue = buildDirectorCueForSegment({
       segmentText: beat.text,
       role: beat.role,
       factIds: beat.factIds,
       dossier: traceableDossier,
       facts: normalizedFacts,
+      category: broadcastCategory,
+      previousBeat: prevStandardBeat,
     });
     const openverseItem = openverseMediaList[index];
     const hasArchival = Boolean(openverseItem?.url);
@@ -3499,20 +3519,26 @@ export async function generateScriptFromCombinedResearch(
     }
   }
 
+  let prevCombinedBeatInput: { text: string; directorCue?: SegmentDirectorCue; category?: string } | null = null;
   const makeCombinedCue = (
     segmentText: string,
     role: EditorialNarrativeBeatRole,
     factIds: string[],
     quoteOnBeat?: { quote: string; speaker?: string; sourceLabel?: string }
-  ): SegmentDirectorCue =>
-    buildDirectorCueForSegment({
+  ): SegmentDirectorCue => {
+    const cue = buildDirectorCueForSegment({
       segmentText,
       role,
       factIds,
       dossier: traceableDossier,
       facts: combinedFacts,
       quoteOnBeat,
+      category: broadcastCategory,
+      previousBeat: prevCombinedBeatInput,
     });
+    prevCombinedBeatInput = { text: segmentText, directorCue: cue, category: broadcastCategory };
+    return cue;
+  };
 
   const combinedStoryArchetype = classifyStoryVisualArchetype({
     title,

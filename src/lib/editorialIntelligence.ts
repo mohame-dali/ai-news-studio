@@ -1,5 +1,6 @@
 import {
   ArticleSourceData,
+  DirectorKeyStatCard,
   DirectorMapFocus,
   DirectorPressCard,
   DirectorPullQuote,
@@ -489,6 +490,502 @@ function buildGroundedGeoAnchor(
   };
 }
 
+export type EditorialNarrativeLanguage = "fr" | "en" | "ar";
+
+export interface GeoBridgeBeatInput {
+  text?: string;
+  title?: string;
+  geoAnchor?: string;
+  directorCue?: Pick<SegmentDirectorCue, "geoAnchor" | "mapFocus" | "impactTag">;
+  facts?: PersistedExtractedFact[];
+  category?: string;
+}
+
+interface LocalizedLocationEntry {
+  canonical: string;
+  aliases: string[];
+  fr: string;
+  en: string;
+  ar: string;
+  frFromPrep?: string;
+  frToPrep?: string;
+}
+
+const MULTILINGUAL_LOCATION_ALIASES: LocalizedLocationEntry[] = [
+  { canonical: "paris", aliases: ["paris", "باريس"], fr: "Paris", en: "Paris", ar: "باريس" },
+  { canonical: "lyon", aliases: ["lyon"], fr: "Lyon", en: "Lyon", ar: "ليون" },
+  { canonical: "marseille", aliases: ["marseille"], fr: "Marseille", en: "Marseille", ar: "مارسيليا" },
+  { canonical: "bruxelles", aliases: ["bruxelles", "brussels", "بروكسل"], fr: "Bruxelles", en: "Brussels", ar: "بروكسل" },
+  { canonical: "francfort", aliases: ["francfort", "frankfurt", "فرانكفورت"], fr: "Francfort", en: "Frankfurt", ar: "فرانكفورت" },
+  { canonical: "berlin", aliases: ["berlin", "برلين"], fr: "Berlin", en: "Berlin", ar: "برلين" },
+  { canonical: "londres", aliases: ["londres", "london", "لندن"], fr: "Londres", en: "London", ar: "لندن" },
+  { canonical: "madrid", aliases: ["madrid", "مدريد"], fr: "Madrid", en: "Madrid", ar: "مدريد" },
+  { canonical: "rome", aliases: ["rome", "roma", "روما"], fr: "Rome", en: "Rome", ar: "روما" },
+  { canonical: "geneve", aliases: ["geneve", "genève", "geneva", "جنيف"], fr: "Genève", en: "Geneva", ar: "جنيف" },
+  { canonical: "oslo", aliases: ["oslo", "أوسلو"], fr: "Oslo", en: "Oslo", ar: "أوسلو" },
+  { canonical: "varsovie", aliases: ["varsovie", "warsaw", "وارسو"], fr: "Varsovie", en: "Warsaw", ar: "وارسو" },
+  { canonical: "tcherniiv", aliases: ["tcherniiv", "tcherniïv", "tchernihiv", "chernihiv"], fr: "Tcherniïv", en: "Chernihiv", ar: "تشيرنيهيف" },
+  { canonical: "odessa", aliases: ["odessa", "odesa", "أوديسا"], fr: "Odessa", en: "Odesa", ar: "أوديسا" },
+  { canonical: "kyiv", aliases: ["kyiv", "kiev", "كييف"], fr: "Kyiv", en: "Kyiv", ar: "كييف" },
+  { canonical: "ukraine", aliases: ["ukraine", "أوكرانيا"], fr: "Ukraine", en: "Ukraine", ar: "أوكرانيا", frFromPrep: "D'", frToPrep: "en " },
+  { canonical: "moscou", aliases: ["moscou", "moscow", "موسكو", "kremlin"], fr: "Moscou", en: "Moscow", ar: "موسكو" },
+  { canonical: "russie", aliases: ["russie", "russia", "روسيا"], fr: "Russie", en: "Russia", ar: "روسيا" },
+  { canonical: "washington", aliases: ["washington", "واشنطن"], fr: "Washington", en: "Washington", ar: "واشنطن" },
+  { canonical: "new-york", aliases: ["new york", "نيويورك"], fr: "New York", en: "New York", ar: "نيويورك" },
+  { canonical: "etats-unis", aliases: ["etats-unis", "états-unis", "united states", "usa", "الولايات المتحدة"], fr: "États-Unis", en: "United States", ar: "الولايات المتحدة", frFromPrep: "Des ", frToPrep: "aux " },
+  { canonical: "pekin", aliases: ["pekin", "pékin", "beijing", "بكين"], fr: "Pékin", en: "Beijing", ar: "بكين" },
+  { canonical: "tokyo", aliases: ["tokyo", "طوكيو"], fr: "Tokyo", en: "Tokyo", ar: "طوكيو" },
+  { canonical: "teheran", aliases: ["teheran", "téhéran", "tehran", "طهران"], fr: "Téhéran", en: "Tehran", ar: "طهران" },
+  { canonical: "beyrouth", aliases: ["beyrouth", "beirut", "بيروت"], fr: "Beyrouth", en: "Beirut", ar: "بيروت" },
+  { canonical: "gaza", aliases: ["gaza", "غزة"], fr: "Gaza", en: "Gaza", ar: "غزة" },
+  { canonical: "jerusalem", aliases: ["jerusalem", "jérusalem", "القدس"], fr: "Jérusalem", en: "Jerusalem", ar: "القدس" },
+  { canonical: "le-caire", aliases: ["le caire", "cairo", "القاهرة"], fr: "Caire", en: "Cairo", ar: "القاهرة", frFromPrep: "Du ", frToPrep: "au " },
+  { canonical: "mer-rouge", aliases: ["mer rouge", "red sea", "البحر الأحمر"], fr: "la mer Rouge", en: "the Red Sea", ar: "البحر الأحمر" },
+  { canonical: "detroit-ormuz", aliases: ["ormuz", "hormuz", "détroit d'ormuz", "strait of hormuz", "مضيق هرمز"], fr: "détroit d'Ormuz", en: "Strait of Hormuz", ar: "مضيق هرمز", frFromPrep: "Du ", frToPrep: "au " },
+  { canonical: "france", aliases: ["france", "فرنسا"], fr: "France", en: "France", ar: "فرنسا" },
+];
+
+function stripGeoPreposition(raw: string): string {
+  return (raw || "")
+    .replace(/^\s*(?:en|à|au|aux|du|de la|de l'|des|in|at|from|to|من|في|إلى)\s+/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function toHumanLocationLabel(raw: string): string {
+  const clean = stripGeoPreposition(raw);
+  if (!clean) return "";
+  if (/^[A-ZÀ-ÖØ-Þ0-9\s.'’-]{4,}$/.test(clean) && !/^(?:USA|UE|ONU|OTAN|UAE)$/.test(clean)) {
+    return clean
+      .toLowerCase()
+      .split(/(\s+|-)/)
+      .map((part) =>
+        part === " " || part === "-" || !part
+          ? part
+          : /^(?:de|du|des|la|le|les|l'|en|et)$/.test(part)
+            ? part
+            : part.charAt(0).toUpperCase() + part.slice(1)
+      )
+      .join("")
+      .replace(/^./, (c) => c.toUpperCase());
+  }
+  return clean;
+}
+
+function resolveBeatGeoIdentity(beat?: GeoBridgeBeatInput | null): {
+  canonical: string;
+  labelFr: string;
+  labelEn: string;
+  labelAr: string;
+  frFromPrep?: string;
+  frToPrep?: string;
+} | null {
+  if (!beat) return null;
+
+  const combinedRaw = [beat.text, beat.title].filter(Boolean).join(" ");
+  const normCombined = normalizeText(combinedRaw);
+  const rawCombined = combinedRaw.toLowerCase();
+
+  const matchAlias = (candidate?: string): LocalizedLocationEntry | undefined => {
+    const clean = stripGeoPreposition(candidate || "");
+    if (!clean) return undefined;
+    const normCand = normalizeText(clean);
+    const rawCand = clean.toLowerCase();
+    return MULTILINGUAL_LOCATION_ALIASES.find((entry) =>
+      entry.aliases.some((alias) => {
+        const normAlias = normalizeText(alias);
+        return (
+          normAlias === normCand ||
+          alias.toLowerCase() === rawCand ||
+          normCand.startsWith(`${normAlias} `) ||
+          normCand.includes(normAlias)
+        );
+      })
+    );
+  };
+
+  // 1. Prefer explicit geoAnchor or mapFocus locationLabel if provided
+  const explicitAnchor = beat.geoAnchor || beat.directorCue?.geoAnchor;
+  const explicitMapLabel = beat.directorCue?.mapFocus?.locationLabel;
+  if (explicitAnchor) {
+    const matched = matchAlias(explicitAnchor);
+    if (matched) {
+      return {
+        canonical: matched.canonical,
+        labelFr: matched.fr,
+        labelEn: matched.en,
+        labelAr: matched.ar,
+        frFromPrep: matched.frFromPrep,
+        frToPrep: matched.frToPrep,
+      };
+    }
+    const label = toHumanLocationLabel(explicitAnchor);
+    if (label) {
+      const normKey = normalizeText(label).replace(/[^a-z0-9]/g, "");
+      if (normKey) {
+        return { canonical: normKey, labelFr: label, labelEn: label, labelAr: label };
+      }
+    }
+  }
+
+  if (explicitMapLabel) {
+    const matched = matchAlias(explicitMapLabel);
+    if (matched) {
+      return {
+        canonical: matched.canonical,
+        labelFr: matched.fr,
+        labelEn: matched.en,
+        labelAr: matched.ar,
+        frFromPrep: matched.frFromPrep,
+        frToPrep: matched.frToPrep,
+      };
+    }
+    const label = toHumanLocationLabel(explicitMapLabel);
+    if (label) {
+      const normKey = normalizeText(label).replace(/[^a-z0-9]/g, "");
+      if (normKey) {
+        return { canonical: normKey, labelFr: label, labelEn: label, labelAr: label };
+      }
+    }
+  }
+
+  // 2. Scan multilingual alias table against full text (supports EN/AR/FR + maritime corridors)
+  if (combinedRaw) {
+    for (const entry of MULTILINGUAL_LOCATION_ALIASES) {
+      for (const alias of entry.aliases) {
+        const isArabic = /[\u0600-\u06FF]/.test(alias);
+        if (isArabic) {
+          if (rawCombined.includes(alias)) {
+            return {
+              canonical: entry.canonical,
+              labelFr: entry.fr,
+              labelEn: entry.en,
+              labelAr: entry.ar,
+              frFromPrep: entry.frFromPrep,
+              frToPrep: entry.frToPrep,
+            };
+          }
+        } else {
+          const normAlias = normalizeText(alias);
+          const escaped = normAlias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (new RegExp(`\\b${escaped}\\b`, "i").test(normCombined)) {
+            return {
+              canonical: entry.canonical,
+              labelFr: entry.fr,
+              labelEn: entry.en,
+              labelAr: entry.ar,
+              frFromPrep: entry.frFromPrep,
+              frToPrep: entry.frToPrep,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Fallback to verified geo extractor
+  const resolved = resolveGeoPairFromText({
+    text: combinedRaw,
+    facts: beat.facts,
+  });
+  if (resolved) {
+    const city = resolved.primary.placeName.split(" · ")[0].trim();
+    const matched = matchAlias(city);
+    if (matched) {
+      return {
+        canonical: matched.canonical,
+        labelFr: matched.fr,
+        labelEn: matched.en,
+        labelAr: matched.ar,
+        frFromPrep: matched.frFromPrep,
+        frToPrep: matched.frToPrep,
+      };
+    }
+    const cleanCity = toHumanLocationLabel(city);
+    if (cleanCity) {
+      return {
+        canonical: normalizeText(cleanCity).replace(/[^a-z0-9]/g, "") || cleanCity.toLowerCase(),
+        labelFr: cleanCity,
+        labelEn: cleanCity,
+        labelAr: cleanCity,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Deterministically builds a concise geographic transition bridge between two consecutive beats/stories
+ * when both resolve to distinct verified locations. Returns `undefined` when locations are identical,
+ * missing, or if the phrase would duplicate the opening of `currentBeat`.
+ */
+export function buildGeographicTransitionBridge(
+  prevBeat: GeoBridgeBeatInput | null | undefined,
+  currentBeat: GeoBridgeBeatInput | null | undefined,
+  language: EditorialNarrativeLanguage = "fr"
+): string | undefined {
+  const prevGeo = resolveBeatGeoIdentity(prevBeat);
+  const currGeo = resolveBeatGeoIdentity(currentBeat);
+  if (!prevGeo || !currGeo) return undefined;
+  if (prevGeo.canonical === currGeo.canonical) return undefined;
+
+  let bridge: string;
+  if (language === "en") {
+    bridge = `From ${prevGeo.labelEn} to ${currGeo.labelEn}`;
+  } else if (language === "ar") {
+    bridge = `من ${prevGeo.labelAr} إلى ${currGeo.labelAr}`;
+  } else {
+    const fromPrep =
+      prevGeo.frFromPrep ?? (/^[AEIOUYÀÂÄÉÈÊËÎÏÔÖÙÛÜ]/i.test(prevGeo.labelFr) ? "D'" : "De ");
+    const toPrep = currGeo.frToPrep ?? "à ";
+    bridge = `${fromPrep}${prevGeo.labelFr} ${toPrep}${currGeo.labelFr}`;
+  }
+
+  const currentOpening = splitFrenchSentences(currentBeat?.text || "")[0] || currentBeat?.text || "";
+  const normBridge = normalizeText(bridge);
+  const normOpening = normalizeText(currentOpening);
+  if (normOpening && normBridge && normOpening.startsWith(normBridge)) {
+    return undefined;
+  }
+
+  return bridge;
+}
+
+/**
+ * Infers a grounded high-contrast editorial stakes badge from verified text/facts/category.
+ * Returns `undefined` if no grounded stakes signal is present.
+ */
+export function inferEditorialImpactTag(params: {
+  text: string;
+  title?: string;
+  category?: string;
+  facts?: PersistedExtractedFact[];
+  language?: EditorialNarrativeLanguage;
+}): string | undefined {
+  const language = params.language ?? "fr";
+  const corpus = [
+    params.title || "",
+    params.text || "",
+    ...(params.facts || []).map((f) => f.fact || ""),
+  ]
+    .join(" ")
+    .trim();
+  const norm = normalizeText(corpus);
+  const rawLower = corpus.toLowerCase();
+  const normCat = normalizeText(params.category || "");
+
+  const pickLabel = (fr: string, en: string, ar: string) =>
+    language === "en" ? en : language === "ar" ? ar : fr;
+
+  // 1. Military escalation
+  if (
+    /\b(?:frappes?|missiles?|drones?|armee|militaire|offensives?|bombardements?|troupes?|artillerie|cessez-le-feu|defense aerienne|combats?|strikes?|military|ceasefire|bombardment)\b/.test(
+      norm
+    ) ||
+    /(?:قصف|صاروخ|صواريخ|مسيرات|عسكري|جيش)/.test(rawLower)
+  ) {
+    return pickLabel("ESCALADE MILITAIRE", "MILITARY ESCALATION", "تصعيد عسكري");
+  }
+
+  // 2. Energy shock
+  if (
+    /\b(?:petrole|gaz|barils?|opep|opec|energie|electricite|carburant|reacteurs?|nucleaire|reseau electrique|pipeline|hydrocarbures?|oil|natural gas|energy|electricity|barrel|refinery)\b/.test(
+      norm
+    ) ||
+    /(?:طاقة|نفط|غاز|كهرباء|برميل)/.test(rawLower)
+  ) {
+    return pickLabel("CHOC ÉNERGÉTIQUE", "ENERGY SHOCK", "صدمة طاقية");
+  }
+
+  // 3. Tech & defense / AI / semiconductors
+  if (
+    /\b(?:semi-conducteurs?|puces?|intelligence artificielle|audits?\s+de\s+securite|modeles?\s+d['’]?ia|cyber|satellites?|quantique|spatial|radar|semiconductors?|chips?|ai\s+models?|cybersecurity|quantum)\b/.test(
+      norm
+    ) ||
+    /(?:أشباه الموصلات|ذكاء اصطناعي|سيبراني)/.test(rawLower)
+  ) {
+    return pickLabel("TECH & DÉFENSE", "TECH & DEFENSE", "التقنية والدفاع");
+  }
+
+  // 4. Markets / freight / central banks / economy
+  if (
+    /\b(?:inflation|bce|fed|banque centrale|taux directeur|taux de depot|bourse|marches?|conteneurs?|fret maritime|tarifs?\s+douaniers?|budget|deficit|pib|exportations?|subvention|credit|investissement|investissement industriel|central bank|markets?|freight|tariffs?|gdp|stocks?)\b/.test(
+      norm
+    ) ||
+    /(?:تضخم|أسواق|بنك مركزي|ميزانية|اقتصاد)/.test(rawLower)
+  ) {
+    return pickLabel("MARCHÉS", "MARKETS", "الأسواق");
+  }
+
+  // 5. Political shift / legislation / sanctions / diplomacy
+  if (
+    /\b(?:parlement|vote|election|president|gouvernement|ministere|decret|loi|sommet|traite|sanctions?|diplomatie|coalition|assemblee|senat|commission europeenne|diete|parliament|government|treaty|summit|diplomacy)\b/.test(
+      norm
+    ) ||
+    /(?:برلمان|انتخابات|حكومة|عقوبات|دبلوماسية)/.test(rawLower)
+  ) {
+    return pickLabel("BASCULE POLITIQUE", "POLITICAL SHIFT", "تحول سياسي");
+  }
+
+  // 6. Grounded category fallback only when explicit editorial category indicates sector
+  if (normCat.includes("econom")) {
+    return pickLabel("MARCHÉS", "MARKETS", "الأسواق");
+  }
+  if (normCat.includes("technolog")) {
+    return pickLabel("TECH & DÉFENSE", "TECH & DEFENSE", "التقنية والدفاع");
+  }
+
+  return undefined;
+}
+
+const STAT_UNIT_PATTERN =
+  /([+-]?\d{1,3}(?:[\s\u00a0\u202f]\d{3})*(?:[.,]\d+)?\s*(?:Md€|M€|Md\$|M\$|%|€|\$|(?:pour\s+cent|percent|euros?|dollars?|milliards?(?:\s+d['’](?:euros?|dollars?)|\s+de\s+(?:dollars?|euros?))?|millions?(?:\s+d['’](?:euros?|dollars?)|\s+de\s+(?:dollars?|euros?))?|barils?|barrels?|foyers?|households?|personnes?|habitants?|victimes?|morts?|bless[ée]s?|drones?|navires?|ships?|rames?|km|kilom[èe]tres?|MW|GW|TWh|points?(?:\s+de\s+base)?|jours?|days?|semaines?|mois|ans?|years?|voix|si[èe]ges?|emplois?|postes?)\b)|\$\s*\d{1,3}(?:[,\s]\d{3})*(?:[.,]\d+)?(?:\s*(?:billion|million|B|M))?)/i;
+
+const STAT_CLAUSE_PREFIX_RE =
+  /^(?:en|à|au|aux)\s+[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ\s'’-]{1,28},\s*|^(?:selon|d'après|according to)\s+[^,]{2,36},\s*/i;
+
+function compactStatValue(rawMatch: string): string {
+  const normalized = rawMatch.replace(/[\u00a0\u202f]+/g, " ").replace(/\s+/g, " ").trim();
+  const bnEur = normalized.match(/^(\d+(?:[.,]\d+)?)\s*milliards?\s+d['’]?euros?$/i);
+  if (bnEur) return `${bnEur[1]} Md€`;
+  const mnEur = normalized.match(/^(\d+(?:[.,]\d+)?)\s*millions?\s+d['’]?euros?$/i);
+  if (mnEur) return `${mnEur[1]} M€`;
+  const bnUsd = normalized.match(/^(\d+(?:[.,]\d+)?)\s*milliards?\s+de\s+dollars?$/i);
+  if (bnUsd) return `${bnUsd[1]} Md$`;
+  const mnUsd = normalized.match(/^(\d+(?:[.,]\d+)?)\s*millions?\s+de\s+dollars?$/i);
+  if (mnUsd) return `${mnUsd[1]} M$`;
+  const pct = normalized.match(/^([+-]?\d+(?:[.,]\d+)?)\s*(?:pour\s+cent|percent)$/i);
+  if (pct) return `${pct[1]} %`;
+  const km = normalized.match(/^(\d{1,3}(?:\s\d{3})*(?:[.,]\d+)?)\s*kilom[èe]tres?$/i);
+  if (km) return `${km[1]} km`;
+  const ptsBase = normalized.match(/^(\d+(?:[.,]\d+)?)\s*points?\s+de\s+base$/i);
+  if (ptsBase) return `${ptsBase[1]} pts`;
+  return normalized;
+}
+
+function deriveConciseStatLabel(clause: string, matchedRaw: string): string {
+  const withoutStat = clause
+    .replace(matchedRaw, " ")
+    .replace(STAT_CLAUSE_PREFIX_RE, "")
+    .replace(/\b(?:de|du|des|d'|à|au|en|pour|par|sur|from|of|by|to)\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[,;:\-–—\s]+|[,;:\-–—.\s]+$/g, "")
+    .trim();
+
+  const words = withoutStat.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    const sliced = words.slice(0, 6).join(" ");
+    const capped = sliced.charAt(0).toUpperCase() + sliced.slice(1);
+    return capped.length > 44 ? `${capped.slice(0, 41).trim()}…` : capped;
+  }
+  const cleanClause = clause.replace(STAT_CLAUSE_PREFIX_RE, "").trim();
+  const fallbackWords = cleanClause.split(/\s+/).filter(Boolean).slice(0, 5).join(" ");
+  return fallbackWords || "Chiffre clé vérifié";
+}
+
+/**
+ * Extracts a strictly verified "Decisive Stat" Flashcard `{ value, label, source }` from dossier/facts/text.
+ * Obeys LOT-2 strict no-hallucination guarantees: returns `undefined` whenever no explicit
+ * grounded numeric figure with unit/metric context exists in the source.
+ */
+export function extractVerifiedKeyStatCard(params: {
+  text?: string;
+  title?: string;
+  facts?: PersistedExtractedFact[];
+  sourceLabel?: string;
+  dossier?: TraceableResearchDossier;
+}): DirectorKeyStatCard | undefined {
+  const facts = params.facts || params.dossier?.facts || [];
+  const candidates: Array<{ sentence: string; fact?: PersistedExtractedFact }> = [];
+
+  for (const fact of facts) {
+    if (fact?.fact && /\d/.test(fact.fact)) {
+      candidates.push({ sentence: fact.fact, fact });
+    }
+  }
+  for (const raw of [params.text, params.title]) {
+    if (!raw || !/\d/.test(raw)) continue;
+    for (const sentence of splitFrenchSentences(raw)) {
+      if (/\d/.test(sentence)) {
+        candidates.push({ sentence });
+      }
+    }
+  }
+
+  for (const cand of candidates) {
+    const match = cand.sentence.match(STAT_UNIT_PATTERN);
+    if (!match || !match[1]) continue;
+    const rawMatched = match[1].trim();
+    const value = compactStatValue(rawMatched);
+    if (!value || !/\d/.test(value)) continue;
+
+    // Exclude trivial standalone 4-digit year matches that somehow matched a time suffix
+    if (/^(?:19|20)\d{2}$/.test(value)) continue;
+
+    const label = deriveConciseStatLabel(cand.sentence, rawMatched);
+
+    const candidatePublisher = (params.dossier?.sources?.[0]?.publisher || "").trim();
+    const rawSource =
+      params.sourceLabel?.trim() ||
+      (candidatePublisher && !GENERIC_PUBLISHERS_RE.test(normalizeText(candidatePublisher))
+        ? candidatePublisher
+        : undefined);
+
+    return {
+      value,
+      label,
+      ...(rawSource ? { source: rawSource } : {}),
+    };
+  }
+
+  return undefined;
+}
+
+/**
+ * Generates a crisp 1-sentence grounded closing synthesis for multi-story editions (>= 3 stories)
+ * derived strictly from the editorial `impactTag` categories actually covered in the batch.
+ * Zero generic filler or unverified predictions.
+ */
+export function buildGroundedClosingSynthesis(params: {
+  impactTags: Array<string | undefined>;
+  language?: EditorialNarrativeLanguage;
+  storyCount?: number;
+}): string | undefined {
+  const language = params.language ?? "fr";
+  const count = params.storyCount ?? params.impactTags.filter(Boolean).length;
+  if (count < 3) return undefined;
+
+  const uniqueTags: string[] = [];
+  const seen = new Set<string>();
+  for (const tag of params.impactTags) {
+    const clean = (tag || "").trim();
+    if (!clean) continue;
+    const norm = normalizeText(clean);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    uniqueTags.push(clean);
+  }
+  if (uniqueTags.length === 0) return undefined;
+
+  const shown = uniqueTags.slice(0, 4).map((t) => t.toLowerCase());
+  if (language === "en") {
+    const joined =
+      shown.length === 1
+        ? shown[0]
+        : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
+    return `This multi-story briefing directly connects ${joined} across today's verified reports.`;
+  }
+  if (language === "ar") {
+    return `تربط هذه النشرة المتكاملة بين ملفات ${shown.join(" و")} استناداً إلى المعطيات الموثقة اليوم.`;
+  }
+  const joinedFr =
+    shown.length === 1
+      ? shown[0]
+      : `${shown.slice(0, -1).join(", ")} et ${shown[shown.length - 1]}`;
+  return `Ce journal relie directement les séquences du jour autour des enjeux vérifiés : ${joinedFr}.`;
+}
+
 export interface BuildDirectorCueParams {
   segmentText: string;
   role: EditorialNarrativeBeatRole;
@@ -497,6 +994,9 @@ export interface BuildDirectorCueParams {
   dossier: TraceableResearchDossier;
   facts?: PersistedExtractedFact[];
   quoteOnBeat?: { quote: string; speaker?: string; sourceLabel?: string };
+  category?: string;
+  previousBeat?: GeoBridgeBeatInput | null;
+  language?: EditorialNarrativeLanguage;
 }
 
 /**
@@ -514,6 +1014,9 @@ export function buildDirectorCueForSegment(
     dossier,
     facts = dossier.facts,
     quoteOnBeat,
+    category,
+    previousBeat,
+    language = "fr",
   } = params;
 
   const beatFacts =
@@ -679,8 +1182,42 @@ export function buildDirectorCueForSegment(
     rhythmPattern = "context-bridge";
   }
 
+  // 6. P4.2 Impact tag, geographic transition bridge, and strictly verified Key Stat Card
+  const impactTag = inferEditorialImpactTag({
+    text: segmentText,
+    title: dossier.title,
+    category,
+    facts: beatFacts.length > 0 ? beatFacts : facts,
+    language,
+  });
+
+  const geoBridge = previousBeat
+    ? buildGeographicTransitionBridge(
+        previousBeat,
+        {
+          text: segmentText,
+          title: dossier.title,
+          geoAnchor,
+          directorCue: { geoAnchor, mapFocus },
+          facts: beatFacts.length > 0 ? beatFacts : facts,
+          category,
+        },
+        language
+      )
+    : undefined;
+
+  const keyStatCard = extractVerifiedKeyStatCard({
+    text: segmentText,
+    facts: beatFacts.length > 0 ? beatFacts : undefined,
+    sourceLabel: pressCard?.publisher,
+    dossier,
+  });
+
   return {
     ...(geoAnchor ? { geoAnchor } : {}),
+    ...(geoBridge ? { geoBridge } : {}),
+    ...(impactTag ? { impactTag } : {}),
+    ...(keyStatCard ? { keyStatCard } : {}),
     kineticWords,
     ...(mapFocus ? { mapFocus } : {}),
     ...(pressCard ? { pressCard } : {}),

@@ -86,6 +86,7 @@ export interface SceneRenderContext {
   worldRoundupDate?: string;
   editorialLayoutMode?: EditorialLayoutMode;
   mapViewportRect?: SafeZoneRect;
+  brandLogoLeftX?: number;
 }
 
 export interface SceneTemplateRenderer<
