@@ -91,6 +91,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   openverse: "Openverse",
   wikimedia: "Wikimedia Commons",
   nasa: "NASA",
+  pexels: "Pexels",
   generated: "Génération IA",
 };
 

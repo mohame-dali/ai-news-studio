@@ -1,7 +1,7 @@
 import React, { FC, useEffect, useState } from "react";
 import { Alert, Button, Card, Flex, Input, List, Modal, Select, Tabs, Tag, Typography, message } from "antd";
-import { BgColorsOutlined, CheckCircleOutlined, EyeOutlined, SoundOutlined } from "@ant-design/icons";
-import { appConfigSchema, Config } from "@/types";
+import { BgColorsOutlined, CheckCircleOutlined, EyeOutlined, LayoutOutlined, SoundOutlined } from "@ant-design/icons";
+import { appConfigSchema, Config, EditorialLayoutMode } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
 import {
@@ -127,12 +127,32 @@ export const EditConfig: FC = () => {
     config?.config?.player
   );
 
+  const currentLayoutMode: EditorialLayoutMode | undefined =
+    config?.config?.player?.editorialLayoutMode;
+
   const handleStylePresetChange = (nextPreset: EditorialStylePresetId) => {
     if (!config?.config) return;
     const tokens = editorialStylePresets[nextPreset];
     const nextConfig = applyEditorialStylePresetToConfig(config.config, nextPreset);
     persistUpdatedConfig(nextConfig);
     message.success(`Style visuel défini sur « ${tokens.shortLabel} ».`);
+  };
+
+  const handleEditorialLayoutModeChange = (nextMode: EditorialLayoutMode) => {
+    if (!config?.config) return;
+    const nextConfig: Config = {
+      ...config.config,
+      player: {
+        ...config.config.player,
+        editorialLayoutMode: nextMode,
+      },
+    };
+    persistUpdatedConfig(nextConfig);
+    message.success(
+      nextMode === "broadcast-split"
+        ? "Mise en page « Broadcast Split 3 Tiers » activée."
+        : "Mise en page « Classique » activée."
+    );
   };
 
   const handleGlobalVoiceChange = (nextVoice: string) => {
@@ -217,6 +237,58 @@ export const EditConfig: FC = () => {
                         );
                       }
                     )}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+                    <span className="text-xs font-semibold flex items-center gap-1.5">
+                      <LayoutOutlined className="text-rose-600" /> Architecture 9:16 (player.editorialLayoutMode)
+                    </span>
+                    <Tag color={currentLayoutMode === "broadcast-split" ? "red" : "default"} className="text-[11px] m-0">
+                      {currentLayoutMode === "broadcast-split"
+                        ? "Broadcast Split 3 Tiers"
+                        : currentLayoutMode === "classic-bottom"
+                        ? "Classique"
+                        : "Auto (Broadcast Split sur Top 5 / 1 min)"}
+                    </Tag>
+                  </Flex>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {(
+                      [
+                        {
+                          id: "classic-bottom" as const,
+                          title: "Classique (Sous-titres en bas)",
+                          desc: "Scène pleine hauteur et sous-titres synchronisés dans la zone basse 9:16.",
+                        },
+                        {
+                          id: "broadcast-split" as const,
+                          title: "Broadcast Split 3 Tiers",
+                          desc: "Carte supérieure + sous-titres centraux mot actif + viewport B-roll 4,5 s / 2-up.",
+                        },
+                      ]
+                    ).map((opt) => {
+                      const isSelected = currentLayoutMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleEditorialLayoutModeChange(opt.id)}
+                          className={`text-left p-2.5 rounded-lg border transition-all cursor-pointer ${
+                            isSelected
+                              ? "border-rose-600 bg-rose-50/70 dark:bg-rose-950/30 ring-1 ring-rose-500"
+                              : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/60 hover:border-slate-400"
+                          }`}
+                        >
+                          <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                            {opt.title}
+                          </div>
+                          <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-snug">
+                            {opt.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 

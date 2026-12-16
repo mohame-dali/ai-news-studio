@@ -18,6 +18,7 @@ import {
   buildTimelineSpecFromManuscripts,
   DEFAULT_RENDER_FPS,
 } from "@/scenes/renderSpec";
+import { resolveSubBeatState } from "@/scenes/subBeatTimeline";
 import type { SceneGeometryCache } from "@/scenes/types";
 import {
   type AudioBufferLike,
@@ -275,6 +276,74 @@ export const VideofyPlayer: React.FC<Props> = ({
             bump();
           });
         }
+        const subAssets = seg.subBeatAssets || [];
+        for (const sub of subAssets) {
+          const subUrl = sub.url?.trim();
+          if (!subUrl || subUrl.startsWith("data:image/svg+xml")) continue;
+          const isSubVideo =
+            sub.mediaType === "video" ||
+            subUrl.includes(".mp4") ||
+            subUrl.includes(".webm");
+          if (isSubVideo) {
+            if (!loadedVideosRef.current.has(subUrl)) {
+              loadedVideosRef.current.set(subUrl, null);
+              const video = document.createElement("video");
+              video.crossOrigin = "anonymous";
+              video.muted = true;
+              video.playsInline = true;
+              video.loop = true;
+              video.preload = "auto";
+              video.src = subUrl;
+              const onReady = () => {
+                loadedVideosRef.current.set(subUrl, video);
+                bump();
+              };
+              video.addEventListener("loadeddata", onReady, { once: true });
+              video.addEventListener("canplay", onReady, { once: true });
+              video.addEventListener(
+                "error",
+                () => {
+                  const fallback = document.createElement("video");
+                  fallback.muted = true;
+                  fallback.playsInline = true;
+                  fallback.loop = true;
+                  fallback.preload = "auto";
+                  fallback.src = subUrl;
+                  fallback.addEventListener(
+                    "loadeddata",
+                    () => {
+                      loadedVideosRef.current.set(subUrl, fallback);
+                      bump();
+                    },
+                    { once: true }
+                  );
+                  fallback.load();
+                },
+                { once: true }
+              );
+              video.load();
+            }
+          } else if (!loadedImagesRef.current.has(subUrl)) {
+            loadedImagesRef.current.set(subUrl, null);
+            loadImg(subUrl, (img) => {
+              loadedImagesRef.current.set(subUrl, img);
+              bump();
+            });
+          }
+
+          const posterUrl = sub.posterUrl?.trim();
+          if (
+            posterUrl &&
+            !posterUrl.startsWith("data:image/svg+xml") &&
+            !loadedImagesRef.current.has(posterUrl)
+          ) {
+            loadedImagesRef.current.set(posterUrl, null);
+            loadImg(posterUrl, (img) => {
+              loadedImagesRef.current.set(posterUrl, img);
+              bump();
+            });
+          }
+        }
       }
     }
 
@@ -329,23 +398,59 @@ export const VideofyPlayer: React.FC<Props> = ({
     };
   }, [manuscripts, playerConfig?.logo, playerConfig?.channelLogoUrl]);
 
-  // Keep active B-roll <video> playing smoothly during preview playback
-  useEffect(() => {
-    const activeMedia = currentSegment
-      ? getRenderedMedia(currentSegment)[0] ??
-        (!isVectorOrDataScene(currentSegment) ? currentSegment.mainMedia : undefined)
-      : undefined;
+  const activeVideoUrlsSig = useMemo(() => {
+    if (!currentSegment) return "";
+    const urls = new Set<string>();
+    const activeMedia =
+      getRenderedMedia(currentSegment)[0] ??
+      (!isVectorOrDataScene(currentSegment) ? currentSegment.mainMedia : undefined);
     const activeUrl = getMediaAssetUrl(activeMedia);
+    if (
+      activeUrl &&
+      (activeMedia?.type === "video" ||
+        activeUrl.includes(".mp4") ||
+        activeUrl.includes(".webm"))
+    ) {
+      urls.add(activeUrl);
+    }
+    const subBeat = resolveSubBeatState(
+      currentSegment,
+      Math.max(0, currentTime - currentSegment.globalStart),
+      { durationSec: Math.max(0.1, currentSegment.globalEnd - currentSegment.globalStart) }
+    );
+    if (
+      subBeat.primaryAsset &&
+      (subBeat.primaryAsset.mediaType === "video" ||
+        subBeat.primaryAsset.url.includes(".mp4") ||
+        subBeat.primaryAsset.url.includes(".webm"))
+    ) {
+      urls.add(subBeat.primaryAsset.url);
+    }
+    if (
+      subBeat.mode === "2-up-split" &&
+      subBeat.secondaryAsset &&
+      (subBeat.secondaryAsset.mediaType === "video" ||
+        subBeat.secondaryAsset.url.includes(".mp4") ||
+        subBeat.secondaryAsset.url.includes(".webm"))
+    ) {
+      urls.add(subBeat.secondaryAsset.url);
+    }
+    return Array.from(urls).join("|");
+  }, [currentSegment, currentTime]);
+
+  // Keep active B-roll & sub-beat <video> elements playing smoothly during preview playback
+  useEffect(() => {
+    const activeSet = new Set(activeVideoUrlsSig ? activeVideoUrlsSig.split("|") : []);
 
     loadedVideosRef.current.forEach((vid, url) => {
       if (!vid) return;
-      if (isPlaying && url === activeUrl) {
+      if (isPlaying && activeSet.has(url)) {
         vid.play().catch(() => {});
       } else {
         vid.pause();
       }
     });
-  }, [isPlaying, currentSegment, assetRevision]);
+  }, [isPlaying, activeVideoUrlsSig, assetRevision]);
 
   // Cleanup owned custom-audio object URLs on unmount
   useEffect(() => {

@@ -37,6 +37,7 @@ export interface MediaProviderStatus {
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
+  pexels?: boolean;
   generated?: boolean;
 }
 
@@ -83,7 +84,9 @@ export interface MediaResult {
   attribution: string;
   author: string;
   thumbnail: string;
+  posterUrl?: string;
   duration?: number;
+  durationSec?: number;
   width?: number;
   height?: number;
   license?: string;
@@ -123,6 +126,7 @@ const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
   openverse: "Openverse",
   wikimedia: "Wikimedia Commons",
   nasa: "NASA",
+  pexels: "Pexels",
   generated: "Reconstitution visuelle (IA)",
 };
 
@@ -145,6 +149,7 @@ function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
     return "generated";
   }
   if (src.includes("nasa") || url.includes("nasa.gov") || url.includes("nasa_centre_spatial")) return "nasa";
+  if (src.includes("pexels") || url.includes("pexels.com")) return "pexels";
   if (src.includes("pixabay") || url.includes("pixabay.com")) return "pixabay";
   if (src.includes("unsplash") || url.includes("unsplash.com")) return "unsplash";
   if (src.includes("europeana") || url.includes("europeana.eu")) return "europeana";
@@ -162,6 +167,14 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
   const attribution =
     (item.attribution || "").trim() ||
     `${mediaType === "video" ? "Vidéo" : "Photo"} : ${item.author || "Créateur"} / ${license} / ${PROVIDER_DISPLAY_NAMES[provider]}`;
+  const durationSec =
+    typeof item.durationSec === "number" && Number.isFinite(item.durationSec)
+      ? item.durationSec
+      : typeof item.duration === "number" && Number.isFinite(item.duration)
+        ? item.duration
+        : undefined;
+  const posterUrl =
+    (item.posterUrl || (mediaType === "video" ? item.thumbnail : undefined) || "").trim() || undefined;
 
   return {
     provider,
@@ -172,6 +185,8 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
     attribution,
     sourceUrl,
     mediaType,
+    ...(typeof durationSec === "number" ? { durationSec } : {}),
+    ...(posterUrl ? { posterUrl } : {}),
     editorialUseAllowed: item.editorialUseAllowed ?? true,
     ...(provider === "generated" || item.provenance === "AI_RECONSTRUCTION" || item.generatedByAi
       ? {
@@ -210,6 +225,18 @@ function mapApiItemToMediaResult(
   const author = item.author || "Créateur non indiqué";
   const source = item.source || PROVIDER_DISPLAY_NAMES[provider];
   const mediaId = String(item.mediaId || item.id || item.url);
+  const durationSec =
+    typeof item.durationSec === "number" && Number.isFinite(item.durationSec)
+      ? item.durationSec
+      : typeof item.duration === "number" && Number.isFinite(item.duration)
+        ? item.duration
+        : undefined;
+  const posterUrl =
+    typeof item.posterUrl === "string" && item.posterUrl.trim()
+      ? item.posterUrl.trim()
+      : mediaType === "video" && typeof item.thumbnail === "string" && item.thumbnail.trim()
+        ? item.thumbnail.trim()
+        : undefined;
 
   return {
     id: item.id || mediaId,
@@ -232,8 +259,10 @@ function mapApiItemToMediaResult(
       item.attribution ||
       `${mediaType === "video" ? "Vidéo" : "Photo"} : ${author}${license ? ` / ${license}` : ""} / ${source}`,
     author,
-    thumbnail: item.thumbnail || item.url,
-    duration: item.duration,
+    thumbnail: item.thumbnail || posterUrl || item.url,
+    ...(posterUrl ? { posterUrl } : {}),
+    duration: durationSec ?? item.duration,
+    ...(typeof durationSec === "number" ? { durationSec } : {}),
     width: item.width,
     height: item.height,
     license,
@@ -599,6 +628,41 @@ export async function searchWikimediaMedia(query: string, limit = 10): Promise<M
   }
 }
 
+/**
+ * Searches commercial-safe open-source MP4/WebM video B-roll on Wikimedia Commons.
+ */
+export async function searchWikimediaVideos(query: string, limit = 8): Promise<MediaResult[]> {
+  if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
+  const cacheKeyQuery = `video::${cleanQuery}::${limit}`;
+
+  try {
+    const cached = await getCachedMediaSearch<MediaResult>("wikimedia", cacheKeyQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/wikimedia/videos?query=${encodeURIComponent(cleanQuery)}&limit=${limit}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.items) || data.items.length === 0) {
+      return [];
+    }
+
+    const mapped = (data.items as any[]).map((item) =>
+      mapApiItemToMediaResult({ ...item, mediaType: "video", type: "video" }, "wikimedia")
+    );
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("wikimedia", cacheKeyQuery, mapped);
+    }
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
 export async function searchPixabayMedia(
   query: string,
   options: { type?: "image" | "video" | "all"; limit?: number } = {}
@@ -744,6 +808,41 @@ export async function searchNasaMedia(query: string, limit = 8): Promise<MediaRe
     return mapped;
   } catch (err) {
     console.warn("[MediaService] NASA search failed:", err);
+    return [];
+  }
+}
+
+/**
+ * Searches Public Domain video B-roll from NASA Image & Video Library.
+ */
+export async function searchNasaVideos(query: string, limit = 6): Promise<MediaResult[]> {
+  if (!query || !query.trim()) return [];
+  const cleanQuery = query.trim();
+  const cacheKeyQuery = `video::${cleanQuery}::${limit}`;
+
+  try {
+    const cached = await getCachedMediaSearch<MediaResult>("nasa", cacheKeyQuery);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const endpoint = `/api/media/nasa?query=${encodeURIComponent(cleanQuery)}&mediaType=video&limit=${limit}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.items) || data.items.length === 0) {
+      return [];
+    }
+
+    const mapped = (data.items as any[]).map((item) =>
+      mapApiItemToMediaResult({ ...item, mediaType: "video", type: "video" }, "nasa")
+    );
+    if (mapped.length > 0) {
+      await setCachedMediaSearch("nasa", cacheKeyQuery, mapped);
+    }
+    return mapped;
+  } catch {
     return [];
   }
 }
@@ -1411,4 +1510,126 @@ export async function fetchMediaCollectionForSegments(
   }
 
   return results;
+}
+
+function isCommercialSafeSubBeatCandidate(item: MediaResult): boolean {
+  if (!item?.url || item.url.startsWith("data:image/svg+xml")) return false;
+  if (
+    item.provider === "generated" ||
+    item.provenance === "AI_RECONSTRUCTION" ||
+    item.generatedByAi === true
+  ) {
+    return false;
+  }
+  if (item.editorialUseAllowed === false) return false;
+  const lic = (item.license || "").toLowerCase();
+  if (/\b(?:nc|nd|non-?commercial|no-?derivatives?|all rights reserved|tous droits|copyright)\b/i.test(lic)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Acquires up to `maxAssetsPerSegment` (default 4) deduplicated open-source B-roll assets
+ * per segment, prioritizing verified Wikimedia/NASA/Pexels video clips before falling back to
+ * documentary images so each ~4.5s sub-beat window can switch cleanly.
+ */
+export async function fetchSubBeatMediaForSegments(
+  title: string,
+  sentences: string[],
+  articleText = "",
+  options: SegmentMediaAcquisitionOptions & { maxAssetsPerSegment?: number } = {}
+): Promise<MediaAsset[][]> {
+  const maxPerSeg = Math.max(1, Math.min(4, options.maxAssetsPerSegment ?? 4));
+  const articleKeywords = extractKeywords(title, articleText);
+  const usedUrls = new Set<string>();
+  const out: MediaAsset[][] = [];
+
+  for (let i = 0; i < sentences.length; i++) {
+    if (options.skipSegmentIndices?.has(i)) {
+      out.push([]);
+      continue;
+    }
+
+    const req = options.visualRequirements?.[i] || options.visualPlan?.requirements?.[i];
+    const sentence = sentences[i] || "";
+    const sentenceKeywords = extractKeywords(sentence);
+    const primaryQuery =
+      req?.searchQueries?.[0] ||
+      (sentenceKeywords.length > 0
+        ? `${sentenceKeywords[0]} ${articleKeywords[0] || ""}`.trim()
+        : articleKeywords.join(" ")) ||
+      title;
+    const entityNames = extractSegmentEntityNames(`${title} ${sentence}`, options.facts, req);
+
+    const videoProviders = (
+      options.providers && options.providers.length > 0
+        ? options.providers
+        : (["wikimedia", "nasa", "pixabay", "europeana", "pexels"] as MediaProviderId[])
+    ).filter((p) => p !== "generated");
+
+    const shouldTryNasaVideo =
+      options.storyArchetype === "TECH_SCIENCE_SOCIETY" ||
+      NASA_TOPIC_PATTERN.test(`${title} ${sentence}`) ||
+      entityNames.some((e) => NASA_TOPIC_PATTERN.test(e));
+
+    const videoPool: MediaResult[] = [];
+    try {
+      const [wikiVideos, unifiedVideos, nasaVideos] = await Promise.all([
+        videoProviders.includes("wikimedia") ? searchWikimediaVideos(primaryQuery, 6) : Promise.resolve([]),
+        searchUnifiedMedia(primaryQuery, {
+          providers: videoProviders,
+          type: "video",
+          limit: 6,
+          entity: entityNames[0],
+          archetype: options.storyArchetype || options.visualPlan?.storyArchetype,
+        }),
+        shouldTryNasaVideo || videoProviders.includes("nasa")
+          ? searchNasaVideos(primaryQuery, 4)
+          : Promise.resolve([]),
+      ]);
+      videoPool.push(...wikiVideos, ...(unifiedVideos.items || []), ...nasaVideos);
+    } catch {
+      // Offline / network errors degrade silently to image candidates
+    }
+
+    let imagePool: MediaResult[] = [];
+    try {
+      imagePool = await acquireMultiProviderMediaCandidates(
+        [
+          ...(req?.searchQueries || []),
+          primaryQuery,
+          ...(articleKeywords.length > 0 ? [articleKeywords.join(" ")] : []),
+        ],
+        {
+          providers: options.providers,
+          type: "image",
+          limit: 6,
+          storyArchetype: options.storyArchetype || options.visualPlan?.storyArchetype,
+          entityNames,
+          entityVaultManifest: options.entityVaultManifest,
+        }
+      );
+    } catch {
+      imagePool = [];
+    }
+
+    const prioritizedPool = [
+      ...dedupeMediaCandidatePool(videoPool).filter(isCommercialSafeSubBeatCandidate),
+      ...dedupeMediaCandidatePool(imagePool).filter(isCommercialSafeSubBeatCandidate),
+    ];
+
+    const segAssets: MediaAsset[] = [];
+    for (const candidate of prioritizedPool) {
+      if (segAssets.length >= maxPerSeg) break;
+      const urlKey = candidate.url.trim().toLowerCase();
+      if (!urlKey || usedUrls.has(urlKey)) continue;
+      usedUrls.add(urlKey);
+      segAssets.push(toNormalizedMediaAsset(candidate));
+    }
+
+    out.push(segAssets);
+  }
+
+  return out;
 }

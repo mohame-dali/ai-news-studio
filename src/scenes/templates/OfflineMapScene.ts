@@ -134,7 +134,7 @@ function buildCachedMapGeometry(
   context: SceneRenderContext,
   hasPressCard: boolean
 ): CachedMapGeometry {
-  const { width, height, safeZone } = context;
+  const { width, height, safeZone, mapViewportRect } = context;
   const regionFocus = inferRegionFocus(spec);
   const { lat, lon } = spec.location;
 
@@ -145,13 +145,20 @@ function buildCachedMapGeometry(
     ? (lat + spec.secondaryLocation.lat) / 2
     : lat;
 
-  const baseDim = Math.min(safeZone.width, safeZone.height);
+  const baseDim = mapViewportRect
+    ? Math.min(mapViewportRect.width, mapViewportRect.height) * 1.12
+    : Math.min(safeZone.width, safeZone.height);
   const zoomStart = Math.max(
     1,
     spec.location.zoomStart ?? (regionFocus === "france" ? 6 : regionFocus === "europe" ? 4 : 2)
   );
   const isMiddleSubtitle = context.segment.style === "middle";
-  const mapCenterY = hasPressCard
+  const mapCenterX = mapViewportRect
+    ? mapViewportRect.left + mapViewportRect.width / 2
+    : width / 2;
+  const mapCenterY = mapViewportRect
+    ? mapViewportRect.top + mapViewportRect.height * 0.56
+    : hasPressCard
     ? height * 0.54
     : isMiddleSubtitle
     ? height * 0.28
@@ -170,7 +177,7 @@ function buildCachedMapGeometry(
       .geoNaturalEarth1()
       .scale(baseDim * 0.34 * Math.min(2.2, zoomStart * 0.7))
       .center([centerLon * 0.35, centerLat * 0.35])
-      .translate([width / 2, mapCenterY]);
+      .translate([mapCenterX, mapCenterY]);
   } else {
     const scaleFactor =
       regionFocus === "france"
@@ -183,7 +190,7 @@ function buildCachedMapGeometry(
       .geoMercator()
       .center([centerLon, centerLat])
       .scale(Math.max(baseDim * 0.28, scaleFactor))
-      .translate([width / 2, mapCenterY]);
+      .translate([mapCenterX, mapCenterY]);
   }
 
   const pathGenerator = d3.geoPath(projection);
@@ -212,7 +219,7 @@ function buildCachedMapGeometry(
   }
 
   const primaryPt = (projection([lon, lat]) as [number, number] | null) || [
-    width / 2,
+    mapCenterX,
     mapCenterY,
   ];
   const secondaryPt = spec.secondaryLocation
@@ -402,14 +409,23 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     const theme = styleTokens.theme;
     const isE24 = stylePreset === "e24-modern";
 
-    const activePressCard = spec.pressCard || context.segment.directorCue?.pressCard;
+    const isBroadcastSplit =
+      context.editorialLayoutMode === "broadcast-split" ||
+      Boolean(context.mapViewportRect);
+    const mapViewport = context.mapViewportRect;
+    const activePressCard = isBroadcastSplit
+      ? undefined
+      : spec.pressCard || context.segment.directorCue?.pressCard;
     const hasPressCard = Boolean(activePressCard);
 
     const cacheKey = [
-      "offline-map-v2",
+      "offline-map-v3",
       stylePreset,
       width,
       height,
+      mapViewport
+        ? `vp-${mapViewport.left},${mapViewport.top},${mapViewport.width}x${mapViewport.height}`
+        : "vp-full",
       spec.location.lat.toFixed(4),
       spec.location.lon.toFixed(4),
       spec.location.zoomStart ?? 6,
@@ -427,20 +443,40 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       buildCachedMapGeometry(spec, context, hasPressCard)
     );
 
+    if (mapViewport) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(mapViewport.left, mapViewport.top, mapViewport.width, mapViewport.height);
+      ctx.clip();
+    }
+
     // 1. Textured topographical/ocean relief backdrop
+    const oceanCenterX = mapViewport
+      ? mapViewport.left + mapViewport.width * 0.5
+      : width * 0.5;
+    const oceanCenterY = mapViewport
+      ? mapViewport.top + mapViewport.height * 0.52
+      : height * (hasPressCard ? 0.56 : 0.44);
+    const oceanRadius = mapViewport
+      ? Math.max(mapViewport.width, mapViewport.height) * 0.78
+      : Math.max(width, height) * 0.78;
     const oceanGrad = ctx.createRadialGradient(
-      width * 0.5,
-      height * (hasPressCard ? 0.56 : 0.44),
-      width * 0.08,
-      width * 0.5,
-      height * 0.48,
-      Math.max(width, height) * 0.78
+      oceanCenterX,
+      oceanCenterY,
+      (mapViewport ? mapViewport.width : width) * 0.08,
+      oceanCenterX,
+      oceanCenterY,
+      oceanRadius
     );
     oceanGrad.addColorStop(0, isE24 ? "#1E2A4A" : "#163254");
     oceanGrad.addColorStop(0.55, isE24 ? "#121A33" : "#0b1e36");
     oceanGrad.addColorStop(1, isE24 ? "#070A16" : "#040a14");
     ctx.fillStyle = oceanGrad;
-    ctx.fillRect(0, 0, width, height);
+    if (mapViewport) {
+      ctx.fillRect(mapViewport.left, mapViewport.top, mapViewport.width, mapViewport.height);
+    } else {
+      ctx.fillRect(0, 0, width, height);
+    }
 
     // 2. Smooth interpolated camera pan & zoom using pre-projected Path2D geometry
     const eased =
@@ -573,17 +609,21 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
 
     // Subtle radial edge dimming over the terrain canvas
     const edgeDim = ctx.createRadialGradient(
-      width * 0.5,
-      height * 0.5,
-      Math.min(width, height) * 0.25,
-      width * 0.5,
-      height * 0.5,
-      Math.max(width, height) * 0.72
+      oceanCenterX,
+      oceanCenterY,
+      Math.min(mapViewport ? mapViewport.width : width, mapViewport ? mapViewport.height : height) * 0.25,
+      oceanCenterX,
+      oceanCenterY,
+      oceanRadius * 0.92
     );
     edgeDim.addColorStop(0, "rgba(0, 0, 0, 0)");
     edgeDim.addColorStop(1, "rgba(2, 6, 23, 0.42)");
     ctx.fillStyle = edgeDim;
-    ctx.fillRect(0, 0, width, height);
+    if (mapViewport) {
+      ctx.fillRect(mapViewport.left, mapViewport.top, mapViewport.width, mapViewport.height);
+    } else {
+      ctx.fillRect(0, 0, width, height);
+    }
 
     // Compute screen-space coordinates for pins after camera transform
     const toScreen = (pt: [number, number]): [number, number] => [
@@ -597,7 +637,16 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
 
     // 4. Deterministic dual pulsing radar rings + white-ringed red beacon marker
     const stageGrid = getSocialSafeZoneGrid(width, height, safeZone);
-    const stage = stageGrid.primaryStage;
+    const stage = mapViewport
+      ? {
+          left: Math.max(mapViewport.left + 32, stageGrid.primaryStage.left),
+          top: mapViewport.top + Math.round(mapViewport.height * 0.18),
+          right: Math.min(mapViewport.right - 32, stageGrid.primaryStage.right),
+          bottom: mapViewport.bottom - 12,
+          width: Math.max(120, Math.min(mapViewport.width - 64, stageGrid.primaryStage.width)),
+          height: Math.max(80, mapViewport.height - Math.round(mapViewport.height * 0.18) - 12),
+        }
+      : stageGrid.primaryStage;
     const clampedProgress = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
     const pulse1 = (clampedProgress * 2.2) % 1;
     const pulse2 = (clampedProgress * 2.2 + 0.5) % 1;
@@ -773,7 +822,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     );
 
     // 7. Framed Documentary Photo / 2-Panel Split / Circular Leader Portrait with leader line to map pin
-    if (hasBackdropPhoto && context.backgroundImage) {
+    if (!isBroadcastSplit && hasBackdropPhoto && context.backgroundImage) {
       const attributionText = formatSceneMediaAttribution(
         spec.mediaAttribution,
         spec.mediaLicense,
@@ -804,6 +853,10 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
         avoidRect: calloutRect,
         compactInset: true,
       });
+    }
+
+    if (mapViewport) {
+      ctx.restore();
     }
   },
 };

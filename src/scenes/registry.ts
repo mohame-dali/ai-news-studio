@@ -8,6 +8,7 @@ import {
 import type {
   EditorialCausalLink,
   EditorialImpactedGroup,
+  EditorialLayoutMode,
   NewsSceneSpec,
   PersistedExtractedFact,
   ResolvedStoryFormat,
@@ -514,6 +515,8 @@ export function buildSceneRenderContext(params: {
   worldRoundupHeadlines?: string[];
   worldRoundupDate?: string;
   stylePreset?: EditorialStylePresetId;
+  editorialLayoutMode?: EditorialLayoutMode;
+  mapViewportRect?: SceneRenderContext["mapViewportRect"];
 }): SceneRenderContext {
   const segmentDuration = Math.max(0.1, params.segmentEnd - params.segmentStart);
   const segmentTime = Math.max(0, params.currentTime - params.segmentStart);
@@ -556,6 +559,8 @@ export function buildSceneRenderContext(params: {
     activeStoryProgress: params.activeStoryProgress,
     worldRoundupHeadlines: params.worldRoundupHeadlines,
     worldRoundupDate: params.worldRoundupDate,
+    editorialLayoutMode: params.editorialLayoutMode ?? params.playerConfig?.editorialLayoutMode,
+    mapViewportRect: params.mapViewportRect,
   };
 }
 
@@ -590,7 +595,8 @@ export function renderBroadcastOverlayChrome(
 export function renderVisualSceneFrame(
   ctx: CanvasRenderingContext2D,
   spec: NewsSceneSpec,
-  context: SceneRenderContext
+  context: SceneRenderContext,
+  options?: { skipBroadcastChrome?: boolean }
 ): void {
   const sanitizedSpec = sanitizeSceneForCaptionParity(spec, context.cleanCaption);
   const renderer = sceneRegistry.get(sanitizedSpec.type) as
@@ -609,6 +615,10 @@ export function renderVisualSceneFrame(
       },
       context
     );
+  }
+
+  if (options?.skipBroadcastChrome) {
+    return;
   }
 
   const chromeOffset = drawBroadcastTvChrome(ctx, context);

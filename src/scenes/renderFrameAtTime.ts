@@ -12,6 +12,7 @@ import {
   isAiReconstructionMedia,
   isVectorOrDataScene,
 } from "@/lib/renderedMedia";
+import { resolveGeoPairFromText } from "@/lib/visualExtractors";
 import {
   estimateProportionalWordTimings,
   isTimedWordsCompatibleWithText,
@@ -26,6 +27,7 @@ import {
   drawBroadcastTvChrome,
   drawKineticSubtitles,
   drawMediaAttributionBadge,
+  drawProvenanceDisclosureBadge,
   drawSameStoryCutComposite,
   drawStoryWipeTransition,
   getCachedChannelLogo,
@@ -33,6 +35,7 @@ import {
   type SegmentTransitionState,
 } from "@/scenes/kineticTypography";
 import { formatSceneMediaAttribution } from "@/scenes/templates/framedMediaOverlay";
+import { offlineMapRenderer } from "@/scenes/templates/OfflineMapScene";
 import {
   buildSceneRenderContext,
   renderBroadcastOverlayChrome,
@@ -42,15 +45,22 @@ import {
 import {
   buildSegmentRenderSpec,
   DEFAULT_RENDER_FPS,
+  getBroadcastSplitGrid,
   getSocialSafeZoneGrid,
+  resolveEffectiveEditorialLayoutMode,
   sanitizeSceneForCaptionParity,
   type RenderSpec,
   type TimelineSpec,
 } from "@/scenes/renderSpec";
-import type { SceneGeometryCache } from "@/scenes/types";
+import { resolveSubBeatState } from "@/scenes/subBeatTimeline";
+import { seekVideoDeterministically } from "@/scenes/videoFrameSampler";
+import type { OfflineMapSceneSpec, SceneGeometryCache, SceneRenderContext } from "@/scenes/types";
 import type { TtsWord } from "@/services/ttsService";
 import type {
   BlurRegion,
+  BroadcastNewsCategory,
+  EditorialLayoutMode,
+  MediaAsset,
   MediaAssetType,
   NewsSceneSpec,
   PlayerConfig,
@@ -78,6 +88,7 @@ export interface RenderFrameAtTimeOptions {
   sceneCache: SceneGeometryCache;
   outgoingCanvas?: HTMLCanvasElement | null;
   syncVideoElementTime?: boolean;
+  editorialLayoutMode?: EditorialLayoutMode;
 }
 
 export interface RenderFrameResult {
@@ -234,6 +245,178 @@ function drawBlurredRegions(
   }
 }
 
+function drawCoverElementInRect(
+  ctx: CanvasRenderingContext2D,
+  elem: HTMLImageElement | HTMLVideoElement,
+  rect: { x: number; y: number; width: number; height: number },
+  options: {
+    kenBurnsScale?: number;
+    hotspot?: { x: number; y: number };
+    blurRegions?: BlurRegion[];
+  }
+): boolean {
+  const isVideo = "videoWidth" in elem;
+  const mediaW = isVideo ? (elem as HTMLVideoElement).videoWidth : (elem as HTMLImageElement).naturalWidth;
+  const mediaH = isVideo ? (elem as HTMLVideoElement).videoHeight : (elem as HTMLImageElement).naturalHeight;
+  if (!mediaW || !mediaH || mediaW <= 0 || mediaH <= 0) {
+    return false;
+  }
+
+  const kbScale = Math.max(1, options.kenBurnsScale ?? 1.03);
+  const mediaRatio = mediaW / mediaH;
+  const rectRatio = rect.width / Math.max(1, rect.height);
+  let baseW = rect.width;
+  let baseH = rect.height;
+  if (mediaRatio > rectRatio) {
+    baseW = rect.height * mediaRatio;
+  } else {
+    baseH = rect.width / mediaRatio;
+  }
+  const renderW = baseW * kbScale;
+  const renderH = baseH * kbScale;
+  const hsX = options.hotspot?.x ?? 0.5;
+  const hsY = options.hotspot?.y ?? 0.5;
+  const anchorX = (hsX - 0.5) * renderW;
+  const anchorY = (hsY - 0.5) * renderH;
+  const drawX = rect.x + rect.width / 2 - renderW / 2 - anchorX * 0.3;
+  const drawY = rect.y + rect.height / 2 - renderH / 2 - anchorY * 0.3;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.width, rect.height);
+  ctx.clip();
+  try {
+    ctx.drawImage(elem, drawX, drawY, renderW, renderH);
+    if (options.blurRegions?.length) {
+      drawBlurredRegions(ctx, elem, drawX, drawY, renderW, renderH, options.blurRegions);
+    }
+  } catch {
+    ctx.restore();
+    return false;
+  }
+  ctx.restore();
+  return true;
+}
+
+function drawSubBeatAssetInRect(
+  ctx: CanvasRenderingContext2D,
+  asset: MediaAsset,
+  rect: { x: number; y: number; width: number; height: number },
+  params: {
+    localTimeSec: number;
+    kenBurnsScale: number;
+    syncVideoElementTime: boolean;
+    loadedImages?: Map<string, HTMLImageElement | null>;
+    loadedVideos?: Map<string, HTMLVideoElement | null>;
+    blurRegions?: BlurRegion[];
+  }
+): boolean {
+  const url = asset.url?.trim();
+  if (!url || url.startsWith("data:image/svg+xml")) {
+    return false;
+  }
+  const isVideo =
+    asset.mediaType === "video" || url.includes(".mp4") || url.includes(".webm");
+  if (isVideo) {
+    const vid = params.loadedVideos?.get(url) ?? null;
+    if (vid && (vid.readyState >= 2 || vid.videoWidth > 0)) {
+      seekVideoDeterministically(vid, params.localTimeSec, {
+        durationSec: asset.durationSec,
+        syncCurrentTime: params.syncVideoElementTime,
+      });
+      if (
+        drawCoverElementInRect(ctx, vid, rect, {
+          kenBurnsScale: params.kenBurnsScale,
+          blurRegions: params.blurRegions,
+        })
+      ) {
+        return true;
+      }
+    }
+    const posterUrl = asset.posterUrl?.trim();
+    if (posterUrl) {
+      const posterImg = params.loadedImages?.get(posterUrl) ?? null;
+      if (
+        posterImg &&
+        posterImg.naturalWidth > 0 &&
+        drawCoverElementInRect(ctx, posterImg, rect, {
+          kenBurnsScale: params.kenBurnsScale,
+          blurRegions: params.blurRegions,
+        })
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const img = params.loadedImages?.get(url) ?? null;
+  if (img && img.naturalWidth > 0) {
+    return drawCoverElementInRect(ctx, img, rect, {
+      kenBurnsScale: params.kenBurnsScale,
+      blurRegions: params.blurRegions,
+    });
+  }
+  return false;
+}
+
+function formatSubBeatAttributionText(asset?: MediaAsset | null): string {
+  if (!asset) return "";
+  const prefix = asset.mediaType === "video" ? "Vidéo" : "Photo";
+  const rawAttr = (asset.attribution || asset.provider || "Archive")
+    .replace(/\s+/g, " ")
+    .trim();
+  const hasPrefix = /^(?:photo|vid[ée]o)\s*:/i.test(rawAttr);
+  const credit = rawAttr.length > 42 ? `${rawAttr.slice(0, 41)}…` : rawAttr;
+  const license = asset.license?.trim();
+  const withPrefix = hasPrefix ? credit : `${prefix} : ${credit}`;
+  return license && !withPrefix.toLowerCase().includes(license.toLowerCase())
+    ? `${withPrefix} (${license})`
+    : withPrefix;
+}
+
+function drawBroadcastSplitAttributionPill(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  pos: { x: number; y: number },
+  viewport: { left: number; top: number; right: number; bottom: number; width: number; height: number }
+): void {
+  const clean = text.trim();
+  if (!clean) return;
+  const fontSize = Math.max(12, Math.round(viewport.width * 0.019));
+  const padX = Math.round(fontSize * 0.8);
+  const padY = Math.round(fontSize * 0.42);
+  const pillH = fontSize + padY * 2;
+
+  ctx.save();
+  ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  const textW = ctx.measureText(clean).width;
+  const maxW = Math.max(120, viewport.right - pos.x - 16);
+  const pillW = Math.min(maxW, Math.max(fontSize * 4, Math.ceil(textW) + padX * 2));
+  const pillX = Math.max(viewport.left + 12, pos.x);
+  const pillY = Math.min(
+    viewport.bottom - pillH - 8,
+    Math.max(viewport.top + 8, pos.y - pillH / 2)
+  );
+
+  ctx.fillStyle = "rgba(11, 15, 25, 0.86)";
+  ctx.beginPath();
+  ctx.roundRect(pillX, pillY, pillW, pillH, 8);
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.rect(pillX, pillY, pillW - padX * 0.4, pillH);
+  ctx.clip();
+  ctx.fillStyle = "#F8FAFC";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(clean, pillX + padX, pillY + pillH / 2 + 0.5);
+  ctx.restore();
+}
+
 /**
  * Shared deterministic frame renderer used identically by BOTH live preview playback
  * (VideofyPlayer) and offline export frame-sequence rendering (videoExportRecorder).
@@ -279,6 +462,13 @@ export function renderFrameAtTime(
 
   const slot = slots[segIdx];
   const seg = slot.segment;
+  const parentManuscript = manuscripts[slot.tabIndex];
+  const effectiveLayoutMode = resolveEffectiveEditorialLayoutMode({
+    explicitMode: options.editorialLayoutMode,
+    playerConfig,
+    manuscript: parentManuscript,
+    segment: seg,
+  });
   const clampedTime = Math.max(0, timeSec);
 
   const activeMedia =
@@ -295,6 +485,7 @@ export function renderFrameAtTime(
     transitionDuration,
     stylePreset: effectiveStylePreset,
     media: activeMedia,
+    editorialLayoutMode: effectiveLayoutMode,
   });
 
   const segDuration = Math.max(0.1, renderSpec.endAt - renderSpec.startFrom);
@@ -343,7 +534,6 @@ export function renderFrameAtTime(
       (imgElem && imgElem.naturalWidth > 0)
   );
 
-  const parentManuscript = manuscripts[slot.tabIndex];
   const parentReasoning = parentManuscript?.meta?.editorialIntelligence?.reasoning;
   const rawResolvedScene = resolveSceneFromSegment(seg, {
     cleanCaption,
@@ -514,6 +704,7 @@ export function renderFrameAtTime(
     activeStoryProgress,
     worldRoundupHeadlines,
     worldRoundupDate,
+    editorialLayoutMode: effectiveLayoutMode,
   });
 
   const isActiveAiMedia = isAiReconstructionMedia(activeMedia);
@@ -525,6 +716,403 @@ export function renderFrameAtTime(
     : null;
 
   const hasActiveMediaRender = !resolvedScene && hasRealExternalMedia;
+
+  if (effectiveLayoutMode === "broadcast-split") {
+    const splitGrid = getBroadcastSplitGrid(width, height, sceneContext.safeZone);
+    const subBeat = resolveSubBeatState(seg, segTime, { durationSec: segDuration });
+
+    ctx.fillStyle = "#0B0F19";
+    ctx.fillRect(0, 0, width, height);
+
+    const isCutTransition = transitionState.active && transitionState.kind === "cut";
+    if (isCutTransition) {
+      const easeOut = 1 - Math.pow(1 - transitionState.progress, 3);
+      const slideX = Math.round((1 - easeOut) * width * 0.035);
+      ctx.save();
+      ctx.translate(slideX, 0);
+    }
+
+    // Tier 1: Upper Map Stage (y: 120..890)
+    const fallbackGeo =
+      resolvedScene?.type === "offline-map"
+        ? null
+        : resolveGeoPairFromText({
+            text: `${parentManuscript?.meta?.title || ""} ${cleanCaption}`,
+            facts: parentReasoning?.traceableFacts,
+            category: seg.category as BroadcastNewsCategory,
+          });
+    const tier1MapSpec: OfflineMapSceneSpec =
+      resolvedScene?.type === "offline-map"
+        ? resolvedScene
+        : fallbackGeo
+        ? {
+            type: "offline-map",
+            provenance: "PUBLIC_DATA",
+            location: {
+              lat: fallbackGeo.primary.lat,
+              lon: fallbackGeo.primary.lon,
+              zoomStart: fallbackGeo.zoomStart,
+            },
+            ...(fallbackGeo.secondary
+              ? {
+                  secondaryLocation: {
+                    lat: fallbackGeo.secondary.lat,
+                    lon: fallbackGeo.secondary.lon,
+                  },
+                  secondaryLabel: fallbackGeo.secondary.placeName,
+                }
+              : {}),
+            placeName: fallbackGeo.primary.placeName,
+            countryCode: fallbackGeo.primary.countryCode,
+            regionFocus: fallbackGeo.regionFocus,
+          }
+        : {
+            type: "offline-map",
+            provenance: "PUBLIC_DATA",
+            location: { lat: 48.8566, lon: 2.3522, zoomStart: 5.5 },
+            placeName: "France",
+            countryCode: "FR",
+            regionFocus: "france",
+          };
+
+    const tier1Context: SceneRenderContext = {
+      ...sceneContext,
+      editorialLayoutMode: "broadcast-split",
+      mapViewportRect: splitGrid.upperMapZone,
+    };
+    offlineMapRenderer.render(ctx, sanitizeSceneForCaptionParity(tier1MapSpec, cleanCaption) as OfflineMapSceneSpec, tier1Context);
+
+    // Subtle crisp horizon divider at bottom edge of Tier 1 map stage
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, splitGrid.upperMapZone.bottom);
+    ctx.lineTo(width, splitGrid.upperMapZone.bottom);
+    ctx.stroke();
+    ctx.restore();
+
+    // Tier 3: Lower Documentary Viewport (y: 1055..1675, 960px wide, 18px radius, 3px #FFFFFF border)
+    const lv = splitGrid.lowerViewportZone;
+    const viewportRect = {
+      x: lv.left,
+      y: lv.top,
+      width: lv.width,
+      height: lv.height,
+    };
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(lv.left, lv.top, lv.width, lv.height, splitGrid.lowerViewportRadius);
+    ctx.clip();
+
+    ctx.fillStyle = "#0F172A";
+    ctx.fillRect(lv.left, lv.top, lv.width, lv.height);
+
+    let drewSplitPrimary = false;
+    let activeAttrText = "";
+    const primaryBlurRegions = seg.blurRegions;
+
+    if (
+      subBeat.mode === "2-up-split" &&
+      subBeat.primaryAsset &&
+      subBeat.secondaryAsset
+    ) {
+      const halfW = lv.width / 2;
+      const leftRect = { x: lv.left, y: lv.top, width: halfW, height: lv.height };
+      const rightRect = { x: lv.left + halfW, y: lv.top, width: halfW, height: lv.height };
+
+      const leftOk = drawSubBeatAssetInRect(ctx, subBeat.primaryAsset, leftRect, {
+        localTimeSec: subBeat.localTimeSec,
+        kenBurnsScale: subBeat.kenBurnsScale,
+        syncVideoElementTime,
+        loadedImages,
+        loadedVideos,
+        blurRegions: primaryBlurRegions,
+      });
+
+      const slideEase = 1 - Math.pow(1 - subBeat.slideInProgress, 3);
+      const slideOffsetX = (1 - slideEase) * halfW;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(rightRect.x, rightRect.y, rightRect.width, rightRect.height);
+      ctx.clip();
+      ctx.translate(slideOffsetX, 0);
+      const rightOk = drawSubBeatAssetInRect(ctx, subBeat.secondaryAsset, rightRect, {
+        localTimeSec: subBeat.localTimeSec,
+        kenBurnsScale: 1 + (subBeat.kenBurnsScale - 1) * 0.85,
+        syncVideoElementTime,
+        loadedImages,
+        loadedVideos,
+      });
+      if (!rightOk && leftOk) {
+        drawSubBeatAssetInRect(ctx, subBeat.primaryAsset, rightRect, {
+          localTimeSec: subBeat.localTimeSec,
+          kenBurnsScale: subBeat.kenBurnsScale + 0.03,
+          syncVideoElementTime,
+          loadedImages,
+          loadedVideos,
+        });
+      }
+      ctx.restore();
+
+      if (leftOk || rightOk) {
+        ctx.save();
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = subBeat.dividerWidthPx;
+        ctx.beginPath();
+        ctx.moveTo(lv.left + halfW, lv.top);
+        ctx.lineTo(lv.left + halfW, lv.bottom);
+        ctx.stroke();
+        ctx.restore();
+        drewSplitPrimary = true;
+        activeAttrText = formatSubBeatAttributionText(
+          leftOk ? subBeat.primaryAsset : subBeat.secondaryAsset
+        );
+      }
+    }
+
+    if (!drewSplitPrimary && subBeat.primaryAsset) {
+      drewSplitPrimary = drawSubBeatAssetInRect(ctx, subBeat.primaryAsset, viewportRect, {
+        localTimeSec: subBeat.localTimeSec,
+        kenBurnsScale: subBeat.kenBurnsScale,
+        syncVideoElementTime,
+        loadedImages,
+        loadedVideos,
+        blurRegions: primaryBlurRegions,
+      });
+      if (drewSplitPrimary) {
+        activeAttrText = formatSubBeatAttributionText(subBeat.primaryAsset);
+      }
+    }
+
+    if (!drewSplitPrimary && videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) {
+      seekVideoDeterministically(videoElem, segTime, { syncCurrentTime: syncVideoElementTime });
+      drewSplitPrimary = drawCoverElementInRect(ctx, videoElem, viewportRect, {
+        kenBurnsScale: subBeat.kenBurnsScale,
+        hotspot: renderSpec.hotspot,
+        blurRegions: primaryBlurRegions,
+      });
+      if (drewSplitPrimary) {
+        activeAttrText = formatMediaAttributionText(activeMedia);
+      }
+    }
+
+    if (!drewSplitPrimary && imgElem && imgElem.naturalWidth > 0) {
+      drewSplitPrimary = drawCoverElementInRect(ctx, imgElem, viewportRect, {
+        kenBurnsScale: subBeat.kenBurnsScale,
+        hotspot: renderSpec.hotspot,
+        blurRegions: primaryBlurRegions,
+      });
+      if (drewSplitPrimary) {
+        activeAttrText = formatMediaAttributionText(activeMedia);
+      }
+    }
+
+    if (!drewSplitPrimary && scenePrimaryImg && scenePrimaryImg.naturalWidth > 0) {
+      drewSplitPrimary = drawCoverElementInRect(ctx, scenePrimaryImg, viewportRect, {
+        kenBurnsScale: subBeat.kenBurnsScale,
+        blurRegions: primaryBlurRegions,
+      });
+      if (drewSplitPrimary && sceneMediaSpec) {
+        activeAttrText = formatSceneMediaAttribution(
+          sceneMediaSpec.mediaAttribution,
+          sceneMediaSpec.mediaLicense,
+          sceneMediaSpec.sourceLabel
+        );
+      }
+    }
+
+    if (!drewSplitPrimary && resolvedScene && resolvedScene.type !== "offline-map") {
+      const stage = socialGrid.primaryStage;
+      const scaleFit = Math.min(lv.width / Math.max(1, width), lv.height / Math.max(1, stage.height));
+      const stageCx = stage.left + stage.width / 2;
+      const stageCy = stage.top + stage.height / 2;
+      const lvCx = lv.left + lv.width / 2;
+      const lvCy = lv.top + lv.height / 2;
+      ctx.save();
+      ctx.translate(lvCx, lvCy);
+      ctx.scale(scaleFit, scaleFit);
+      ctx.translate(-stageCx, -stageCy);
+      renderVisualSceneFrame(ctx, resolvedScene, sceneContext, { skipBroadcastChrome: true });
+      ctx.restore();
+      if ("sourceLabel" in resolvedScene && resolvedScene.sourceLabel) {
+        activeAttrText = resolvedScene.sourceLabel;
+      }
+    } else if (!drewSplitPrimary) {
+      const grad = ctx.createLinearGradient(lv.left, lv.top, lv.right, lv.bottom);
+      grad.addColorStop(0, "#1E293B");
+      grad.addColorStop(1, "#0B0F19");
+      ctx.fillStyle = grad;
+      ctx.fillRect(lv.left, lv.top, lv.width, lv.height);
+    }
+
+    ctx.restore();
+
+    // 3px crisp #FFFFFF rounded container border around Tier 3 viewport
+    ctx.save();
+    ctx.lineWidth = splitGrid.lowerViewportBorderWidth;
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.beginPath();
+    ctx.roundRect(lv.left, lv.top, lv.width, lv.height, splitGrid.lowerViewportRadius);
+    ctx.stroke();
+    ctx.restore();
+
+    const fallbackLegal = formatMediaAttributionText(activeMedia);
+    const effectiveSplitAttr = activeAttrText || (drewSplitPrimary ? fallbackLegal : "");
+    if (effectiveSplitAttr) {
+      drawBroadcastSplitAttributionPill(
+        ctx,
+        effectiveSplitAttr,
+        splitGrid.attributionPos,
+        lv
+      );
+    }
+
+    if (isCutTransition) {
+      ctx.restore();
+    }
+
+    // Top scrim + Broadcast Chrome + Progress Bars + Brand Logo (leaving y 1700..1920 clear)
+    const topScrimH = Math.min(splitGrid.upperMapZone.top + 80, height * styleTokens.scrim.topHeightRatio);
+    const topGrad = ctx.createLinearGradient(0, 0, 0, topScrimH);
+    topGrad.addColorStop(0, `rgba(0,0,0,${styleTokens.scrim.topStartAlpha})`);
+    topGrad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = topGrad;
+    ctx.fillRect(0, 0, width, topScrimH);
+
+    const chromeOffset = drawBroadcastTvChrome(ctx, sceneContext);
+    const disclosureSpec =
+      overlayDisclosureSpec ||
+      (resolvedScene &&
+      (resolvedScene.provenance === "AI_RECONSTRUCTION" ||
+        ("isAiGenerated" in resolvedScene && resolvedScene.isAiGenerated) ||
+        ("aiProvenance" in resolvedScene && Boolean(resolvedScene.aiProvenance)))
+        ? resolvedScene
+        : null);
+    if (disclosureSpec) {
+      drawProvenanceDisclosureBadge(
+        ctx,
+        disclosureSpec.provenance === "AI_RECONSTRUCTION" ||
+          ("isAiGenerated" in disclosureSpec && disclosureSpec.isAiGenerated) ||
+          ("aiProvenance" in disclosureSpec && Boolean(disclosureSpec.aiProvenance))
+          ? "AI_RECONSTRUCTION"
+          : disclosureSpec.provenance,
+        sceneContext.safeZone,
+        width,
+        disclosureSpec.sourceLabel,
+        chromeOffset,
+        effectiveStylePreset
+      );
+    }
+
+    // Tier 2: Center High-Contrast Active-Word Subtitles (y: 905..1035)
+    const renderedSplitSubBox = cleanCaption.trim()
+      ? drawKineticSubtitles(ctx, {
+          text: cleanCaption,
+          words: segWords,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          canvasWidth: width,
+          canvasHeight: height,
+          placement: "middle",
+          motionPreset,
+          stylePreset: effectiveStylePreset,
+          editorialLayoutMode: "broadcast-split",
+          textColor: "#FFFFFF",
+          highlightColor: "#EF4444",
+          phraseWindow: { minWords: 3, maxWords: 5 },
+        })
+      : null;
+
+    if (transitionState.active) {
+      if (transitionState.kind === "cut" && outgoingCanvas) {
+        drawSameStoryCutComposite(ctx, outgoingCanvas, width, height, transitionState.progress);
+      } else if (transitionState.kind === "story-wipe") {
+        drawStoryWipeTransition(ctx, {
+          width,
+          height,
+          safeZone: sceneContext.safeZone,
+          progress: transitionState.progress,
+          fromStoryNumber: transitionState.fromStoryNumber,
+          toStoryNumber: transitionState.toStoryNumber,
+          toCategory: transitionState.toCategory,
+          outgoingCanvas,
+          stylePreset: effectiveStylePreset,
+        });
+      }
+      drawBroadcastTvChrome(ctx, sceneContext);
+    }
+
+    // Top progress bars
+    const progressActiveBg = isE24Style
+      ? styleTokens.theme.accent.alertRed
+      : playerConfig?.colors?.progress?.active?.background || styleTokens.theme.accent.alertRed;
+    const progressInactiveBg = isE24Style
+      ? "rgba(2, 2, 6, 0.55)"
+      : playerConfig?.colors?.progress?.inactive?.background || "rgba(0,0,0,0.5)";
+
+    const barMargin = width * 0.04;
+    const barTop = height * 0.025;
+    const barHeight = height * 0.006;
+    const availableW = width - barMargin * 2;
+    const barCount = Math.max(1, slots.length);
+    const barGap = width * 0.012;
+    const barW = (availableW - barGap * (barCount - 1)) / barCount;
+
+    slots.forEach((s, idx) => {
+      const sDur = Math.max(0.1, s.globalEnd - s.globalStart);
+      const isDone = clampedTime >= s.globalEnd;
+      const isCur = clampedTime >= s.globalStart && clampedTime < s.globalEnd;
+      const fill = isDone ? 1 : isCur ? (clampedTime - s.globalStart) / sDur : 0;
+      const barX = barMargin + idx * (barW + barGap);
+
+      ctx.fillStyle = progressInactiveBg;
+      ctx.beginPath();
+      ctx.roundRect(barX, barTop, barW, barHeight, barHeight / 2);
+      ctx.fill();
+
+      if (fill > 0) {
+        ctx.fillStyle = progressActiveBg;
+        ctx.beginPath();
+        ctx.roundRect(barX, barTop, barW * Math.min(1, fill), barHeight, barHeight / 2);
+        ctx.fill();
+      }
+    });
+
+    if (showLogo && brandLogoImage && brandLogoImage.naturalWidth > 0 && brandLogoImage.naturalHeight > 0) {
+      const headerZone = socialGrid.topHeader;
+      const maxLogoH = Math.min(height * 0.045, headerZone.height * 0.48);
+      const rawLogoW = (brandLogoImage.naturalWidth / brandLogoImage.naturalHeight) * maxLogoH;
+      const maxLogoW = headerZone.width * 0.28;
+      const logoW = Math.min(maxLogoW, rawLogoW);
+      const logoH =
+        rawLogoW > maxLogoW
+          ? (brandLogoImage.naturalHeight / brandLogoImage.naturalWidth) * logoW
+          : maxLogoH;
+      const logoX = headerZone.right - logoW;
+      const logoY = Math.max(
+        headerZone.top,
+        Math.min(headerZone.bottom - logoH, barTop + barHeight + height * 0.02)
+      );
+      ctx.drawImage(brandLogoImage, logoX, logoY, logoW, logoH);
+    }
+
+    return {
+      segmentIndex: segIdx,
+      segmentId: slot.segmentId,
+      tabIndex: slot.tabIndex,
+      timeSec: clampedTime,
+      progress,
+      renderSpec,
+      resolvedScene,
+      hasActiveMediaRender: drewSplitPrimary,
+      attributionText: effectiveSplitAttr,
+      subtitleBox: renderedSplitSubBox,
+      transitionState,
+    };
+  }
+
   const isCutTransition = transitionState.active && transitionState.kind === "cut";
   if (isCutTransition) {
     const easeOut = 1 - Math.pow(1 - transitionState.progress, 3);

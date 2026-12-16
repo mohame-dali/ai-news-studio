@@ -5,6 +5,7 @@ import {
   DurationOption,
   EditionBroadcastStyle,
   EditionMetadata,
+  EditorialLayoutMode,
   NewsCategory,
   RankedNewsItem,
   Tab,
@@ -234,6 +235,12 @@ export function buildStoryTabFromResult(
     result.appliedStoryFormat || result.manuscript.meta.appliedStoryFormat;
   const resolvedBroadcastStyle =
     result.broadcastStyle || result.manuscript.meta.broadcastStyle;
+  const resolvedEditorialLayoutMode: EditorialLayoutMode | undefined =
+    result.editorialLayoutMode ||
+    result.manuscript.meta.editorialLayoutMode ||
+    (resolvedBroadcastStyle === "TOP_5_24H" || resolvedBroadcastStyle === "ONE_MINUTE_BRIEF"
+      ? "broadcast-split"
+      : undefined);
 
   const uniqueId = `tab-${result.projectId}-${orderIndex}-${Date.now()}`;
   const cleanedManuscript = {
@@ -245,6 +252,7 @@ export function buildStoryTabFromResult(
       storyFormatMode: resolvedStoryFormatMode,
       ...(resolvedAppliedFormat ? { appliedStoryFormat: resolvedAppliedFormat } : {}),
       ...(resolvedBroadcastStyle ? { broadcastStyle: resolvedBroadcastStyle } : {}),
+      ...(resolvedEditorialLayoutMode ? { editorialLayoutMode: resolvedEditorialLayoutMode } : {}),
       sources: [
         ...(result.manuscript.meta.sources || []),
         ...clusterArticles
@@ -555,6 +563,11 @@ export async function assembleDailyEdition(params: {
       ...brand.config.player,
     };
   }
+  const editionLayoutMode: EditorialLayoutMode | undefined =
+    baseConfig.player?.editorialLayoutMode ||
+    (broadcastStyle === "TOP_5_24H" || broadcastStyle === "ONE_MINUTE_BRIEF"
+      ? "broadcast-split"
+      : undefined);
   baseConfig.manuscript.script_prompt = prompt || brand.scriptPrompt || baseConfig.manuscript.script_prompt;
 
   const targetStories =
@@ -730,6 +743,7 @@ export async function assembleDailyEdition(params: {
         durationOption,
         editorialFormat: "LE_JOUR_EN_CLAIR",
         ...(broadcastStyle ? { broadcastStyle } : {}),
+        ...(editionLayoutMode ? { editorialLayoutMode: editionLayoutMode } : {}),
         ...(typeof basePerStoryWords === "number" ? { targetStoryWords: basePerStoryWords } : {}),
         ...(story.claimsRequiringVerification && story.claimsRequiringVerification.length > 0
           ? { claimsRequiringVerification: story.claimsRequiringVerification }
@@ -807,6 +821,7 @@ export async function assembleDailyEdition(params: {
     editionTitle: finalTitle,
     editorialFormat: "LE_JOUR_EN_CLAIR",
     ...(broadcastStyle ? { broadcastStyle } : {}),
+    ...(editionLayoutMode ? { editorialLayoutMode: editionLayoutMode } : {}),
     storyCount: finalTabs.length,
     selectedCategories,
     ...(worldRoundupKicker ? { worldRoundupKicker } : {}),

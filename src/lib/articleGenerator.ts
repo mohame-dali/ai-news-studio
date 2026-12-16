@@ -8,10 +8,12 @@ import {
   EditorialBeats,
   EditorialFormatId,
   EditorialIntelligenceBundle,
+  EditorialLayoutMode,
   EditorialNarrativeBeatRole,
   EditorialReasoningAnalysis,
   HybridEditorialFormatMode,
   ManuscriptType,
+  MediaAsset,
   MediaAssetType,
   MediaOrientation,
   MediaProviderId,
@@ -48,7 +50,11 @@ import {
   isSensitiveTopic,
 } from "./constants";
 import { resolveDefaultOllamaModel } from "@/config/ollamaConfig";
-import { fetchMediaCollectionForSegments, MediaResult } from "@/services/mediaService";
+import {
+  fetchMediaCollectionForSegments,
+  fetchSubBeatMediaForSegments,
+  MediaResult,
+} from "@/services/mediaService";
 import {
   buildFactGroundedFallbackScript,
   evaluateScriptQuality,
@@ -298,6 +304,7 @@ export interface GenerateManuscriptOptions {
   teaseStoryTitle?: string;
   includePunchyClosing?: boolean;
   orientation?: MediaOrientation;
+  editorialLayoutMode?: EditorialLayoutMode;
   usedExactKeys?: Set<string>;
   usedNearKeys?: Set<string>;
   mediaProviders?: MediaProviderId[];
@@ -1182,6 +1189,7 @@ export async function generateManuscriptFromInput(
   visualPlan?: StoryVisualPlan;
   broadcastCategory?: BroadcastNewsCategory;
   broadcastStyle?: EditionBroadcastStyle;
+  editorialLayoutMode?: EditorialLayoutMode;
   storyFormatMode?: HybridEditorialFormatMode;
   appliedStoryFormat?: ResolvedStoryFormat;
 }> {
@@ -1516,6 +1524,12 @@ export async function generateManuscriptFromInput(
     (config?.exportDefaults?.exportType === "Horizontal" ? "landscape" : "portrait");
 
   const broadcastStyle: EditionBroadcastStyle | undefined = options.broadcastStyle;
+  const resolvedEditorialLayoutMode: EditorialLayoutMode =
+    options.editorialLayoutMode ||
+    config?.player?.editorialLayoutMode ||
+    (broadcastStyle === "TOP_5_24H" || broadcastStyle === "ONE_MINUTE_BRIEF"
+      ? "broadcast-split"
+      : "classic-bottom");
 
   // ============================================================================
   // P3.4b HIGH-RETENTION EDITION FORMATS (TOP_5_24H & ONE_MINUTE_BRIEF)
@@ -1584,21 +1598,32 @@ export async function generateManuscriptFromInput(
     );
 
     let hrMediaList: (MediaResult | null)[] = [];
+    let hrSubBeatLists: MediaAsset[][] = [];
     if (!options.mediaProviders || options.mediaProviders.length > 0) {
       try {
-        hrMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
-          orientation: mediaOrientation,
-          providers: options.mediaProviders,
-          facts: normalizedFacts,
-          visualRequirements: preliminaryHrPlan.requirements,
-          storyArchetype,
-          usedExactKeys: options.usedExactKeys,
-          usedNearKeys: options.usedNearKeys,
-          skipSegmentIndices: skipHrIndices,
-          storyId: projectId,
-          segmentIds: draftHrSegments.map((s) => String(s.id)),
-          deduplicationWarningsOut: hrDedupWarnings,
-        });
+        [hrMediaList, hrSubBeatLists] = await Promise.all([
+          fetchMediaCollectionForSegments(title, sentences, content, {
+            orientation: mediaOrientation,
+            providers: options.mediaProviders,
+            facts: normalizedFacts,
+            visualRequirements: preliminaryHrPlan.requirements,
+            storyArchetype,
+            usedExactKeys: options.usedExactKeys,
+            usedNearKeys: options.usedNearKeys,
+            skipSegmentIndices: skipHrIndices,
+            storyId: projectId,
+            segmentIds: draftHrSegments.map((s) => String(s.id)),
+            deduplicationWarningsOut: hrDedupWarnings,
+          }),
+          fetchSubBeatMediaForSegments(title, sentences, content, {
+            orientation: mediaOrientation,
+            providers: options.mediaProviders,
+            facts: normalizedFacts,
+            visualRequirements: preliminaryHrPlan.requirements,
+            storyArchetype,
+            maxAssetsPerSegment: 4,
+          }),
+        ]);
       } catch (mediaErr) {
         console.warn("[ArticleGenerator] Échec media TOP_5_24H / ONE_MINUTE_BRIEF :", mediaErr);
       }
@@ -1703,6 +1728,7 @@ export async function generateManuscriptFromInput(
         : attachDocumentaryMediaToScene(routedScene, mediaItem);
       prevHrSceneType = !hasArchival && scene ? scene.type : undefined;
 
+      const subBeatsForSeg = hrSubBeatLists[index] || [];
       return {
         id: `${storyNumber || 1}-${broadcastStyle.toLowerCase()}-${index + 1}`,
         type: "segment",
@@ -1722,6 +1748,7 @@ export async function generateManuscriptFromInput(
           },
         ],
         ...(mainMedia ? { mainMedia, images: [mainMedia] } : {}),
+        ...(subBeatsForSeg.length > 0 ? { subBeatAssets: subBeatsForSeg } : {}),
         ...(scene ? { scene } : {}),
         category: broadcastCategory,
         storyNumber,
@@ -1783,6 +1810,7 @@ export async function generateManuscriptFromInput(
         durationOption,
         editorialFormat: options.editorialFormat,
         broadcastStyle,
+        editorialLayoutMode: resolvedEditorialLayoutMode,
         storyFormatMode,
         appliedStoryFormat: "DAILY_NEWS",
         isSensitive,
@@ -1820,6 +1848,7 @@ export async function generateManuscriptFromInput(
       visualPlan,
       broadcastCategory,
       broadcastStyle,
+      editorialLayoutMode: resolvedEditorialLayoutMode,
       storyFormatMode,
       appliedStoryFormat: "DAILY_NEWS",
     };
@@ -2397,22 +2426,35 @@ export async function generateManuscriptFromInput(
     const dedupWarnings: EditionMediaDeduplicationWarning[] = [];
 
     let openverseMediaList: (MediaResult | null)[] = [];
-    try {
-      openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
-        orientation: mediaOrientation,
-        providers: options.mediaProviders,
-        facts: normalizedFacts,
-        visualRequirements: preliminaryVisualPlan.requirements,
-        storyArchetype,
-        usedExactKeys: options.usedExactKeys,
-        usedNearKeys: options.usedNearKeys,
-        skipSegmentIndices: skipSlotIndices,
-        storyId: projectId,
-        segmentIds: draftSegmentsForPlan.map((s) => String(s.id)),
-        deduplicationWarningsOut: dedupWarnings,
-      });
-    } catch (mediaErr) {
-      console.warn("[ArticleGenerator] Échec de la recherche média multi-fournisseurs :", mediaErr);
+    let leJourSubBeatLists: MediaAsset[][] = [];
+    if (!options.mediaProviders || options.mediaProviders.length > 0) {
+      try {
+        [openverseMediaList, leJourSubBeatLists] = await Promise.all([
+          fetchMediaCollectionForSegments(title, sentences, content, {
+            orientation: mediaOrientation,
+            providers: options.mediaProviders,
+            facts: normalizedFacts,
+            visualRequirements: preliminaryVisualPlan.requirements,
+            storyArchetype,
+            usedExactKeys: options.usedExactKeys,
+            usedNearKeys: options.usedNearKeys,
+            skipSegmentIndices: skipSlotIndices,
+            storyId: projectId,
+            segmentIds: draftSegmentsForPlan.map((s) => String(s.id)),
+            deduplicationWarningsOut: dedupWarnings,
+          }),
+          fetchSubBeatMediaForSegments(title, sentences, content, {
+            orientation: mediaOrientation,
+            providers: options.mediaProviders,
+            facts: normalizedFacts,
+            visualRequirements: preliminaryVisualPlan.requirements,
+            storyArchetype,
+            maxAssetsPerSegment: 4,
+          }),
+        ]);
+      } catch (mediaErr) {
+        console.warn("[ArticleGenerator] Échec de la recherche média multi-fournisseurs :", mediaErr);
+      }
     }
 
     let currentTime = 0;
@@ -2426,6 +2468,7 @@ export async function generateManuscriptFromInput(
       const openverseItem = slot.preferArchivalMedia ? openverseMediaList[index] : null;
       const hasArchival = Boolean(openverseItem?.url);
       const mainMedia = buildMainMediaFromOpenverse(openverseItem, index, title);
+      const subBeatsForSeg = leJourSubBeatLists[index] || [];
       const rawScene = slot.sceneFactory(hasArchival, previousSceneType);
       const scene = attachDocumentaryMediaToScene(rawScene, openverseItem);
       previousSceneType = !hasArchival && scene ? scene.type : undefined;
@@ -2449,6 +2492,7 @@ export async function generateManuscriptFromInput(
           },
         ],
         ...(mainMedia ? { mainMedia, images: [mainMedia] } : {}),
+        ...(subBeatsForSeg.length > 0 ? { subBeatAssets: subBeatsForSeg } : {}),
         scene,
         category: broadcastCategory,
         storyNumber,
@@ -2508,6 +2552,9 @@ export async function generateManuscriptFromInput(
         uniqueId: `tab-${projectId}-${Date.now()}`,
         durationOption,
         editorialFormat: options.editorialFormat,
+        ...(resolvedEditorialLayoutMode !== "classic-bottom" || options.editorialLayoutMode
+          ? { editorialLayoutMode: resolvedEditorialLayoutMode }
+          : {}),
         storyFormatMode,
         appliedStoryFormat: resolvedStoryFormat,
         isSensitive,
@@ -2544,6 +2591,9 @@ export async function generateManuscriptFromInput(
       editorialIntelligence,
       visualPlan,
       broadcastCategory,
+      ...(resolvedEditorialLayoutMode !== "classic-bottom" || options.editorialLayoutMode
+        ? { editorialLayoutMode: resolvedEditorialLayoutMode }
+        : {}),
       storyFormatMode,
       appliedStoryFormat: resolvedStoryFormat,
     };

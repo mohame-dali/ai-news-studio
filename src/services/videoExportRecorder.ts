@@ -32,6 +32,8 @@ import {
   DEFAULT_RENDER_FPS,
   type TimelineSpec,
 } from "@/scenes/renderSpec";
+import { resolveSubBeatState } from "@/scenes/subBeatTimeline";
+import { waitAndSeekVideoForExport } from "@/scenes/videoFrameSampler";
 import {
   cleanSpokenText,
   concatenateCueAudioBuffersToWavBlob,
@@ -826,6 +828,32 @@ export async function prepareExportSession(
           }
         }
       }
+
+      for (const sub of seg.subBeatAssets || []) {
+        const subUrl = sub.url?.trim();
+        if (subUrl && !subUrl.startsWith("data:image/svg+xml")) {
+          const isSubVideo =
+            sub.mediaType === "video" ||
+            subUrl.includes(".mp4") ||
+            subUrl.includes(".webm");
+          if (isSubVideo && !preloadedVideos.has(subUrl)) {
+            const loadedVideo = await preloadVideo(subUrl);
+            preloadedVideos.set(subUrl, loadedVideo);
+          } else if (!isSubVideo && !preloadedImages.has(subUrl)) {
+            const loaded = await preloadImage(subUrl);
+            preloadedImages.set(subUrl, loaded);
+          }
+        }
+        const posterUrl = sub.posterUrl?.trim();
+        if (
+          posterUrl &&
+          !posterUrl.startsWith("data:image/svg+xml") &&
+          !preloadedImages.has(posterUrl)
+        ) {
+          const loadedPoster = await preloadImage(posterUrl);
+          preloadedImages.set(posterUrl, loadedPoster);
+        }
+      }
     }
   }
 
@@ -1044,6 +1072,7 @@ async function renderFrameRangeFromPrepared(
     if (activeCueIdx >= 0) {
       const activeCue = audioSchedule.cues[activeCueIdx];
       const seg = activeCue.segment;
+      const localSegTime = Math.max(0, timeSec - activeCue.start);
       const media =
         getRenderedMedia(seg)[0] ??
         (!isVectorOrDataScene(seg) ? seg.mainMedia : undefined);
@@ -1056,7 +1085,30 @@ async function renderFrameRangeFromPrepared(
           ? session.preloadedVideos.get(mediaUrl) ?? null
           : null;
       if (videoElem) {
-        await seekVideoToTime(videoElem, Math.max(0, timeSec - activeCue.start));
+        await seekVideoToTime(videoElem, localSegTime);
+      }
+
+      const subBeat = resolveSubBeatState(seg, localSegTime, {
+        durationSec: Math.max(0.1, activeCue.end - activeCue.start),
+      });
+      if (subBeat.primaryAsset?.mediaType === "video") {
+        const pVid = session.preloadedVideos.get(subBeat.primaryAsset.url) ?? null;
+        if (pVid) {
+          await waitAndSeekVideoForExport(pVid, subBeat.localTimeSec, {
+            durationSec: subBeat.primaryAsset.durationSec,
+          });
+        }
+      }
+      if (
+        subBeat.mode === "2-up-split" &&
+        subBeat.secondaryAsset?.mediaType === "video"
+      ) {
+        const sVid = session.preloadedVideos.get(subBeat.secondaryAsset.url) ?? null;
+        if (sVid) {
+          await waitAndSeekVideoForExport(sVid, subBeat.localTimeSec, {
+            durationSec: subBeat.secondaryAsset.durationSec,
+          });
+        }
       }
     }
 

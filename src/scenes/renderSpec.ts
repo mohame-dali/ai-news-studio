@@ -14,10 +14,12 @@ import {
 } from "@/lib/manuscriptProcessor";
 import type {
   AudioCue,
+  EditorialLayoutMode,
   EditorialStylePresetId,
   Hotspot,
   MediaAssetType,
   NewsSceneSpec,
+  PlayerConfig,
   ProcessedManuscript,
   RenderSpec,
   SegmentTimeline,
@@ -527,6 +529,106 @@ export function getSocialSafeZoneGrid(
   };
 }
 
+export interface BroadcastSplitGrid {
+  safeZone: SafeZoneRect;
+  upperMapZone: SafeZoneRect;
+  subtitleZone: SafeZoneRect;
+  lowerViewportZone: SafeZoneRect;
+  lowerViewportRadius: number;
+  lowerViewportBorderWidth: number;
+  attributionPos: { x: number; y: number };
+  bottomClearTopY: number;
+}
+
+/**
+ * Computes the strict 3-tier "broadcast-split" 9:16 social safe-zone grid
+ * (scaled proportionally for any canvas dimension):
+ * - Tier 1 (upperMapZone):      y 120..890  (upper map stage)
+ * - Tier 2 (subtitleZone):      y 905..1035 (center 3-5 word high-contrast subtitles, 47%-54%)
+ * - Tier 3 (lowerViewportZone): y 1055..1675 (centered 960px documentary B-roll viewport)
+ * - Clear bottom zone:          y 1700..1920 completely free of UI/subtitles/frames
+ */
+export function getBroadcastSplitGrid(
+  canvasWidth: number,
+  canvasHeight: number,
+  safeZoneOverride?: SafeZoneRect
+): BroadcastSplitGrid {
+  const safeZone = safeZoneOverride ?? getSafeZoneRect(canvasWidth, canvasHeight);
+  const scaleX = canvasWidth / 1080;
+  const scaleY = canvasHeight / 1920;
+
+  if (canvasHeight >= canvasWidth) {
+    const upperTop = Math.round(120 * scaleY);
+    const upperBottom = Math.round(890 * scaleY);
+    const subTop = Math.round(905 * scaleY);
+    const subBottom = Math.round(1035 * scaleY);
+    const lowerTop = Math.round(1055 * scaleY);
+    const lowerBottom = Math.round(1675 * scaleY);
+    const lowerW = Math.round(960 * scaleX);
+    const lowerLeft = Math.round((canvasWidth - lowerW) / 2);
+    const lowerRight = lowerLeft + lowerW;
+
+    return {
+      safeZone,
+      upperMapZone: makeZoneRect(0, upperTop, canvasWidth, upperBottom),
+      subtitleZone: makeZoneRect(lowerLeft, subTop, lowerRight, subBottom),
+      lowerViewportZone: makeZoneRect(lowerLeft, lowerTop, lowerRight, lowerBottom),
+      lowerViewportRadius: Math.max(8, Math.round(18 * Math.min(scaleX, scaleY))),
+      lowerViewportBorderWidth: Math.max(1.5, Math.round(3 * Math.min(scaleX, scaleY))),
+      attributionPos: {
+        x: Math.round(84 * scaleX),
+        y: Math.round(1625 * scaleY),
+      },
+      bottomClearTopY: Math.round(1700 * scaleY),
+    };
+  }
+
+  const padX = Math.round(canvasWidth * 0.05);
+  const upperTop = Math.round(canvasHeight * 0.08);
+  const upperBottom = Math.round(canvasHeight * 0.46);
+  const subTop = Math.round(canvasHeight * 0.475);
+  const subBottom = Math.round(canvasHeight * 0.565);
+  const lowerTop = Math.round(canvasHeight * 0.58);
+  const lowerBottom = Math.round(canvasHeight * 0.89);
+
+  return {
+    safeZone,
+    upperMapZone: makeZoneRect(0, upperTop, canvasWidth, upperBottom),
+    subtitleZone: makeZoneRect(padX, subTop, canvasWidth - padX, subBottom),
+    lowerViewportZone: makeZoneRect(padX, lowerTop, canvasWidth - padX, lowerBottom),
+    lowerViewportRadius: 14,
+    lowerViewportBorderWidth: 3,
+    attributionPos: {
+      x: padX + 24,
+      y: Math.max(lowerTop + 24, lowerBottom - 36),
+    },
+    bottomClearTopY: Math.round(canvasHeight * 0.91),
+  };
+}
+
+export function resolveEffectiveEditorialLayoutMode(params: {
+  explicitMode?: EditorialLayoutMode;
+  playerConfig?: PlayerConfig;
+  manuscript?: ProcessedManuscript;
+  segment?: SegmentType;
+}): EditorialLayoutMode {
+  if (params.explicitMode) return params.explicitMode;
+  if (params.segment?.renderSpec?.editorialLayoutMode) {
+    return params.segment.renderSpec.editorialLayoutMode;
+  }
+  if (params.playerConfig?.editorialLayoutMode) {
+    return params.playerConfig.editorialLayoutMode;
+  }
+  if (params.manuscript?.meta?.editorialLayoutMode) {
+    return params.manuscript.meta.editorialLayoutMode;
+  }
+  const style = params.manuscript?.meta?.broadcastStyle;
+  if (style === "TOP_5_24H" || style === "ONE_MINUTE_BRIEF") {
+    return "broadcast-split";
+  }
+  return "classic-bottom";
+}
+
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0.5;
   return Math.max(0, Math.min(1, value));
@@ -603,6 +705,7 @@ export function buildSegmentRenderSpec(params: {
   transitionDuration?: number;
   media?: MediaAssetType | null;
   stylePreset?: EditorialStylePresetId;
+  editorialLayoutMode?: EditorialLayoutMode;
 }): RenderSpec {
   const existing = params.segment?.renderSpec;
   const resolvedMedia =
@@ -611,6 +714,7 @@ export function buildSegmentRenderSpec(params: {
     params.stylePreset ?? existing?.stylePreset
   );
   const styleTokens = getEditorialStyleTokens(resolvedPreset);
+  const resolvedLayoutMode = params.editorialLayoutMode ?? existing?.editorialLayoutMode;
 
   const startFrom =
     typeof existing?.startFrom === "number" && Number.isFinite(existing.startFrom)
@@ -642,6 +746,7 @@ export function buildSegmentRenderSpec(params: {
         ? existing.transitionDuration
         : styleTokens.transitionDurationSeconds,
     stylePreset: resolvedPreset,
+    ...(resolvedLayoutMode ? { editorialLayoutMode: resolvedLayoutMode } : {}),
   };
 }
 

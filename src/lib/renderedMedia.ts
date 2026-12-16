@@ -535,11 +535,14 @@ function inferMediaSource(media: MediaAssetType): string {
         return "Wikimedia Commons";
       case "nasa":
         return "NASA";
+      case "pexels":
+        return "Pexels";
       case "generated":
         return "ComfyUI (IA locale)";
     }
   }
   if (url.includes("nasa.gov")) return "NASA";
+  if (url.includes("pexels.com")) return "Pexels";
   if (url.includes("wikimedia")) return "Wikimedia Commons";
   if (url.includes("openverse")) return "Openverse";
   if (url.includes("pixabay.com")) return "Pixabay";
@@ -594,13 +597,17 @@ export function formatMediaAttributionText(
                 ? "Unsplash"
                 : media.provider === "europeana"
                   ? "Europeana"
-                  : "ComfyUI (IA locale)"
+                  : media.provider === "pexels"
+                    ? "Pexels"
+                    : "ComfyUI (IA locale)"
       : "";
   const source =
     media.source?.trim() ||
     providerSource ||
     (url.includes("nasa.gov")
       ? "NASA"
+      : url.includes("pexels.com")
+      ? "Pexels"
       : url.includes("wikimedia")
       ? "Wikimedia Commons"
       : url.includes("openverse")

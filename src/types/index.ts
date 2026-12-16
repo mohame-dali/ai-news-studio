@@ -590,10 +590,14 @@ export const mediaProviderIdEnum = z.enum([
   "openverse",
   "wikimedia",
   "nasa",
+  "pexels",
   "generated",
 ]);
 
 export type MediaProviderId = z.infer<typeof mediaProviderIdEnum>;
+
+export const editorialLayoutModeEnum = z.enum(["classic-bottom", "broadcast-split"]);
+export type EditorialLayoutMode = z.infer<typeof editorialLayoutModeEnum>;
 
 export type MediaAsset = {
   provider: MediaProviderId;
@@ -603,7 +607,9 @@ export type MediaAsset = {
   license: string;
   attribution: string;
   sourceUrl: string;
-  mediaType: "image" | "video";
+  mediaType?: "image" | "video";
+  durationSec?: number;
+  posterUrl?: string;
   editorialUseAllowed: boolean;
   provenance?: "VERIFIED_PRESS" | "PUBLIC_DATA" | "ORIGINAL_GRAPHIC" | "AI_RECONSTRUCTION";
   generatedByAi?: boolean;
@@ -627,6 +633,45 @@ export type MediaAsset = {
   mediaCategory?: MediaCategory;
   mediaEvaluation?: MediaEvidenceEvaluation;
 };
+
+export const mediaAssetDescriptorSchema = z.object({
+  provider: mediaProviderIdEnum,
+  mediaId: z.string(),
+  url: z.string(),
+  localPath: z.string().optional(),
+  license: z.string(),
+  attribution: z.string(),
+  sourceUrl: z.string(),
+  mediaType: z.enum(["image", "video"]).optional(),
+  durationSec: z.number().nonnegative().optional(),
+  posterUrl: z.string().optional(),
+  editorialUseAllowed: z.boolean(),
+  provenance: z
+    .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
+    .optional(),
+  generatedByAi: z.boolean().optional(),
+  visualStatus: aiVisualStatusEnum.optional(),
+  aiReviewedAt: z.string().optional(),
+  aiReviewedBy: z.string().optional(),
+  provenanceSidecarUrl: z.string().optional(),
+  imageSha256: z.string().optional(),
+  sidecarImageSha256: z.string().optional(),
+  promptSummary: z.string().optional(),
+  aiGeneratorProvider: z.string().optional(),
+  aiTypeLabel: z.enum(["Illustration générée par IA", "Reconstitution visuelle"]).optional(),
+  disclosureLabel: z.string().optional(),
+  stylePreset: z
+    .enum(["editorial_illustration", "photorealistic_editorial_reconstruction"])
+    .optional(),
+  fitScore: z.number().min(0).max(100).optional(),
+  publishedAt: z.string().optional(),
+  capturedAt: z.string().optional(),
+  retrievedAt: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  locationHint: z.string().optional(),
+  mediaCategory: mediaCategoryEnum.optional(),
+  mediaEvaluation: mediaEvidenceEvaluationSchema.optional(),
+});
 
 export const imageSchema = z.object({
   type: z.literal("image"),
@@ -683,6 +728,8 @@ export const videoSchema = z.object({
   videoAsset: videoAssetSchema,
   startFrom: z.number().optional(),
   endAt: z.number().optional(),
+  durationSec: z.number().nonnegative().optional(),
+  posterUrl: z.string().optional(),
   byline: z.string().optional(),
   author: z.string().optional(),
   url: z.string(),
@@ -864,6 +911,7 @@ export const offlineMapSceneSchema = z.object({
   mediaRole: mediaRoleEnum.optional(),
   mediaAttribution: z.string().optional(),
   mediaLicense: z.string().optional(),
+  subBeatAssets: z.array(mediaAssetDescriptorSchema).optional(),
   isAiGenerated: z.boolean().optional(),
   aiProvenance: z.string().optional(),
 });
@@ -938,6 +986,7 @@ export const layeredIllustrationSceneSchema = z.object({
   mediaRole: mediaRoleEnum.optional(),
   mediaAttribution: z.string().optional(),
   mediaLicense: z.string().optional(),
+  subBeatAssets: z.array(mediaAssetDescriptorSchema).optional(),
   isAiGenerated: z.boolean().optional(),
   aiProvenance: z.string().optional(),
 });
@@ -996,6 +1045,7 @@ export const renderSpecSchema = z.object({
   height: z.number().positive(),
   transitionDuration: z.number().nonnegative(),
   stylePreset: editorialStylePresetIdEnum.optional(),
+  editorialLayoutMode: editorialLayoutModeEnum.optional(),
 });
 
 export type RenderSpec = z.infer<typeof renderSpecSchema>;
@@ -1260,6 +1310,7 @@ export const segmentSchema = z.object({
   cameraMovement: cameraMovementsEnum,
   images: z.array(mediaAssetSchema).optional(),
   mainMedia: mediaAssetSchema.optional(),
+  subBeatAssets: z.array(mediaAssetDescriptorSchema).optional(),
   customAudio: customAudioSchema.optional(),
   start: z.number().optional(),
   end: z.number().optional(),
@@ -1309,6 +1360,7 @@ export const manuscriptSchema = z.object({
     durationOption: z.enum(["court", "standard", "long"]).optional(),
     editorialFormat: editorialFormatIdEnum.optional(),
     broadcastStyle: editionBroadcastStyleEnum.optional(),
+    editorialLayoutMode: editorialLayoutModeEnum.optional(),
     storyFormatMode: hybridEditorialFormatModeEnum.optional(),
     appliedStoryFormat: resolvedStoryFormatEnum.optional(),
     voice: z.string().optional(),
@@ -1378,6 +1430,7 @@ export const colorsSchema = z.object({
 
 export const playerSchema = z.object({
   stylePreset: editorialStylePresetIdEnum.optional(),
+  editorialLayoutMode: editorialLayoutModeEnum.optional(),
   assetBaseUrl: z.string().optional(),
   logo: z.string().optional(),
   channelLogoUrl: z.string().optional(),
@@ -1522,6 +1575,7 @@ export interface EditionMetadata {
   editionTitle?: string;
   editorialFormat?: EditorialFormatId;
   broadcastStyle?: EditionBroadcastStyle;
+  editorialLayoutMode?: EditorialLayoutMode;
   storyCount?: number;
   selectedCategories?: NewsCategory[];
   worldRoundupKicker?: string;

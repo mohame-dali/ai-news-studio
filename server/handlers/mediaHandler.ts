@@ -27,6 +27,7 @@ export type MediaProviderId =
   | 'openverse'
   | 'wikimedia'
   | 'nasa'
+  | 'pexels'
   | 'generated';
 
 export const OPEN_SOURCE_MEDIA_ALLOWED_HOSTS = [
@@ -36,6 +37,7 @@ export const OPEN_SOURCE_MEDIA_ALLOWED_HOSTS = [
   'upload.wikimedia.org',
   'images-api.nasa.gov',
   'images-assets.nasa.gov',
+  'api.pexels.com',
 ] as const;
 
 export type MediaProvenance =
@@ -52,7 +54,9 @@ export interface MediaAsset {
   license: string;
   attribution: string;
   sourceUrl: string;
-  mediaType: 'image' | 'video';
+  mediaType?: 'image' | 'video';
+  durationSec?: number;
+  posterUrl?: string;
   editorialUseAllowed: boolean;
   provenance?: MediaProvenance;
   generatedByAi?: boolean;
@@ -68,6 +72,8 @@ export interface NormalizedMediaItem extends MediaAsset {
   width?: number;
   height?: number;
   duration?: number;
+  durationSec?: number;
+  posterUrl?: string;
   licenseUrl: string;
   source: string;
   title?: string;
@@ -99,6 +105,7 @@ export interface MediaProviderStatus {
   openverse: boolean;
   wikimedia: boolean;
   nasa?: boolean;
+  pexels?: boolean;
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
@@ -161,6 +168,7 @@ export function resolveMediaProviderKeys() {
     pixabay: process.env.PIXABAY_API_KEY?.trim() || undefined,
     unsplash: process.env.UNSPLASH_ACCESS_KEY?.trim() || undefined,
     europeana: process.env.EUROPEANA_API_KEY?.trim() || undefined,
+    pexels: process.env.PEXELS_API_KEY?.trim() || undefined,
   };
 }
 
@@ -187,6 +195,7 @@ export function getMediaProvidersStatus(): MediaProviderStatus {
     pixabay: Boolean(keys.pixabay),
     unsplash: Boolean(keys.unsplash),
     europeana: Boolean(keys.europeana),
+    ...(keys.pexels ? { pexels: true } : {}),
   };
 }
 
@@ -817,6 +826,203 @@ export async function searchWikimediaServer(
   return { ok: true, items };
 }
 
+function pickWikimediaVideoDerivative(
+  info: any
+): { url: string; width?: number; height?: number } | null {
+  const derivatives = Array.isArray(info?.derivatives) ? info.derivatives : [];
+  const candidates: Array<{
+    url: string;
+    ext: string;
+    width?: number;
+    height?: number;
+  }> = [];
+
+  for (const d of derivatives) {
+    const src = typeof d?.src === 'string' ? d.src.trim() : '';
+    if (!src || !/^https?:\/\//i.test(src)) continue;
+    const clean = src.split('?')[0].toLowerCase();
+    const mime = typeof d?.type === 'string' ? d.type.toLowerCase() : '';
+    const isMp4 = clean.endsWith('.mp4') || mime.includes('video/mp4');
+    const isWebm = clean.endsWith('.webm') || mime.includes('video/webm');
+    if (!isMp4 && !isWebm) continue;
+    candidates.push({
+      url: src,
+      ext: isMp4 ? 'mp4' : 'webm',
+      width: typeof d?.width === 'number' ? d.width : undefined,
+      height: typeof d?.height === 'number' ? d.height : undefined,
+    });
+  }
+
+  const rawUrl = typeof info?.url === 'string' ? info.url.trim() : '';
+  if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+    const clean = rawUrl.split('?')[0].toLowerCase();
+    if (clean.endsWith('.mp4') || clean.endsWith('.webm')) {
+      candidates.push({
+        url: rawUrl,
+        ext: clean.endsWith('.mp4') ? 'mp4' : 'webm',
+        width: typeof info?.width === 'number' ? info.width : undefined,
+        height: typeof info?.height === 'number' ? info.height : undefined,
+      });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    const aUnder = (a.width ?? 720) <= 1280 ? 1 : 0;
+    const bUnder = (b.width ?? 720) <= 1280 ? 1 : 0;
+    if (aUnder !== bUnder) return bUnder - aUnder;
+    if (a.ext !== b.ext) return a.ext === 'mp4' ? -1 : 1;
+    const aW = a.width ?? 0;
+    const bW = b.width ?? 0;
+    if (aUnder === 1) return bW - aW;
+    return aW - bW;
+  });
+
+  const best = candidates[0];
+  return { url: best.url, width: best.width, height: best.height };
+}
+
+export function parseWikimediaVideosPayload(
+  payload: { query?: { pages?: Record<string, any> } } | null | undefined,
+  retrievedAt: string,
+  options: { commercialSafeOnly?: boolean } = {}
+): NormalizedMediaItem[] {
+  const pages = payload?.query?.pages ? Object.values(payload.query.pages) : [];
+  const items: NormalizedMediaItem[] = [];
+
+  for (const page of pages) {
+    const info = page?.videoinfo?.[0] || page?.imageinfo?.[0];
+    if (!info) continue;
+
+    const chosen = pickWikimediaVideoDerivative(info);
+    if (!chosen) continue;
+
+    const parsed = parseWikimediaExtMetadata(info.extmetadata, page.title || '');
+    const commercialSafe = isCommercialSafeWikimediaLicense(parsed.license, {
+      commercialSafe: true,
+    });
+    if (options.commercialSafeOnly !== false && !commercialSafe) {
+      continue;
+    }
+
+    const cleanTitle = cleanHtml(String(page.title || 'Vidéo Wikimedia').replace(/^File:/i, ''));
+    const mediaId = String(page.pageid || chosen.url);
+    const posterUrl =
+      typeof info.thumburl === 'string' && /^https?:\/\//i.test(info.thumburl)
+        ? info.thumburl
+        : undefined;
+    const sourceUrl =
+      (typeof info.descriptionurl === 'string' && /^https?:\/\//i.test(info.descriptionurl)
+        ? info.descriptionurl
+        : chosen.url) || chosen.url;
+    const durationSec =
+      typeof info.duration === 'number' && Number.isFinite(info.duration) && info.duration > 0
+        ? Math.round(info.duration * 10) / 10
+        : undefined;
+
+    items.push({
+      provider: 'wikimedia',
+      mediaId: `wikimedia-vid-${mediaId}`,
+      id: `wikimedia-vid-${mediaId}`,
+      title: cleanTitle,
+      type: 'video',
+      mediaType: 'video',
+      url: chosen.url,
+      thumbnail: posterUrl || chosen.url,
+      ...(posterUrl ? { posterUrl } : {}),
+      ...(durationSec !== undefined ? { duration: durationSec, durationSec } : {}),
+      author: parsed.artist,
+      license: parsed.license,
+      licenseUrl: parsed.licenseUrl,
+      attribution: `Wikimedia Commons • ${parsed.artist} • ${parsed.license}`,
+      sourceUrl,
+      editorialUseAllowed: commercialSafe,
+      description: parsed.description,
+      width: chosen.width ?? (typeof info.width === 'number' ? info.width : undefined),
+      height: chosen.height ?? (typeof info.height === 'number' ? info.height : undefined),
+      source: 'Wikimedia Commons',
+      retrievedAt,
+      mediaCategory: 'documentary_archival',
+      ...(parsed.capturedAt ? { capturedAt: parsed.capturedAt } : {}),
+      ...(parsed.publishedAt ? { publishedAt: parsed.publishedAt } : {}),
+      ...(parsed.tags.length > 0 ? { tags: parsed.tags } : {}),
+      ...(parsed.locationHint ? { locationHint: parsed.locationHint } : {}),
+    });
+  }
+
+  return items;
+}
+
+export async function searchWikimediaVideosServer(
+  query: string,
+  limit = 8,
+  options: OpenverseServerOptions & { commercialSafeOnly?: boolean } = {}
+): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
+  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  if (!cleanQuery) {
+    return { ok: false, items: [], status: 400, error: "Le paramètre 'query' est requis." };
+  }
+
+  const safeLimit = Math.min(20, Math.max(1, limit));
+  const commercialSafeOnly = options.commercialSafeOnly !== false;
+  const cacheKey = `wikimedia-videos::${commercialSafeOnly ? 'cs' : 'all'}::${safeLimit}::${cleanQuery.toLowerCase()}`;
+  const cached = getCachedProviderResults(cacheKey);
+  if (cached) {
+    return { ok: true, items: cached };
+  }
+
+  const endpoint = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(`filetype:video ${cleanQuery}`)}&prop=videoinfo|imageinfo&viprop=url|size|extmetadata|derivatives&iiprop=url|size|extmetadata&iiurlwidth=1000&gsrlimit=${safeLimit}&format=json`;
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+
+  let wikiRes: SafeFetchResponse;
+  try {
+    wikiRes = await fetchWithValidatedRedirects(endpoint, {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 5,
+      allowedPorts: [443],
+      allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+      headers: {
+        'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+        Accept: 'application/json',
+      },
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+  } catch (err) {
+    if (err instanceof SafeFetchError) {
+      return { ok: false, items: [], status: err.statusCode, error: err.message };
+    }
+    return {
+      ok: false,
+      items: [],
+      status: 502,
+      error: `Erreur réseau Wikimedia Vidéo : ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!wikiRes.ok) {
+    return {
+      ok: false,
+      items: [],
+      status: wikiRes.status >= 400 && wikiRes.status < 600 ? wikiRes.status : 502,
+      error: `Erreur API Wikimedia Vidéo : HTTP ${wikiRes.status}`,
+    };
+  }
+
+  const retrievedAt = new Date().toISOString();
+  const data = (await wikiRes.json()) as { query?: { pages?: Record<string, any> } };
+  const items = parseWikimediaVideosPayload(data, retrievedAt, { commercialSafeOnly });
+
+  setCachedProviderResults(cacheKey, items);
+  return { ok: true, items };
+}
+
 export interface WikipediaEntityMediaOptions extends OpenverseServerOptions {
   lang?: 'fr' | 'en' | 'auto';
   entityKind?: 'who' | 'where' | 'auto';
@@ -1085,6 +1291,382 @@ export async function searchNasaImagesServer(
 
   setCachedProviderResults(cacheKey, items);
   return { ok: true, items };
+}
+
+function normalizeNasaAssetUrl(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^http:\/\/images-assets\.nasa\.gov\//i, 'https://images-assets.nasa.gov/');
+}
+
+function pickPreferredNasaVideoUrl(urls: string[]): string | undefined {
+  const clean = urls
+    .map(normalizeNasaAssetUrl)
+    .filter((u) => /^https?:\/\//i.test(u) && /\.(?:mp4|webm)(?:\?|$)/i.test(u));
+  if (clean.length === 0) return undefined;
+
+  const rankUrl = (u: string): number => {
+    const lower = u.toLowerCase();
+    if (lower.includes('~medium.mp4')) return 0;
+    if (lower.includes('~small.mp4')) return 1;
+    if (lower.includes('~mobile.mp4')) return 2;
+    if (lower.includes('~orig.mp4')) return 3;
+    if (lower.endsWith('.mp4')) return 4;
+    if (lower.includes('~medium.webm')) return 5;
+    if (lower.endsWith('.webm')) return 6;
+    return 10;
+  };
+
+  return clean.slice().sort((a, b) => rankUrl(a) - rankUrl(b))[0];
+}
+
+export function parseNasaVideosPayload(
+  payload: {
+    collection?: {
+      items?: Array<{
+        href?: string;
+        data?: Array<{
+          nasa_id?: string;
+          title?: string;
+          description?: string;
+          center?: string;
+          photographer?: string;
+          date_created?: string;
+          keywords?: string[];
+          location?: string;
+          media_type?: string;
+        }>;
+        links?: Array<{
+          href?: string;
+          rel?: string;
+          render?: string;
+          width?: number;
+          height?: number;
+        }>;
+      }>;
+    };
+  } | null | undefined,
+  retrievedAt: string,
+  resolvedCollectionAssets: Record<string, string[]> = {}
+): NormalizedMediaItem[] {
+  const items: NormalizedMediaItem[] = [];
+
+  for (const entry of payload?.collection?.items || []) {
+    const meta = entry.data?.[0];
+    const directVideoUrls = (entry.links || [])
+      .map((l) => (typeof l.href === 'string' ? l.href : ''))
+      .filter((u) => /\.(?:mp4|webm)(?:\?|$)/i.test(u));
+    const collectionUrls = entry.href ? resolvedCollectionAssets[entry.href] || [] : [];
+    const videoUrl = pickPreferredNasaVideoUrl([...directVideoUrls, ...collectionUrls]);
+    if (!videoUrl) continue;
+
+    const previewLink =
+      entry.links?.find((l) => l.rel === 'preview' && typeof l.href === 'string') ||
+      entry.links?.find((l) => l.render === 'image' && typeof l.href === 'string');
+    const rawPreviewHref = previewLink?.href?.trim() || '';
+    const posterUrl = rawPreviewHref ? normalizeNasaAssetUrl(rawPreviewHref) : undefined;
+    const validPoster = posterUrl && /^https?:\/\//i.test(posterUrl) ? posterUrl : undefined;
+
+    const nasaId = (meta?.nasa_id || videoUrl).trim();
+    const title = cleanHtml(meta?.title || 'Vidéo NASA');
+    const description = cleanHtml(meta?.description || title);
+    const author = cleanHtml(meta?.photographer || meta?.center || 'NASA') || 'NASA';
+    const tags = Array.isArray(meta?.keywords)
+      ? meta.keywords.map((k) => cleanHtml(String(k))).filter(Boolean)
+      : [];
+    const width = typeof previewLink?.width === 'number' ? previewLink.width : 1280;
+    const height = typeof previewLink?.height === 'number' ? previewLink.height : 720;
+
+    items.push({
+      provider: 'nasa',
+      mediaId: `nasa-vid-${nasaId}`,
+      id: `nasa-vid-${nasaId}`,
+      title,
+      description,
+      type: 'video',
+      mediaType: 'video',
+      url: videoUrl,
+      thumbnail: validPoster || videoUrl,
+      ...(validPoster ? { posterUrl: validPoster } : {}),
+      author,
+      license: 'Public Domain',
+      licenseUrl: 'https://www.nasa.gov/multimedia/guidelines/index.html',
+      attribution: 'NASA • Public Domain',
+      sourceUrl: `https://images.nasa.gov/details/${encodeURIComponent(nasaId)}`,
+      editorialUseAllowed: true,
+      width,
+      height,
+      source: 'NASA',
+      retrievedAt,
+      mediaCategory: 'documentary_archival',
+      ...(meta?.date_created ? { capturedAt: meta.date_created, publishedAt: meta.date_created } : {}),
+      ...(tags.length > 0 ? { tags: Array.from(new Set(tags)) } : {}),
+      ...(meta?.location ? { locationHint: cleanHtml(meta.location) } : {}),
+    });
+  }
+
+  return items;
+}
+
+export async function searchNasaVideosServer(
+  query: string,
+  limit = 8,
+  options: OpenverseServerOptions = {}
+): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
+  const safeLimit = Math.min(20, Math.max(1, limit));
+  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  if (!cleanQuery) {
+    return { ok: false, items: [], status: 400, error: "Le paramètre 'query' est requis." };
+  }
+
+  const cacheKey = `nasa-videos::${safeLimit}::${cleanQuery.toLowerCase()}`;
+  const cached = getCachedProviderResults(cacheKey);
+  if (cached) {
+    return { ok: true, items: cached };
+  }
+
+  const endpoint = `https://images-api.nasa.gov/search?q=${encodeURIComponent(cleanQuery)}&media_type=video&page_size=${safeLimit}`;
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+
+  let nasaRes: SafeFetchResponse;
+  try {
+    nasaRes = await fetchWithValidatedRedirects(endpoint, {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 5,
+      allowedPorts: [443],
+      allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+      headers: {
+        'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+        Accept: 'application/json',
+      },
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+  } catch (err) {
+    if (err instanceof SafeFetchError) {
+      return { ok: false, items: [], status: err.statusCode, error: err.message };
+    }
+    return {
+      ok: false,
+      items: [],
+      status: 502,
+      error: `Erreur réseau NASA Vidéo : ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!nasaRes.ok) {
+    return {
+      ok: false,
+      items: [],
+      status: nasaRes.status >= 400 && nasaRes.status < 600 ? nasaRes.status : 502,
+      error: `Erreur API NASA Vidéo : HTTP ${nasaRes.status}`,
+    };
+  }
+
+  const retrievedAt = new Date().toISOString();
+  const payload = (await nasaRes.json()) as {
+    collection?: {
+      items?: Array<{
+        href?: string;
+        data?: Array<Record<string, any>>;
+        links?: Array<{ href?: string; rel?: string; render?: string; width?: number; height?: number }>;
+      }>;
+    };
+  };
+
+  const resolvedCollectionAssets: Record<string, string[]> = {};
+  const rawEntries = (payload.collection?.items || []).slice(0, safeLimit);
+  await Promise.all(
+    rawEntries.map(async (entry) => {
+      const hasDirectVideo = (entry.links || []).some(
+        (l) => typeof l.href === 'string' && /\.(?:mp4|webm)(?:\?|$)/i.test(l.href)
+      );
+      if (hasDirectVideo || !entry.href || !/^https?:\/\//i.test(entry.href)) return;
+      const collectionUrl = normalizeNasaAssetUrl(entry.href);
+      try {
+        const colRes = await fetchWithValidatedRedirects(collectionUrl, {
+          timeoutMs: Math.min(effectiveTimeoutMs, 6_000),
+          perHopTimeoutMs: Math.min(effectiveTimeoutMs, 6_000),
+          maxBytes: 512 * 1024,
+          maxRedirects: 3,
+          allowedPorts: [443],
+          allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+          headers: { Accept: 'application/json' },
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+        });
+        if (colRes.ok) {
+          const list = (await colRes.json()) as unknown;
+          if (Array.isArray(list)) {
+            resolvedCollectionAssets[entry.href] = list.filter(
+              (u): u is string => typeof u === 'string'
+            );
+          }
+        }
+      } catch {
+        // Non-blocking fallback per NASA collection entry
+      }
+    })
+  );
+
+  const items = parseNasaVideosPayload(payload, retrievedAt, resolvedCollectionAssets);
+  setCachedProviderResults(cacheKey, items);
+  return { ok: true, items };
+}
+
+export function parsePexelsVideosPayload(
+  payload: { videos?: Array<Record<string, any>> } | null | undefined,
+  retrievedAt: string
+): NormalizedMediaItem[] {
+  const items: NormalizedMediaItem[] = [];
+  for (const video of payload?.videos || []) {
+    const files = Array.isArray(video.video_files) ? video.video_files : [];
+    const mp4Files = files
+      .filter(
+        (f: any) =>
+          typeof f?.link === 'string' &&
+          /^https?:\/\//i.test(f.link) &&
+          (String(f.file_type || '').includes('mp4') || f.link.split('?')[0].toLowerCase().endsWith('.mp4'))
+      )
+      .sort((a: any, b: any) => {
+        const aUnder = (a.width ?? 720) <= 1280 ? 1 : 0;
+        const bUnder = (b.width ?? 720) <= 1280 ? 1 : 0;
+        if (aUnder !== bUnder) return bUnder - aUnder;
+        return aUnder === 1 ? (b.width ?? 0) - (a.width ?? 0) : (a.width ?? 0) - (b.width ?? 0);
+      });
+
+    const chosen = mp4Files[0];
+    if (!chosen?.link) continue;
+
+    const mediaId = String(video.id || chosen.link);
+    const author =
+      (typeof video.user?.name === 'string' && video.user.name.trim()) || 'Contributeur Pexels';
+    const posterUrl =
+      typeof video.image === 'string' && /^https?:\/\//i.test(video.image) ? video.image : undefined;
+    const durationSec =
+      typeof video.duration === 'number' && Number.isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : undefined;
+    const sourceUrl =
+      typeof video.url === 'string' && /^https?:\/\//i.test(video.url)
+        ? video.url
+        : 'https://www.pexels.com/';
+
+    items.push({
+      provider: 'pexels',
+      mediaId: `pexels-vid-${mediaId}`,
+      id: `pexels-vid-${mediaId}`,
+      type: 'video',
+      mediaType: 'video',
+      url: chosen.link,
+      thumbnail: posterUrl || chosen.link,
+      ...(posterUrl ? { posterUrl } : {}),
+      ...(durationSec !== undefined ? { duration: durationSec, durationSec } : {}),
+      author,
+      license: 'Pexels License',
+      licenseUrl: 'https://www.pexels.com/license/',
+      attribution: `Vidéo : ${author} / Pexels License / Pexels`,
+      sourceUrl,
+      editorialUseAllowed: true,
+      width: typeof chosen.width === 'number' ? chosen.width : video.width,
+      height: typeof chosen.height === 'number' ? chosen.height : video.height,
+      title: `Vidéo Pexels (${mediaId})`,
+      description: `Vidéo Pexels (${mediaId})`,
+      source: 'Pexels',
+      retrievedAt,
+      mediaCategory: 'thematic_stock',
+    });
+  }
+  return items;
+}
+
+export async function searchPexelsVideosServer(
+  query: string,
+  limit = 8,
+  options: OpenverseServerOptions = {}
+): Promise<{
+  ok: boolean;
+  configured: boolean;
+  items: NormalizedMediaItem[];
+  status?: number;
+  error?: string;
+}> {
+  const { pexels: apiKey } = resolveMediaProviderKeys();
+  if (!apiKey) {
+    return {
+      ok: false,
+      configured: false,
+      items: [],
+      error: 'PEXELS_API_KEY non configurée sur le serveur.',
+    };
+  }
+
+  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  if (!cleanQuery) {
+    return { ok: false, configured: true, items: [], status: 400, error: "Le paramètre 'query' est requis." };
+  }
+
+  const safeLimit = Math.min(20, Math.max(1, limit));
+  const cacheKey = `pexels-videos::${safeLimit}::${cleanQuery.toLowerCase()}`;
+  const cached = getCachedProviderResults(cacheKey);
+  if (cached) {
+    return { ok: true, configured: true, items: cached };
+  }
+
+  const endpoint = `https://api.pexels.com/videos/search?query=${encodeURIComponent(cleanQuery)}&per_page=${safeLimit}`;
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 8_000;
+
+  try {
+    const res = await fetchWithValidatedRedirects(endpoint, {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 3,
+      allowedPorts: [443],
+      allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+      headers: {
+        Authorization: apiKey,
+        Accept: 'application/json',
+      },
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        configured: true,
+        items: [],
+        status: res.status === 429 ? 429 : 502,
+        error: sanitizeMediaError(`Erreur API Pexels : HTTP ${res.status}`, [apiKey]),
+      };
+    }
+
+    const retrievedAt = new Date().toISOString();
+    const data = (await res.json()) as { videos?: Array<Record<string, any>> };
+    const items = parsePexelsVideosPayload(data, retrievedAt);
+    setCachedProviderResults(cacheKey, items);
+    return { ok: true, configured: true, items };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      items: [],
+      status: 502,
+      error: sanitizeMediaError(
+        `Erreur API Pexels : ${err instanceof Error ? err.message : String(err)}`,
+        [apiKey]
+      ),
+    };
+  }
 }
 
 interface LocalEntityVaultManifestEntry {
@@ -1838,6 +2420,48 @@ export async function handleMediaRequest(
     return true;
   }
 
+  if (fullUrl.pathname === '/api/media/wikimedia/videos') {
+    if (req.method !== 'GET') {
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-search',
+        getConfiguredHourlyQuota('MEDIA_SEARCH_RATE_LIMIT_PER_HOUR', 120)
+      )
+    ) {
+      return true;
+    }
+
+    const query = (fullUrl.searchParams.get('query') || '').trim();
+    const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '8', 10)));
+    if (!query) {
+      sendJsonError(res, 400, "Le paramètre 'query' est requis.");
+      return true;
+    }
+
+    try {
+      const result = await searchWikimediaVideosServer(query, limit);
+      if (!result.ok) {
+        sendJsonError(res, result.status || 502, result.error || 'Erreur API Wikimedia Vidéo.');
+        return true;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: true, query, count: result.items.length, items: result.items }));
+    } catch (err: unknown) {
+      console.error('[Wikimedia Video Search] Error:', err);
+      sendJsonError(res, 502, 'Erreur lors de la recherche vidéo Wikimedia.');
+    }
+    return true;
+  }
+
   if (fullUrl.pathname === '/api/media/wikimedia') {
     if (req.method !== 'GET') {
       sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
@@ -1859,13 +2483,17 @@ export async function handleMediaRequest(
 
     const query = (fullUrl.searchParams.get('query') || '').trim();
     const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
+    const mediaTypeParam = (fullUrl.searchParams.get('mediaType') || fullUrl.searchParams.get('type') || '').trim().toLowerCase();
     if (!query) {
       sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
 
     try {
-      const result = await searchWikimediaServer(query, limit);
+      const result =
+        mediaTypeParam === 'video'
+          ? await searchWikimediaVideosServer(query, limit)
+          : await searchWikimediaServer(query, limit);
       if (!result.ok) {
         sendJsonError(res, result.status || 502, result.error || 'Erreur API Wikimedia.');
         return true;
@@ -2028,13 +2656,17 @@ export async function handleMediaRequest(
 
     const query = (fullUrl.searchParams.get('query') || '').trim();
     const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '8', 10)));
+    const mediaTypeParam = (fullUrl.searchParams.get('mediaType') || fullUrl.searchParams.get('type') || '').trim().toLowerCase();
     if (!query) {
       sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
 
     try {
-      const result = await searchNasaImagesServer(query, limit);
+      const result =
+        mediaTypeParam === 'video'
+          ? await searchNasaVideosServer(query, limit)
+          : await searchNasaImagesServer(query, limit);
       if (!result.ok) {
         sendJsonError(res, result.status || 502, result.error || 'Erreur API NASA.');
         return true;
@@ -2084,7 +2716,8 @@ export async function handleMediaRequest(
         p === 'europeana' ||
         p === 'openverse' ||
         p === 'wikimedia' ||
-        p === 'nasa'
+        p === 'nasa' ||
+        p === 'pexels'
       );
 
     const isSpaceOrScienceQuery =
@@ -2195,7 +2828,10 @@ export async function handleMediaRequest(
           };
           if (r.items.length > 0) providerItemsMap.set('openverse', r.items);
         } else if (provider === 'wikimedia') {
-          const r = await searchWikimediaServer(query, limitPerProvider);
+          const r =
+            mediaTypeFilter === 'video'
+              ? await searchWikimediaVideosServer(query, limitPerProvider)
+              : await searchWikimediaServer(query, limitPerProvider);
           const filtered =
             mediaTypeFilter === 'all'
               ? r.items
@@ -2208,11 +2844,10 @@ export async function handleMediaRequest(
           };
           if (filtered.length > 0) providerItemsMap.set('wikimedia', filtered);
         } else if (provider === 'nasa') {
-          if (mediaTypeFilter === 'video') {
-            providerStatus.nasa = { configured: true, ok: true, count: 0 };
-            return;
-          }
-          const r = await searchNasaImagesServer(query, limitPerProvider);
+          const r =
+            mediaTypeFilter === 'video'
+              ? await searchNasaVideosServer(query, limitPerProvider)
+              : await searchNasaImagesServer(query, limitPerProvider);
           providerStatus.nasa = {
             configured: true,
             ok: r.ok,
@@ -2220,9 +2855,38 @@ export async function handleMediaRequest(
             ...(r.error ? { error: r.error } : {}),
           };
           if (r.items.length > 0) providerItemsMap.set('nasa', r.items);
+        } else if (provider === 'pexels') {
+          if (mediaTypeFilter === 'image') {
+            providerStatus.pexels = { configured: true, ok: true, count: 0 };
+            return;
+          }
+          const r = await searchPexelsVideosServer(query, limitPerProvider);
+          providerStatus.pexels = {
+            configured: r.configured,
+            ok: r.ok,
+            count: r.items.length,
+            ...(r.error ? { error: r.error } : {}),
+          };
+          if (r.items.length > 0) providerItemsMap.set('pexels', r.items);
         }
       }),
     ]);
+
+    if (mediaTypeFilter === 'video' && status.pexels && !providerItemsMap.has('pexels') && query) {
+      const openSourceVideoCount =
+        (providerItemsMap.get('wikimedia')?.length || 0) +
+        (providerItemsMap.get('nasa')?.length || 0);
+      if (openSourceVideoCount < 3) {
+        const pex = await searchPexelsVideosServer(query, limitPerProvider);
+        providerStatus.pexels = {
+          configured: pex.configured,
+          ok: pex.ok,
+          count: pex.items.length,
+          ...(pex.error ? { error: pex.error } : {}),
+        };
+        if (pex.items.length > 0) providerItemsMap.set('pexels', pex.items);
+      }
+    }
 
     const perProviderLists: NormalizedMediaItem[][] = [];
     if (entityVaultItems.length > 0) perProviderLists.push(entityVaultItems);
@@ -2232,6 +2896,9 @@ export async function handleMediaRequest(
       if (itemsForProvider && itemsForProvider.length > 0) {
         perProviderLists.push(itemsForProvider);
       }
+    }
+    if (!activeProviders.includes('pexels') && providerItemsMap.has('pexels')) {
+      perProviderLists.push(providerItemsMap.get('pexels')!);
     }
 
     // Round-robin interleave across providers for visual diversity

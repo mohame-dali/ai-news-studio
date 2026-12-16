@@ -15,10 +15,11 @@ import {
   type SafeTextBox,
   type TimedWord,
 } from "@/lib/wordHighlight";
-import type { SceneProvenance } from "@/types";
+import type { EditorialLayoutMode, SceneProvenance } from "@/types";
 import type { KineticTypeSceneSpec, SceneRenderContext } from "./types";
 import {
   clampConciseKickerWords,
+  getBroadcastSplitGrid,
   getSocialSafeZoneGrid,
   isDuplicateOrPrefixOverlay,
   isOverlayOverlappingSpoken,
@@ -34,6 +35,7 @@ export interface SubtitleRenderOptions {
   placement?: "top" | "middle" | "bottom";
   motionPreset?: MotionPreset;
   stylePreset?: EditorialStylePresetId;
+  editorialLayoutMode?: EditorialLayoutMode;
   backgroundColor?: string;
   textColor?: string;
   highlightColor?: string;
@@ -106,20 +108,21 @@ export function drawKineticSubtitles(
     canvasWidth * (isVertical ? sub.verticalFontRatio : sub.horizontalFontRatio)
   );
 
+  const isBroadcastSplit = options.editorialLayoutMode === "broadcast-split";
   const timedWords = reconcileTimedWordsToDisplayTokens(
     trimmed,
     words,
     Math.max(0.5, segmentDuration)
   );
-  const usePhraseWindow = Boolean(options.phraseWindow);
+  const usePhraseWindow = isBroadcastSplit || Boolean(options.phraseWindow);
   const windowConfig =
     typeof options.phraseWindow === "object" && options.phraseWindow !== null
       ? options.phraseWindow
       : {};
   const activePhrase = usePhraseWindow
     ? selectActivePhraseWindow(timedWords, Math.max(0, segmentTime), {
-        minWords: windowConfig.minWords ?? 4,
-        maxWords: windowConfig.maxWords ?? 6,
+        minWords: windowConfig.minWords ?? (isBroadcastSplit ? 3 : 4),
+        maxWords: windowConfig.maxWords ?? (isBroadcastSplit ? 5 : 6),
       })
     : null;
   const activeWordsForRender = activePhrase ? activePhrase.words : timedWords;
@@ -131,6 +134,102 @@ export function drawKineticSubtitles(
     motionPreset,
     sub.popScale
   );
+
+  if (isBroadcastSplit) {
+    const splitGrid = getBroadcastSplitGrid(canvasWidth, canvasHeight);
+    const band = splitGrid.subtitleZone;
+    const baseSize = Math.round(canvasWidth * (isVertical ? 0.044 : 0.028));
+    const displayText = effectiveSourceText.toUpperCase();
+    const activeColor = options.highlightColor ?? "#EF4444";
+    const baseTextColor = options.textColor ?? "#FFFFFF";
+
+    ctx.save();
+    let effectiveFontSize = baseSize;
+    let lineH = Math.round(effectiveFontSize * 1.18);
+    let visibleLines: string[] = [];
+
+    for (const sFactor of [1, 0.88, 0.78, 0.68, 0.58]) {
+      effectiveFontSize = Math.max(18, Math.round(baseSize * sFactor));
+      lineH = Math.round(effectiveFontSize * 1.18);
+      ctx.font = `900 ${effectiveFontSize}px ${sub.fontFamily}`;
+      visibleLines = wrapCanvasLines(ctx, displayText, Math.max(120, band.width * 0.94));
+      const totalH = visibleLines.length * lineH;
+      if ((visibleLines.length <= 2 && totalH <= band.height) || sFactor === 0.58) {
+        break;
+      }
+    }
+
+    if (visibleLines.length > 2) {
+      const maxFit = Math.max(1, Math.min(2, Math.floor(band.height / Math.max(1, lineH))));
+      visibleLines = visibleLines.slice(0, maxFit);
+    }
+
+    let widest = 0;
+    for (const ln of visibleLines) {
+      widest = Math.max(widest, ctx.measureText(ln).width);
+    }
+
+    const desiredH = Math.min(band.height, Math.max(lineH, visibleLines.length * lineH));
+    const desiredW = Math.min(band.width, Math.max(120, Math.ceil(widest) + 16));
+    const boxX = band.left + (band.width - desiredW) / 2;
+    const boxY = band.top + Math.max(0, (band.height - desiredH) / 2);
+
+    const safeBox: SafeTextBox = {
+      x: Math.max(band.left, boxX),
+      y: Math.max(band.top, boxY),
+      width: Math.min(desiredW, band.right - Math.max(band.left, boxX)),
+      height: Math.min(desiredH, band.bottom - Math.max(band.top, boxY)),
+    };
+
+    const rowStep = safeBox.height / Math.max(1, visibleLines.length);
+    const outlineWidth = Math.max(7, Math.round(effectiveFontSize * 0.24));
+    const centerX = safeBox.x + safeBox.width / 2;
+    let wordCursor = 0;
+
+    ctx.textBaseline = "middle";
+    visibleLines.forEach((lineText, lineIdx) => {
+      const lineTokens = lineText.split(/\s+/u).filter(Boolean);
+      const lineY = safeBox.y + lineIdx * rowStep + rowStep / 2;
+      const lineW = ctx.measureText(lineText).width;
+      const spaceW = ctx.measureText(" ").width;
+      let cursorX = centerX - lineW / 2;
+
+      lineTokens.forEach((token, tokenIdx) => {
+        const tokenW = ctx.measureText(token).width;
+        const tokenCenterX = cursorX + tokenW / 2;
+        const isActive = wordCursor === highlightState.wordIndex && highlightState.highlighted;
+        const scale = isActive ? Math.min(1.1, highlightState.scale) : 1;
+
+        ctx.save();
+        ctx.translate(tokenCenterX, lineY);
+        if (scale !== 1) {
+          ctx.scale(scale, scale);
+        }
+        ctx.textAlign = "center";
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.lineWidth = outlineWidth;
+        ctx.strokeStyle = "#0B0F19";
+        ctx.shadowColor = "rgba(2, 6, 23, 0.85)";
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 3;
+        ctx.strokeText(token, 0, 0);
+
+        ctx.shadowColor = isActive ? "rgba(239, 68, 68, 0.45)" : "transparent";
+        ctx.shadowBlur = isActive ? 6 : 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillStyle = isActive ? activeColor : baseTextColor;
+        ctx.fillText(token, 0, 0);
+        ctx.restore();
+
+        cursorX += tokenW + (tokenIdx < lineTokens.length - 1 ? spaceW : 0);
+        wordCursor += 1;
+      });
+    });
+
+    ctx.restore();
+    return safeBox;
+  }
 
   const needsDarkWordChip =
     /^#(?:facc15|ffe500)$/i.test(highlightColor.trim()) &&

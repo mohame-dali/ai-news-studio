@@ -96,6 +96,7 @@ const PROVIDER_LABELS: Record<MediaProviderId, { label: string; color: string }>
   openverse: { label: "Openverse", color: "cyan" },
   wikimedia: { label: "Wikimedia", color: "blue" },
   nasa: { label: "NASA", color: "volcano" },
+  pexels: { label: "Pexels", color: "cyan" },
   generated: { label: "Génération IA", color: "gold" },
 };
 

@@ -2,6 +2,7 @@ import type {
   BroadcastNewsCategory,
   EditorialBeats,
   EditorialFormatId,
+  EditorialLayoutMode,
   EditorialStylePresetId,
   NewsCategory,
   NewsSceneSpec,
@@ -83,6 +84,8 @@ export interface SceneRenderContext {
   activeStoryProgress?: number;
   worldRoundupHeadlines?: string[];
   worldRoundupDate?: string;
+  editorialLayoutMode?: EditorialLayoutMode;
+  mapViewportRect?: SafeZoneRect;
 }
 
 export interface SceneTemplateRenderer<
