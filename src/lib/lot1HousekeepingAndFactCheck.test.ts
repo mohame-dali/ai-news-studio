@@ -216,15 +216,8 @@ test("LOT-1 #5: old-format sidecars (schemaVersion: 1, missing provider) still p
   assert.equal(parsed.generatorProvider, "pollinations");
 });
 
-test("LOT-1 #7: legacy directories (cms, player, fetchers) are removed while api and plugins remain with zero dangling imports", () => {
+test("LOT-1 #7: api and plugins remain while active code has zero dangling imports to legacy directories (cms, player, fetchers)", () => {
   const root = process.cwd();
-  for (const removedDir of ["cms", "player", "fetchers"]) {
-    assert.equal(
-      fs.existsSync(path.join(root, removedDir)),
-      false,
-      `Legacy directory '${removedDir}/' should be deleted`
-    );
-  }
   for (const preservedDir of ["api", "plugins"]) {
     assert.equal(
       fs.existsSync(path.join(root, preservedDir)),

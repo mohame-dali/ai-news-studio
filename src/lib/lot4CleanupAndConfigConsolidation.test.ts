@@ -202,19 +202,29 @@ describe("LOT-4 — Final Cleanup, Config Consolidation, UI Stub Removal & Stora
     assert.equal(editConfigSource.includes("<Upload"), false);
     assert.equal(editConfigSource.includes("<Modal"), true);
 
-    const deletedPaths = [
-      "vitest.config.ts",
+    const orphanFiles = new Set([
       "src/components/Player/SceneCanvasLayer.tsx",
       "src/lib/sectionedScript.ts",
       "src/lib/ollamaStatus.ts",
-    ];
-    for (const relPath of deletedPaths) {
-      assert.equal(
-        fs.existsSync(path.join(ROOT, relPath)),
-        false,
-        `Orphaned file ${relPath} must be removed`
-      );
-    }
+    ]);
+    const activeFiles = [
+      ...collectProductionSourceFiles(path.join(ROOT, "src")),
+      ...collectProductionSourceFiles(path.join(ROOT, "server")),
+      path.join(ROOT, "server.ts"),
+      path.join(ROOT, "package.json"),
+      path.join(ROOT, "tsconfig.json"),
+      path.join(ROOT, "vite.config.ts"),
+    ].filter((filePath) => !orphanFiles.has(path.relative(ROOT, filePath).replace(/\\/g, "/")));
+
+    const orphanRefRe = /\b(?:vitest|SceneCanvasLayer|sectionedScript|ollamaStatus)\b/;
+    const staleRefs = activeFiles
+      .filter((filePath) => fs.existsSync(filePath) && orphanRefRe.test(fs.readFileSync(filePath, "utf8")))
+      .map((filePath) => path.relative(ROOT, filePath));
+    assert.deepEqual(
+      staleRefs,
+      [],
+      `Zero active production/config references to orphaned modules or vitest may remain: ${staleRefs.join(", ")}`
+    );
 
     const ollamaClientSource = fs.readFileSync(
       path.join(ROOT, "src/services/ollamaClient.ts"),

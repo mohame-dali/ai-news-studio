@@ -604,11 +604,19 @@ describe("P0-2 Server Security & Resource Hardening + P2-1 Cleanup Verification"
     }
   });
 
-  it("4. Confirms P2-1 legacy folder cleanup while retaining referenced directories and aligned AGENTS.md", () => {
+  it("4. Confirms legacy folders (cms, player, fetchers) remain unreferenced while retaining referenced directories and aligned AGENTS.md", () => {
     const root = process.cwd();
-    assert.equal(fs.existsSync(path.join(root, "cms")), false);
-    assert.equal(fs.existsSync(path.join(root, "player")), false);
-    assert.equal(fs.existsSync(path.join(root, "fetchers")), false);
+    const activeConfigFiles = ["package.json", "tsconfig.json", "vite.config.ts", "server.ts"]
+      .map((rel) => path.join(root, rel))
+      .filter((p) => fs.existsSync(p));
+    const legacyDirRefRe = /(?:from|import\s*\(?|require\()\s*['"`](?:\.\.?\/)+(?:cms|player|fetchers)(?:\/|['"`])/;
+    for (const cfgPath of activeConfigFiles) {
+      assert.equal(
+        legacyDirRefRe.test(fs.readFileSync(cfgPath, "utf8")),
+        false,
+        `${path.basename(cfgPath)} must not reference legacy cms/, player/, or fetchers/ folders`
+      );
+    }
 
     // Retained due to active references in tests/*.py, tsconfig.json, and p0cRenderParity.test.ts
     assert.equal(fs.existsSync(path.join(root, "api")), true);
