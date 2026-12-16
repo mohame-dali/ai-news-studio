@@ -377,8 +377,18 @@ export function buildBroadcastAudioFilterGraph(params: {
   const safeDuration = Math.max(0.1, Number(params.expectedDuration) || 0.1);
   const rawVol = typeof params.musicVolume === 'number' ? params.musicVolume : 0;
   const clampedVol = Number.isFinite(rawVol) ? Math.max(0, Math.min(1, rawVol)) : 0;
+  const validCues = (params.transitionCueTimestampsSec || [])
+    .filter(
+      (t) =>
+        Number.isFinite(t) &&
+        t > 0.05 &&
+        t <= 600 &&
+        t < safeDuration - 0.15
+    )
+    .slice(0, MAX_TRANSITION_CUES);
 
-  if (!params.hasMusic || clampedVol <= 0) {
+  const hasMusicTrack = params.hasMusic && clampedVol > 0;
+  if (!hasMusicTrack && validCues.length === 0) {
     return {
       audioFilter: params.skipAudioLoudnorm ? undefined : EXPORT_LOUDNORM_FILTER,
       audioMapLabel: '1:a:0',
@@ -387,21 +397,29 @@ export function buildBroadcastAudioFilterGraph(params: {
 
   const trimDur = safeDuration.toFixed(3);
   const volStr = clampedVol.toFixed(4);
-  const validCues = (params.transitionCueTimestampsSec || [])
-    .filter((t) => Number.isFinite(t) && t > 0.05 && t < safeDuration - 0.15)
-    .slice(0, MAX_TRANSITION_CUES);
 
-  const stages: string[] = [
-    '[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[narr_mix][narr_sc]',
-    `[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimDur},asetpts=PTS-STARTPTS,volume=${volStr}[music_vol]`,
-    '[music_vol][narr_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=350:makeup=1:level_sc=1[music_ducked]',
-  ];
+  const stages: string[] = [];
+  const mixInputs: string[] = ['[narr_mix]'];
 
-  const mixInputs = ['[narr_mix]', '[music_ducked]'];
+  if (hasMusicTrack) {
+    stages.push(
+      '[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[narr_mix][narr_sc]',
+      `[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimDur},asetpts=PTS-STARTPTS,volume=${volStr}[music_vol]`,
+      '[music_vol][narr_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=350:makeup=1:level_sc=1[music_ducked]'
+    );
+    mixInputs.push('[music_ducked]');
+  } else {
+    stages.push('[1:a]aformat=sample_rates=44100:channel_layouts=stereo[narr_mix]');
+  }
+
   validCues.forEach((cueSec, idx) => {
     const delayMs = Math.max(1, Math.round(cueSec * 1000));
+    const pingDelayMs = delayMs + 320;
+    // Soft 0.24s 110Hz->320Hz swept camera whoosh + 0.14s damped 1320Hz radar ping 0.32s later (~-22 dB / 0.08 gain)
     stages.push(
-      `aevalsrc=0.06*(sin(2*PI*587.33*t)+0.5*sin(2*PI*880*t))*exp(-14*t):s=44100:c=stereo:d=0.22,adelay=${delayMs}|${delayMs}[cue_${idx}]`
+      `aevalsrc=0.08*(sin(2*PI*(110+210*(t/0.24))*t)+0.35*sin(2*PI*(220+420*(t/0.24))*t))*sin(PI*t/0.24):s=44100:c=stereo:d=0.24,adelay=${delayMs}|${delayMs}[whoosh_${idx}]`,
+      `aevalsrc=0.08*sin(2*PI*1320*t)*exp(-18*t):s=44100:c=stereo:d=0.14,adelay=${pingDelayMs}|${pingDelayMs}[ping_${idx}]`,
+      `[whoosh_${idx}][ping_${idx}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[cue_${idx}]`
     );
     mixInputs.push(`[cue_${idx}]`);
   });

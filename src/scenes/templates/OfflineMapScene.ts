@@ -34,6 +34,18 @@ export function computeFlagTerrainDissolveAlpha(progress: number): number {
   return 0.88 - t * (0.88 - 0.28);
 }
 
+/**
+ * Deterministic easeInOutCubic camera `flyTo` zoom curve on segment `progress`:
+ * - [0.00 -> 0.45]: smooth zoom from `0.86` wide tactical context into `1.16` target lock
+ * - [0.45 -> 1.00]: settled at `1.16` while pulsing beacon and leader line lock on city pin
+ */
+export function computeMapFlyToZoom(progress: number): number {
+  const p = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  const t = Math.min(1, p / 0.45);
+  const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  return 0.86 + (1.16 - 0.86) * eased;
+}
+
 interface CountryProps {
   name: string;
   iso2?: string;
@@ -450,7 +462,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       ctx.clip();
     }
 
-    // 1. Textured topographical/ocean relief backdrop
+    // 1. Tactical deep-navy ocean relief backdrop (#06101D -> #0B1D36)
     const oceanCenterX = mapViewport
       ? mapViewport.left + mapViewport.width * 0.5
       : width * 0.5;
@@ -468,9 +480,9 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       oceanCenterY,
       oceanRadius
     );
-    oceanGrad.addColorStop(0, isE24 ? "#1E2A4A" : "#163254");
-    oceanGrad.addColorStop(0.55, isE24 ? "#121A33" : "#0b1e36");
-    oceanGrad.addColorStop(1, isE24 ? "#070A16" : "#040a14");
+    oceanGrad.addColorStop(0, "#0B1D36");
+    oceanGrad.addColorStop(0.65, "#081629");
+    oceanGrad.addColorStop(1, "#06101D");
     ctx.fillStyle = oceanGrad;
     if (mapViewport) {
       ctx.fillRect(mapViewport.left, mapViewport.top, mapViewport.width, mapViewport.height);
@@ -478,58 +490,67 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       ctx.fillRect(0, 0, width, height);
     }
 
-    // 2. Smooth interpolated camera pan & zoom using pre-projected Path2D geometry
-    const eased =
-      progress < 0.5
-        ? 4 * progress * progress * progress
-        : 1 - Math.pow(-2 * progress + 2, 3) / 2;
+    // 2. Deterministic easeInOutCubic camera `flyTo` zoom/pan curve (0.86 -> 1.16 over [0..0.45])
+    const clampedP = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+    const flyT = Math.min(1, clampedP / 0.45);
+    const flyEase =
+      flyT < 0.5
+        ? 4 * flyT * flyT * flyT
+        : 1 - Math.pow(-2 * flyT + 2, 3) / 2;
 
-    const zoomStart = spec.location.zoomStart ?? 6;
-    const zoomEnd = spec.location.zoomEnd ?? zoomStart * 1.12;
-    const relZoom = Math.max(
-      0.75,
-      Math.min(1.6, 1 + ((zoomEnd - zoomStart) / Math.max(1, zoomStart)) * eased)
-    );
-
+    const flyToScale = computeMapFlyToZoom(clampedP);
     const anchorX = cached.primaryPt[0];
     const anchorY = cached.primaryPt[1];
-    const panDriftX = (0.5 - eased) * width * 0.025;
-    const panDriftY = (0.5 - eased) * height * 0.015;
+    const panDriftX = (1 - flyEase) * width * 0.032;
+    const panDriftY = (1 - flyEase) * height * 0.022;
 
     ctx.save();
     ctx.translate(anchorX, anchorY);
-    ctx.scale(relZoom, relZoom);
+    ctx.scale(flyToScale, flyToScale);
     ctx.translate(-anchorX + panDriftX, -anchorY + panDriftY);
 
     if (cached.graticulePath) {
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
-      ctx.lineWidth = 1 / relZoom;
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
+      ctx.lineWidth = 1 / flyToScale;
       ctx.stroke(cached.graticulePath);
     }
 
-    // Textured terrain base with subtle relief highlight & topographic contours
+    // Multi-layer warm-ochre/copper directional terrain relief hillshade
     if (cached.countriesPath) {
+      // Southeast drop-shadow terrain relief offset
       ctx.save();
-      ctx.shadowColor = "rgba(2, 6, 23, 0.48)";
-      ctx.shadowBlur = 12;
-      ctx.fillStyle = "#263B59";
+      ctx.translate(3 / flyToScale, 3 / flyToScale);
+      ctx.fillStyle = "rgba(12, 8, 4, 0.52)";
       ctx.fill(cached.countriesPath);
       ctx.restore();
 
-      ctx.strokeStyle = "rgba(226, 232, 240, 0.28)";
-      ctx.lineWidth = 1.25 / relZoom;
+      // Northwest sunlit copper/ochre bevel highlight offset
+      ctx.save();
+      ctx.translate(-2.2 / flyToScale, -2.2 / flyToScale);
+      ctx.fillStyle = "#5C4D3A";
+      ctx.fill(cached.countriesPath);
+      ctx.restore();
+
+      // Main warm-ochre landmass base
+      ctx.save();
+      ctx.fillStyle = "#3D3426";
+      ctx.fill(cached.countriesPath);
+      ctx.restore();
+
+      ctx.strokeStyle = "rgba(214, 195, 165, 0.34)";
+      ctx.lineWidth = 1.25 / flyToScale;
       ctx.stroke(cached.countriesPath);
     }
 
     if (cached.franceRegionsPath) {
-      ctx.fillStyle = "rgba(51, 78, 118, 0.42)";
+      ctx.fillStyle = "rgba(92, 77, 58, 0.36)";
       ctx.fill(cached.franceRegionsPath);
-      ctx.strokeStyle = "rgba(186, 230, 253, 0.35)";
-      ctx.lineWidth = 1 / relZoom;
+      ctx.strokeStyle = "rgba(226, 208, 178, 0.34)";
+      ctx.lineWidth = 1 / flyToScale;
       ctx.stroke(cached.franceRegionsPath);
     }
 
-    // Clipped country polygon with national flag dissolve (0.88 -> 0.28) + crisp white border
+    // Clipped country polygon with national flag dissolve (0.88 -> 0.28) + glowing 3px #FFFFFF border
     if (cached.highlightedCountryPath) {
       const flagPalette = getFlagPaletteForCountry(
         cached.highlightedCountryIso2 ?? undefined
@@ -567,10 +588,14 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
         ctx.restore();
       }
 
-      // Crisp white country border
+      // Crisp 3px glowing #FFFFFF country border
+      ctx.save();
+      ctx.shadowColor = "rgba(255, 255, 255, 0.65)";
+      ctx.shadowBlur = 10;
       ctx.strokeStyle = "#FFFFFF";
-      ctx.lineWidth = 2.6 / relZoom;
+      ctx.lineWidth = 3 / flyToScale;
       ctx.stroke(cached.highlightedCountryPath);
+      ctx.restore();
     }
 
     if (cached.highlightedRegionPath) {
@@ -579,7 +604,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
         : "rgba(250, 204, 21, 0.24)";
       ctx.fill(cached.highlightedRegionPath);
       ctx.strokeStyle = spec.conflictTint ? "#D92B2B" : "#FFFFFF";
-      ctx.lineWidth = 2.2 / relZoom;
+      ctx.lineWidth = 2.2 / flyToScale;
       ctx.stroke(cached.highlightedRegionPath);
     }
 
@@ -587,7 +612,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     if (cached.routePts.length > 1) {
       const revealCount = Math.max(
         2,
-        Math.ceil(cached.routePts.length * Math.min(1, eased * 1.2))
+        Math.ceil(cached.routePts.length * Math.min(1, flyEase * 1.1))
       );
       const arcColor = spec.accentColor || "#D92B2B";
       ctx.save();
@@ -599,8 +624,8 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       ctx.shadowColor = "rgba(217, 43, 43, 0.55)";
       ctx.shadowBlur = 10;
       ctx.strokeStyle = arcColor;
-      ctx.lineWidth = 3.6 / relZoom;
-      ctx.setLineDash([10 / relZoom, 6 / relZoom]);
+      ctx.lineWidth = 3.6 / flyToScale;
+      ctx.setLineDash([10 / flyToScale, 6 / flyToScale]);
       ctx.stroke();
       ctx.restore();
     }
@@ -627,8 +652,8 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
 
     // Compute screen-space coordinates for pins after camera transform
     const toScreen = (pt: [number, number]): [number, number] => [
-      anchorX + (pt[0] - anchorX + panDriftX) * relZoom,
-      anchorY + (pt[1] - anchorY + panDriftY) * relZoom,
+      anchorX + (pt[0] - anchorX + panDriftX) * flyToScale,
+      anchorY + (pt[1] - anchorY + panDriftY) * flyToScale,
     ];
 
     const [sx, sy] = toScreen(cached.primaryPt);
@@ -678,7 +703,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
     ctx.stroke();
 
     // Optional secondary endpoint pin + dark city pill inside primaryStage
-    if (cached.secondaryPt && eased > 0.2) {
+    if (cached.secondaryPt && flyEase > 0.2) {
       const [dx, dy] = toScreen(cached.secondaryPt);
       ctx.fillStyle = spec.conflictTint ? beaconRed : theme.accent.brightBlue;
       ctx.beginPath();

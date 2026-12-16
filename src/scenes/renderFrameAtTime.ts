@@ -36,6 +36,7 @@ import {
   type SegmentTransitionState,
 } from "@/scenes/kineticTypography";
 import { formatSceneMediaAttribution } from "@/scenes/templates/framedMediaOverlay";
+import { render3DGlobeOpener } from "@/scenes/globeOpener";
 import { offlineMapRenderer } from "@/scenes/templates/OfflineMapScene";
 import {
   buildSceneRenderContext,
@@ -743,6 +744,74 @@ export function renderFrameAtTime(
 
   const hasActiveMediaRender = !resolvedScene && hasRealExternalMedia;
 
+  const GLOBE_OPENER_DURATION_SEC = 3.0;
+  const GLOBE_OPENER_CROSSFADE_SEC = 0.45;
+  const broadcastStyle = parentManuscript?.meta?.broadcastStyle;
+  const isMultiStoryRoundupEdition =
+    manuscripts.length >= 2 &&
+    (isOpenerWorldRoundup ||
+      broadcastStyle === "TOP_5_24H" ||
+      broadcastStyle === "ONE_MINUTE_BRIEF");
+  const isGlobeOpenerActive =
+    isMultiStoryRoundupEdition && clampedTime < GLOBE_OPENER_DURATION_SEC;
+  const isGlobeOpenerCrossfading =
+    isGlobeOpenerActive &&
+    clampedTime >= GLOBE_OPENER_DURATION_SEC - GLOBE_OPENER_CROSSFADE_SEC;
+
+  const drawGlobeOpenerOverlay = () => {
+    const firstMapSpec =
+      resolvedScene?.type === "offline-map"
+        ? resolvedScene
+        : resolveGeoPairFromText({
+            text: `${parentManuscript?.meta?.title || ""} ${cleanCaption}`,
+            facts: parentReasoning?.traceableFacts,
+            category: seg.category as BroadcastNewsCategory,
+          });
+    const targetLonDeg = firstMapSpec
+      ? "location" in firstMapSpec
+        ? firstMapSpec.location.lon
+        : firstMapSpec.primary.lon
+      : undefined;
+    const targetLatDeg = firstMapSpec
+      ? "location" in firstMapSpec
+        ? firstMapSpec.location.lat
+        : firstMapSpec.primary.lat
+      : undefined;
+
+    const roundupSpec =
+      resolvedScene?.type === "kinetic-type" ? resolvedScene.worldRoundup : undefined;
+    const openerBadge =
+      roundupSpec?.badge ||
+      (broadcastStyle === "TOP_5_24H"
+        ? "TOP 5"
+        : broadcastStyle === "ONE_MINUTE_BRIEF"
+        ? "FLASH MONDE"
+        : "GÉOPOLITIQUE");
+    const rawLang = (parentManuscript?.meta as { language?: string } | undefined)?.language;
+    const openerLanguage: "fr" | "en" | "ar" =
+      rawLang === "en" || rawLang === "ar" ? rawLang : "fr";
+
+    render3DGlobeOpener(
+      ctx,
+      width,
+      height,
+      clampedTime,
+      GLOBE_OPENER_DURATION_SEC,
+      {
+        language: openerLanguage,
+        dateStamp: roundupSpec?.dateStamp || worldRoundupDate || slot.sourceDate,
+        badge: openerBadge,
+        accentNumber: roundupSpec?.accentNumber || "24",
+        accentLabel: roundupSpec?.accentLabel || "HEURES",
+        headlines: roundupSpec?.headlines ?? worldRoundupHeadlines,
+        targetLonDeg,
+        targetLatDeg,
+        stylePreset: effectiveStylePreset,
+        safeZone: sceneContext.safeZone,
+      }
+    );
+  };
+
   if (effectiveLayoutMode === "broadcast-split") {
     const splitGrid = getBroadcastSplitGrid(width, height, sceneContext.safeZone);
     const subBeat = resolveSubBeatState(seg, segTime, { durationSec: segDuration });
@@ -758,6 +827,12 @@ export function renderFrameAtTime(
       ctx.translate(slideX, 0);
     }
 
+    let drewSplitPrimary = false;
+    let activeAttrText = "";
+    let effectiveSplitAttr = "";
+    let splitStatRendered = false;
+
+    if (!isGlobeOpenerActive || isGlobeOpenerCrossfading) {
     // Tier 1: Upper Map Stage (y: 120..890)
     const fallbackGeo =
       resolvedScene?.type === "offline-map"
@@ -835,8 +910,6 @@ export function renderFrameAtTime(
     ctx.fillStyle = "#0F172A";
     ctx.fillRect(lv.left, lv.top, lv.width, lv.height);
 
-    let drewSplitPrimary = false;
-    let activeAttrText = "";
     const primaryBlurRegions = seg.blurRegions;
 
     if (
@@ -985,7 +1058,7 @@ export function renderFrameAtTime(
     ctx.restore();
 
     const fallbackLegal = formatMediaAttributionText(activeMedia);
-    const effectiveSplitAttr = activeAttrText || (drewSplitPrimary ? fallbackLegal : "");
+    effectiveSplitAttr = activeAttrText || (drewSplitPrimary ? fallbackLegal : "");
     if (effectiveSplitAttr) {
       drawBroadcastSplitAttributionPill(
         ctx,
@@ -996,8 +1069,11 @@ export function renderFrameAtTime(
     }
 
     // P4.2 3-second Decisive Stat Flashcard in broadcast-split lower documentary viewport (x: 610..1005, y: 1075..1235)
-    const splitStatRendered =
-      keyStatCard && keyStatMotion.visible && keyStatMotion.alpha > 0
+    splitStatRendered =
+      !isGlobeOpenerActive &&
+      keyStatCard &&
+      keyStatMotion.visible &&
+      keyStatMotion.alpha > 0
         ? drawKeyStatFlashcard(ctx, {
             card: keyStatCard,
             rect: keyStatRect,
@@ -1007,6 +1083,11 @@ export function renderFrameAtTime(
             isDramatic: sceneContext.isDramatic,
           })
         : false;
+    }
+
+    if (isGlobeOpenerActive) {
+      drawGlobeOpenerOverlay();
+    }
 
     if (isCutTransition) {
       ctx.restore();
@@ -1166,7 +1247,9 @@ export function renderFrameAtTime(
   }
 
   // 3. Draw background media (Ken Burns + Hotspot + RGPD blur) OR unified procedural scene
-  if (
+  if (isGlobeOpenerActive && !isGlobeOpenerCrossfading) {
+    drawGlobeOpenerOverlay();
+  } else if (
     hasActiveMediaRender &&
     videoElem &&
     (videoElem.readyState >= 2 || videoElem.videoWidth > 0)
@@ -1357,6 +1440,10 @@ export function renderFrameAtTime(
       },
       sceneContext
     );
+  }
+
+  if (isGlobeOpenerCrossfading) {
+    drawGlobeOpenerOverlay();
   }
 
   if (isCutTransition) {
