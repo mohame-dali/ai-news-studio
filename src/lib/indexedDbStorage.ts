@@ -304,6 +304,16 @@ export async function idbGetAllProjects(): Promise<ProjectOption[]> {
   return Array.from(merged.values());
 }
 
+export async function idbDeleteGeneration(id: string): Promise<void> {
+  memoryFallbackStores.generations.delete(id);
+  await idbDelete(STORE_GENERATIONS, id);
+}
+
+export async function idbDeleteProject(id: string): Promise<void> {
+  memoryFallbackStores.projects.delete(id);
+  await idbDelete(STORE_PROJECTS, id);
+}
+
 export async function saveAudioBlobRecord(params: {
   id: string;
   blob: Blob;

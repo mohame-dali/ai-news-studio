@@ -12,7 +12,11 @@ import {
   normalizeNewsCategory,
 } from "@/types";
 import { buildDefaultConfig, defaultBrands } from "@/lib/constants";
-import type { GenerationRecord } from "@/lib/storage";
+import {
+  deriveSavedProjectDisplayTitle,
+  extractLeadHeadlineFromTabs,
+  type GenerationRecord,
+} from "@/lib/storage";
 import {
   generateManuscriptFromInput,
   GenerateManuscriptOptions,
@@ -900,6 +904,14 @@ export async function assembleDailyEdition(params: {
         ? ONE_MINUTE_BRIEF_EDITION_TITLE
         : `Édition du ${formattedDate}`;
   const finalTitle = editionTitle?.trim() || defaultTitle;
+  const leadHeadline = extractLeadHeadlineFromTabs(finalTabs);
+  const displayProjectName = deriveSavedProjectDisplayTitle({
+    rawTitle: finalTitle,
+    tabs: finalTabs,
+    broadcastStyle,
+    createdDate: nowIso,
+    updatedAt: nowIso,
+  });
 
   const editionMeta: EditionMetadata = {
     isDailyEdition: true,
@@ -922,10 +934,15 @@ export async function assembleDailyEdition(params: {
     config: baseConfig,
     project: {
       id: editionId,
-      name: `${finalTitle} (${finalTabs.length} sujets)`,
+      name: displayProjectName,
+      isUserSaved: true,
       isDailyEdition: true,
       storyCount: finalTabs.length,
       editionDate: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      ...(broadcastStyle ? { broadcastStyle } : {}),
+      ...(leadHeadline ? { leadHeadline } : {}),
     },
     edition: editionMeta,
     data: finalTabs,

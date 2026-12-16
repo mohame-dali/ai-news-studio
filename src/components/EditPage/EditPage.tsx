@@ -6,6 +6,7 @@ import {
   ClockCircleOutlined,
   DownloadOutlined,
   ExclamationCircleOutlined,
+  SaveOutlined,
   SettingOutlined,
   ShareAltOutlined,
   UploadOutlined,
@@ -40,6 +41,7 @@ import {
   revalidateApprovedTabs,
   saveGeneration,
   updateGenerationData,
+  updateSavedProject,
 } from "@/lib/storage";
 import { ensureUniqueTabStoryIds, getTabStoryId } from "@/lib/scriptFingerprint";
 import {
@@ -842,6 +844,29 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     }
   };
 
+  const handleSaveChanges = () => {
+    if (!generationId) return;
+    flushPendingSave();
+    const latestTabs = ((form.getFieldsValue(true)?.tabs || tabs) as Tab[]) || [];
+    const updated = updateSavedProject(generationId, {
+      data: latestTabs,
+      config: config?.config,
+    });
+    if (updated) {
+      setTabs(updated.data);
+      setSelectedProject(updated.project);
+      setEdition(updated.edition);
+      setConfig({ projectId: updated.projectId, config: updated.config });
+      form.setFieldsValue({
+        tabs: updated.data,
+        config: updated.config,
+      });
+      message.success(fr.editor.changesSaved);
+    } else {
+      message.error("Impossible d'enregistrer les modifications sur ce projet.");
+    }
+  };
+
   const handleShare = () => {
     navigator.clipboard.writeText(window.location.href);
     message.success(fr.navigation.shareSuccess);
@@ -976,6 +1001,15 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                 }
               }}
             />
+            <Tooltip title="Enregistrer toutes les modifications de script et configuration sur ce projet">
+              <Button
+                type="primary"
+                icon={<SaveOutlined />}
+                onClick={handleSaveChanges}
+              >
+                {fr.editor.saveChanges}
+              </Button>
+            </Tooltip>
             <Tooltip title="Exporter une sauvegarde JSON locale réimportable">
               <Button icon={<DownloadOutlined />} onClick={handleExportBackup}>
                 Sauvegarde JSON

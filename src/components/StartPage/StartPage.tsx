@@ -8,11 +8,21 @@ import {
   Flex,
   Form,
   Input,
+  Popconfirm,
   Select,
   Tag,
+  Tooltip,
   Typography,
 } from "antd";
-import { LoadingOutlined, PlayCircleOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import {
+  CheckOutlined,
+  CloseOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  LoadingOutlined,
+  PlayCircleOutlined,
+  ThunderboltOutlined,
+} from "@ant-design/icons";
 import { defaultBrands, defaultFetchers, buildDefaultConfig } from "@/lib/constants";
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
 import { assembleDailyEdition, FailedEditionStory } from "@/lib/editionBuilder";
@@ -40,11 +50,16 @@ import {
 import { useGlobalState } from "@/state/globalState";
 import {
   type StoragePersistenceStatus,
+  clearAllUserSavedProjects,
   clearLastStoragePersistenceStatus,
+  deleteSavedProject,
+  formatSavedProjectTimestamp,
   getLastStoragePersistenceStatus,
   getProjectList,
   hydrateStorageFromIndexedDb,
+  isUserSavedProject,
   onStoragePersistenceError,
+  renameSavedProject,
   saveGeneration,
   GenerationRecord,
 } from "@/lib/storage";
@@ -103,6 +118,8 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [mediastackQuota, setMediastackQuota] = useState<MediastackQuotaStatus | null>(null);
   const [mediastackLoading, setMediastackLoading] = useState(false);
   const [mediastackNotice, setMediastackNotice] = useState<string | null>(null);
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [editingProjectTitle, setEditingProjectTitle] = useState("");
   const loadedMediastackRef = useRef<RankedNewsItem[]>([]);
 
   useEffect(() => {
@@ -116,6 +133,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   }, [message]);
 
   const {
+    generationId: activeGenerationId,
     setConfig,
     setCustomPrompt,
     setTabs,
@@ -142,6 +160,16 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     const byId = new Map(newsItems.map((item) => [item.id, item]));
     return selectedIds.map((id) => byId.get(id)).filter((item): item is RankedNewsItem => Boolean(item));
   }, [newsItems, selectedIds]);
+
+  const userSavedProjects = useMemo(
+    () => recentProjects.filter((proj) => isUserSavedProject(proj)),
+    [recentProjects]
+  );
+
+  const presetProjects = useMemo(
+    () => recentProjects.filter((proj) => !isUserSavedProject(proj)),
+    [recentProjects]
+  );
 
   const lastSyncedBrandId = useRef<string | undefined>(undefined);
 
@@ -615,9 +643,15 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         },
       ];
 
+      const nowIso = new Date().toISOString();
       const projectOption: ProjectOption = {
         id: result.projectId,
         name: cleanedManuscript.meta.title,
+        isUserSaved: true,
+        storyCount: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        leadHeadline: cleanedManuscript.meta.title,
       };
 
       const generationRecord: GenerationRecord = {
@@ -673,6 +707,81 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         storyFormatMode: form.getFieldValue("storyFormatMode") || "AUTO",
       },
       item
+    );
+  };
+
+  const resetActiveGlobalSelection = () => {
+    setGenerationId("arctic-climate-summit");
+    setSelectedProject(undefined);
+    setEdition(undefined);
+    setTabs([]);
+    setCurrentTabIndex(0);
+  };
+
+  const handleStartRenameProject = (
+    proj: ProjectOption,
+    e: React.MouseEvent<HTMLElement>
+  ) => {
+    e.stopPropagation();
+    setEditingProjectId(proj.id);
+    setEditingProjectTitle(proj.name);
+  };
+
+  const handleCancelRenameProject = (e?: React.SyntheticEvent) => {
+    e?.stopPropagation();
+    setEditingProjectId(null);
+    setEditingProjectTitle("");
+  };
+
+  const handleCommitRenameProject = (
+    projId: string,
+    e?: React.SyntheticEvent
+  ) => {
+    e?.stopPropagation();
+    const res = renameSavedProject(projId, editingProjectTitle);
+    if (!res.ok) {
+      message.warning(res.error || "Impossible de renommer ce projet.");
+      return;
+    }
+    setRecentProjects(getProjectList());
+    if (projId === activeGenerationId && res.project) {
+      setSelectedProject(res.project);
+      if (res.record?.edition) {
+        setEdition(res.record.edition);
+      }
+    }
+    setEditingProjectId(null);
+    setEditingProjectTitle("");
+    message.success("Titre du projet mis à jour.");
+  };
+
+  const handleDeleteSavedProject = (projId: string) => {
+    const res = deleteSavedProject(projId);
+    setRecentProjects(res.projects);
+    if (editingProjectId === projId) {
+      setEditingProjectId(null);
+      setEditingProjectTitle("");
+    }
+    if (projId === activeGenerationId) {
+      resetActiveGlobalSelection();
+    }
+    if (res.deleted) {
+      message.success("Projet supprimé.");
+    }
+  };
+
+  const handleClearAllSavedProjects = () => {
+    const res = clearAllUserSavedProjects();
+    setRecentProjects(res.projects);
+    setEditingProjectId(null);
+    setEditingProjectTitle("");
+    if (isUserSavedProject(activeGenerationId)) {
+      resetActiveGlobalSelection();
+    }
+    message.success(
+      res.deletedCount > 0
+        ? `${res.deletedCount} projet(s) sauvegardé(s) supprimé(s).`
+        : "Aucun projet utilisateur à supprimer."
     );
   };
 
@@ -959,30 +1068,196 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         </Form>
       </Card>
 
-      {/* Preloaded Demo Stories / Recent Editions & Projects */}
-      {recentProjects.length > 0 && (
+      {/* User-Saved Videos & Editions */}
+      {userSavedProjects.length > 0 && (
         <div className="w-full max-w-[80ch] mt-10">
+          <Flex justify="space-between" align="center" className="mb-3" wrap="wrap" gap="small">
+            <Typography.Title
+              level={5}
+              className="text-gray-600 dark:text-gray-300 uppercase tracking-wider text-xs !mb-0"
+            >
+              {fr.start.savedProjectsTitle} ({userSavedProjects.length})
+            </Typography.Title>
+            <Popconfirm
+              title={fr.start.clearAllConfirmTitle}
+              description={fr.start.clearAllConfirmDesc}
+              okText={fr.start.clearAllSaved}
+              cancelText="Annuler"
+              okButtonProps={{ danger: true }}
+              onConfirm={handleClearAllSavedProjects}
+            >
+              <Button size="small" type="text" danger icon={<DeleteOutlined />}>
+                {fr.start.clearAllSaved}
+              </Button>
+            </Popconfirm>
+          </Flex>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {userSavedProjects.map((proj) => {
+              const isEditing = editingProjectId === proj.id;
+              const stamp = formatSavedProjectTimestamp(
+                proj.updatedAt || proj.editionDate || proj.createdAt
+              );
+              const badgeLabel =
+                proj.broadcastStyle === "TOP_5_24H"
+                  ? "Top 5 24h"
+                  : proj.broadcastStyle === "ONE_MINUTE_BRIEF"
+                    ? "1 min"
+                    : proj.isDailyEdition && proj.storyCount && proj.storyCount > 1
+                      ? `Édition ${proj.storyCount} sujets`
+                      : "Sauvegardé";
+              const badgeColor =
+                proj.broadcastStyle === "TOP_5_24H"
+                  ? "red"
+                  : proj.broadcastStyle === "ONE_MINUTE_BRIEF"
+                    ? "purple"
+                    : proj.isDailyEdition
+                      ? "blue"
+                      : "geekblue";
+
+              return (
+                <div
+                  key={proj.id}
+                  onClick={() => {
+                    if (!isEditing) {
+                      onNavigateToEditor(proj.id);
+                    }
+                  }}
+                  className="p-3.5 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 hover:border-blue-500 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between gap-2.5 group"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <Tag color={badgeColor} className="!mr-0 text-[10px]">
+                        {badgeLabel}
+                      </Tag>
+                      {stamp && (
+                        <span className="text-[11px] text-gray-400 font-mono shrink-0">
+                          {stamp}
+                        </span>
+                      )}
+                    </div>
+                    {isEditing ? (
+                      <div
+                        className="flex items-center gap-1.5 mt-1"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Input
+                          size="small"
+                          value={editingProjectTitle}
+                          onChange={(e) => setEditingProjectTitle(e.target.value)}
+                          onPressEnter={(e) => handleCommitRenameProject(proj.id, e)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              handleCancelRenameProject(e);
+                            }
+                          }}
+                          autoFocus
+                          placeholder="Nouveau titre du projet"
+                        />
+                        <Tooltip title={fr.start.saveRename}>
+                          <Button
+                            size="small"
+                            type="primary"
+                            icon={<CheckOutlined />}
+                            onClick={(e) => handleCommitRenameProject(proj.id, e)}
+                          />
+                        </Tooltip>
+                        <Tooltip title={fr.start.cancelRename}>
+                          <Button
+                            size="small"
+                            icon={<CloseOutlined />}
+                            onClick={(e) => handleCancelRenameProject(e)}
+                          />
+                        </Tooltip>
+                      </div>
+                    ) : (
+                      <>
+                        <span
+                          className="font-semibold text-sm text-gray-800 dark:text-gray-200 block truncate group-hover:text-blue-600"
+                          title={proj.name}
+                        >
+                          {proj.name}
+                        </span>
+                        <span className="text-[11px] text-gray-400 font-mono block truncate">
+                          {proj.id}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  {!isEditing && (
+                    <Flex
+                      justify="space-between"
+                      align="center"
+                      gap="small"
+                      className="pt-1 border-t border-gray-100 dark:border-gray-700/60"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<PlayCircleOutlined />}
+                        className="text-blue-600 !px-1.5"
+                        onClick={() => onNavigateToEditor(proj.id)}
+                      >
+                        {fr.navigation.openProject}
+                      </Button>
+                      <Flex align="center" gap={4}>
+                        <Tooltip title={fr.start.renameAction}>
+                          <Button
+                            size="small"
+                            type="text"
+                            icon={<EditOutlined />}
+                            aria-label={fr.start.renameAction}
+                            onClick={(e) => handleStartRenameProject(proj, e)}
+                          >
+                            {fr.start.renameAction}
+                          </Button>
+                        </Tooltip>
+                        <Popconfirm
+                          title={fr.start.deleteConfirmTitle}
+                          description={fr.start.deleteConfirmDesc}
+                          okText={fr.start.deleteAction}
+                          cancelText="Annuler"
+                          okButtonProps={{ danger: true }}
+                          onConfirm={() => handleDeleteSavedProject(proj.id)}
+                        >
+                          <Tooltip title={fr.start.deleteAction}>
+                            <Button
+                              size="small"
+                              type="text"
+                              danger
+                              icon={<DeleteOutlined />}
+                              aria-label={fr.start.deleteAction}
+                            />
+                          </Tooltip>
+                        </Popconfirm>
+                      </Flex>
+                    </Flex>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Preloaded Read-Only Demo Stories */}
+      {presetProjects.length > 0 && (
+        <div className="w-full max-w-[80ch] mt-8">
           <Typography.Title level={5} className="text-gray-500 uppercase tracking-wider text-xs mb-3">
             {fr.start.quickLaunchTitle}
           </Typography.Title>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {recentProjects.map((proj) => (
+            {presetProjects.map((proj) => (
               <div
                 key={proj.id}
                 onClick={() => onNavigateToEditor(proj.id)}
                 className="p-3.5 bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 hover:border-blue-500 hover:shadow-md cursor-pointer transition-all flex items-center justify-between group"
               >
                 <div className="truncate mr-3">
-                  <div className="flex items-center gap-1.5">
-                    {proj.isDailyEdition && (
-                      <Tag color="blue" className="!mr-0 text-[10px]">
-                        Édition {proj.storyCount ? `${proj.storyCount} sujets` : "du jour"}
-                      </Tag>
-                    )}
-                    <span className="font-semibold text-sm text-gray-800 dark:text-gray-200 block truncate group-hover:text-blue-600">
-                      {proj.name}
-                    </span>
-                  </div>
+                  <span className="font-semibold text-sm text-gray-800 dark:text-gray-200 block truncate group-hover:text-blue-600">
+                    {proj.name}
+                  </span>
                   <span className="text-xs text-gray-400 font-mono">{proj.id}</span>
                 </div>
                 <Button

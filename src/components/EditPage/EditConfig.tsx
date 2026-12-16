@@ -1,6 +1,6 @@
 import React, { FC, useEffect, useState } from "react";
 import { Alert, Button, Card, Flex, Input, List, Modal, Select, Tabs, Tag, Typography, message } from "antd";
-import { BgColorsOutlined, CheckCircleOutlined, EyeOutlined, LayoutOutlined, SoundOutlined } from "@ant-design/icons";
+import { BgColorsOutlined, CheckCircleOutlined, EyeOutlined, LayoutOutlined, SaveOutlined, SoundOutlined } from "@ant-design/icons";
 import { appConfigSchema, Config, EditorialLayoutMode } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
@@ -16,13 +16,14 @@ import {
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { applyEditorialStylePresetToConfig } from "@/lib/constants";
-import { getGeneration, revalidateApprovedTabs, saveGeneration } from "@/lib/storage";
+import { getGeneration, revalidateApprovedTabs, updateSavedProject } from "@/lib/storage";
 import { ensureUniqueTabStoryIds } from "@/lib/scriptFingerprint";
 
 const { TextArea } = Input;
 
 export const EditConfig: FC = () => {
-  const { config, setConfig, generationId, setTabs } = useGlobalState();
+  const { config, setConfig, generationId, tabs, setTabs, setSelectedProject, setEdition } =
+    useGlobalState();
   const [configJsonString, setConfigJsonString] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -61,16 +62,20 @@ export const EditConfig: FC = () => {
     if (generationId) {
       const existing = getGeneration(generationId);
       if (existing) {
-        const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(
-          ensureUniqueTabStoryIds(existing.data),
+        const sourceTabs = tabs && tabs.length > 0 ? tabs : existing.data;
+        const { invalidatedStories } = revalidateApprovedTabs(
+          ensureUniqueTabStoryIds(sourceTabs),
           nextConfig
         );
-        setTabs(revalidatedTabs);
-        saveGeneration({
-          ...existing,
+        const updated = updateSavedProject(generationId, {
           config: nextConfig,
-          data: revalidatedTabs,
+          data: sourceTabs,
         });
+        if (updated) {
+          setTabs(updated.data);
+          setSelectedProject(updated.project);
+          setEdition(updated.edition);
+        }
         if (invalidatedStories.length > 0) {
           message.warning(fr.editorial.approvalInvalidatedOnEdit);
         }
@@ -356,8 +361,13 @@ export const EditConfig: FC = () => {
                   className="font-mono text-xs"
                 />
 
-                <Button type="primary" size="large" onClick={handleSaveConfig}>
-                  {fr.config.validateAndSave}
+                <Button
+                  type="primary"
+                  size="large"
+                  icon={<SaveOutlined />}
+                  onClick={handleSaveConfig}
+                >
+                  {fr.editor.saveChanges}
                 </Button>
               </Flex>
             ),

@@ -2,15 +2,22 @@ import {
   ApprovalProductionContext,
   ArticleSourceData,
   Config,
+  EditionBroadcastStyle,
   EditionMetadata,
   EditorialApprovalRecord,
+  EditorialLayoutMode,
   EditorialStatus,
   NewsCategory,
   ProjectOption,
   Tab,
   normalizeNewsCategory,
 } from "@/types";
-import { buildDefaultConfig, defaultBrands } from "./constants";
+import type { EditorialStylePresetId } from "@/config/motionConfig";
+import {
+  applyEditorialStylePresetToConfig,
+  buildDefaultConfig,
+  defaultBrands,
+} from "./constants";
 import { sampleNewsStories, sampleSourceArticles } from "./sampleStories";
 import { evaluateEditionGate } from "./editorialGate";
 import {
@@ -28,7 +35,10 @@ import {
   computeEditionMediaRightsFingerprint,
 } from "./exportAuthorization";
 import {
+  deleteAudioBlobRecord,
   evaluateBackupComplianceWarnings,
+  idbDeleteGeneration,
+  idbDeleteProject,
   idbGetAllGenerations,
   idbGetAllProjects,
   idbGetGeneration,
@@ -78,6 +88,136 @@ export type StorageErrorListener = (status: StoragePersistenceStatus) => void;
 
 const STORAGE_KEY_GENERATIONS = "videofy_generations";
 const STORAGE_KEY_PROJECTS = "videofy_projects";
+
+export const BUILT_IN_PRESETS: ProjectOption[] = [
+  {
+    id: "arctic-climate-summit",
+    name: "Station Arctique du Spitzberg (Climat)",
+    isUserSaved: false,
+  },
+  {
+    id: "mars-water-discovery",
+    name: "Mission Martienne — Eau Liquide",
+    isUserSaved: false,
+  },
+];
+
+export const BUILT_IN_PRESET_PROJECT_IDS = new Set<string>([
+  "arctic-climate-summit",
+  "mars-water-discovery",
+  ...Object.keys(sampleNewsStories),
+]);
+
+export function isBuiltInPresetProject(
+  projectOrId: Pick<ProjectOption, "id"> | string | null | undefined
+): boolean {
+  if (!projectOrId) return false;
+  const id = typeof projectOrId === "string" ? projectOrId : projectOrId.id;
+  return Boolean(id && BUILT_IN_PRESET_PROJECT_IDS.has(id));
+}
+
+export function isUserSavedProject(
+  projectOrId: ProjectOption | string | null | undefined
+): boolean {
+  if (!projectOrId) return false;
+  if (typeof projectOrId === "string") {
+    return Boolean(projectOrId.trim()) && !isBuiltInPresetProject(projectOrId);
+  }
+  if (!projectOrId.id || isBuiltInPresetProject(projectOrId)) {
+    return false;
+  }
+  return projectOrId.isUserSaved !== false;
+}
+
+export function formatSavedProjectTimestamp(dateInput?: string | Date | null): string {
+  if (!dateInput) return "";
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return "";
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${dd}/${mm} ${hh}:${min}`;
+}
+
+const GENERIC_EDITION_TITLE_PATTERN =
+  /^(?:[ÉE]dition(?:\s+du\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)?(?:\s*\(\d+\s+sujets?\))?|[ÉE]dition\s+\d+\s+sujets?|Top\s+5\s+des\s+derni[eè]res\s+24h(?:\s*\(\d+\s+sujets?\))?|L['’]actualit[eé]\s+en\s+1\s+minute(?:\s*\(\d+\s+sujets?\))?)$/i;
+
+export function isGenericEditionTitle(title?: string | null): boolean {
+  const trimmed = (title || "").trim();
+  if (!trimmed) return true;
+  return GENERIC_EDITION_TITLE_PATTERN.test(trimmed);
+}
+
+function truncateHeadline(raw: string, maxLen = 68): string {
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  const sliced = cleaned.slice(0, maxLen - 1);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const base = lastSpace > 24 ? sliced.slice(0, lastSpace) : sliced;
+  return `${base.replace(/[,:;.\-–—\s]+$/g, "")}…`;
+}
+
+export function extractLeadHeadlineFromTabs(tabs?: Tab[]): string {
+  if (!Array.isArray(tabs) || tabs.length === 0) return "";
+  for (const tab of tabs) {
+    const candidate =
+      tab?.manuscript?.meta?.title?.trim() || tab?.originalArticle?.title?.trim() || "";
+    if (candidate && !isGenericEditionTitle(candidate)) {
+      return truncateHeadline(candidate);
+    }
+  }
+  return "";
+}
+
+export function deriveSavedProjectDisplayTitle(params: {
+  rawTitle?: string;
+  tabs?: Tab[];
+  edition?: EditionMetadata;
+  broadcastStyle?: EditionBroadcastStyle;
+  createdDate?: string;
+  updatedAt?: string;
+}): string {
+  const trimmed = (params.rawTitle || "").trim();
+  if (trimmed && !isGenericEditionTitle(trimmed)) {
+    return trimmed;
+  }
+
+  const leadHeadline = extractLeadHeadlineFromTabs(params.tabs);
+  const storyCount = Array.isArray(params.tabs)
+    ? params.tabs.length
+    : params.edition?.storyCount || 0;
+  const style = params.broadcastStyle || params.edition?.broadcastStyle;
+  const stamp = formatSavedProjectTimestamp(
+    params.edition?.editionDate || params.updatedAt || params.createdDate
+  );
+
+  const stylePrefix =
+    style === "TOP_5_24H" || /^Top\s+5/i.test(trimmed)
+      ? "Top 5"
+      : style === "ONE_MINUTE_BRIEF" || /1\s+minute/i.test(trimmed)
+        ? "1 min"
+        : "";
+
+  if (leadHeadline) {
+    if (stylePrefix) {
+      return `${stylePrefix}${stamp ? ` (${stamp})` : ""} • ${leadHeadline}`;
+    }
+    if (storyCount > 1) {
+      return `${leadHeadline} (+${storyCount - 1})${stamp ? ` • ${stamp}` : ""}`;
+    }
+    return `${leadHeadline}${stamp ? ` • ${stamp}` : ""}`;
+  }
+
+  if (stylePrefix) {
+    return `${stylePrefix}${stamp ? ` (${stamp})` : ""}`;
+  }
+  if (trimmed) {
+    const withoutSingularSujets = trimmed.replace(/\s*\(1\s+sujets?\)$/i, "").trim();
+    return stamp ? `${withoutSingularSujets} • ${stamp}` : withoutSingularSujets;
+  }
+  return stamp ? `Édition • ${stamp}` : "Sujet d'actualité sauvegardé";
+}
 
 // Authoritative in-memory mirror keeps synchronous APIs fast and resilient even when
 // localStorage hits browser quota limits on large multi-story projects.
@@ -317,10 +457,7 @@ export function initializeStorage(): void {
         updatedAt: new Date().toISOString(),
       };
 
-      const defaultProjects: ProjectOption[] = [
-        { id: "arctic-climate-summit", name: "Station Arctique du Spitzberg (Climat)" },
-        { id: "mars-water-discovery", name: "Mission Martienne — Eau Liquide" },
-      ];
+      const defaultProjects: ProjectOption[] = BUILT_IN_PRESETS.map((p) => ({ ...p }));
 
       memoryGenerationsCache = { "arctic-climate-summit": initialRecord };
       memoryProjectsCache = defaultProjects;
@@ -511,6 +648,8 @@ function prepareGenerationSavePayload(record: GenerationRecord): {
 } {
   const normalizedData = ensureUniqueTabStoryIds(record.data || []);
   const gate = evaluateEditionGate(normalizedData, record.config);
+  const nowIso = new Date().toISOString();
+  const isBuiltIn = isBuiltInPresetProject(record.id);
 
   const selectedCategories: NewsCategory[] = [];
   for (const tab of normalizedData) {
@@ -533,21 +672,43 @@ function prepareGenerationSavePayload(record: GenerationRecord): {
       }
     : undefined;
 
-  const normalizedRecord: GenerationRecord = {
-    ...record,
-    data: normalizedData,
-    edition: updatedEdition,
-    editorialStatus: gate.derivedEditorialStatus,
-    updatedAt: new Date().toISOString(),
-  };
+  const leadHeadline = extractLeadHeadlineFromTabs(normalizedData) || record.project?.leadHeadline;
+  const resolvedName = isBuiltIn
+    ? record.project?.name || BUILT_IN_PRESETS.find((p) => p.id === record.id)?.name || record.id
+    : deriveSavedProjectDisplayTitle({
+        rawTitle: record.project?.name,
+        tabs: normalizedData,
+        edition: updatedEdition,
+        broadcastStyle: updatedEdition?.broadcastStyle ?? record.project?.broadcastStyle,
+        createdDate: record.createdDate,
+        updatedAt: nowIso,
+      });
 
   const projectEntry: ProjectOption = {
     ...record.project,
-    isDailyEdition: updatedEdition?.isDailyEdition ?? record.project.isDailyEdition,
+    id: record.project?.id || record.projectId || record.id,
+    name: resolvedName,
+    isUserSaved: !isBuiltIn,
+    isDailyEdition: updatedEdition?.isDailyEdition ?? record.project?.isDailyEdition,
     storyCount:
       updatedEdition?.storyCount ??
-      (normalizedData.length > 1 ? normalizedData.length : record.project.storyCount),
-    editionDate: updatedEdition?.editionDate ?? record.project.editionDate,
+      (normalizedData.length > 1 ? normalizedData.length : record.project?.storyCount),
+    editionDate: updatedEdition?.editionDate ?? record.project?.editionDate,
+    createdAt: record.project?.createdAt || record.createdDate || nowIso,
+    updatedAt: nowIso,
+    ...(updatedEdition?.broadcastStyle || record.project?.broadcastStyle
+      ? { broadcastStyle: updatedEdition?.broadcastStyle ?? record.project?.broadcastStyle }
+      : {}),
+    ...(leadHeadline ? { leadHeadline } : {}),
+  };
+
+  const normalizedRecord: GenerationRecord = {
+    ...record,
+    project: projectEntry,
+    data: normalizedData,
+    edition: updatedEdition,
+    editorialStatus: gate.derivedEditorialStatus,
+    updatedAt: nowIso,
   };
 
   return { normalizedRecord, projectEntry };
@@ -702,18 +863,322 @@ export function updateEditorialStatus(
   return getGeneration(id);
 }
 
+function normalizeProjectOptionEntry(project: ProjectOption): ProjectOption {
+  const isBuiltIn = isBuiltInPresetProject(project.id);
+  return {
+    ...project,
+    isUserSaved: !isBuiltIn,
+  };
+}
+
 export function getProjectList(): ProjectOption[] {
   const fromLs = readLocalStorageJson<ProjectOption[]>(STORAGE_KEY_PROJECTS);
-  if (memoryProjectsCache && memoryProjectsCache.length > 0) {
-    return memoryProjectsCache;
+  const rawList =
+    memoryProjectsCache && memoryProjectsCache.length > 0
+      ? memoryProjectsCache
+      : Array.isArray(fromLs) && fromLs.length > 0
+        ? fromLs
+        : BUILT_IN_PRESETS;
+  return rawList.map(normalizeProjectOptionEntry);
+}
+
+function collectAudioBlobIdsFromRecord(record?: GenerationRecord | null): string[] {
+  if (!record || !Array.isArray(record.data)) return [];
+  const ids = new Set<string>();
+  for (const tab of record.data) {
+    if (tab?.customAudio?.id) ids.add(tab.customAudio.id);
+    if (tab?.manuscript?.meta?.customAudio?.id) ids.add(tab.manuscript.meta.customAudio.id);
+    for (const seg of tab?.manuscript?.segments || []) {
+      if (seg?.customAudio?.id) ids.add(seg.customAudio.id);
+    }
   }
-  if (Array.isArray(fromLs) && fromLs.length > 0) {
-    return fromLs;
+  return Array.from(ids);
+}
+
+function cleanupOrphanedAudioBlobs(
+  removedRecords: Array<GenerationRecord | undefined | null>,
+  remainingGenerations: Record<string, GenerationRecord>
+): void {
+  const retainedIds = new Set<string>();
+  for (const rec of Object.values(remainingGenerations)) {
+    for (const id of collectAudioBlobIdsFromRecord(rec)) {
+      retainedIds.add(id);
+    }
   }
-  return [
-    { id: "arctic-climate-summit", name: "Station Arctique du Spitzberg (Climat)" },
-    { id: "mars-water-discovery", name: "Mission Martienne — Eau Liquide" },
-  ];
+  for (const removed of removedRecords) {
+    for (const id of collectAudioBlobIdsFromRecord(removed)) {
+      if (!retainedIds.has(id)) {
+        void deleteAudioBlobRecord(id).catch(() => {});
+      }
+    }
+  }
+}
+
+export function deleteSavedProject(projectId: string): {
+  deleted: boolean;
+  projects: ProjectOption[];
+} {
+  if (!projectId || isBuiltInPresetProject(projectId)) {
+    return { deleted: false, projects: getProjectList() };
+  }
+
+  const all = { ...getAllGenerations() };
+  const removedRecord = all[projectId] || null;
+  if (removedRecord) {
+    delete all[projectId];
+  }
+  memoryGenerationsCache = all;
+  writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, all);
+
+  const currentProjects = getProjectList();
+  const existedInList = currentProjects.some((p) => p.id === projectId);
+  const filteredProjects = currentProjects.filter((p) => p.id !== projectId);
+  const nextProjects =
+    filteredProjects.length > 0
+      ? filteredProjects
+      : BUILT_IN_PRESETS.map((p) => ({ ...p }));
+
+  memoryProjectsCache = nextProjects;
+  writeLocalStorageSafe(STORAGE_KEY_PROJECTS, nextProjects);
+
+  void idbDeleteGeneration(projectId).catch(() => {});
+  void idbDeleteProject(projectId).catch(() => {});
+  if (removedRecord) {
+    cleanupOrphanedAudioBlobs([removedRecord], all);
+  }
+
+  return {
+    deleted: Boolean(removedRecord || existedInList),
+    projects: nextProjects,
+  };
+}
+
+export function clearAllUserSavedProjects(): {
+  deletedCount: number;
+  projects: ProjectOption[];
+} {
+  const all = { ...getAllGenerations() };
+  const currentProjects = getProjectList();
+
+  const idsToDelete = new Set<string>();
+  for (const id of Object.keys(all)) {
+    if (!isBuiltInPresetProject(id)) {
+      idsToDelete.add(id);
+    }
+  }
+  for (const p of currentProjects) {
+    if (p?.id && !isBuiltInPresetProject(p.id)) {
+      idsToDelete.add(p.id);
+    }
+  }
+
+  const removedRecords: GenerationRecord[] = [];
+  const nextGenerations: Record<string, GenerationRecord> = {};
+  for (const [id, rec] of Object.entries(all)) {
+    if (idsToDelete.has(id)) {
+      removedRecords.push(rec);
+    } else {
+      nextGenerations[id] = rec;
+    }
+  }
+
+  const existingPresetsById = new Map<string, ProjectOption>();
+  for (const p of currentProjects) {
+    if (p?.id && isBuiltInPresetProject(p.id)) {
+      existingPresetsById.set(p.id, normalizeProjectOptionEntry(p));
+    }
+  }
+  const remainingPresets = BUILT_IN_PRESETS.map(
+    (preset) => existingPresetsById.get(preset.id) || { ...preset }
+  );
+
+  memoryGenerationsCache = nextGenerations;
+  memoryProjectsCache = remainingPresets;
+  writeLocalStorageSafe(STORAGE_KEY_GENERATIONS, nextGenerations);
+  writeLocalStorageSafe(STORAGE_KEY_PROJECTS, remainingPresets);
+
+  for (const id of idsToDelete) {
+    void idbDeleteGeneration(id).catch(() => {});
+    void idbDeleteProject(id).catch(() => {});
+  }
+  if (removedRecords.length > 0) {
+    cleanupOrphanedAudioBlobs(removedRecords, nextGenerations);
+  }
+
+  return {
+    deletedCount: idsToDelete.size,
+    projects: remainingPresets,
+  };
+}
+
+export function renameSavedProject(
+  projectId: string,
+  newTitle: string
+): {
+  ok: boolean;
+  project: ProjectOption | null;
+  record: GenerationRecord | null;
+  error?: string;
+} {
+  if (!projectId || isBuiltInPresetProject(projectId)) {
+    return {
+      ok: false,
+      project: null,
+      record: null,
+      error: "Les sujets préconfigurés ne peuvent pas être renommés.",
+    };
+  }
+  const trimmedTitle = newTitle.trim();
+  if (!trimmedTitle) {
+    return {
+      ok: false,
+      project: null,
+      record: null,
+      error: "Le titre du projet ne peut pas être vide.",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const existingRecord = getGeneration(projectId);
+  if (existingRecord) {
+    const nextRecord: GenerationRecord = {
+      ...existingRecord,
+      project: {
+        ...existingRecord.project,
+        id: existingRecord.project?.id || projectId,
+        name: trimmedTitle,
+        isUserSaved: true,
+        updatedAt: nowIso,
+      },
+      ...(existingRecord.edition
+        ? {
+            edition: {
+              ...existingRecord.edition,
+              editionTitle: trimmedTitle,
+            },
+          }
+        : {}),
+      updatedAt: nowIso,
+    };
+    saveGeneration(nextRecord);
+    const saved = getGeneration(projectId) || nextRecord;
+    return { ok: true, project: saved.project, record: saved };
+  }
+
+  const projects = getProjectList();
+  const idx = projects.findIndex((p) => p.id === projectId);
+  if (idx < 0) {
+    return {
+      ok: false,
+      project: null,
+      record: null,
+      error: "Projet sauvegardé introuvable.",
+    };
+  }
+
+  const updatedProject: ProjectOption = {
+    ...projects[idx],
+    name: trimmedTitle,
+    isUserSaved: true,
+    updatedAt: nowIso,
+  };
+  const nextProjects = [...projects];
+  nextProjects[idx] = updatedProject;
+  memoryProjectsCache = nextProjects;
+  writeLocalStorageSafe(STORAGE_KEY_PROJECTS, nextProjects);
+  void idbSaveProject(updatedProject).catch(() => {});
+
+  return { ok: true, project: updatedProject, record: null };
+}
+
+export interface UpdateSavedProjectInput {
+  name?: string;
+  title?: string;
+  data?: Tab[];
+  config?: Config;
+  edition?: EditionMetadata;
+  voice?: string;
+  editorialLayoutMode?: EditorialLayoutMode;
+  stylePreset?: EditorialStylePresetId;
+  project?: Partial<ProjectOption>;
+}
+
+export function updateSavedProject(
+  projectId: string,
+  updates: UpdateSavedProjectInput
+): GenerationRecord | null {
+  const existing = getGeneration(projectId);
+  if (!existing) return null;
+
+  let nextConfig: Config = updates.config
+    ? (JSON.parse(JSON.stringify(updates.config)) as Config)
+    : (JSON.parse(JSON.stringify(existing.config)) as Config);
+
+  if (updates.stylePreset) {
+    nextConfig = applyEditorialStylePresetToConfig(nextConfig, updates.stylePreset);
+  }
+  if (updates.editorialLayoutMode) {
+    nextConfig = {
+      ...nextConfig,
+      player: {
+        ...nextConfig.player,
+        editorialLayoutMode: updates.editorialLayoutMode,
+      },
+    };
+  }
+  if (updates.voice) {
+    nextConfig = {
+      ...nextConfig,
+      people: {
+        ...nextConfig.people,
+        default: {
+          ...(nextConfig.people?.default || {}),
+          voice: updates.voice,
+        },
+      },
+    };
+  }
+
+  const rawTabs = updates.data ?? existing.data ?? [];
+  const { tabs: revalidatedTabs } = revalidateApprovedTabs(
+    ensureUniqueTabStoryIds(rawTabs),
+    nextConfig
+  );
+
+  const trimmedTitle = (updates.name ?? updates.title ?? updates.project?.name)?.trim();
+  const baseEdition = updates.edition ?? existing.edition;
+  const nextEdition: EditionMetadata | undefined = baseEdition
+    ? {
+        ...baseEdition,
+        ...(trimmedTitle && !isBuiltInPresetProject(projectId)
+          ? { editionTitle: trimmedTitle }
+          : {}),
+        ...(updates.editorialLayoutMode
+          ? { editorialLayoutMode: updates.editorialLayoutMode }
+          : {}),
+      }
+    : undefined;
+
+  const nextProject: ProjectOption = {
+    ...existing.project,
+    ...(updates.project || {}),
+    id: existing.project?.id || projectId,
+    ...(trimmedTitle && !isBuiltInPresetProject(projectId) ? { name: trimmedTitle } : {}),
+  };
+
+  const updatedRecord: GenerationRecord = {
+    ...existing,
+    config: nextConfig,
+    data: revalidatedTabs,
+    edition: nextEdition,
+    project: nextProject,
+    ...(revalidatedTabs.length === 1 && revalidatedTabs[0]?.originalArticle
+      ? { originalArticle: revalidatedTabs[0].originalArticle }
+      : {}),
+  };
+
+  saveGeneration(updatedRecord);
+  return getGeneration(projectId) || updatedRecord;
 }
 
 export { evaluateBackupComplianceWarnings, sanitizeGenerationForBackup };
@@ -728,10 +1193,20 @@ export function exportGenerationBackup(id: string): string {
 
 export function importGenerationBackupJson(rawJson: string): GenerationRecord {
   const parsed = parseGenerationBackupJson(rawJson);
+  const nowIso = new Date().toISOString();
+  const normalizedData = ensureUniqueTabStoryIds(parsed.data || []);
+  const isBuiltIn = isBuiltInPresetProject(parsed.id);
   const imported: GenerationRecord = {
     ...parsed,
-    data: ensureUniqueTabStoryIds(parsed.data || []),
-    updatedAt: new Date().toISOString(),
+    project: {
+      ...parsed.project,
+      id: parsed.project?.id || parsed.id,
+      isUserSaved: !isBuiltIn,
+      createdAt: parsed.project?.createdAt || parsed.createdDate || nowIso,
+      updatedAt: nowIso,
+    },
+    data: normalizedData,
+    updatedAt: nowIso,
   };
   saveGeneration(imported);
   return getGeneration(imported.id) || imported;

@@ -1919,7 +1919,15 @@ export interface GdeltCoverageContext {
 export type ProjectOption = {
   id: string;
   name: string;
+  isUserSaved?: boolean;
   isDailyEdition?: boolean;
   storyCount?: number;
   editionDate?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  broadcastStyle?: EditionBroadcastStyle;
+  leadHeadline?: string;
 };
+
+export type SavedProject = ProjectOption;
+
