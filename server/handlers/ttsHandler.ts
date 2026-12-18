@@ -54,8 +54,49 @@ export interface TtsCacheEntry {
   mimeType: string;
   voice: string;
   providerUsed: 'msedge-tts' | 'kokoro';
+  engineUsed?: 'edge' | 'kokoro';
   fallbackUsed?: boolean;
   fallbackReason?: string;
+  edgeCircuitOpen?: boolean;
+}
+
+export type EdgeTtsErrorKind = 'dns' | 'reset' | 'timeout' | 'other';
+
+export interface EdgeTtsCircuitStatus {
+  isOpen: boolean;
+  openUntil: number;
+  remainingMs: number;
+  consecutiveFailures: number;
+  lastErrorKind: EdgeTtsErrorKind | null;
+  lastErrorReason: string | null;
+  activeConnections: number;
+  queuedConnections: number;
+}
+
+export class EdgeTtsCircuitOpenError extends Error {
+  readonly code = 'EDGE_TTS_CIRCUIT_OPEN';
+  readonly degraded = true;
+  readonly remainingMs: number;
+
+  constructor(remainingMs: number) {
+    super(`Edge TTS circuit ouvert (${Math.ceil(remainingMs / 1000)} s restantes).`);
+    this.name = 'EdgeTtsCircuitOpenError';
+    this.remainingMs = remainingMs;
+  }
+}
+
+export class TtsUnavailableError extends Error {
+  readonly code = 'TTS_UNAVAILABLE';
+  readonly statusCode = 503;
+  readonly degraded = true;
+  readonly edgeCircuitOpen: boolean;
+  readonly kokoroAvailable = false;
+
+  constructor(message: string, edgeCircuitOpen: boolean) {
+    super(message);
+    this.name = 'TtsUnavailableError';
+    this.edgeCircuitOpen = edgeCircuitOpen;
+  }
 }
 
 export interface KokoroAvailability {
@@ -148,8 +189,253 @@ if __name__ == "__main__":
 
 const ttsCache = new Map<string, TtsCacheEntry>();
 
+export const EDGE_TTS_COOLDOWN_MS = 60_000;
+export const EDGE_TTS_MAX_CONCURRENCY = 2;
+export const EDGE_TTS_RETRY_DELAY_MS = 300;
+export const EDGE_TTS_TIMEOUT_MS = 10_000;
+export const EDGE_TTS_FAILURE_THRESHOLD = 2;
+
+const edgeCircuitState: {
+  openUntil: number;
+  consecutiveFailures: number;
+  lastErrorKind: EdgeTtsErrorKind | null;
+  lastErrorReason: string | null;
+  warnedOpen: boolean;
+} = {
+  openUntil: 0,
+  consecutiveFailures: 0,
+  lastErrorKind: null,
+  lastErrorReason: null,
+  warnedOpen: false,
+};
+
+let edgeActiveConnections = 0;
+const edgeWaitQueue: Array<() => void> = [];
+
 export function resetTtsCacheForTesting(): void {
   ttsCache.clear();
+}
+
+export function resetEdgeTtsCircuitForTesting(): void {
+  edgeCircuitState.openUntil = 0;
+  edgeCircuitState.consecutiveFailures = 0;
+  edgeCircuitState.lastErrorKind = null;
+  edgeCircuitState.lastErrorReason = null;
+  edgeCircuitState.warnedOpen = false;
+}
+
+export function getEdgeTtsCircuitStatus(now = Date.now()): EdgeTtsCircuitStatus {
+  const remainingMs = Math.max(0, edgeCircuitState.openUntil - now);
+  return {
+    isOpen: remainingMs > 0,
+    openUntil: edgeCircuitState.openUntil,
+    remainingMs,
+    consecutiveFailures: edgeCircuitState.consecutiveFailures,
+    lastErrorKind: edgeCircuitState.lastErrorKind,
+    lastErrorReason: edgeCircuitState.lastErrorReason,
+    activeConnections: edgeActiveConnections,
+    queuedConnections: edgeWaitQueue.length,
+  };
+}
+
+export function isEdgeTtsCircuitOpen(now = Date.now()): boolean {
+  return now < edgeCircuitState.openUntil;
+}
+
+function extractErrorDetails(err: unknown): string {
+  const parts: string[] = [];
+  const visit = (value: unknown, depth: number) => {
+    if (!value || depth > 3) return;
+    if (typeof value === 'string') {
+      parts.push(value);
+      return;
+    }
+    if (typeof value === 'object') {
+      const obj = value as {
+        name?: unknown;
+        code?: unknown;
+        message?: unknown;
+        errno?: unknown;
+        cause?: unknown;
+        error?: unknown;
+      };
+      if (typeof obj.name === 'string') parts.push(obj.name);
+      if (typeof obj.code === 'string' || typeof obj.code === 'number') parts.push(String(obj.code));
+      if (typeof obj.message === 'string') parts.push(obj.message);
+      if (obj.cause) visit(obj.cause, depth + 1);
+      if (obj.error) visit(obj.error, depth + 1);
+    }
+  };
+  visit(err, 0);
+  if (parts.length === 0) {
+    parts.push(String(err));
+  }
+  return parts.join(' ');
+}
+
+export function classifyEdgeTtsError(err: unknown): EdgeTtsErrorKind {
+  const detail = extractErrorDetails(err);
+  if (/\b(?:ENOTFOUND|EAI_AGAIN)\b/i.test(detail)) {
+    return 'dns';
+  }
+  if (/\bECONNRESET\b|socket hang up/i.test(detail)) {
+    return 'reset';
+  }
+  if (
+    /\bETIMEDOUT\b|TimeoutError|connection timed out|timed out|timeout|AbortError/i.test(detail)
+  ) {
+    return 'timeout';
+  }
+  return 'other';
+}
+
+function openEdgeTtsCircuit(kind: EdgeTtsErrorKind, reason: string, now = Date.now()): void {
+  const alreadyOpen = now < edgeCircuitState.openUntil;
+  edgeCircuitState.openUntil = now + EDGE_TTS_COOLDOWN_MS;
+  edgeCircuitState.lastErrorKind = kind;
+  edgeCircuitState.lastErrorReason = reason;
+  if (!alreadyOpen || !edgeCircuitState.warnedOpen) {
+    edgeCircuitState.warnedOpen = true;
+    console.warn(
+      '[TTS Handler] Edge TTS circuit ouvert (60s) — bascule locale vers Kokoro-82M.'
+    );
+  }
+}
+
+function recordEdgeTtsSuccess(): void {
+  edgeCircuitState.openUntil = 0;
+  edgeCircuitState.consecutiveFailures = 0;
+  edgeCircuitState.lastErrorKind = null;
+  edgeCircuitState.lastErrorReason = null;
+  edgeCircuitState.warnedOpen = false;
+}
+
+function recordEdgeTtsFailure(
+  kind: EdgeTtsErrorKind,
+  reason: string,
+  now = Date.now()
+): { openedCircuit: boolean } {
+  edgeCircuitState.consecutiveFailures += 1;
+  edgeCircuitState.lastErrorKind = kind;
+  edgeCircuitState.lastErrorReason = reason;
+
+  if (kind === 'dns' || edgeCircuitState.consecutiveFailures >= EDGE_TTS_FAILURE_THRESHOLD) {
+    openEdgeTtsCircuit(kind, reason, now);
+    return { openedCircuit: true };
+  }
+  return { openedCircuit: false };
+}
+
+async function runWithEdgeConcurrencyLimit<T>(
+  fn: () => Promise<T>,
+  maxConcurrency = EDGE_TTS_MAX_CONCURRENCY
+): Promise<T> {
+  if (edgeActiveConnections >= maxConcurrency) {
+    await new Promise<void>((resolve) => {
+      edgeWaitQueue.push(resolve);
+    });
+  }
+  edgeActiveConnections += 1;
+  try {
+    return await fn();
+  } finally {
+    edgeActiveConnections -= 1;
+    const next = edgeWaitQueue.shift();
+    if (next) next();
+  }
+}
+
+function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return promise;
+  }
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const timeoutErr = new Error(`Edge TTS connection timed out (${timeoutMs} ms)`) as Error & {
+        code?: string;
+      };
+      timeoutErr.name = 'TimeoutError';
+      timeoutErr.code = 'ETIMEDOUT';
+      reject(timeoutErr);
+    }, timeoutMs);
+    if (typeof (timer as NodeJS.Timeout).unref === 'function') {
+      (timer as NodeJS.Timeout).unref();
+    }
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof (timer as NodeJS.Timeout).unref === 'function') {
+      (timer as NodeJS.Timeout).unref();
+    }
+  });
+}
+
+export async function executeEdgeTtsWithCircuitBreaker(
+  cleanText: string,
+  voice: string,
+  edgeFn: (cleanText: string, voice: string) => Promise<TtsCacheEntry>,
+  options: {
+    nowFn?: () => number;
+    timeoutMs?: number;
+    retryDelayMs?: number;
+    sleepImpl?: (ms: number) => Promise<void>;
+    maxConcurrency?: number;
+  } = {}
+): Promise<TtsCacheEntry> {
+  const nowFn = options.nowFn || Date.now;
+  const timeoutMs = options.timeoutMs ?? EDGE_TTS_TIMEOUT_MS;
+  const retryDelayMs = options.retryDelayMs ?? EDGE_TTS_RETRY_DELAY_MS;
+  const sleepFn = options.sleepImpl || sleep;
+  const maxConcurrency = options.maxConcurrency ?? EDGE_TTS_MAX_CONCURRENCY;
+
+  const initialNow = nowFn();
+  if (initialNow < edgeCircuitState.openUntil) {
+    throw new EdgeTtsCircuitOpenError(edgeCircuitState.openUntil - initialNow);
+  }
+
+  return runWithEdgeConcurrencyLimit(async () => {
+    const slotNow = nowFn();
+    if (slotNow < edgeCircuitState.openUntil) {
+      throw new EdgeTtsCircuitOpenError(edgeCircuitState.openUntil - slotNow);
+    }
+
+    let attempt = 0;
+    while (true) {
+      try {
+        const res = await runWithTimeout(edgeFn(cleanText, voice), timeoutMs);
+        recordEdgeTtsSuccess();
+        return res;
+      } catch (err) {
+        const kind = classifyEdgeTtsError(err);
+        const reason = sanitizeLocalServiceError(err, []);
+        const { openedCircuit } = recordEdgeTtsFailure(kind, reason, nowFn());
+
+        if (kind === 'reset' && attempt === 0 && !openedCircuit) {
+          attempt += 1;
+          await sleepFn(retryDelayMs);
+          if (nowFn() < edgeCircuitState.openUntil) {
+            throw new EdgeTtsCircuitOpenError(edgeCircuitState.openUntil - nowFn());
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+  }, maxConcurrency);
 }
 
 const DEFAULT_EDGE_VOICE = 'fr-FR-RemyMultilingualNeural';
@@ -690,6 +976,7 @@ async function synthesizeWithKokoro(
       mimeType: 'audio/wav',
       voice,
       providerUsed: 'kokoro',
+      engineUsed: 'kokoro',
       fallbackUsed: false,
     };
   }
@@ -712,6 +999,7 @@ async function synthesizeWithKokoro(
       mimeType: 'audio/wav',
       voice,
       providerUsed: 'kokoro',
+      engineUsed: 'kokoro',
       fallbackUsed: false,
     };
   }
@@ -808,6 +1096,7 @@ async function synthesizeWithEdgeTts(
     mimeType: 'audio/mp3',
     voice: effectiveEdgeVoice,
     providerUsed: 'msedge-tts',
+    engineUsed: 'edge',
     fallbackUsed: false,
   };
 }
@@ -818,6 +1107,11 @@ export async function synthesizeSpeechServer(options: {
   fetchImpl?: typeof fetch;
   pythonRunner?: (pythonPath: string, text: string, voice: string) => Promise<Buffer>;
   edgeSynthesizer?: (cleanText: string, voice: string) => Promise<TtsCacheEntry>;
+  nowFn?: () => number;
+  edgeTimeoutMs?: number;
+  edgeRetryDelayMs?: number;
+  sleepImpl?: (ms: number) => Promise<void>;
+  maxEdgeConcurrency?: number;
 }): Promise<TtsCacheEntry & { fromCache?: boolean }> {
   const cleanText = cleanTextForTts(options.text || '');
   const rawVoice = (options.voice || '').trim();
@@ -840,6 +1134,7 @@ export async function synthesizeSpeechServer(options: {
       mimeType: useKokoro ? 'audio/wav' : 'audio/mp3',
       voice: canonicalVoice,
       providerUsed: useKokoro ? 'kokoro' : 'msedge-tts',
+      engineUsed: useKokoro ? 'kokoro' : 'edge',
     };
   }
 
@@ -850,48 +1145,20 @@ export async function synthesizeSpeechServer(options: {
   }
 
   const edgeFn = options.edgeSynthesizer || synthesizeWithEdgeTts;
+  const edgeExecOptions = {
+    nowFn: options.nowFn,
+    timeoutMs: options.edgeTimeoutMs,
+    retryDelayMs: options.edgeRetryDelayMs,
+    sleepImpl: options.sleepImpl,
+    maxConcurrency: options.maxEdgeConcurrency,
+  };
+  const nowFn = options.nowFn || Date.now;
   const { ttsUrl, pythonPath } = getKokoroEnvConfig();
 
-  let resultPayload: TtsCacheEntry;
-  if (useKokoro) {
-    try {
-      resultPayload = await synthesizeWithKokoro(cleanText, canonicalVoice, {
-        fetchImpl: options.fetchImpl,
-        pythonRunner: options.pythonRunner,
-      });
-    } catch (kokoroErr) {
-      const safeReason = sanitizeLocalServiceError(kokoroErr, [ttsUrl, pythonPath]);
-      console.warn(
-        `[Kokoro-TTS] Unavailable (${safeReason}), falling back to Edge-TTS (${DEFAULT_EDGE_VOICE}).`
-      );
-      const fallback = await edgeFn(cleanText, DEFAULT_EDGE_VOICE);
-      const ensured =
-        fallback.alignment ??
-        validateAndNormalizeWordAlignment({
-          rawBoundaries: (fallback.words || []).map((w) => ({
-            text: w.text,
-            offsetSec: w.offsetSec,
-            durationSec: w.durationSec,
-          })),
-          cleanText,
-          audioDuration: fallback.durationSec,
-        }).alignment;
-      const ensuredTimings =
-        fallback.wordTimings && fallback.wordTimings.length > 0
-          ? fallback.wordTimings
-          : toWordTimingSpans(ensured.words, ensured.audioDuration);
-      resultPayload = {
-        ...fallback,
-        wordTimings: ensuredTimings,
-        alignment: ensured,
-        voice: normalizeEdgeVoiceId(fallback.voice),
-        providerUsed: 'msedge-tts',
-        fallbackUsed: true,
-        fallbackReason: 'Kokoro-82M indisponible localement, repli Edge-TTS effectué.',
-      };
-    }
-  } else {
-    const edgeRes = await edgeFn(cleanText, canonicalVoice);
+  const normalizeEdgePayload = (
+    edgeRes: TtsCacheEntry,
+    extra: Partial<TtsCacheEntry> = {}
+  ): TtsCacheEntry => {
     const ensured =
       edgeRes.alignment ??
       validateAndNormalizeWordAlignment({
@@ -907,18 +1174,106 @@ export async function synthesizeSpeechServer(options: {
       edgeRes.wordTimings && edgeRes.wordTimings.length > 0
         ? edgeRes.wordTimings
         : toWordTimingSpans(ensured.words, ensured.audioDuration);
-    resultPayload = {
+    return {
       ...edgeRes,
       wordTimings: ensuredTimings,
       alignment: ensured,
+      providerUsed: 'msedge-tts',
+      engineUsed: 'edge',
+      ...extra,
     };
+  };
+
+  let resultPayload: TtsCacheEntry;
+  let shouldCache = true;
+  if (useKokoro) {
+    try {
+      resultPayload = await synthesizeWithKokoro(cleanText, canonicalVoice, {
+        fetchImpl: options.fetchImpl,
+        pythonRunner: options.pythonRunner,
+      });
+    } catch (kokoroErr) {
+      const safeReason = sanitizeLocalServiceError(kokoroErr, [ttsUrl, pythonPath]);
+      console.warn(
+        `[Kokoro-TTS] Unavailable (${safeReason}), falling back to Edge-TTS (${DEFAULT_EDGE_VOICE}).`
+      );
+      try {
+        const fallback = await executeEdgeTtsWithCircuitBreaker(
+          cleanText,
+          DEFAULT_EDGE_VOICE,
+          edgeFn,
+          edgeExecOptions
+        );
+        resultPayload = normalizeEdgePayload(fallback, {
+          voice: normalizeEdgeVoiceId(fallback.voice),
+          fallbackUsed: true,
+          fallbackReason: 'Kokoro-82M indisponible localement, repli Edge-TTS effectué.',
+        });
+      } catch (edgeErr) {
+        const edgeOpen =
+          edgeErr instanceof EdgeTtsCircuitOpenError || isEdgeTtsCircuitOpen(nowFn());
+        throw new TtsUnavailableError(
+          'Synthèse vocale indisponible : Kokoro-82M local et Edge TTS sont tous deux inaccessibles.',
+          edgeOpen
+        );
+      }
+    }
+  } else {
+    try {
+      const edgeRes = await executeEdgeTtsWithCircuitBreaker(
+        cleanText,
+        canonicalVoice,
+        edgeFn,
+        edgeExecOptions
+      );
+      resultPayload = normalizeEdgePayload(edgeRes);
+    } catch (edgeErr) {
+      const circuitOpen =
+        edgeErr instanceof EdgeTtsCircuitOpenError || isEdgeTtsCircuitOpen(nowFn());
+      try {
+        const kokoroFallback = await synthesizeWithKokoro(cleanText, DEFAULT_KOKORO_VOICE, {
+          fetchImpl: options.fetchImpl,
+          pythonRunner: options.pythonRunner,
+        });
+        shouldCache = false;
+        resultPayload = {
+          ...kokoroFallback,
+          providerUsed: 'kokoro',
+          engineUsed: 'kokoro',
+          fallbackUsed: true,
+          fallbackReason: circuitOpen
+            ? 'Edge TTS temporairement indisponible (circuit ouvert 60 s), bascule locale vers Kokoro-82M.'
+            : 'Edge TTS indisponible, bascule locale automatique vers Kokoro-82M.',
+          edgeCircuitOpen: circuitOpen,
+        };
+      } catch (kokoroErr) {
+        const safeKokoro = sanitizeLocalServiceError(kokoroErr, [ttsUrl, pythonPath]);
+        const safeEdge =
+          edgeErr instanceof EdgeTtsCircuitOpenError
+            ? edgeErr.message
+            : sanitizeLocalServiceError(edgeErr, [ttsUrl, pythonPath]);
+        if (!(edgeErr instanceof EdgeTtsCircuitOpenError)) {
+          console.warn(
+            `[TTS Handler] Fallback Kokoro-82M indisponible (${safeKokoro}) après erreur Edge TTS (${safeEdge}).`
+          );
+        }
+        throw new TtsUnavailableError(
+          circuitOpen
+            ? 'Synthèse vocale indisponible (circuit Edge TTS ouvert 60 s et Kokoro-82M local indisponible).'
+            : 'Synthèse vocale indisponible : Edge TTS inaccessible et moteur local Kokoro-82M non configuré.',
+          circuitOpen
+        );
+      }
+    }
   }
 
-  if (ttsCache.size > 150) {
-    const firstKey = ttsCache.keys().next().value;
-    if (firstKey) ttsCache.delete(firstKey);
+  if (shouldCache) {
+    if (ttsCache.size > 150) {
+      const firstKey = ttsCache.keys().next().value;
+      if (firstKey) ttsCache.delete(firstKey);
+    }
+    ttsCache.set(cacheKey, resultPayload);
   }
-  ttsCache.set(cacheKey, resultPayload);
 
   return resultPayload;
 }
@@ -935,14 +1290,23 @@ export async function handleTtsRequest(
       return true;
     }
     const kokoro = await probeKokoroAvailability();
+    const edgeCircuit = getEdgeTtsCircuitStatus();
+    const degraded = edgeCircuit.isOpen && !kokoro.available;
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(
       JSON.stringify({
-        status: 'ok',
+        status: degraded ? 'degraded' : 'ok',
+        degraded,
         provider: 'msedge-tts',
         defaultVoice: DEFAULT_EDGE_VOICE,
         kokoro,
+        edgeCircuit: {
+          open: edgeCircuit.isOpen,
+          remainingMs: edgeCircuit.remainingMs,
+          consecutiveFailures: edgeCircuit.consecutiveFailures,
+          lastErrorKind: edgeCircuit.lastErrorKind,
+        },
       })
     );
     return true;
@@ -1009,6 +1373,21 @@ export async function handleTtsRequest(
     } catch (err: unknown) {
       if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
         sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      if (err instanceof TtsUnavailableError) {
+        res.statusCode = err.statusCode;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            degraded: true,
+            code: err.code,
+            error: err.message,
+            edgeCircuitOpen: err.edgeCircuitOpen,
+            kokoroAvailable: false,
+          })
+        );
         return true;
       }
       const { ttsUrl, pythonPath } = getKokoroEnvConfig();

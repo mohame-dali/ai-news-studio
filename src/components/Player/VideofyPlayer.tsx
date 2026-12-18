@@ -37,6 +37,7 @@ import {
   resolveCustomAudioToBlobAndBuffer,
   resolveEffectiveVoice,
   TtsSpeechData,
+  TtsUnavailableError,
   type TtsWord,
 } from "@/services/ttsService";
 import { PlayerConfig, ProcessedManuscript } from "@/types";
@@ -89,6 +90,10 @@ export const VideofyPlayer: React.FC<Props> = ({
   >({});
   const [segCustomSrcMap, setSegCustomSrcMap] = useState<Record<string, string>>({});
   const [currentSpeech, setCurrentSpeech] = useState<TtsSpeechData | null>(null);
+  const [ttsNotice, setTtsNotice] = useState<{
+    type: "fallback" | "degraded";
+    message: string;
+  } | null>(null);
   const ownedCustomAudioUrlsRef = useRef<string[]>([]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -625,6 +630,16 @@ export const VideofyPlayer: React.FC<Props> = ({
               if (!(segId in nextTtsBatch)) {
                 nextTtsBatch[segId] = alignedSpeechData;
               }
+              if (data.fallbackUsed && data.providerUsed === "kokoro") {
+                setTtsNotice({
+                  type: "fallback",
+                  message:
+                    data.fallbackReason ||
+                    "Edge TTS indisponible — bascule locale vers Kokoro-82M.",
+                });
+              } else if (!data.fallbackUsed) {
+                setTtsNotice(null);
+              }
               if (buffer && buffer.duration > 0) {
                 measuredBuffers[scopedKey] = buffer;
                 if (!(segId in measuredBuffers)) {
@@ -633,6 +648,16 @@ export const VideofyPlayer: React.FC<Props> = ({
               }
             }
           } catch (err) {
+            if (err instanceof TtsUnavailableError) {
+              setTtsNotice({
+                type: "degraded",
+                message: err.message,
+              });
+              if (err.edgeCircuitOpen) {
+                break;
+              }
+              continue;
+            }
             console.warn(
               `[VideofyPlayer] Preload TTS failed for segment ${scopedKey}:`,
               err
@@ -964,6 +989,16 @@ export const VideofyPlayer: React.FC<Props> = ({
                   [segId]: alignedSpeechData,
                 }));
                 setCurrentSpeech(alignedSpeechData);
+                if (data.fallbackUsed && data.providerUsed === "kokoro") {
+                  setTtsNotice({
+                    type: "fallback",
+                    message:
+                      data.fallbackReason ||
+                      "Edge TTS indisponible — bascule locale vers Kokoro-82M.",
+                  });
+                } else if (!data.fallbackUsed) {
+                  setTtsNotice(null);
+                }
                 ttsAudioRef.current.src = data.audioBase64;
                 const relTime = Math.max(0, currentTime - currentSegment.globalStart);
                 ttsAudioRef.current.currentTime = relTime;
@@ -976,6 +1011,13 @@ export const VideofyPlayer: React.FC<Props> = ({
               }
             })
             .catch((err) => {
+              if (err instanceof TtsUnavailableError) {
+                setTtsNotice({
+                  type: "degraded",
+                  message: err.message,
+                });
+                return;
+              }
               console.warn(
                 `[VideofyPlayer] On-demand TTS failed for segment ${scopedSegKey}:`,
                 err
@@ -1183,6 +1225,19 @@ export const VideofyPlayer: React.FC<Props> = ({
           height={height}
           className="w-full h-full object-contain pointer-events-none select-none block"
         />
+        {ttsNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`absolute top-2.5 left-3 right-3 z-30 rounded-lg px-3 py-1.5 text-[11px] font-medium backdrop-blur-md border ${
+              ttsNotice.type === "degraded"
+                ? "bg-amber-950/85 border-amber-500/60 text-amber-100"
+                : "bg-slate-900/80 border-slate-500/50 text-slate-100"
+            }`}
+          >
+            {ttsNotice.message}
+          </div>
+        )}
       </div>
 
       {/* Floating Bottom Control Bar */}

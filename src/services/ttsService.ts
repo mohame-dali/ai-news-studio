@@ -61,8 +61,27 @@ export interface TtsSpeechData {
   mimeType: string;
   voice: string;
   providerUsed?: "kokoro" | "msedge-tts";
+  engineUsed?: "edge" | "kokoro";
   fallbackUsed?: boolean;
   fallbackReason?: string;
+  edgeCircuitOpen?: boolean;
+}
+
+export class TtsUnavailableError extends Error {
+  readonly degraded: boolean;
+  readonly edgeCircuitOpen: boolean;
+  readonly code?: string;
+
+  constructor(
+    message: string,
+    options: { degraded?: boolean; edgeCircuitOpen?: boolean; code?: string } = {}
+  ) {
+    super(message);
+    this.name = "TtsUnavailableError";
+    this.degraded = options.degraded ?? true;
+    this.edgeCircuitOpen = options.edgeCircuitOpen ?? false;
+    this.code = options.code;
+  }
 }
 
 export interface TtsVoiceOption {
@@ -275,6 +294,28 @@ export async function fetchEdgeTts(
       });
 
       if (!response.ok) {
+        let errorPayload: {
+          error?: string;
+          degraded?: boolean;
+          edgeCircuitOpen?: boolean;
+          code?: string;
+        } | null = null;
+        try {
+          errorPayload = await response.json();
+        } catch {
+          errorPayload = null;
+        }
+        if (response.status === 503 || errorPayload?.degraded) {
+          throw new TtsUnavailableError(
+            errorPayload?.error ||
+              "Synthèse vocale indisponible : Edge TTS inaccessible et Kokoro-82M local non disponible.",
+            {
+              degraded: true,
+              edgeCircuitOpen: Boolean(errorPayload?.edgeCircuitOpen),
+              code: errorPayload?.code,
+            }
+          );
+        }
         throw new Error(`HTTP ${response.status}`);
       }
 
@@ -350,13 +391,20 @@ export async function fetchEdgeTts(
         mimeType: data.mimeType || "audio/mp3",
         voice: typeof data.voice === "string" && data.voice.trim() ? data.voice : voice,
         providerUsed: data.providerUsed,
+        engineUsed:
+          data.engineUsed ||
+          (data.providerUsed === "kokoro" ? "kokoro" : "edge"),
         fallbackUsed: Boolean(data.fallbackUsed),
         fallbackReason: data.fallbackReason,
+        edgeCircuitOpen: Boolean(data.edgeCircuitOpen),
       };
 
       clientTtsCache.set(cacheKey, speechData);
       return speechData;
     } catch (err) {
+      if (err instanceof TtsUnavailableError) {
+        throw err;
+      }
       console.warn("[TTS Service] Failed to synthesize:", err);
       throw new Error("Échec de la génération audio (TTS)");
     } finally {
