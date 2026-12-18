@@ -1,4 +1,4 @@
-import React, { FC, useEffect, useRef, useState } from "react";
+import React, { FC, Suspense, lazy, useEffect, useRef, useState } from "react";
 import { Alert, Button, Flex, Form, Spin, Tag, Tooltip, Typography, message } from "antd";
 import {
   ArrowLeftOutlined,
@@ -23,10 +23,11 @@ import {
 import PreviewOutput from "./Preview/PreviewOutput";
 import SortableTabs from "../SortableTabs";
 import SegmentList from "./SegmentList";
-import EditConfig from "./EditConfig";
-import AddFetchedArticle from "./AddFetchedArticle";
 import EditorialWorkspace from "./EditorialWorkspace";
 import EditionStoryNav from "./EditionStoryNav";
+
+const LazyEditConfig = lazy(() => import("./EditConfig"));
+const LazyAddFetchedArticle = lazy(() => import("./AddFetchedArticle"));
 import {
   type StoragePersistenceStatus,
   applyTabEditorialStatus,
@@ -93,6 +94,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     tabs?.[0] ? getTabStoryId(tabs[0], 0) : undefined
   );
   const [openArticleModal, setOpenArticleModal] = useState(false);
+  const [hasOpenedArticleModal, setHasOpenedArticleModal] = useState(false);
   const [loadingGeneration, setLoadingGeneration] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSplitView, setIsSplitView] = useState(false);
@@ -1213,7 +1215,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                   {(tabItems) => (
                     <SortableTabs
                       allowAdd
-                      onAdd={() => setOpenArticleModal(true)}
+                      onAdd={() => {
+                        setHasOpenedArticleModal(true);
+                        setOpenArticleModal(true);
+                      }}
                       activeKey={selectedTabKey}
                       onChange={handleSelectStory}
                       onReorder={handleMoveStory}
@@ -1316,17 +1321,29 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                 </Form.List>
               </div>
             ) : (
-              <EditConfig />
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center py-12">
+                    <Spin size="large" />
+                  </div>
+                }
+              >
+                <LazyEditConfig />
+              </Suspense>
             )}
           </div>
         </div>
       </div>
 
-      <AddFetchedArticle
-        open={openArticleModal}
-        setOpen={setOpenArticleModal}
-        onChange={handleAddArticle}
-      />
+      {(openArticleModal || hasOpenedArticleModal) && (
+        <Suspense fallback={null}>
+          <LazyAddFetchedArticle
+            open={openArticleModal}
+            setOpen={setOpenArticleModal}
+            onChange={handleAddArticle}
+          />
+        </Suspense>
+      )}
     </Form>
   );
 };

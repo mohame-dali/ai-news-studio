@@ -43,5 +43,55 @@ export default defineConfig(() => {
       strictPort: true,
       allowedHosts: true as const,
     },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                priority: 40,
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              },
+              {
+                name: 'vendor-icons',
+                priority: 35,
+                test: /[\\/]node_modules[\\/](@ant-design[\\/]icons(-svg)?|@heroicons[\\/]react)[\\/]/,
+              },
+              {
+                name: 'vendor-rc',
+                priority: 32,
+                test: /[\\/]node_modules[\\/](@rc-component|rc-|@ant-design[\\/](cssinjs|cssinjs-utils|fast-color|colors|react-slick)|@ctrl[\\/]tinycolor|@emotion|stylis|compute-scroll-into-view|scroll-into-view-if-needed|throttle-debounce|classnames)[\\/]/,
+              },
+              {
+                name: 'vendor-antd',
+                priority: 30,
+                test: /[\\/]node_modules[\\/](antd|@ant-design)[\\/]/,
+              },
+              {
+                name: 'vendor-viz',
+                priority: 25,
+                test: /([\\/]node_modules[\\/](d3|d3-.*|topojson-client|roughjs|path-data-parser|points-on-curve|points-on-path)[\\/]|world-europe-france\.topo\.json)/,
+              },
+              {
+                name: 'vendor-animejs',
+                priority: 25,
+                test: /[\\/]node_modules[\\/]animejs[\\/]/,
+              },
+              {
+                name: 'vendor-dnd',
+                priority: 25,
+                test: /[\\/]node_modules[\\/]@dnd-kit[\\/]/,
+              },
+              {
+                name: 'vendor-core',
+                priority: 20,
+                test: /[\\/]node_modules[\\/](zustand|zod)[\\/]/,
+              },
+            ],
+          },
+        },
+      },
+    },
   };
 });

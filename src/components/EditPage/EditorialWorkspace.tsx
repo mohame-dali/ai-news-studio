@@ -1,4 +1,4 @@
-import React, { FC, useEffect, useMemo, useState } from "react";
+import React, { FC, Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Badge,
@@ -86,7 +86,8 @@ import {
   fetchGdeltCoverageContextClient,
 } from "@/services/gdeltService";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
-import YouTubeResearchModal from "./YouTubeResearchModal";
+
+const LazyYouTubeResearchModal = lazy(() => import("./YouTubeResearchModal"));
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -1738,13 +1739,17 @@ export const EditorialWorkspace: FC<Props> = ({
         </div>
       </Modal>
 
-      <YouTubeResearchModal
-        open={showYouTubeModal}
-        onClose={() => setShowYouTubeModal(false)}
-        tab={tab}
-        onSaveDossier={onSaveYoutubeDossier}
-        onGenerateCombinedScript={onGenerateCombinedScript}
-      />
+      {showYouTubeModal && (
+        <Suspense fallback={null}>
+          <LazyYouTubeResearchModal
+            open={showYouTubeModal}
+            onClose={() => setShowYouTubeModal(false)}
+            tab={tab}
+            onSaveDossier={onSaveYoutubeDossier}
+            onGenerateCombinedScript={onGenerateCombinedScript}
+          />
+        </Suspense>
+      )}
 
       {/* Modal: Confirmation de changement de format éditorial & protection des retouches manuelles */}
       <Modal

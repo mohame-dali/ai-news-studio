@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProcessedManuscript, Tab } from "@/types";
 import {
   type AudioBufferLike,
@@ -10,9 +10,10 @@ import ErrorCard from "./ErrorCard";
 import LoadingCard from "./LoadingCard";
 import { useGlobalState } from "@/state/globalState";
 import { DesktopOutlined, MobileOutlined, DownloadOutlined, SyncOutlined } from "@ant-design/icons";
-import { Button, Segmented, Tooltip, message, Alert } from "antd";
-import DownloadModal from "./DownloadModal";
+import { Button, Segmented, Spin, Tooltip, message, Alert } from "antd";
 import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
+
+const LazyDownloadModal = lazy(() => import("./DownloadModal"));
 import { evaluateEditionGate } from "@/lib/editorialGate";
 import { fr } from "@/lib/i18n";
 
@@ -26,6 +27,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
   const [error, setError] = useState<string | null>(null);
   const [previewType, setPreviewType] = useState<"Vertical" | "Horizontal">("Vertical");
   const [downloadOpen, setDownloadOpen] = useState(false);
+  const [hasOpenedDownload, setHasOpenedDownload] = useState(false);
   const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
 
   const {
@@ -128,6 +130,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
     }
 
     await updatePreview();
+    setHasOpenedDownload(true);
     setDownloadOpen(true);
   };
 
@@ -233,7 +236,19 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
         />
       )}
 
-      <DownloadModal open={downloadOpen} setOpen={setDownloadOpen} />
+      {(downloadOpen || hasOpenedDownload) && (
+        <Suspense
+          fallback={
+            downloadOpen ? (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25">
+                <Spin size="large" />
+              </div>
+            ) : null
+          }
+        >
+          <LazyDownloadModal open={downloadOpen} setOpen={setDownloadOpen} />
+        </Suspense>
+      )}
     </div>
   );
 };

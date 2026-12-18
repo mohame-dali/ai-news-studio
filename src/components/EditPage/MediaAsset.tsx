@@ -1,4 +1,4 @@
-import React, { FC, useEffect, useRef, useState } from "react";
+import React, { FC, Suspense, lazy, useEffect, useRef, useState } from "react";
 import { Button, Dropdown, MenuProps, Space, Tooltip } from "antd";
 import type {
   AiImageCandidate,
@@ -17,10 +17,11 @@ import {
   PictureOutlined,
   DeleteOutlined,
 } from "@ant-design/icons";
-import EditImage from "./EditImage";
-import EditVideo from "./EditVideo";
-import EditMap from "./EditMap";
 import MapComponent from "../Map/MapComponent";
+
+const LazyEditImage = lazy(() => import("./EditImage"));
+const LazyEditVideo = lazy(() => import("./EditVideo"));
+const LazyEditMap = lazy(() => import("./EditMap"));
 import SegmentCanvasThumbnail from "./SegmentCanvasThumbnail";
 import { resolveSegmentThumbnailPreviewMode } from "@/lib/sceneVideoHydration";
 import { fr } from "@/lib/i18n";
@@ -254,46 +255,52 @@ export const MediaAsset: FC<Props> = ({
 
       {/* Edit modals */}
       {modalOpen && currentType === "image" && (
-        <EditImage
-          image={value?.type === "image" ? value : undefined}
-          segment={segment}
-          tab={tab}
-          onUpdateAiCandidates={onUpdateAiCandidates}
-          initialSearchQuery={initialSearchQuery}
-          onClose={closeEditModal}
-          onSave={(asset) => {
-            onChange(asset);
-            closeEditModal();
-          }}
-          alternativeMedia={allMedia}
-        />
+        <Suspense fallback={null}>
+          <LazyEditImage
+            image={value?.type === "image" ? value : undefined}
+            segment={segment}
+            tab={tab}
+            onUpdateAiCandidates={onUpdateAiCandidates}
+            initialSearchQuery={initialSearchQuery}
+            onClose={closeEditModal}
+            onSave={(asset) => {
+              onChange(asset);
+              closeEditModal();
+            }}
+            alternativeMedia={allMedia}
+          />
+        </Suspense>
       )}
 
       {modalOpen && currentType === "video" && (
-        <EditVideo
-          video={value?.type === "video" ? value : undefined}
-          segment={segment}
-          tab={tab}
-          initialSearchQuery={initialSearchQuery}
-          onClose={closeEditModal}
-          onSave={(asset, updatedSubBeatAssets) => {
-            onChange(asset, updatedSubBeatAssets);
-            closeEditModal();
-          }}
-          alternativeMedia={allMedia}
-        />
+        <Suspense fallback={null}>
+          <LazyEditVideo
+            video={value?.type === "video" ? value : undefined}
+            segment={segment}
+            tab={tab}
+            initialSearchQuery={initialSearchQuery}
+            onClose={closeEditModal}
+            onSave={(asset, updatedSubBeatAssets) => {
+              onChange(asset, updatedSubBeatAssets);
+              closeEditModal();
+            }}
+            alternativeMedia={allMedia}
+          />
+        </Suspense>
       )}
 
       {modalOpen && currentType === "map" && (
-        <EditMap
-          map={value?.type === "map" ? value : undefined}
-          onClose={closeEditModal}
-          onSave={(asset) => {
-            onChange(asset);
-            closeEditModal();
-          }}
-          alternativeMedia={allMedia}
-        />
+        <Suspense fallback={null}>
+          <LazyEditMap
+            map={value?.type === "map" ? value : undefined}
+            onClose={closeEditModal}
+            onSave={(asset) => {
+              onChange(asset);
+              closeEditModal();
+            }}
+            alternativeMedia={allMedia}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -1,9 +1,9 @@
 import React, { Suspense, lazy, useEffect, useState } from "react";
 import { App as AntdApp, ConfigProvider, Spin, theme } from "antd";
 import StartPage from "./components/StartPage/StartPage";
-import EditPage from "./components/EditPage/EditPage";
 import { hydrateStorageFromIndexedDb, initializeStorage } from "./lib/storage";
 
+const LazyEditPage = lazy(() => import("./components/EditPage/EditPage"));
 const LazyUiLabPage = lazy(() => import("./components/UiLab/UiLabPage"));
 
 function resolvePageFromLocation(): {
@@ -89,10 +89,18 @@ export function App() {
               <LazyUiLabPage onNavigateHome={navigateToStart} />
             </Suspense>
           ) : (
-            <EditPage
-              generationParamId={currentGenerationId}
-              onNavigateHome={navigateToStart}
-            />
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center min-h-[60vh]">
+                  <Spin size="large" />
+                </div>
+              }
+            >
+              <LazyEditPage
+                generationParamId={currentGenerationId}
+                onNavigateHome={navigateToStart}
+              />
+            </Suspense>
           )}
         </div>
       </AntdApp>
