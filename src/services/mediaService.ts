@@ -117,6 +117,9 @@ export interface MediaResult {
   mediaCategory?: MediaCategory;
   mediaEvaluation?: MediaEvidenceEvaluation;
   mediaRole?: "documentary-photo" | "split-comparison" | "leader-portrait";
+  artist?: string;
+  downloadLocationUrl?: string;
+  isGenericStock?: boolean;
 }
 
 const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
@@ -211,6 +214,9 @@ export function toNormalizedMediaAsset(item: MediaResult): MediaAsset {
     ...(item.locationHint ? { locationHint: item.locationHint } : {}),
     ...(item.mediaCategory ? { mediaCategory: item.mediaCategory } : {}),
     ...(item.mediaEvaluation ? { mediaEvaluation: item.mediaEvaluation } : {}),
+    ...(item.artist ? { artist: item.artist } : {}),
+    ...(item.downloadLocationUrl ? { downloadLocationUrl: item.downloadLocationUrl } : {}),
+    ...(typeof item.isGenericStock === "boolean" ? { isGenericStock: item.isGenericStock } : {}),
   };
 }
 
@@ -274,6 +280,13 @@ function mapApiItemToMediaResult(
     title: item.title,
     description: item.description,
     ...(item.downloadLocation ? { downloadLocation: item.downloadLocation } : {}),
+    ...(item.downloadLocationUrl ? { downloadLocationUrl: item.downloadLocationUrl } : {}),
+    ...(item.artist ? { artist: item.artist } : {}),
+    ...(typeof item.isGenericStock === "boolean"
+      ? { isGenericStock: item.isGenericStock }
+      : provider === "unsplash" || provider === "pixabay"
+        ? { isGenericStock: true }
+        : {}),
     ...(item.provenanceSidecarUrl ? { provenanceSidecarUrl: item.provenanceSidecarUrl } : {}),
     ...(item.imageSha256 ? { imageSha256: item.imageSha256 } : {}),
     ...(item.sidecarImageSha256 ? { sidecarImageSha256: item.sidecarImageSha256 } : {}),
@@ -702,7 +715,8 @@ export async function searchPixabayMedia(
 export async function searchUnsplashMedia(query: string, limit = 10): Promise<MediaResult[]> {
   if (!query || !query.trim()) return [];
   const cleanQuery = query.trim();
-  const cacheKeyQuery = `${cleanQuery}::${limit}`;
+  const safeLimit = Math.min(10, Math.max(1, limit));
+  const cacheKeyQuery = `${cleanQuery}::${safeLimit}`;
 
   try {
     const cached = await getCachedMediaSearch<MediaResult>("unsplash", cacheKeyQuery);
@@ -710,7 +724,7 @@ export async function searchUnsplashMedia(query: string, limit = 10): Promise<Me
       return cached;
     }
 
-    const endpoint = `/api/media/unsplash?query=${encodeURIComponent(cleanQuery)}&limit=${limit}`;
+    const endpoint = `/api/media/unsplash?query=${encodeURIComponent(cleanQuery)}&limit=${safeLimit}`;
     const res = await fetch(endpoint);
     if (!res.ok) return [];
 

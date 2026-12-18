@@ -149,11 +149,28 @@ export function isOpenCommonsLicense(license?: string | null): boolean {
   );
 }
 
-export function isFreeEditorialProviderLicense(license?: string | null): boolean {
+export function isFreeEditorialProviderLicense(
+  license?: string | null,
+  provider?: string | null
+): boolean {
   if (isOpenCommonsLicense(license)) return true;
   if (!hasKnownVerifiedLicense(license)) return false;
   const normalized = normalizeLicenseText(license);
-  return /^(pixabay content license|unsplash license)/i.test(normalized);
+  if (
+    /\b(?:nc|nd|non-?commercial|no-?derivatives?|sans modification)\b|(?:by-nc|by-nd|nc-nd|nc-sa)/i.test(
+      normalized
+    )
+  ) {
+    return false;
+  }
+  const cleanProvider = (provider || "").trim().toLowerCase();
+  if (/^(pixabay (?:content )?license)$/i.test(normalized)) {
+    return !cleanProvider || cleanProvider === "pixabay";
+  }
+  if (/^unsplash license$/i.test(normalized)) {
+    return !cleanProvider || cleanProvider === "unsplash";
+  }
+  return false;
 }
 
 export interface MediaLicenseRightsClassification {

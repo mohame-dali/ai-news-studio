@@ -38,6 +38,8 @@ export const OPEN_SOURCE_MEDIA_ALLOWED_HOSTS = [
   'images-api.nasa.gov',
   'images-assets.nasa.gov',
   'api.pexels.com',
+  'api.unsplash.com',
+  'pixabay.com',
 ] as const;
 
 export const MEDIA_PROXY_ALLOWED_HOSTS = [
@@ -50,6 +52,26 @@ export const MEDIA_PROXY_ALLOWED_HOSTS = [
   'images.unsplash.com',
   'api.openverse.org',
 ] as const;
+
+export const DEFAULT_PIXABAY_MEDIA_HOSTS = [
+  'cdn.pixabay.com',
+  'pixabay.com',
+  'vod-progressive.akamaized.net',
+  'i.vimeocdn.com',
+] as const;
+
+export function getPixabayAllowedMediaHosts(): Set<string> {
+  const allowed = new Set<string>(DEFAULT_PIXABAY_MEDIA_HOSTS);
+  const envAllowlist = process.env.PIXABAY_MEDIA_HOST_ALLOWLIST || '';
+  for (const rawHost of envAllowlist.split(',')) {
+    const clean = rawHost.trim().toLowerCase();
+    if (!clean || clean.includes('/') || clean.includes('*') || clean.includes(' ')) continue;
+    if (/^[a-z0-9.-]+$/.test(clean) && !clean.endsWith('.local') && clean !== 'localhost') {
+      allowed.add(clean);
+    }
+  }
+  return allowed;
+}
 
 export type MediaProvenance =
   | 'VERIFIED_PRESS'
@@ -79,6 +101,7 @@ export interface NormalizedMediaItem extends MediaAsset {
   type: 'image' | 'video';
   thumbnail: string;
   author: string;
+  artist?: string;
   authorUrl?: string;
   width?: number;
   height?: number;
@@ -90,6 +113,8 @@ export interface NormalizedMediaItem extends MediaAsset {
   title?: string;
   description?: string;
   downloadLocation?: string;
+  downloadLocationUrl?: string;
+  isGenericStock?: boolean;
   provenanceSidecarUrl?: string;
   imageSha256?: string;
   sidecarImageSha256?: string;
@@ -124,11 +149,13 @@ export interface MediaProviderStatus {
 }
 
 const PROVIDER_CACHE_TTL_MS = 15 * 60 * 1000;
+const PIXABAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const providerSearchCache = new Map<
   string,
   {
     items: NormalizedMediaItem[];
     timestamp: number;
+    ttlMs?: number;
   }
 >();
 
@@ -219,15 +246,20 @@ export function resetMediaProviderCachesForTesting(): void {
 function getCachedProviderResults(cacheKey: string): NormalizedMediaItem[] | null {
   const entry = providerSearchCache.get(cacheKey);
   if (!entry) return null;
-  if (Date.now() - entry.timestamp > PROVIDER_CACHE_TTL_MS) {
+  const effectiveTtl = entry.ttlMs ?? PROVIDER_CACHE_TTL_MS;
+  if (Date.now() - entry.timestamp > effectiveTtl) {
     providerSearchCache.delete(cacheKey);
     return null;
   }
   return entry.items;
 }
 
-function setCachedProviderResults(cacheKey: string, items: NormalizedMediaItem[]): void {
-  providerSearchCache.set(cacheKey, { items, timestamp: Date.now() });
+function setCachedProviderResults(
+  cacheKey: string,
+  items: NormalizedMediaItem[],
+  ttlMs: number = PROVIDER_CACHE_TTL_MS
+): void {
+  providerSearchCache.set(cacheKey, { items, timestamp: Date.now(), ttlMs });
 }
 
 export interface OpenverseServerOptions {
@@ -1765,9 +1797,308 @@ export function lookupLocalEntityVaultServer(
   }
 }
 
+function isAllowedPixabayAssetUrl(rawUrl: unknown, allowedHosts: Set<string>): rawUrl is string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return allowedHosts.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isUnsplashPlusOrPremiumAsset(photo: Record<string, any> | null | undefined): boolean {
+  if (!photo || typeof photo !== 'object') return true;
+  if (
+    photo.plus === true ||
+    photo.premium === true ||
+    photo.is_plus === true ||
+    photo.sponsored === true ||
+    String(photo.asset_type || '').toLowerCase() === 'plus' ||
+    String(photo.license || '').toLowerCase().includes('plus')
+  ) {
+    return true;
+  }
+  const urlsToCheck = [
+    photo.urls?.raw,
+    photo.urls?.full,
+    photo.urls?.regular,
+    photo.urls?.small,
+    photo.links?.html,
+  ];
+  for (const rawUrl of urlsToCheck) {
+    if (typeof rawUrl !== 'string') continue;
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'plus.unsplash.com' || host.endsWith('.plus.unsplash.com')) {
+        return true;
+      }
+      if (host === 'unsplash.com' && /\/plus(?:\/|$)/i.test(parsed.pathname)) {
+        return true;
+      }
+    } catch {
+      // ignore invalid secondary URL fields
+    }
+  }
+  return false;
+}
+
+export function parsePixabayImagesPayload(
+  data: { hits?: Array<Record<string, any>> } | null | undefined,
+  retrievedAt: string,
+  allowedHosts: Set<string> = getPixabayAllowedMediaHosts()
+): NormalizedMediaItem[] {
+  const items: NormalizedMediaItem[] = [];
+  for (const hit of data?.hits || []) {
+    const rawUrl = hit.largeImageURL || hit.webformatURL;
+    if (!isAllowedPixabayAssetUrl(rawUrl, allowedHosts)) continue;
+
+    const width = typeof hit.imageWidth === 'number' ? hit.imageWidth : hit.webformatWidth;
+    const height = typeof hit.imageHeight === 'number' ? hit.imageHeight : hit.webformatHeight;
+    if (typeof width === 'number' && typeof height === 'number' && width > 0 && height > 0 && width <= height) {
+      continue;
+    }
+
+    const author = (typeof hit.user === 'string' && hit.user.trim()) || 'Contributeur Pixabay';
+    const mediaId = String(hit.id);
+    const rawTagStr = typeof hit.tags === 'string' ? hit.tags.trim() : '';
+    const tags = rawTagStr
+      ? rawTagStr.split(',').map((t) => t.trim()).filter(Boolean)
+      : [];
+    const title = rawTagStr || 'Photographie Pixabay';
+    const pixCategory =
+      hit.type === 'illustration' || hit.type === 'vector/svg' || hit.type === 'vector'
+        ? 'explanatory_illustration'
+        : 'thematic_stock';
+    const rawThumb = hit.previewURL || hit.webformatURL;
+    const thumbnail = isAllowedPixabayAssetUrl(rawThumb, allowedHosts) ? rawThumb : rawUrl;
+    const sourceUrl =
+      typeof hit.pageURL === 'string' && /^https?:\/\//i.test(hit.pageURL)
+        ? hit.pageURL
+        : 'https://pixabay.com/';
+
+    items.push({
+      provider: 'pixabay',
+      mediaId,
+      id: `pixabay-img-${mediaId}`,
+      type: 'image',
+      mediaType: 'image',
+      url: rawUrl,
+      thumbnail,
+      author,
+      artist: author,
+      license: 'Pixabay Content License',
+      licenseUrl: 'https://pixabay.com/service/license-summary/',
+      attribution: `Photo : ${author} / Pixabay Content License / Pixabay`,
+      sourceUrl,
+      editorialUseAllowed: true,
+      isGenericStock: true,
+      width: typeof width === 'number' ? width : undefined,
+      height: typeof height === 'number' ? height : undefined,
+      title,
+      description: title,
+      source: 'Pixabay',
+      retrievedAt,
+      mediaCategory: pixCategory,
+      ...(tags.length > 0 ? { tags } : {}),
+    });
+  }
+  return items;
+}
+
+export function parsePixabayVideosPayload(
+  data: { hits?: Array<Record<string, any>> } | null | undefined,
+  retrievedAt: string,
+  allowedHosts: Set<string> = getPixabayAllowedMediaHosts()
+): NormalizedMediaItem[] {
+  const items: NormalizedMediaItem[] = [];
+  const preferenceOrder = ['medium', 'small', 'large', 'tiny'] as const;
+
+  for (const hit of data?.hits || []) {
+    const videos = (hit.videos || {}) as Record<string, any>;
+    const candidates = preferenceOrder
+      .map((tier) => ({ tier, obj: videos[tier] }))
+      .filter(({ obj }) => {
+        if (!obj || !isAllowedPixabayAssetUrl(obj.url, allowedHosts)) return false;
+        if (typeof obj.size === 'number' && obj.size === 0) return false;
+        if (
+          typeof obj.width === 'number' &&
+          typeof obj.height === 'number' &&
+          obj.width > 0 &&
+          obj.height > 0 &&
+          obj.width <= obj.height
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const aUrl = String(a.obj.url || '').split('?')[0].toLowerCase();
+        const bUrl = String(b.obj.url || '').split('?')[0].toLowerCase();
+        const aMp4 = aUrl.endsWith('.mp4') ? 1 : 0;
+        const bMp4 = bUrl.endsWith('.mp4') ? 1 : 0;
+        if (aMp4 !== bMp4) return bMp4 - aMp4;
+
+        const aWidth = typeof a.obj.width === 'number' ? a.obj.width : 0;
+        const bWidth = typeof b.obj.width === 'number' ? b.obj.width : 0;
+        const aIdeal = aWidth > 0 && aWidth <= 1280 ? 1 : 0;
+        const bIdeal = bWidth > 0 && bWidth <= 1280 ? 1 : 0;
+        if (aIdeal !== bIdeal) return bIdeal - aIdeal;
+        return aIdeal === 1 ? bWidth - aWidth : aWidth - bWidth;
+      });
+
+    const chosen = candidates[0]?.obj;
+    if (!chosen?.url) continue;
+
+    const url = String(chosen.url);
+    const author = (typeof hit.user === 'string' && hit.user.trim()) || 'Contributeur Pixabay';
+    const mediaId = String(hit.id);
+    const rawTagStr = typeof hit.tags === 'string' ? hit.tags.trim() : '';
+    const tags = rawTagStr
+      ? rawTagStr.split(',').map((t) => t.trim()).filter(Boolean)
+      : [];
+    const title = rawTagStr || 'Vidéo Pixabay';
+    const rawThumb =
+      chosen?.thumbnail ||
+      (typeof hit.picture_id === 'string' && hit.picture_id.trim()
+        ? `https://i.vimeocdn.com/video/${hit.picture_id.trim()}_640x360.jpg`
+        : '');
+    const thumbnail = isAllowedPixabayAssetUrl(rawThumb, allowedHosts) ? rawThumb : url;
+    const sourceUrl =
+      typeof hit.pageURL === 'string' && /^https?:\/\//i.test(hit.pageURL)
+        ? hit.pageURL
+        : 'https://pixabay.com/';
+
+    items.push({
+      provider: 'pixabay',
+      mediaId,
+      id: `pixabay-vid-${mediaId}`,
+      type: 'video',
+      mediaType: 'video',
+      url,
+      thumbnail,
+      ...(thumbnail !== url ? { posterUrl: thumbnail } : {}),
+      author,
+      artist: author,
+      license: 'Pixabay Content License',
+      licenseUrl: 'https://pixabay.com/service/license-summary/',
+      attribution: `Vidéo : ${author} / Pixabay Content License / Pixabay`,
+      sourceUrl,
+      editorialUseAllowed: true,
+      isGenericStock: true,
+      width: typeof chosen?.width === 'number' ? chosen.width : undefined,
+      height: typeof chosen?.height === 'number' ? chosen.height : undefined,
+      duration: typeof hit.duration === 'number' ? hit.duration : undefined,
+      durationSec: typeof hit.duration === 'number' ? hit.duration : undefined,
+      title,
+      description: title,
+      source: 'Pixabay',
+      retrievedAt,
+      mediaCategory: 'thematic_stock',
+      ...(tags.length > 0 ? { tags } : {}),
+    });
+  }
+  return items;
+}
+
+export function parseUnsplashPhotosPayload(
+  data: { results?: Array<Record<string, any>> } | null | undefined,
+  retrievedAt: string
+): NormalizedMediaItem[] {
+  const items: NormalizedMediaItem[] = [];
+  for (const photo of data?.results || []) {
+    if (isUnsplashPlusOrPremiumAsset(photo)) continue;
+    const url = photo.urls?.regular || photo.urls?.full;
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
+
+    let parsedImgUrl: URL;
+    try {
+      parsedImgUrl = new URL(url);
+    } catch {
+      continue;
+    }
+    if (parsedImgUrl.hostname.toLowerCase() !== 'images.unsplash.com') {
+      continue;
+    }
+
+    const author =
+      (typeof photo.user?.name === 'string' && photo.user.name.trim()) ||
+      (typeof photo.user?.username === 'string' && photo.user.username.trim()) ||
+      'Photographe Unsplash';
+    const rawHtmlUrl =
+      typeof photo.links?.html === 'string' && /^https?:\/\//i.test(photo.links.html)
+        ? photo.links.html
+        : 'https://unsplash.com/';
+    const sourceUrlObj = new URL(rawHtmlUrl);
+    sourceUrlObj.searchParams.set('utm_source', 'ai_news_studio');
+    sourceUrlObj.searchParams.set('utm_medium', 'referral');
+
+    const downloadLocation =
+      typeof photo.links?.download_location === 'string' &&
+      photo.links.download_location.startsWith('https://api.unsplash.com/')
+        ? photo.links.download_location
+        : undefined;
+    const title =
+      (typeof photo.description === 'string' && photo.description.trim()) ||
+      (typeof photo.alt_description === 'string' && photo.alt_description.trim()) ||
+      `Photo Unsplash (${photo.id})`;
+    const publishedAt =
+      typeof photo.created_at === 'string' && photo.created_at.trim()
+        ? photo.created_at.trim()
+        : undefined;
+    const tags = Array.isArray(photo.tags)
+      ? photo.tags
+          .map((t: any) =>
+            typeof t === 'string' ? t.trim() : typeof t?.title === 'string' ? t.title.trim() : ''
+          )
+          .filter(Boolean)
+      : [];
+    const locationParts = [
+      typeof photo.location?.name === 'string' ? photo.location.name.trim() : '',
+      typeof photo.location?.city === 'string' ? photo.location.city.trim() : '',
+      typeof photo.location?.country === 'string' ? photo.location.country.trim() : '',
+    ].filter(Boolean);
+    const locationHint =
+      locationParts.length > 0 ? Array.from(new Set(locationParts)).join(', ') : undefined;
+
+    items.push({
+      provider: 'unsplash',
+      mediaId: String(photo.id),
+      id: `unsplash-${photo.id}`,
+      type: 'image',
+      mediaType: 'image',
+      url,
+      thumbnail: photo.urls?.small || photo.urls?.thumb || url,
+      author,
+      artist: author,
+      authorUrl: photo.user?.links?.html,
+      license: 'Unsplash License',
+      licenseUrl: 'https://unsplash.com/license',
+      attribution: `Photo : ${author} / Unsplash`,
+      sourceUrl: sourceUrlObj.toString(),
+      editorialUseAllowed: true,
+      isGenericStock: true,
+      width: typeof photo.width === 'number' ? photo.width : undefined,
+      height: typeof photo.height === 'number' ? photo.height : undefined,
+      title,
+      description: title,
+      source: 'Unsplash',
+      retrievedAt,
+      mediaCategory: 'thematic_stock',
+      ...(publishedAt ? { publishedAt } : {}),
+      ...(tags.length > 0 ? { tags: Array.from(new Set(tags)) } : {}),
+      ...(locationHint ? { locationHint } : {}),
+      ...(downloadLocation ? { downloadLocation, downloadLocationUrl: downloadLocation } : {}),
+    });
+  }
+  return items;
+}
+
 export async function searchPixabayServer(
   query: string,
-  options: { type?: 'image' | 'video' | 'all'; limit?: number } = {}
+  options: { type?: 'image' | 'video' | 'all'; limit?: number } & OpenverseServerOptions = {}
 ): Promise<{
   ok: boolean;
   configured: boolean;
@@ -1793,6 +2124,12 @@ export async function searchPixabayServer(
     return { ok: true, configured: true, items: cached };
   }
 
+  const allowedMediaHosts = getPixabayAllowedMediaHosts();
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 12_000;
+
   try {
     const collected: NormalizedMediaItem[] = [];
 
@@ -1804,10 +2141,18 @@ export async function searchPixabayServer(
       imgUrl.searchParams.set('per_page', String(safeLimit));
       imgUrl.searchParams.set('safesearch', 'true');
       imgUrl.searchParams.set('image_type', 'photo');
+      imgUrl.searchParams.set('orientation', 'horizontal');
 
-      const res = await fetch(imgUrl.toString(), {
+      const res = await fetchWithValidatedRedirects(imgUrl.toString(), {
+        timeoutMs: effectiveTimeoutMs,
+        perHopTimeoutMs: effectiveTimeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        maxRedirects: 3,
+        allowedPorts: [443],
+        allowedHosts: ['pixabay.com'],
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(12000),
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
       });
 
       if (!res.ok) {
@@ -1821,49 +2166,8 @@ export async function searchPixabayServer(
       }
 
       const retrievedAt = new Date().toISOString();
-      const data = (await res.json()) as { hits?: Array<Record<string, any>> };
-      for (const hit of data.hits || []) {
-        const url = hit.largeImageURL || hit.webformatURL;
-        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
-        const author = (typeof hit.user === 'string' && hit.user.trim()) || 'Contributeur Pixabay';
-        const mediaId = String(hit.id);
-        const rawTagStr = typeof hit.tags === 'string' ? hit.tags.trim() : '';
-        const tags = rawTagStr
-          ? rawTagStr.split(',').map((t) => t.trim()).filter(Boolean)
-          : [];
-        const title = rawTagStr || 'Photographie Pixabay';
-        const pixCategory =
-          hit.type === 'illustration' || hit.type === 'vector/svg' || hit.type === 'vector'
-            ? 'explanatory_illustration'
-            : 'thematic_stock';
-
-        collected.push({
-          provider: 'pixabay',
-          mediaId,
-          id: `pixabay-img-${mediaId}`,
-          type: 'image',
-          mediaType: 'image',
-          url,
-          thumbnail: hit.previewURL || hit.webformatURL || url,
-          author,
-          license: 'Pixabay Content License',
-          licenseUrl: 'https://pixabay.com/service/license-summary/',
-          attribution: `Photo : ${author} / Pixabay Content License / Pixabay`,
-          sourceUrl:
-            typeof hit.pageURL === 'string' && /^https?:\/\//i.test(hit.pageURL)
-              ? hit.pageURL
-              : 'https://pixabay.com/',
-          editorialUseAllowed: true,
-          width: typeof hit.imageWidth === 'number' ? hit.imageWidth : hit.webformatWidth,
-          height: typeof hit.imageHeight === 'number' ? hit.imageHeight : hit.webformatHeight,
-          title,
-          description: title,
-          source: 'Pixabay',
-          retrievedAt,
-          mediaCategory: pixCategory,
-          ...(tags.length > 0 ? { tags } : {}),
-        });
-      }
+      const data = res.json<{ hits?: Array<Record<string, any>> }>();
+      collected.push(...parsePixabayImagesPayload(data, retrievedAt, allowedMediaHosts));
     }
 
     if (mediaFilter === 'video' || mediaFilter === 'all') {
@@ -1871,69 +2175,51 @@ export async function searchPixabayServer(
       vidUrl.searchParams.set('key', apiKey);
       vidUrl.searchParams.set('q', query);
       vidUrl.searchParams.set('lang', 'fr');
-      vidUrl.searchParams.set('per_page', String(mediaFilter === 'all' ? Math.max(3, Math.floor(safeLimit / 2)) : safeLimit));
+      vidUrl.searchParams.set(
+        'per_page',
+        String(mediaFilter === 'all' ? Math.max(3, Math.floor(safeLimit / 2)) : safeLimit)
+      );
       vidUrl.searchParams.set('safesearch', 'true');
 
-      const res = await fetch(vidUrl.toString(), {
+      const res = await fetchWithValidatedRedirects(vidUrl.toString(), {
+        timeoutMs: effectiveTimeoutMs,
+        perHopTimeoutMs: effectiveTimeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        maxRedirects: 3,
+        allowedPorts: [443],
+        allowedHosts: ['pixabay.com'],
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(12000),
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
       });
 
       if (res.ok) {
         const retrievedAt = new Date().toISOString();
-        const data = (await res.json()) as { hits?: Array<Record<string, any>> };
-        for (const hit of data.hits || []) {
-          const videos = hit.videos || {};
-          const chosen = videos.medium || videos.small || videos.large || videos.tiny;
-          const url = chosen?.url;
-          if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
-          const author = (typeof hit.user === 'string' && hit.user.trim()) || 'Contributeur Pixabay';
-          const mediaId = String(hit.id);
-          const rawTagStr = typeof hit.tags === 'string' ? hit.tags.trim() : '';
-          const tags = rawTagStr
-            ? rawTagStr.split(',').map((t) => t.trim()).filter(Boolean)
-            : [];
-          const title = rawTagStr || 'Vidéo Pixabay';
-          const thumbnail =
-            chosen?.thumbnail ||
-            (typeof hit.picture_id === 'string'
-              ? `https://i.vimeocdn.com/video/${hit.picture_id}_640x360.jpg`
-              : '');
-
-          collected.push({
-            provider: 'pixabay',
-            mediaId,
-            id: `pixabay-vid-${mediaId}`,
-            type: 'video',
-            mediaType: 'video',
-            url,
-            thumbnail: thumbnail || url,
-            author,
-            license: 'Pixabay Content License',
-            licenseUrl: 'https://pixabay.com/service/license-summary/',
-            attribution: `Vidéo : ${author} / Pixabay Content License / Pixabay`,
-            sourceUrl:
-              typeof hit.pageURL === 'string' && /^https?:\/\//i.test(hit.pageURL)
-                ? hit.pageURL
-                : 'https://pixabay.com/',
-            editorialUseAllowed: true,
-            width: typeof chosen?.width === 'number' ? chosen.width : undefined,
-            height: typeof chosen?.height === 'number' ? chosen.height : undefined,
-            duration: typeof hit.duration === 'number' ? hit.duration : undefined,
-            title,
-            description: title,
-            source: 'Pixabay',
-            retrievedAt,
-            mediaCategory: 'thematic_stock',
-            ...(tags.length > 0 ? { tags } : {}),
-          });
-        }
+        const data = res.json<{ hits?: Array<Record<string, any>> }>();
+        collected.push(...parsePixabayVideosPayload(data, retrievedAt, allowedMediaHosts));
+      } else if (mediaFilter === 'video') {
+        return {
+          ok: false,
+          configured: true,
+          items: [],
+          status: res.status === 429 ? 429 : 502,
+          error: sanitizeMediaError(`Erreur API Pixabay Vidéo : HTTP ${res.status}`, [apiKey]),
+        };
       }
     }
 
-    setCachedProviderResults(cacheKey, collected);
+    setCachedProviderResults(cacheKey, collected, PIXABAY_CACHE_TTL_MS);
     return { ok: true, configured: true, items: collected };
   } catch (err) {
+    if (err instanceof SafeFetchError) {
+      return {
+        ok: false,
+        configured: true,
+        items: [],
+        status: err.statusCode,
+        error: sanitizeMediaError(err.message, [apiKey]),
+      };
+    }
     return {
       ok: false,
       configured: true,
@@ -1949,7 +2235,8 @@ export async function searchPixabayServer(
 
 export async function searchUnsplashServer(
   query: string,
-  limit = 10
+  limit = 10,
+  options: OpenverseServerOptions = {}
 ): Promise<{
   ok: boolean;
   configured: boolean;
@@ -1967,26 +2254,39 @@ export async function searchUnsplashServer(
     };
   }
 
-  const safeLimit = Math.min(20, Math.max(1, limit));
+  const safeLimit = Math.min(10, Math.max(1, limit));
   const cacheKey = `unsplash::${safeLimit}::${query.toLowerCase()}`;
   const cached = getCachedProviderResults(cacheKey);
   if (cached) {
     return { ok: true, configured: true, items: cached };
   }
 
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 12_000;
+
   try {
     const endpoint = new URL('https://api.unsplash.com/search/photos');
     endpoint.searchParams.set('query', query);
     endpoint.searchParams.set('per_page', String(safeLimit));
+    endpoint.searchParams.set('orientation', 'landscape');
     endpoint.searchParams.set('lang', 'fr');
 
-    const res = await fetch(endpoint.toString(), {
+    const res = await fetchWithValidatedRedirects(endpoint.toString(), {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 3,
+      allowedPorts: [443],
+      allowedHosts: ['api.unsplash.com'],
       headers: {
         Authorization: `Client-ID ${accessKey}`,
         'Accept-Version': 'v1',
         Accept: 'application/json',
       },
-      signal: AbortSignal.timeout(12000),
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
     });
 
     if (!res.ok) {
@@ -2000,84 +2300,21 @@ export async function searchUnsplashServer(
     }
 
     const retrievedAt = new Date().toISOString();
-    const data = (await res.json()) as { results?: Array<Record<string, any>> };
-    const items: NormalizedMediaItem[] = (data.results || [])
-      .map((photo): NormalizedMediaItem | null => {
-        const url = photo.urls?.regular || photo.urls?.full;
-        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
-        const author =
-          (typeof photo.user?.name === 'string' && photo.user.name.trim()) ||
-          (typeof photo.user?.username === 'string' && photo.user.username.trim()) ||
-          'Photographe Unsplash';
-        const rawHtmlUrl =
-          typeof photo.links?.html === 'string' && /^https?:\/\//i.test(photo.links.html)
-            ? photo.links.html
-            : 'https://unsplash.com/';
-        const sourceUrlObj = new URL(rawHtmlUrl);
-        sourceUrlObj.searchParams.set('utm_source', 'ai_news_studio');
-        sourceUrlObj.searchParams.set('utm_medium', 'referral');
+    const data = res.json<{ results?: Array<Record<string, any>> }>();
+    const items = parseUnsplashPhotosPayload(data, retrievedAt);
 
-        const downloadLocation =
-          typeof photo.links?.download_location === 'string' &&
-          photo.links.download_location.startsWith('https://api.unsplash.com/')
-            ? photo.links.download_location
-            : undefined;
-        const title =
-          (typeof photo.description === 'string' && photo.description.trim()) ||
-          (typeof photo.alt_description === 'string' && photo.alt_description.trim()) ||
-          `Photo Unsplash (${photo.id})`;
-        const publishedAt =
-          typeof photo.created_at === 'string' && photo.created_at.trim()
-            ? photo.created_at.trim()
-            : undefined;
-        const tags = Array.isArray(photo.tags)
-          ? photo.tags
-              .map((t: any) =>
-                typeof t === 'string' ? t.trim() : typeof t?.title === 'string' ? t.title.trim() : ''
-              )
-              .filter(Boolean)
-          : [];
-        const locationParts = [
-          typeof photo.location?.name === 'string' ? photo.location.name.trim() : '',
-          typeof photo.location?.city === 'string' ? photo.location.city.trim() : '',
-          typeof photo.location?.country === 'string' ? photo.location.country.trim() : '',
-        ].filter(Boolean);
-        const locationHint =
-          locationParts.length > 0 ? Array.from(new Set(locationParts)).join(', ') : undefined;
-
-        return {
-          provider: 'unsplash',
-          mediaId: String(photo.id),
-          id: `unsplash-${photo.id}`,
-          type: 'image',
-          mediaType: 'image',
-          url,
-          thumbnail: photo.urls?.small || photo.urls?.thumb || url,
-          author,
-          authorUrl: photo.user?.links?.html,
-          license: 'Unsplash License',
-          licenseUrl: 'https://unsplash.com/license',
-          attribution: `Photo : ${author} / Unsplash`,
-          sourceUrl: sourceUrlObj.toString(),
-          editorialUseAllowed: true,
-          width: typeof photo.width === 'number' ? photo.width : undefined,
-          height: typeof photo.height === 'number' ? photo.height : undefined,
-          title,
-          description: title,
-          source: 'Unsplash',
-          retrievedAt,
-          mediaCategory: 'thematic_stock',
-          ...(publishedAt ? { publishedAt } : {}),
-          ...(tags.length > 0 ? { tags: Array.from(new Set(tags)) } : {}),
-          ...(locationHint ? { locationHint } : {}),
-          ...(downloadLocation ? { downloadLocation } : {}),
-        };
-      })
-      .filter((item): item is NormalizedMediaItem => Boolean(item));
-
-    setCachedProviderResults(cacheKey, items);
+    setCachedProviderResults(cacheKey, items, PROVIDER_CACHE_TTL_MS);
     return { ok: true, configured: true, items };
   } catch (err) {
+    if (err instanceof SafeFetchError) {
+      return {
+        ok: false,
+        configured: true,
+        items: [],
+        status: err.statusCode,
+        error: sanitizeMediaError(err.message, [accessKey]),
+      };
+    }
     return {
       ok: false,
       configured: true,
@@ -2443,18 +2680,24 @@ export async function handleMediaRequest(
         return true;
       }
 
-      const dlRes = await fetch(parsedLoc.toString(), {
+      const dlRes = await fetchWithValidatedRedirects(parsedLoc.toString(), {
+        method: 'GET',
+        allowedHosts: ['api.unsplash.com'],
+        allowedPorts: [443],
+        maxRedirects: 2,
+        timeoutMs: 8_000,
+        perHopTimeoutMs: 8_000,
         headers: {
           Authorization: `Client-ID ${accessKey}`,
           'Accept-Version': 'v1',
+          Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(8000),
       });
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ success: dlRes.ok, configured: true }));
     } catch (err) {
-      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError || err instanceof SafeFetchError) {
         sendJsonError(res, err.statusCode, err.message);
         return true;
       }
@@ -2699,7 +2942,7 @@ export async function handleMediaRequest(
       sendJsonError(res, 400, "Le paramètre 'query' est requis.");
       return true;
     }
-    const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
+    const limit = Math.min(10, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
 
     const result = await searchUnsplashServer(query, limit);
     res.statusCode = 200;

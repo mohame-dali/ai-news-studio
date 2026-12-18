@@ -642,6 +642,9 @@ export type MediaAsset = {
   locationHint?: string;
   mediaCategory?: MediaCategory;
   mediaEvaluation?: MediaEvidenceEvaluation;
+  artist?: string;
+  downloadLocationUrl?: string;
+  isGenericStock?: boolean;
 };
 
 export const mediaAssetDescriptorSchema = z.object({
@@ -681,6 +684,9 @@ export const mediaAssetDescriptorSchema = z.object({
   locationHint: z.string().optional(),
   mediaCategory: mediaCategoryEnum.optional(),
   mediaEvaluation: mediaEvidenceEvaluationSchema.optional(),
+  artist: z.string().optional(),
+  downloadLocationUrl: z.string().optional(),
+  isGenericStock: z.boolean().optional(),
 });
 
 export const imageSchema = z.object({
@@ -725,6 +731,9 @@ export const imageSchema = z.object({
   locationHint: z.string().optional(),
   mediaCategory: mediaCategoryEnum.optional(),
   mediaEvaluation: mediaEvidenceEvaluationSchema.optional(),
+  artist: z.string().optional(),
+  downloadLocationUrl: z.string().optional(),
+  isGenericStock: z.boolean().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
@@ -777,6 +786,9 @@ export const videoSchema = z.object({
   locationHint: z.string().optional(),
   mediaCategory: mediaCategoryEnum.optional(),
   mediaEvaluation: mediaEvidenceEvaluationSchema.optional(),
+  artist: z.string().optional(),
+  downloadLocationUrl: z.string().optional(),
+  isGenericStock: z.boolean().optional(),
   blurRegions: z.array(blurRegionSchema).optional(),
   rightsAudit: mediaRightsAuditSchema.optional(),
 });
