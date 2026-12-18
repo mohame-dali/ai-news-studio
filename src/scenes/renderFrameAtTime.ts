@@ -5,7 +5,11 @@ import {
   type EditorialStylePresetId,
   type MotionPreset,
 } from "@/config/motionConfig";
-import { parsePronunciationText } from "@/lib/manuscriptProcessor";
+import {
+  alignTimedWordsToDisplay,
+  parsePronunciationText,
+} from "@/lib/captionTextProcessor";
+import type { CaptionEmphasisContext } from "@/lib/captionChunker";
 import {
   formatMediaAttributionText,
   getRenderedMedia,
@@ -523,7 +527,8 @@ export function renderFrameAtTime(
 
   // 2. Parse caption & resolve scene vs external photo/video media
   const rawSegText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
-  const [cleanCaption] = parsePronunciationText(rawSegText);
+  const parsedCaption = parsePronunciationText(rawSegText);
+  const cleanCaption = parsedCaption.displayText;
 
   const mediaUrl = getMediaAssetUrl(activeMedia);
   const isVideoMedia =
@@ -588,20 +593,37 @@ export function renderFrameAtTime(
     ? loadedImages?.get(sceneSecondaryUrl) ?? null
     : null;
 
+  const hasPhoneticHints = parsedCaption.displayToSpokenMap.some(
+    (entry) => entry.hasPronunciationHint
+  );
+  const alignDisplayOptions = {
+    displayToSpokenMap: parsedCaption.displayToSpokenMap,
+    spokenText: parsedCaption.spokenText,
+  };
   const scopedKey = `${slot.tabIndex}:${slot.segmentId}`;
   const rawRuntimeWords = lookupTtsWords(ttsWordsBySegment, scopedKey, slot.segmentId);
-  const runtimeWords = isTimedWordsCompatibleWithText(rawRuntimeWords, cleanCaption)
-    ? rawRuntimeWords
-    : undefined;
+  const runtimeWords =
+    rawRuntimeWords &&
+    rawRuntimeWords.length > 0 &&
+    (isTimedWordsCompatibleWithText(rawRuntimeWords, cleanCaption) || hasPhoneticHints)
+      ? hasPhoneticHints
+        ? alignTimedWordsToDisplay(
+            cleanCaption,
+            rawRuntimeWords,
+            segDuration,
+            alignDisplayOptions
+          )
+        : rawRuntimeWords
+      : undefined;
   const compatibleWordTimings =
     seg.wordTimings &&
     seg.wordTimings.length > 0 &&
-    isTimedWordsCompatibleWithText(seg.wordTimings, cleanCaption)
+    (isTimedWordsCompatibleWithText(seg.wordTimings, cleanCaption) || hasPhoneticHints)
       ? seg.wordTimings
       : undefined;
   const compatibleAudioAlignment =
     seg.audioAlignment?.words?.length &&
-    isTimedWordsCompatibleWithText(seg.audioAlignment.words, cleanCaption)
+    (isTimedWordsCompatibleWithText(seg.audioAlignment.words, cleanCaption) || hasPhoneticHints)
       ? seg.audioAlignment
       : undefined;
 
@@ -609,21 +631,27 @@ export function renderFrameAtTime(
     runtimeWords && runtimeWords.length > 0
       ? runtimeWords
       : compatibleWordTimings
-      ? wordTimingsToTimedWords(
-          (() => {
-            const lastEnd = compatibleWordTimings[compatibleWordTimings.length - 1]?.endSec ?? 0;
-            return lastEnd > 0 && Math.abs(lastEnd - segDuration) > 0.02
+      ? (() => {
+          const lastEnd = compatibleWordTimings[compatibleWordTimings.length - 1]?.endSec ?? 0;
+          const spans =
+            lastEnd > 0 && Math.abs(lastEnd - segDuration) > 0.02
               ? rescaleWordTimings(compatibleWordTimings, segDuration)
               : compatibleWordTimings;
-          })()
-        )
+          return hasPhoneticHints
+            ? alignTimedWordsToDisplay(cleanCaption, spans, segDuration, alignDisplayOptions)
+            : wordTimingsToTimedWords(spans);
+        })()
       : compatibleAudioAlignment
-      ? wordCuesToTimedWords(
-          compatibleAudioAlignment.audioDuration > 0 &&
+      ? (() => {
+          const cues =
+            compatibleAudioAlignment.audioDuration > 0 &&
             Math.abs(compatibleAudioAlignment.audioDuration - segDuration) > 0.02
-            ? rescaleSegmentAudioAlignment(compatibleAudioAlignment, segDuration).words
-            : compatibleAudioAlignment.words
-        )
+              ? rescaleSegmentAudioAlignment(compatibleAudioAlignment, segDuration).words
+              : compatibleAudioAlignment.words;
+          return hasPhoneticHints
+            ? alignTimedWordsToDisplay(cleanCaption, cues, segDuration, alignDisplayOptions)
+            : wordCuesToTimedWords(cues);
+        })()
       : cleanCaption.trim()
       ? wordTimingsToTimedWords(estimateProportionalWordTimings(cleanCaption, segDuration))
       : undefined;
@@ -745,6 +773,40 @@ export function renderFrameAtTime(
   const keyStatCard = enrichedSegment.directorCue?.keyStatCard;
   const keyStatMotion = computeKeyStatFlashcardMotion(progress);
   const keyStatRect = getKeyStatFlashcardRect(width, height, effectiveLayoutMode);
+  const captionLanguage =
+    (parentManuscript?.meta as { language?: string } | undefined)?.language ?? null;
+  const extractLocationTerms = (
+    loc?: string | { locationLabel?: string; countryOrRegion?: string } | null
+  ): string[] => {
+    if (!loc) return [];
+    if (typeof loc === "string") return [loc];
+    return [loc.locationLabel || "", loc.countryOrRegion || ""].filter(Boolean);
+  };
+  const captionEmphasisContext: CaptionEmphasisContext = {
+    entities: Array.from(
+      new Set([
+        ...(parentReasoning?.centralStory?.actorsAndInstitutions || []),
+        ...((parentReasoning?.traceableFacts || [])
+          .map((f) => f.who || "")
+          .filter(Boolean)),
+      ])
+    ),
+    locations: Array.from(
+      new Set([
+        ...extractLocationTerms(enrichedSegment.directorCue?.geoAnchor),
+        ...extractLocationTerms(enrichedSegment.directorCue?.mapFocus),
+        ...((parentReasoning?.traceableFacts || [])
+          .map((f) => f.where || "")
+          .filter(Boolean)),
+      ])
+    ),
+    impactTag: enrichedSegment.directorCue?.impactTag,
+    keyStatValue:
+      resolvedScene?.type === "big-number" && resolvedScene.value !== undefined
+        ? String(resolvedScene.value)
+        : undefined,
+    keyStatCard: keyStatCard ?? null,
+  };
 
   const isActiveAiMedia = isAiReconstructionMedia(activeMedia);
   const overlayDisclosureSpec: NewsSceneSpec | null = isActiveAiMedia
@@ -1154,6 +1216,10 @@ export function renderFrameAtTime(
           textColor: "#FFFFFF",
           highlightColor: "#EF4444",
           phraseWindow: { minWords: 3, maxWords: 5 },
+          language: captionLanguage,
+          emphasisContext: captionEmphasisContext,
+          captionProfile:
+            width > height ? "landscape-full-broadcast" : "vertical-broadcast-split",
         })
       : null;
 
@@ -1530,7 +1596,16 @@ export function renderFrameAtTime(
         backgroundColor: textBgColor,
         textColor,
         highlightColor: motionConfig.editorialTheme.accent.highlightYellow.toUpperCase(),
-        phraseWindow: subtitlePlacement === "bottom" ? { minWords: 4, maxWords: 6 } : false,
+        phraseWindow:
+          subtitlePlacement === "bottom"
+            ? width > height
+              ? { minWords: 4, maxWords: 14 }
+              : { minWords: 3, maxWords: 5 }
+            : false,
+        language: captionLanguage,
+        emphasisContext: captionEmphasisContext,
+        captionProfile:
+          width > height ? "landscape-full-broadcast" : "vertical-classic-bottom",
       })
     : null;
 

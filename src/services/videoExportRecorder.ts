@@ -21,6 +21,10 @@ import {
   rescaleSegmentAudioAlignment,
   wordCuesToTimedWords,
 } from "@/lib/wordHighlight";
+import {
+  alignTimedWordsToDisplay,
+  parsePronunciationText as parsePronunciationStructured,
+} from "@/lib/captionTextProcessor";
 import { createSceneGeometryCache } from "@/scenes/registry";
 import {
   findActiveSlotIndex,
@@ -933,8 +937,8 @@ export async function prepareExportSession(
           }
 
           const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
-          const [, spokenText] = parsePronunciationText(rawText);
-          const clean = cleanSpokenText(spokenText);
+          const parsedSpeech = parsePronunciationStructured(rawText);
+          const clean = cleanSpokenText(parsedSpeech.spokenText);
 
           if (clean) {
             const ttsData = await fetchEdgeTts(clean, tabVoice);
@@ -954,12 +958,21 @@ export async function prepareExportSession(
               ? rescaleSegmentAudioAlignment(ttsData.alignment, audioBuffer.duration)
               : ttsData.words?.length
               ? undefined
-              : buildEstimatedAudioAlignment(clean, audioBuffer.duration);
+              : buildEstimatedAudioAlignment(parsedSpeech.displayText, audioBuffer.duration);
+            const rawWordsForDisplay = exportAlignment
+              ? exportAlignment.words
+              : ttsData.words || [];
             ttsWordsMap.set(
               scopedKey,
-              exportAlignment
-                ? wordCuesToTimedWords(exportAlignment.words)
-                : ttsData.words || []
+              alignTimedWordsToDisplay(
+                parsedSpeech.displayText,
+                rawWordsForDisplay,
+                audioBuffer.duration,
+                {
+                  displayToSpokenMap: parsedSpeech.displayToSpokenMap,
+                  spokenText: parsedSpeech.spokenText,
+                }
+              )
             );
           }
         }

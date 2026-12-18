@@ -606,6 +606,140 @@ export function getBroadcastSplitGrid(
   };
 }
 
+export type CaptionSafeZoneProfileId =
+  | "vertical-broadcast-split"
+  | "vertical-classic-bottom"
+  | "landscape-full-broadcast";
+
+export interface CaptionSafeZoneProfile {
+  id: CaptionSafeZoneProfileId;
+  aspect: "9:16" | "16:9";
+  minWordsPerChunk: number;
+  maxWordsPerChunk: number;
+  maxLines: number;
+  minCharsPerLine: number;
+  maxCharsPerLine: number;
+  targetCharsPerSecMin: number;
+  targetCharsPerSecMax: number;
+  bottomTitleSafeMarginRatio: number;
+  rect: SafeZoneRect;
+}
+
+/**
+ * Returns the strict safe-zone caption profile scaled to `canvasWidth` x `canvasHeight`:
+ * - `vertical-broadcast-split` (9:16): 3-5 words, center seam y 905..1035
+ * - `vertical-classic-bottom`  (9:16): 3-5 words, bottom band y 1520..1740
+ * - `landscape-full-broadcast` (16:9): max 2 lines (32-42 chars/line), 8%-10% bottom title-safe margin, 15-20 chars/sec
+ */
+export function getCaptionSafeZoneProfile(
+  profileId: CaptionSafeZoneProfileId,
+  canvasWidth?: number,
+  canvasHeight?: number
+): CaptionSafeZoneProfile {
+  if (profileId === "vertical-broadcast-split") {
+    const w = canvasWidth ?? 1080;
+    const h = canvasHeight ?? 1920;
+    const splitGrid = getBroadcastSplitGrid(w, h);
+    return {
+      id: "vertical-broadcast-split",
+      aspect: "9:16",
+      minWordsPerChunk: 3,
+      maxWordsPerChunk: 5,
+      maxLines: 2,
+      minCharsPerLine: 12,
+      maxCharsPerLine: 26,
+      targetCharsPerSecMin: 14,
+      targetCharsPerSecMax: 22,
+      bottomTitleSafeMarginRatio: Number(
+        Math.max(0, (h - splitGrid.subtitleZone.bottom) / Math.max(1, h)).toFixed(4)
+      ),
+      rect: splitGrid.subtitleZone,
+    };
+  }
+
+  if (profileId === "vertical-classic-bottom") {
+    const w = canvasWidth ?? 1080;
+    const h = canvasHeight ?? 1920;
+    const socialGrid = getSocialSafeZoneGrid(w, h);
+    return {
+      id: "vertical-classic-bottom",
+      aspect: "9:16",
+      minWordsPerChunk: 3,
+      maxWordsPerChunk: 5,
+      maxLines: 2,
+      minCharsPerLine: 14,
+      maxCharsPerLine: 30,
+      targetCharsPerSecMin: 14,
+      targetCharsPerSecMax: 22,
+      bottomTitleSafeMarginRatio: Number(
+        Math.max(0, (h - socialGrid.subtitleZone.bottom) / Math.max(1, h)).toFixed(4)
+      ),
+      rect: socialGrid.subtitleZone,
+    };
+  }
+
+  const w = canvasWidth ?? 1920;
+  const h = canvasHeight ?? 1080;
+  const safeZone = getSafeZoneRect(w, h);
+  const sideMargin = Math.round(w * 0.08);
+  const left = Math.max(safeZone.left, sideMargin);
+  const right = Math.min(safeZone.right, w - sideMargin);
+  const bottomMarginRatio = 0.09375; // strictly within 8%-10% bottom title-safe band (979px on 1080p)
+  const subBottom = Math.min(safeZone.bottom, Math.round(h * (1 - bottomMarginRatio)));
+  const subTop = Math.max(
+    Math.round(h * 0.74),
+    subBottom - Math.max(96, Math.round(h * 0.16))
+  );
+
+  return {
+    id: "landscape-full-broadcast",
+    aspect: "16:9",
+    minWordsPerChunk: 4,
+    maxWordsPerChunk: 14,
+    maxLines: 2,
+    minCharsPerLine: 32,
+    maxCharsPerLine: 42,
+    targetCharsPerSecMin: 15,
+    targetCharsPerSecMax: 20,
+    bottomTitleSafeMarginRatio: bottomMarginRatio,
+    rect: makeZoneRect(left, subTop, Math.max(left + 120, right), Math.max(subTop + 48, subBottom)),
+  };
+}
+
+export function resolveCaptionSafeZoneProfile(params: {
+  width: number;
+  height: number;
+  editorialLayoutMode?: EditorialLayoutMode;
+  explicitProfile?: CaptionSafeZoneProfileId;
+}): CaptionSafeZoneProfile {
+  if (params.explicitProfile) {
+    return getCaptionSafeZoneProfile(
+      params.explicitProfile,
+      params.width,
+      params.height
+    );
+  }
+  if (params.width > params.height) {
+    return getCaptionSafeZoneProfile(
+      "landscape-full-broadcast",
+      params.width,
+      params.height
+    );
+  }
+  if (params.editorialLayoutMode === "broadcast-split") {
+    return getCaptionSafeZoneProfile(
+      "vertical-broadcast-split",
+      params.width,
+      params.height
+    );
+  }
+  return getCaptionSafeZoneProfile(
+    "vertical-classic-bottom",
+    params.width,
+    params.height
+  );
+}
+
 export interface KeyStatFlashcardRect {
   x: number;
   y: number;

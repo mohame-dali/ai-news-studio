@@ -10,6 +10,7 @@ import {
   rescaleSegmentAudioAlignment,
   rescaleWordTimings,
 } from "@/lib/wordHighlight";
+import { parsePronunciationText as parsePronunciationStructured } from "@/lib/captionTextProcessor";
 
 export interface AudioBufferLike {
   duration: number;
@@ -98,9 +99,8 @@ export interface ManuscriptAudioTimelineResult {
 }
 
 export const parsePronunciationText = (text: string): [string, string] => {
-  const displayText = text.replace(/\s*\[[^\]]+\]/g, "");
-  const ttsText = text.replace(/([\p{L}0-9_-]+)\s*\[([^\]]+)\]/gu, "$2");
-  return [displayText, ttsText];
+  const parsed = parsePronunciationStructured(text);
+  return [parsed.displayText, parsed.spokenText];
 };
 
 function roundDuration(value: number): number {

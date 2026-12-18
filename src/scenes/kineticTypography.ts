@@ -11,10 +11,21 @@ import {
   fitTextBoxToSafeArea,
   getWordHighlightState,
   reconcileTimedWordsToDisplayTokens,
-  selectActivePhraseWindow,
+  resolveActiveWordIndex,
   type SafeTextBox,
   type TimedWord,
 } from "@/lib/wordHighlight";
+import {
+  alignTimedWordsToDisplay,
+  parsePronunciationText,
+} from "@/lib/captionTextProcessor";
+import {
+  chunkCaptionWords,
+  classifyCaptionTokenEmphasis,
+  isArabicOrRtlText,
+  type CaptionCue,
+  type CaptionEmphasisContext,
+} from "@/lib/captionChunker";
 import type { DirectorKeyStatCard, EditorialLayoutMode, SceneProvenance } from "@/types";
 import type { KineticTypeSceneSpec, SceneRenderContext } from "./types";
 import {
@@ -23,6 +34,8 @@ import {
   getSocialSafeZoneGrid,
   isDuplicateOrPrefixOverlay,
   isOverlayOverlappingSpoken,
+  resolveCaptionSafeZoneProfile,
+  type CaptionSafeZoneProfileId,
   type KeyStatFlashcardMotion,
   type KeyStatFlashcardRect,
 } from "./renderSpec";
@@ -42,6 +55,9 @@ export interface SubtitleRenderOptions {
   textColor?: string;
   highlightColor?: string;
   phraseWindow?: boolean | { minWords?: number; maxWords?: number };
+  language?: string | null;
+  emphasisContext?: CaptionEmphasisContext | null;
+  captionProfile?: CaptionSafeZoneProfileId;
 }
 
 /**
@@ -96,7 +112,8 @@ export function drawKineticSubtitles(
     stylePreset,
   } = options;
 
-  const trimmed = text.trim();
+  const parsedCaption = parsePronunciationText(text);
+  const trimmed = parsedCaption.displayText.trim();
   if (!trimmed) return null;
 
   const tokens = getEditorialStyleTokens(stylePreset);
@@ -111,24 +128,64 @@ export function drawKineticSubtitles(
   );
 
   const isBroadcastSplit = options.editorialLayoutMode === "broadcast-split";
-  const timedWords = reconcileTimedWordsToDisplayTokens(
-    trimmed,
-    words,
-    Math.max(0.5, segmentDuration)
+  const hasPronunciationHint = parsedCaption.displayToSpokenMap.some(
+    (entry) => entry.hasPronunciationHint
   );
+  const timedWords =
+    words && words.length > 0 && hasPronunciationHint
+      ? alignTimedWordsToDisplay(trimmed, words, Math.max(0.5, segmentDuration), {
+          displayToSpokenMap: parsedCaption.displayToSpokenMap,
+          spokenText: parsedCaption.spokenText,
+        })
+      : reconcileTimedWordsToDisplayTokens(
+          trimmed,
+          words,
+          Math.max(0.5, segmentDuration)
+        );
+
+  const isRtl = isArabicOrRtlText(trimmed, options.language);
+  const resolvedProfile = resolveCaptionSafeZoneProfile({
+    width: canvasWidth,
+    height: canvasHeight,
+    editorialLayoutMode: options.editorialLayoutMode,
+    explicitProfile: options.captionProfile,
+  });
+
   const usePhraseWindow = isBroadcastSplit || Boolean(options.phraseWindow);
-  const windowConfig =
-    typeof options.phraseWindow === "object" && options.phraseWindow !== null
-      ? options.phraseWindow
-      : {};
-  const activePhrase = usePhraseWindow
-    ? selectActivePhraseWindow(timedWords, Math.max(0, segmentTime), {
-        minWords: windowConfig.minWords ?? (isBroadcastSplit ? 3 : 4),
-        maxWords: windowConfig.maxWords ?? (isBroadcastSplit ? 5 : 6),
-      })
+  const activeCue: CaptionCue | null = usePhraseWindow
+    ? (() => {
+        const cues = chunkCaptionWords(timedWords, undefined, resolvedProfile, {
+          language: options.language,
+          emphasisContext: options.emphasisContext,
+          durationSec: Math.max(0.5, segmentDuration),
+        });
+        if (cues.length === 0) return null;
+        const activeWordIdx = resolveActiveWordIndex(
+          timedWords,
+          Math.max(0, segmentTime)
+        );
+        if (activeWordIdx >= 0) {
+          const matchedCue = cues.find((cue) =>
+            cue.tokens.some((tok) => tok.index === activeWordIdx)
+          );
+          if (matchedCue) return matchedCue;
+        }
+        const t = Math.max(0, segmentTime);
+        for (let i = cues.length - 1; i >= 0; i--) {
+          if (t >= cues[i].startSec) return cues[i];
+        }
+        return cues[0];
+      })()
     : null;
-  const activeWordsForRender = activePhrase ? activePhrase.words : timedWords;
-  const effectiveSourceText = activePhrase ? activePhrase.text : trimmed;
+
+  const activeWordsForRender: TimedWord[] = activeCue
+    ? activeCue.tokens.map((tok) => ({
+        text: tok.text,
+        offsetSec: tok.startSec,
+        durationSec: Math.max(0, tok.endSec - tok.startSec),
+      }))
+    : timedWords;
+  const effectiveSourceText = activeCue ? activeCue.text : trimmed;
 
   const highlightState = getWordHighlightState(
     activeWordsForRender,
@@ -137,15 +194,22 @@ export function drawKineticSubtitles(
     sub.popScale
   );
 
+  const formatDisplayText = (value: string, uppercase: boolean): string =>
+    uppercase && !isRtl ? value.toUpperCase() : value;
+
+  const getTokenEmphasis = (token: string) =>
+    classifyCaptionTokenEmphasis(token, options.emphasisContext);
+
   if (isBroadcastSplit) {
     const splitGrid = getBroadcastSplitGrid(canvasWidth, canvasHeight);
     const band = splitGrid.subtitleZone;
     const baseSize = Math.round(canvasWidth * (isVertical ? 0.044 : 0.028));
-    const displayText = effectiveSourceText.toUpperCase();
+    const displayText = formatDisplayText(effectiveSourceText, true);
     const activeColor = options.highlightColor ?? "#EF4444";
     const baseTextColor = options.textColor ?? "#FFFFFF";
 
     ctx.save();
+    ctx.direction = isRtl ? "rtl" : "ltr";
     let effectiveFontSize = baseSize;
     let lineH = Math.round(effectiveFontSize * 1.18);
     let visibleLines: string[] = [];
@@ -154,7 +218,16 @@ export function drawKineticSubtitles(
       effectiveFontSize = Math.max(18, Math.round(baseSize * sFactor));
       lineH = Math.round(effectiveFontSize * 1.18);
       ctx.font = `900 ${effectiveFontSize}px ${sub.fontFamily}`;
-      visibleLines = wrapCanvasLines(ctx, displayText, Math.max(120, band.width * 0.94));
+      const maxLinePx = Math.max(120, band.width * 0.94);
+      const semanticLines =
+        activeCue && activeCue.lines.length > 0 && resolvedProfile.aspect === "16:9"
+          ? activeCue.lines.map((ln) => formatDisplayText(ln, true))
+          : null;
+      visibleLines =
+        semanticLines &&
+        semanticLines.every((ln) => ctx.measureText(ln).width <= maxLinePx)
+          ? semanticLines
+          : wrapCanvasLines(ctx, displayText, maxLinePx);
       const totalH = visibleLines.length * lineH;
       if ((visibleLines.length <= 2 && totalH <= band.height) || sFactor === 0.58) {
         break;
@@ -194,15 +267,17 @@ export function drawKineticSubtitles(
       const lineY = safeBox.y + lineIdx * rowStep + rowStep / 2;
       const lineW = ctx.measureText(lineText).width;
       const spaceW = ctx.measureText(" ").width;
-      let cursorX = centerX - lineW / 2;
+      let cursorX = isRtl ? centerX + lineW / 2 : centerX - lineW / 2;
 
       lineTokens.forEach((token, tokenIdx) => {
         const tokenW = ctx.measureText(token).width;
-        const tokenCenterX = cursorX + tokenW / 2;
+        const tokenCenterX = isRtl ? cursorX - tokenW / 2 : cursorX + tokenW / 2;
         const isActive = wordCursor === highlightState.wordIndex && highlightState.highlighted;
+        const emp = getTokenEmphasis(token);
         const scale = isActive ? Math.min(1.1, highlightState.scale) : 1;
 
         ctx.save();
+        ctx.direction = isRtl ? "rtl" : "ltr";
         ctx.translate(tokenCenterX, lineY);
         if (scale !== 1) {
           ctx.scale(scale, scale);
@@ -217,14 +292,23 @@ export function drawKineticSubtitles(
         ctx.shadowOffsetY = 3;
         ctx.strokeText(token, 0, 0);
 
-        ctx.shadowColor = isActive ? "rgba(239, 68, 68, 0.45)" : "transparent";
-        ctx.shadowBlur = isActive ? 6 : 0;
+        ctx.shadowColor = isActive
+          ? "rgba(239, 68, 68, 0.45)"
+          : emp.emphasis !== "normal"
+          ? "rgba(2, 6, 23, 0.65)"
+          : "transparent";
+        ctx.shadowBlur = isActive ? 6 : emp.emphasis !== "normal" ? 4 : 0;
         ctx.shadowOffsetY = 0;
-        ctx.fillStyle = isActive ? activeColor : baseTextColor;
+        ctx.fillStyle = isActive
+          ? activeColor
+          : emp.emphasis !== "normal" && emp.accentColor
+          ? emp.accentColor
+          : baseTextColor;
         ctx.fillText(token, 0, 0);
         ctx.restore();
 
-        cursorX += tokenW + (tokenIdx < lineTokens.length - 1 ? spaceW : 0);
+        const stepW = tokenW + (tokenIdx < lineTokens.length - 1 ? spaceW : 0);
+        cursorX = isRtl ? cursorX - stepW : cursorX + stepW;
         wordCursor += 1;
       });
     });
@@ -242,12 +326,11 @@ export function drawKineticSubtitles(
     const socialGrid = getSocialSafeZoneGrid(canvasWidth, canvasHeight, safeZone);
     const subtitleBand = socialGrid.subtitleZone;
     const maxSafeBoxHeight = safeZone.height * (isVertical ? 0.44 : 0.48);
-    const displayText = sub.uppercase
-      ? effectiveSourceText.toUpperCase()
-      : effectiveSourceText;
+    const displayText = formatDisplayText(effectiveSourceText, sub.uppercase);
     const maxCandidateWidth = Math.min(subtitleBand.width * 0.94, canvasWidth * 0.78);
 
     ctx.save();
+    ctx.direction = isRtl ? "rtl" : "ltr";
     let effectiveFontSize = fontSize;
     let padX = Math.round(effectiveFontSize * sub.pillPadXRatio);
     let padY = Math.round(effectiveFontSize * sub.pillPadYRatio);
@@ -265,15 +348,25 @@ export function drawKineticSubtitles(
       lineGap = Math.max(4, Math.round(effectiveFontSize * sub.lineGapRatio));
       ctx.font = `${sub.fontWeight} ${effectiveFontSize}px ${sub.fontFamily}`;
       const effectiveMaxChars =
-        scaleFactor < 1
+        resolvedProfile.aspect === "16:9"
+          ? resolvedProfile.maxCharsPerLine
+          : scaleFactor < 1
           ? Math.round(sub.maxCharsPerLine / scaleFactor)
           : sub.maxCharsPerLine;
-      allLines = wrapCanvasLines(
-        ctx,
-        displayText,
-        Math.max(120, maxCandidateWidth - padX * 2),
-        effectiveMaxChars
-      );
+      const maxLinePx = Math.max(120, maxCandidateWidth - padX * 2);
+      const semanticLines =
+        activeCue && activeCue.lines.length > 0 && resolvedProfile.aspect === "16:9"
+          ? activeCue.lines.map((ln) => formatDisplayText(ln, sub.uppercase))
+          : null;
+      allLines =
+        semanticLines &&
+        semanticLines.every(
+          (ln) =>
+            ctx.measureText(ln).width <= maxLinePx &&
+            ln.length <= effectiveMaxChars
+        )
+          ? semanticLines
+          : wrapCanvasLines(ctx, displayText, maxLinePx, effectiveMaxChars);
       const totalH =
         allLines.length * pillH + Math.max(0, allLines.length - 1) * lineGap;
       const fitsSubtitleBand =
@@ -328,7 +421,9 @@ export function drawKineticSubtitles(
     const desiredBoxHeight =
       visibleLines.length * pillH + Math.max(0, visibleLines.length - 1) * lineGap;
 
-    const rawX = subtitleBand.left;
+    const rawX = isRtl
+      ? Math.max(subtitleBand.left, subtitleBand.right - widestPill)
+      : subtitleBand.left;
     let rawY =
       Math.min(subtitleBand.bottom, canvasHeight * sub.bottomAnchorRatio) - desiredBoxHeight;
     if (placement === "top") {
@@ -359,7 +454,9 @@ export function drawKineticSubtitles(
 
     visibleLines.forEach((lineText, lineIdx) => {
       const pillW = Math.min(safeZone.right - safeBox.x, pillWidths[lineIdx]);
-      const pillX = safeBox.x;
+      const pillX = isRtl
+        ? Math.max(safeZone.left, safeBox.x + safeBox.width - pillW)
+        : safeBox.x;
       const pillY = safeBox.y + lineIdx * rowStep;
 
       // Per-line crisp newsroom paper pill (#FDFAF3)
@@ -375,16 +472,18 @@ export function drawKineticSubtitles(
 
       const lineTokens = lineText.split(/\s+/u).filter(Boolean);
       const lineY = pillY + pillH / 2 + 0.5;
-      let cursorX = pillX + padX;
+      let cursorX = isRtl ? pillX + pillW - padX : pillX + padX;
       const spaceWidth = ctx.measureText(" ").width;
 
       lineTokens.forEach((token, tokenIdx) => {
         const tokenWidth = ctx.measureText(token).width;
-        const tokenCenterX = cursorX + tokenWidth / 2;
+        const tokenCenterX = isRtl ? cursorX - tokenWidth / 2 : cursorX + tokenWidth / 2;
         const isActiveWord = globalWordCursor === highlightState.wordIndex;
+        const emp = getTokenEmphasis(token);
         const wordScale = isActiveWord ? highlightState.scale : 1;
 
         ctx.save();
+        ctx.direction = isRtl ? "rtl" : "ltr";
         ctx.translate(tokenCenterX, lineY);
         if (wordScale !== 1) {
           ctx.scale(wordScale, wordScale);
@@ -406,13 +505,25 @@ export function drawKineticSubtitles(
             ctx.shadowColor = sub.highlightGlowColor;
             ctx.shadowBlur = 4;
           }
+        } else if (emp.emphasis !== "normal" && emp.accentColor) {
+          if (emp.accentColor === "#FACC15" && needsDarkWordChip) {
+            const chipPadX = Math.max(3, Math.round(effectiveFontSize * 0.14));
+            const chipW = tokenWidth + chipPadX * 2;
+            const chipH = Math.max(effectiveFontSize + 4, pillH - Math.max(6, Math.round(padY * 0.55)));
+            ctx.fillStyle = "rgba(13, 13, 9, 0.88)";
+            ctx.beginPath();
+            ctx.roundRect(-chipW / 2, -chipH / 2 - 0.5, chipW, chipH, Math.max(4, sub.boxRadius - 1));
+            ctx.fill();
+          }
+          ctx.fillStyle = emp.accentColor;
         } else {
           ctx.fillStyle = textColor;
         }
         ctx.fillText(token, 0, 0);
         ctx.restore();
 
-        cursorX += tokenWidth + (tokenIdx < lineTokens.length - 1 ? spaceWidth : 0);
+        const stepW = tokenWidth + (tokenIdx < lineTokens.length - 1 ? spaceWidth : 0);
+        cursorX = isRtl ? cursorX - stepW : cursorX + stepW;
         globalWordCursor += 1;
       });
     });
@@ -428,6 +539,7 @@ export function drawKineticSubtitles(
   const maxSafeBoxHeight = safeZone.height * (isVertical ? 0.44 : 0.48);
 
   ctx.save();
+  ctx.direction = isRtl ? "rtl" : "ltr";
   let effectiveFontSize = fontSize;
   let lineHeight = effectiveFontSize * sub.lineHeightRatio;
   let padY = effectiveFontSize * sub.pillPadYRatio;
@@ -447,15 +559,29 @@ export function drawKineticSubtitles(
       Math.min(subtitleBand.width - padX * 2, canvasWidth * 0.85 - padX * 2)
     );
     const effectiveMaxChars =
-      scaleFactor < 1
+      resolvedProfile.aspect === "16:9"
+        ? resolvedProfile.maxCharsPerLine
+        : scaleFactor < 1
         ? Math.round(sub.maxCharsPerLine / scaleFactor)
         : sub.maxCharsPerLine;
-    allLines = wrapCanvasLines(
-      ctx,
-      effectiveSourceText,
-      maxCandidateWidth,
-      effectiveMaxChars
-    );
+    const semanticLines =
+      activeCue && activeCue.lines.length > 0 && resolvedProfile.aspect === "16:9"
+        ? activeCue.lines
+        : null;
+    allLines =
+      semanticLines &&
+      semanticLines.every(
+        (ln) =>
+          ctx.measureText(ln).width <= maxCandidateWidth &&
+          ln.length <= effectiveMaxChars
+      )
+        ? semanticLines
+        : wrapCanvasLines(
+            ctx,
+            effectiveSourceText,
+            maxCandidateWidth,
+            effectiveMaxChars
+          );
     const totalH = allLines.length * lineHeight + padY * 2;
     const fitsSubtitleBand =
       !(isVertical && placement === "bottom") || totalH <= subtitleBand.height;
@@ -554,16 +680,18 @@ export function drawKineticSubtitles(
     const lineTokens = lineText.split(/\s+/u).filter(Boolean);
     const lineY = safeBox.y + padY + lineIdx * lineHeight + lineHeight / 2;
     const lineWidth = ctx.measureText(lineText).width;
-    let cursorX = centerX - lineWidth / 2;
+    let cursorX = isRtl ? centerX + lineWidth / 2 : centerX - lineWidth / 2;
     const spaceWidth = ctx.measureText(" ").width;
 
     lineTokens.forEach((token, tokenIdx) => {
       const tokenWidth = ctx.measureText(token).width;
-      const tokenCenterX = cursorX + tokenWidth / 2;
+      const tokenCenterX = isRtl ? cursorX - tokenWidth / 2 : cursorX + tokenWidth / 2;
       const isActiveWord = globalWordCursor === highlightState.wordIndex;
+      const emp = getTokenEmphasis(token);
       const wordScale = isActiveWord ? highlightState.scale : 1;
 
       ctx.save();
+      ctx.direction = isRtl ? "rtl" : "ltr";
       ctx.translate(tokenCenterX, lineY);
       if (wordScale !== 1) {
         ctx.scale(wordScale, wordScale);
@@ -581,13 +709,16 @@ export function drawKineticSubtitles(
         ctx.fillStyle = highlightColor;
         ctx.shadowColor = sub.highlightGlowColor;
         ctx.shadowBlur = 8;
+      } else if (emp.emphasis !== "normal" && emp.accentColor) {
+        ctx.fillStyle = emp.accentColor;
       } else {
         ctx.fillStyle = textColor;
       }
       ctx.fillText(token, 0, 0);
       ctx.restore();
 
-      cursorX += tokenWidth + (tokenIdx < lineTokens.length - 1 ? spaceWidth : 0);
+      const stepW = tokenWidth + (tokenIdx < lineTokens.length - 1 ? spaceWidth : 0);
+      cursorX = isRtl ? cursorX - stepW : cursorX + stepW;
       globalWordCursor += 1;
     });
   });

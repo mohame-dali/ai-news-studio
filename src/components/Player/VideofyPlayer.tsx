@@ -10,6 +10,10 @@ import {
   wordCuesToTimedWords,
 } from "@/lib/wordHighlight";
 import {
+  alignTimedWordsToDisplay,
+  parsePronunciationText as parsePronunciationStructured,
+} from "@/lib/captionTextProcessor";
+import {
   buildMediaProxyUrl,
   clampPreviewTimestamp,
 } from "@/lib/videoModalUtils";
@@ -559,8 +563,11 @@ export const VideofyPlayer: React.FC<Props> = ({
           }
 
           const rawText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
-          const [, spokenText] = parsePronunciationText(rawText);
-          const clean = cleanSpokenText(spokenText);
+          const parsedSpeech = parsePronunciationStructured(rawText);
+          const hasPhoneticHints = parsedSpeech.displayToSpokenMap.some(
+            (m) => m.hasPronunciationHint
+          );
+          const clean = cleanSpokenText(parsedSpeech.spokenText);
           if (!clean) continue;
 
           try {
@@ -570,10 +577,6 @@ export const VideofyPlayer: React.FC<Props> = ({
               return;
             }
             if (data.audioBase64) {
-              nextTtsBatch[scopedKey] = data;
-              if (!(segId in nextTtsBatch)) {
-                nextTtsBatch[segId] = data;
-              }
               const buffer = await decodeAndCacheTtsAudioBuffer(clean, {
                 ...data,
                 voice: tabVoice,
@@ -581,6 +584,46 @@ export const VideofyPlayer: React.FC<Props> = ({
               if (isCancelled) {
                 revokeCreatedUrls(createdUrls);
                 return;
+              }
+              const effectiveDuration =
+                buffer && buffer.duration > 0 ? buffer.duration : data.durationSec || 0;
+              const alignedSpeechData: TtsSpeechData = hasPhoneticHints
+                ? {
+                    ...data,
+                    words: alignTimedWordsToDisplay(
+                      parsedSpeech.displayText,
+                      data.alignment?.words?.length ? data.alignment.words : data.words,
+                      effectiveDuration,
+                      {
+                        displayToSpokenMap: parsedSpeech.displayToSpokenMap,
+                        spokenText: parsedSpeech.spokenText,
+                      }
+                    ),
+                    alignment: data.alignment
+                      ? {
+                          ...data.alignment,
+                          words: alignTimedWordsToDisplay(
+                            parsedSpeech.displayText,
+                            data.alignment.words,
+                            effectiveDuration,
+                            {
+                              displayToSpokenMap: parsedSpeech.displayToSpokenMap,
+                              spokenText: parsedSpeech.spokenText,
+                            }
+                          ).map((w) => ({
+                            word: w.text,
+                            start: w.offsetSec,
+                            end: w.offsetSec + w.durationSec,
+                            confidence: 0.9,
+                          })),
+                        }
+                      : undefined,
+                  }
+                : data;
+
+              nextTtsBatch[scopedKey] = alignedSpeechData;
+              if (!(segId in nextTtsBatch)) {
+                nextTtsBatch[segId] = alignedSpeechData;
               }
               if (buffer && buffer.duration > 0) {
                 measuredBuffers[scopedKey] = buffer;
@@ -882,8 +925,11 @@ export const VideofyPlayer: React.FC<Props> = ({
           currentSegment.text ||
           (currentSegment.texts && currentSegment.texts[0]?.displayText) ||
           "";
-        const [, spokenText] = parsePronunciationText(rawText);
-        const clean = cleanSpokenText(spokenText);
+        const parsedSpeech = parsePronunciationStructured(rawText);
+        const hasPhoneticHints = parsedSpeech.displayToSpokenMap.some(
+          (m) => m.hasPronunciationHint
+        );
+        const clean = cleanSpokenText(parsedSpeech.spokenText);
         if (clean) {
           const segVoice = resolveEffectiveVoice({
             manuscriptVoice: manuscripts?.[currentSegment.manuscriptIndex]?.meta?.voice,
@@ -892,20 +938,36 @@ export const VideofyPlayer: React.FC<Props> = ({
           fetchEdgeTts(clean, segVoice)
             .then(async (data) => {
               if (data.audioBase64 && ttsAudioRef.current) {
-                setTtsMap((prev) => ({
-                  ...prev,
-                  [scopedSegKey]: data,
-                  [segId]: data,
-                }));
-                setCurrentSpeech(data);
-                ttsAudioRef.current.src = data.audioBase64;
-                const relTime = Math.max(0, currentTime - currentSegment.globalStart);
-                ttsAudioRef.current.currentTime = relTime;
-                ttsAudioRef.current.play().catch(() => {});
                 const buffer = await decodeAndCacheTtsAudioBuffer(clean, {
                   ...data,
                   voice: segVoice,
                 });
+                const effectiveDuration =
+                  buffer && buffer.duration > 0 ? buffer.duration : data.durationSec || 0;
+                const alignedSpeechData: TtsSpeechData = hasPhoneticHints
+                  ? {
+                      ...data,
+                      words: alignTimedWordsToDisplay(
+                        parsedSpeech.displayText,
+                        data.alignment?.words?.length ? data.alignment.words : data.words,
+                        effectiveDuration,
+                        {
+                          displayToSpokenMap: parsedSpeech.displayToSpokenMap,
+                          spokenText: parsedSpeech.spokenText,
+                        }
+                      ),
+                    }
+                  : data;
+                setTtsMap((prev) => ({
+                  ...prev,
+                  [scopedSegKey]: alignedSpeechData,
+                  [segId]: alignedSpeechData,
+                }));
+                setCurrentSpeech(alignedSpeechData);
+                ttsAudioRef.current.src = data.audioBase64;
+                const relTime = Math.max(0, currentTime - currentSegment.globalStart);
+                ttsAudioRef.current.currentTime = relTime;
+                ttsAudioRef.current.play().catch(() => {});
                 if (buffer && buffer.duration > 0) {
                   const update = { [scopedSegKey]: buffer, [segId]: buffer };
                   setAudioBufferMap((prev) => ({ ...prev, ...update }));

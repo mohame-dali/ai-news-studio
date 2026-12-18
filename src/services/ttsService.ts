@@ -18,6 +18,11 @@ import {
   wordCuesToWordTimings,
 } from "@/lib/wordHighlight";
 import {
+  alignTimedWordsToDisplay,
+  alignWordTimingsToDisplay,
+  parsePronunciationText as parsePronunciationStructured,
+} from "@/lib/captionTextProcessor";
+import {
   type AudioBufferLike,
   type AudioBufferLookup,
   type EditionAudioCue,
@@ -229,7 +234,9 @@ export async function fetchEdgeTts(
   timeoutMs = 30000
 ): Promise<TtsSpeechData> {
   const effectiveVoice = resolveEffectiveVoice({ fallbackVoice: voice });
-  const clean = cleanSpokenText(text);
+  const parsed = parsePronunciationStructured(text);
+  const hasHints = parsed.displayToSpokenMap.some((m) => m.hasPronunciationHint);
+  const clean = cleanSpokenText(hasHints ? parsed.spokenText : text);
   if (!clean) {
     return {
       audioBase64: "",
@@ -290,21 +297,56 @@ export async function fetchEdgeTts(
           : undefined;
       const fallbackAlignment =
         rawAlignment ?? buildEstimatedAudioAlignment(clean, durationSec);
-      const words =
+      const rawWords: TtsWord[] =
         Array.isArray(data.words) && data.words.length > 0
           ? data.words
           : wordCuesToTimedWords(fallbackAlignment.words);
-      const wordTimings =
+      const rawWordTimings: WordTimingSpan[] =
         Array.isArray(data.wordTimings) && data.wordTimings.length > 0
           ? (data.wordTimings as WordTimingSpan[])
           : wordCuesToWordTimings(fallbackAlignment.words, durationSec);
 
+      const alignedWordTimings = hasHints
+        ? alignWordTimingsToDisplay(
+            parsed.displayText,
+            rawWordTimings.length > 0 ? rawWordTimings : rawWords,
+            durationSec,
+            {
+              displayToSpokenMap: parsed.displayToSpokenMap,
+              spokenText: parsed.spokenText,
+            }
+          )
+        : rawWordTimings;
+      const alignedWords = hasHints
+        ? alignTimedWordsToDisplay(
+            parsed.displayText,
+            rawWords.length > 0 ? rawWords : rawWordTimings,
+            durationSec,
+            {
+              displayToSpokenMap: parsed.displayToSpokenMap,
+              spokenText: parsed.spokenText,
+            }
+          )
+        : rawWords;
+      const alignedAlignment: SegmentAudioAlignment | undefined = hasHints
+        ? {
+            audioDuration: durationSec > 0 ? durationSec : fallbackAlignment.audioDuration,
+            alignmentSource: fallbackAlignment.alignmentSource,
+            words: alignedWordTimings.map((span) => ({
+              word: span.word,
+              start: span.startSec,
+              end: span.endSec,
+              confidence: 0.9,
+            })),
+          }
+        : fallbackAlignment;
+
       const speechData: TtsSpeechData = {
         audioBase64: data.audioBase64,
         durationSec,
-        words,
-        wordTimings,
-        alignment: fallbackAlignment,
+        words: alignedWords,
+        wordTimings: alignedWordTimings,
+        alignment: alignedAlignment,
         mimeType: data.mimeType || "audio/mp3",
         voice: typeof data.voice === "string" && data.voice.trim() ? data.voice : voice,
         providerUsed: data.providerUsed,
@@ -528,13 +570,11 @@ export async function resolveEditionTtsAudioBuffers(
       }
 
       const rawText = seg?.text || seg?.texts?.[0]?.displayText || "";
-      const [, spokenText] = parsePronunciationText(rawText);
-      const clean = cleanSpokenText(spokenText);
+      const parsed = parsePronunciationStructured(rawText);
+      const clean = cleanSpokenText(parsed.spokenText);
       if (!clean) continue;
 
       const speechData = await fetcher(clean, tabVoice);
-      wordsBySegmentId[scopedKey] = speechData.words || [];
-      wordsBySegmentId[segId] = speechData.words || [];
 
       let buffer = getCachedTtsAudioBuffer(clean, tabVoice);
       if (!buffer && speechData.audioBase64) {
@@ -549,6 +589,20 @@ export async function resolveEditionTtsAudioBuffers(
           );
         }
       }
+
+      const effectiveDuration =
+        buffer && buffer.duration > 0 ? buffer.duration : speechData.durationSec || 0;
+      const alignedWords = alignTimedWordsToDisplay(
+        parsed.displayText,
+        speechData.words,
+        effectiveDuration,
+        {
+          displayToSpokenMap: parsed.displayToSpokenMap,
+          spokenText: parsed.spokenText,
+        }
+      );
+      wordsBySegmentId[scopedKey] = alignedWords;
+      wordsBySegmentId[segId] = alignedWords;
 
       if (buffer) {
         audioBuffersBySegmentId[scopedKey] = buffer;

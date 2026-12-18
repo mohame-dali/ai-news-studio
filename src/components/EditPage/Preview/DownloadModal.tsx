@@ -1,6 +1,6 @@
 import React, { FC, useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { Alert, Button, Form, Input, Modal, Progress, Radio, Switch, Typography, message } from "antd";
-import { DownloadOutlined, FileProtectOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
+import { DownloadOutlined, FileProtectOutlined, FileTextOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
 import {
@@ -31,6 +31,7 @@ import {
   type GenerationRecord,
 } from "@/lib/storage";
 import { resolveTikTokMetadataFacts } from "@/lib/tiktokMetadata";
+import { buildEditionCaptionCues, downloadSubtitleSidecar } from "@/lib/subtitleSidecar";
 import type { Tab } from "@/types";
 
 export { resolveTikTokMetadataFacts };
@@ -75,6 +76,8 @@ type FormType = {
 export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   const { tabs, processedManuscripts, config, edition, generationId, setTabs } = useGlobalState();
   const [downloadForm] = Form.useForm<FormType>();
+  const selectedExportType = Form.useWatch("exportType", downloadForm);
+  const selectedTitle = Form.useWatch("title", downloadForm);
   const [isProcessing, setIsProcessing] = useState(false);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const activeDownloadUrlRef = useRef<string | null>(null);
@@ -295,6 +298,36 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     a.click();
     URL.revokeObjectURL(url);
     message.success("Registre des droits d'auteur exporté avec succès (.json)");
+  };
+
+  const handleExportSidecar = (format: "srt" | "vtt") => {
+    if (!processedManuscripts || processedManuscripts.length === 0) {
+      message.warning("Aucun sous-titre disponible à exporter.");
+      return;
+    }
+    const isLandscape = selectedExportType === "Horizontal";
+    const cues = buildEditionCaptionCues({
+      manuscripts: processedManuscripts,
+      tabs,
+      playerConfig: config?.config?.player,
+      width: isLandscape ? 1920 : 1080,
+      height: isLandscape ? 1080 : 1920,
+    });
+    if (cues.length === 0) {
+      message.warning("Aucun sous-titre disponible à exporter.");
+      return;
+    }
+    const filenameBase =
+      selectedTitle ||
+      edition?.editionTitle ||
+      processedManuscripts[0]?.meta?.title ||
+      "sous-titres";
+    downloadSubtitleSidecar({
+      format,
+      filenameBase,
+      cues,
+    });
+    message.success(`Sous-titres ${format.toUpperCase()} téléchargés (.${format})`);
   };
 
   const handleDownload = async (values: FormType) => {
@@ -832,6 +865,30 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
             </ul>
           </div>
         )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 p-3 mb-4 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
+          <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+            Sous-titres synchronisés (UTF-8)
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="small"
+              icon={<FileTextOutlined />}
+              disabled={!processedManuscripts.length || isProcessing}
+              onClick={() => handleExportSidecar("srt")}
+            >
+              Télécharger .srt
+            </Button>
+            <Button
+              size="small"
+              icon={<FileTextOutlined />}
+              disabled={!processedManuscripts.length || isProcessing}
+              onClick={() => handleExportSidecar("vtt")}
+            >
+              Télécharger .vtt
+            </Button>
+          </div>
+        </div>
 
         <div className="flex items-center justify-between gap-2 pt-3 border-t border-gray-100 dark:border-gray-800 mt-2">
           <Button
