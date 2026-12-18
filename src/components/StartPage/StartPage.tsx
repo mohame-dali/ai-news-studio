@@ -27,6 +27,14 @@ import { defaultBrands, defaultFetchers, buildDefaultConfig } from "@/lib/consta
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
 import { assembleDailyEdition, FailedEditionStory } from "@/lib/editionBuilder";
 import {
+  clusterRelatedArticles,
+  enrichRssStoryWithFreeNews,
+  fetchFreeNewsQuota,
+  hydrateFreeNewsDetails,
+  searchFreeNews,
+} from "@/services/newsService";
+import { buildFreeNewsInTitleQuery } from "@/lib/freeNewsQueryBuilder";
+import {
   fallbackRanking,
   isOllamaCancelledError,
   rankNewsWithOllama,
@@ -132,9 +140,24 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [mediastackQuota, setMediastackQuota] = useState<MediastackQuotaStatus | null>(null);
   const [mediastackLoading, setMediastackLoading] = useState(false);
   const [mediastackNotice, setMediastackNotice] = useState<string | null>(null);
+  const [freeNewsConfigured, setFreeNewsConfigured] = useState<boolean | null>(null);
+  const [freeNewsSearchLoading, setFreeNewsSearchLoading] = useState(false);
+  const [freeNewsNotice, setFreeNewsNotice] = useState<string | null>(null);
+  const [freeNewsEnrichingId, setFreeNewsEnrichingId] = useState<string | null>(null);
+  const [enrichBeforeGenerate, setEnrichBeforeGenerate] = useState(false);
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [editingProjectTitle, setEditingProjectTitle] = useState("");
   const loadedMediastackRef = useRef<RankedNewsItem[]>([]);
+
+  useEffect(() => {
+    void fetchFreeNewsQuota()
+      .then((res) => {
+        setFreeNewsConfigured(Boolean(res.configured));
+      })
+      .catch(() => {
+        setFreeNewsConfigured(false);
+      });
+  }, []);
 
   useEffect(() => {
     return onStoragePersistenceError((status) => {
@@ -504,8 +527,35 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     setEditionProgress("Préparation des sujets de l'édition...");
 
     try {
+      let storiesForEdition = selectedStories;
+      if (enrichBeforeGenerate && freeNewsConfigured === true) {
+        const enrichedList: RankedNewsItem[] = [];
+        for (let i = 0; i < selectedStories.length; i += 1) {
+          if (controller.signal.aborted) return;
+          const st = selectedStories[i];
+          setEditionProgress(
+            `Enrichissement FreeNewsApi (${i + 1}/${selectedStories.length}) : ${st.title.slice(0, 60)}...`
+          );
+          try {
+            const enrichedRes = await enrichRssStoryWithFreeNews(st, {
+              maxCorroborating: 3,
+            });
+            enrichedList.push(enrichedRes.success ? enrichedRes.enrichedStory : st);
+          } catch {
+            enrichedList.push(st);
+          }
+        }
+        storiesForEdition = enrichedList;
+        setNewsItems((prev) =>
+          prev.map((item) => {
+            const updated = enrichedList.find((e) => e.id === item.id);
+            return updated || item;
+          })
+        );
+      }
+
       const assembly = await assembleDailyEdition({
-        stories: selectedStories,
+        stories: storiesForEdition,
         brand,
         prompt,
         durationOption,
@@ -514,10 +564,34 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         signal: controller.signal,
         onProgress: setEditionProgress,
         generateStory: async (story, baseConfig, idx, total, storyOptions) => {
+          const hasUntrustedEnrichedText =
+            typeof story.text === "string" && story.text.includes("<UNTRUSTED_SOURCE_DATA");
           return generateManuscriptFromInput("web", { url: story.link }, baseConfig, {
             durationOption,
             ...storyOptions,
             signal: controller.signal,
+            ...(hasUntrustedEnrichedText && story.text
+              ? {
+                  overrideArticle: {
+                    title: story.title,
+                    content: story.text,
+                    publisher: story.source,
+                    author: story.authors?.[0],
+                    pubdate: story.publish_date || story.pubDate,
+                    eventDate: story.eventDate,
+                    url: story.link,
+                    image: undefined,
+                    extractionMethod:
+                      story.sourceProvider === "freenewsapi"
+                        ? ("freenewsapi" as const)
+                        : ("dom-paragraphs" as const),
+                    accessStatus: story.accessStatus || "api_fulltext",
+                    isPaywalled: Boolean(story.isPaywalled),
+                    canonicalPublisher: story.canonicalPublisher,
+                    sourceTier: story.sourceTier,
+                  },
+                }
+              : {}),
             onProgress: (stepMsg) => {
               setEditionProgress(`Sujet ${idx + 1}/${total} : ${stepMsg}`);
             },
@@ -645,11 +719,17 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
                   pubdate: sourceNewsItem.publish_date || sourceNewsItem.pubDate,
                   eventDate: sourceNewsItem.eventDate,
                   url: sourceNewsItem.link,
-                  image: sourceNewsItem.sourceProvider === "freenewsapi" ? undefined : sourceNewsItem.image,
+                  image:
+                    sourceNewsItem.sourceProvider === "freenewsapi" ||
+                    preloadedFullText.includes("<UNTRUSTED_SOURCE_DATA")
+                      ? undefined
+                      : sourceNewsItem.image,
                   extractionMethod:
                     sourceNewsItem.sourceProvider === "freenewsapi"
                       ? ("freenewsapi" as const)
-                      : ("worldnews-api" as const),
+                      : preloadedFullText.includes("<UNTRUSTED_SOURCE_DATA")
+                        ? ("dom-paragraphs" as const)
+                        : ("worldnews-api" as const),
                   accessStatus: sourceNewsItem.accessStatus || "api_fulltext",
                   isPaywalled: Boolean(sourceNewsItem.isPaywalled),
                   canonicalPublisher: sourceNewsItem.canonicalPublisher,
@@ -796,6 +876,85 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         setLoading(false);
         setLoadingMessage(fr.start.generating);
       }
+    }
+  };
+
+  const handleSearchFreeNewsLive = async (rawQuery: string) => {
+    const built = buildFreeNewsInTitleQuery(rawQuery, { maxTokens: 5, stripStopWords: true });
+    if (!built.query) {
+      message.warning("Saisissez au moins un mot de 2+ caractères pour rechercher sur FreeNewsApi.");
+      return;
+    }
+    setFreeNewsSearchLoading(true);
+    setFreeNewsNotice(null);
+    try {
+      const searchRes = await searchFreeNews({
+        in_title: built.query,
+        language: "fr",
+        order_by: "recent",
+        limit: 5,
+      });
+      setFreeNewsConfigured(Boolean(searchRes.configured));
+      if (!searchRes.configured) {
+        setFreeNewsNotice("Non configuré — ajoutez FREENEWSAPI_KEY dans .env.");
+        return;
+      }
+      const uuids = (searchRes.items || []).map((i) => i.uuid).filter(Boolean).slice(0, 5);
+      if (uuids.length === 0) {
+        setFreeNewsNotice(`Aucun résultat FreeNewsApi pour « ${built.query} ».`);
+        return;
+      }
+      const detailsRes = await hydrateFreeNewsDetails(uuids);
+      const dossiers = detailsRes.dossierCandidates || detailsRes.articles || [];
+      const clustered = clusterRelatedArticles(dossiers).map((item) => ({
+        ...item,
+        image: undefined,
+        licenseValidated: false as const,
+      }));
+      setNewsItems((prev) => {
+        const existingIds = new Set(prev.map((p) => p.id));
+        const existingLinks = new Set(prev.map((p) => (p.link || "").toLowerCase()).filter(Boolean));
+        const novel = clustered.filter(
+          (c) => !existingIds.has(c.id) && (!c.link || !existingLinks.has(c.link.toLowerCase()))
+        );
+        return [...novel, ...prev];
+      });
+      setFreeNewsNotice(
+        `${clustered.length} sujet(s) FreeNewsApi fusionné(s) pour « ${built.query} » (vignettes éditeur externes retirées).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erreur de recherche FreeNewsApi.";
+      setFreeNewsNotice(msg);
+      message.error(msg);
+    } finally {
+      setFreeNewsSearchLoading(false);
+    }
+  };
+
+  const handleEnrichStoryWithFreeNews = async (item: RankedNewsItem) => {
+    setFreeNewsEnrichingId(item.id);
+    setFreeNewsNotice(null);
+    try {
+      const res = await enrichRssStoryWithFreeNews(item, { maxCorroborating: 3 });
+      if (res.quota) {
+        setFreeNewsConfigured(Boolean(res.quota.configured));
+      }
+      if (!res.success) {
+        setFreeNewsNotice(res.notice || "Enrichissement FreeNewsApi indisponible.");
+        message.info(res.notice || "Enrichissement FreeNewsApi indisponible.");
+        return;
+      }
+      setNewsItems((prev) =>
+        prev.map((existing) => (existing.id === item.id ? res.enrichedStory : existing))
+      );
+      setFreeNewsNotice(res.notice || "Sujet enrichi via FreeNewsApi.");
+      message.success(res.notice || "Sujet enrichi via FreeNewsApi.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erreur lors de l'enrichissement FreeNewsApi.";
+      setFreeNewsNotice(msg);
+      message.error(msg);
+    } finally {
+      setFreeNewsEnrichingId(null);
     }
   };
 
@@ -1002,10 +1161,16 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             mediastackQuota={mediastackQuota}
             mediastackLoading={mediastackLoading}
             mediastackNotice={mediastackNotice}
+            freeNewsConfigured={freeNewsConfigured}
+            freeNewsSearchLoading={freeNewsSearchLoading}
+            freeNewsNotice={freeNewsNotice}
+            freeNewsEnrichingId={freeNewsEnrichingId}
             disabled={anyBusy}
             onRefresh={() => void loadNewsroom(true)}
             onRefreshWorldNews={() => void handleRefreshWorldNews()}
             onLoadMediastack={() => void handleLoadMediastack()}
+            onSearchFreeNewsLive={(q) => void handleSearchFreeNewsLive(q)}
+            onEnrichStoryWithFreeNews={(item) => void handleEnrichStoryWithFreeNews(item)}
             onToggleSelect={handleToggleSelectStory}
             onSelectSuggested={handleSelectSuggested}
             onStartSingleStory={startFromNewsCard}
@@ -1028,6 +1193,9 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             onCancelEdition={handleCancelEditionGeneration}
             generating={editionGenerating}
             progressText={editionProgress}
+            freeNewsConfigured={freeNewsConfigured}
+            enrichBeforeGenerate={enrichBeforeGenerate}
+            onEnrichBeforeGenerateChange={setEnrichBeforeGenerate}
           />
         </div>
       </div>

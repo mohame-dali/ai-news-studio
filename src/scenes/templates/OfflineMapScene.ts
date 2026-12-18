@@ -35,6 +35,53 @@ export function computeFlagTerrainDissolveAlpha(progress: number): number {
 }
 
 /**
+ * Determines whether a dual-entity/opponent `VS` map overlay should render.
+ * Strictly returns `false` for single-country domestic beats (e.g., France / Paris)
+ * and `true` only when framing a genuine confrontation between two distinct actors/countries.
+ */
+export function shouldShowVsMapOverlay(params: {
+  isDualPerspective?: boolean;
+  comparisonMode?: string;
+  countryCodes?: string[];
+  countries?: string[];
+  headline?: string;
+  entities?: string[];
+}): boolean {
+  const uniqueCountries = new Set(
+    [...(params.countryCodes || []), ...(params.countries || [])]
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (uniqueCountries.size >= 2) {
+    return Boolean(
+      params.isDualPerspective ||
+        params.comparisonMode === "dual" ||
+        params.comparisonMode === "DUAL_PERSPECTIVE" ||
+        params.comparisonMode === "versus"
+    );
+  }
+  const uniqueEntities = new Set(
+    (params.entities || []).map((e) => e.trim().toLowerCase()).filter(Boolean)
+  );
+  if (
+    uniqueEntities.size >= 2 &&
+    (params.isDualPerspective ||
+      params.comparisonMode === "DUAL_PERSPECTIVE" ||
+      params.comparisonMode === "dual")
+  ) {
+    return true;
+  }
+  if (
+    params.headline &&
+    /\b(?:vs\.?|contre|face\s+[àa]|affrontement|duel)\b/i.test(params.headline) &&
+    uniqueCountries.size >= 2
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Deterministic easeInOutCubic camera `flyTo` zoom curve on segment `progress`:
  * - [0.00 -> 0.45]: smooth zoom from `0.86` wide tactical context into `1.16` target lock
  * - [0.45 -> 1.00]: settled at `1.16` while pulsing beacon and leader line lock on city pin

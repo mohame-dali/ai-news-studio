@@ -168,7 +168,7 @@ export const defaultBrands: BrandOption[] = [
     describeImagesPrompt: frenchDescribeImagesPrompt,
     config: {
       player: {
-        logo: "/brand_assets/vs-logo.svg",
+        logo: "/brand-logo.svg",
         logoStyle: "position: absolute; top: 60px; right: 40px; width: 100px; height: auto;",
         colors: {
           text: {
@@ -207,7 +207,7 @@ export const defaultBrands: BrandOption[] = [
     config: {
       player: {
         stylePreset: "e24-modern",
-        logo: "/brand_assets/vs-logo.svg",
+        logo: "/brand-logo.svg",
         logoStyle: "position: absolute; top: 60px; right: 40px; width: 100px; height: auto;",
         colors: {
           text: {
@@ -287,7 +287,7 @@ export const defaultBrands: BrandOption[] = [
     describeImagesPrompt: defaultDescribeImagesPrompt,
     config: {
       player: {
-        logo: "/brand_assets/vs-logo.svg",
+        logo: "/brand-logo.svg",
         logoStyle: "position: absolute; top: 60px; right: 40px; width: 100px; height: auto;",
         colors: {
           text: {
@@ -487,7 +487,7 @@ export function buildDefaultConfig(projectId: string = "projet-actualites-france
       segment_pause_silence: 0.35,
     },
     player: {
-      logo: "/brand_assets/vs-logo.svg",
+      logo: "/brand-logo.svg",
       logoStyle: "position: absolute; top: 60px; right: 40px; width: 100px; height: auto;",
       colors: {
         text: {

@@ -3301,6 +3301,127 @@ export const ONE_MINUTE_BRIEF_EDITION_TITLE =
 export const UNVERIFIED_CLAIM_DISCLOSURE_FR =
   "Cette information n'a pas été vérifiée de manière indépendante.";
 
+const FRENCH_MONTH_INDEX: Record<string, number> = {
+  janvier: 0,
+  fevrier: 1,
+  mars: 2,
+  avril: 3,
+  mai: 4,
+  juin: 5,
+  juillet: 6,
+  aout: 7,
+  septembre: 8,
+  octobre: 9,
+  novembre: 10,
+  decembre: 11,
+};
+
+const HISTORICAL_CONTEXT_CUE_RE =
+  /\b(?:en\s+(?:janvier|f[ée]vrier|mars|avril|mai|juin|juillet|ao[ûu]t|septembre|octobre|novembre|d[ée]cembre)|l['’]an\s+dernier|l['’]ann[ée]e\s+derni[èe]re|rappel|pr[ée]c[ée]demment|d[ée]j[àa]\s+le|depuis\s+le|remontant\s+[àa]|anniversaire|il\s+y\s+a|mois\s+dernier|en\s+20[0-2]\d)\b/i;
+
+function parseAnchorOrMentionDate(raw: string, fallbackYear?: number): Date | null {
+  if (!raw) return null;
+  const isoMatch = raw.match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
+  if (isoMatch) {
+    const dt = new Date(Date.UTC(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3])));
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+  const parsed = Date.parse(raw);
+  if (!Number.isNaN(parsed)) {
+    const dt = new Date(parsed);
+    return new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate()));
+  }
+  const norm = raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const frMatch = norm.match(
+    /\b(\d{1,2})(?:er)?\s+(janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)(?:\s+(20\d{2}))?\b/
+  );
+  if (!frMatch) return null;
+  const day = Number(frMatch[1]);
+  const monthIdx = FRENCH_MONTH_INDEX[frMatch[2]];
+  const year = frMatch[3] ? Number(frMatch[3]) : fallbackYear;
+  if (!year || monthIdx === undefined || day < 1 || day > 31) return null;
+  return new Date(Date.UTC(year, monthIdx, day));
+}
+
+function extractMentionedDatesFromText(text: string, fallbackYear: number): Array<{ label: string; date: Date; index: number }> {
+  const results: Array<{ label: string; date: Date; index: number }> = [];
+  const frDateRe =
+    /\b(\d{1,2}(?:er)?\s+(?:janvier|f[ée]vrier|mars|avril|mai|juin|juillet|ao[ûu]t|septembre|octobre|novembre|d[ée]cembre)(?:\s+20\d{2})?)\b/gi;
+  for (const m of text.matchAll(frDateRe)) {
+    const label = m[1];
+    const dt = parseAnchorOrMentionDate(label, fallbackYear);
+    if (dt) results.push({ label, date: dt, index: m.index ?? 0 });
+  }
+  const isoRe = /\b(20\d{2}-\d{2}-\d{2})\b/g;
+  for (const m of text.matchAll(isoRe)) {
+    const label = m[1];
+    const dt = parseAnchorOrMentionDate(label, fallbackYear);
+    if (dt) results.push({ label, date: dt, index: m.index ?? 0 });
+  }
+  return results;
+}
+
+/**
+ * Deterministic date-consistency guard: flags any calendar date mentioned inside a
+ * generated script beat that differs from the story's `eventDate`, headline date, or
+ * `publishedAt` by more than 30 days without an explicit historical context cue.
+ */
+export function detectScriptDateConsistencyWarnings(params: {
+  segments: Array<{ id?: string | number; text?: string; displayText?: string }>;
+  publishedAt?: string | null;
+  headline?: string | null;
+  eventDate?: string | null;
+  maxDeltaDays?: number;
+}): string[] {
+  const maxDeltaDays = params.maxDeltaDays ?? 30;
+  const fallbackYear =
+    (params.publishedAt ? parseAnchorOrMentionDate(params.publishedAt)?.getUTCFullYear() : undefined) ||
+    new Date().getUTCFullYear();
+
+  const anchorDate =
+    (params.eventDate ? parseAnchorOrMentionDate(params.eventDate, fallbackYear) : null) ||
+    (params.headline ? extractMentionedDatesFromText(params.headline, fallbackYear)[0]?.date : null) ||
+    (params.publishedAt ? parseAnchorOrMentionDate(params.publishedAt, fallbackYear) : null);
+
+  if (!anchorDate) return [];
+
+  const anchorIso = anchorDate.toISOString().slice(0, 10);
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+
+  for (let idx = 0; idx < params.segments.length; idx += 1) {
+    const seg = params.segments[idx];
+    const text = String(seg.text || seg.displayText || "").replace(/<[^>]+>/g, " ").trim();
+    if (!text) continue;
+
+    const mentioned = extractMentionedDatesFromText(text, anchorDate.getUTCFullYear());
+    for (const item of mentioned) {
+      const deltaDays = Math.round(
+        Math.abs(item.date.getTime() - anchorDate.getTime()) / (1000 * 60 * 60 * 24)
+      );
+      if (deltaDays <= maxDeltaDays) continue;
+
+      const windowStart = Math.max(0, item.index - 120);
+      const windowEnd = Math.min(text.length, item.index + item.label.length + 45);
+      const localContext = text.slice(windowStart, windowEnd);
+      if (HISTORICAL_CONTEXT_CUE_RE.test(localContext)) continue;
+
+      const key = `${idx}:${item.label.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      warnings.push(
+        `Séquence ${idx + 1} : la date « ${item.label} » s'écarte de ${deltaDays} jours de la date de référence (${anchorIso}) sans marqueur de rappel historique explicite.`
+      );
+    }
+  }
+
+  return warnings;
+}
+
 export function countSpokenWords(text: string): number {
   return (text || "")
     .replace(/<[^>]+>/g, " ")

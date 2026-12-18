@@ -133,10 +133,19 @@ export function resolveEffectiveVoice(options: {
   return defaultVoice;
 }
 
+export interface KokoroCircuitSummary {
+  open: boolean;
+  remainingMs: number;
+  consecutiveFailures: number;
+  lastErrorKind: string | null;
+}
+
 export async function fetchAvailableTtsVoices(): Promise<{
   voices: TtsVoiceOption[];
   allVoices: TtsVoiceOption[];
   kokoroAvailable: boolean;
+  kokoroConfigured?: boolean;
+  kokoroCircuit?: KokoroCircuitSummary | null;
 }> {
   try {
     const response = await fetch("/api/tts/voices");
@@ -147,6 +156,8 @@ export async function fetchAvailableTtsVoices(): Promise<{
       voices?: TtsVoiceOption[];
       allVoices?: TtsVoiceOption[];
       kokoroAvailable?: boolean;
+      kokoroConfigured?: boolean;
+      kokoroCircuit?: KokoroCircuitSummary | null;
     };
     const voices = Array.isArray(payload.voices) ? payload.voices : [];
     const allVoices = Array.isArray(payload.allVoices) ? payload.allVoices : voices;
@@ -154,6 +165,11 @@ export async function fetchAvailableTtsVoices(): Promise<{
       voices,
       allVoices,
       kokoroAvailable: Boolean(payload.kokoroAvailable),
+      kokoroConfigured:
+        typeof payload.kokoroConfigured === "boolean"
+          ? payload.kokoroConfigured
+          : Boolean(payload.kokoroAvailable),
+      kokoroCircuit: payload.kokoroCircuit ?? null,
     };
   } catch {
     const fallback: TtsVoiceOption[] = [
@@ -166,7 +182,13 @@ export async function fetchAvailableTtsVoices(): Promise<{
         available: true,
       },
     ];
-    return { voices: fallback, allVoices: fallback, kokoroAvailable: false };
+    return {
+      voices: fallback,
+      allVoices: fallback,
+      kokoroAvailable: false,
+      kokoroConfigured: false,
+      kokoroCircuit: null,
+    };
   }
 }
 

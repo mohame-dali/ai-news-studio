@@ -58,7 +58,10 @@ import {
   evaluateScriptQuality,
   verifyScriptAgainstSource,
 } from "@/lib/editorialVerifier";
-import { recomputeTabEditorialIntelligence } from "@/lib/editorialIntelligence";
+import {
+  detectScriptDateConsistencyWarnings,
+  recomputeTabEditorialIntelligence,
+} from "@/lib/editorialIntelligence";
 import {
   planTabFormatModeChange,
   storyInvolvesFrance,
@@ -75,6 +78,7 @@ import {
   DEFAULT_FRENCH_TTS_VOICE,
   fetchAvailableTtsVoices,
   resolveEffectiveVoice,
+  type KokoroCircuitSummary,
   type TtsVoiceOption,
 } from "@/services/ttsService";
 import {
@@ -101,6 +105,7 @@ interface Props {
   onInsertGdeltChart?: (spec: NewsSceneSpec) => void;
   onSaveYoutubeDossier?: (dossier: TranscriptDossier | undefined) => void;
   onGenerateCombinedScript?: () => void;
+  onEnrichWithFreeNews?: () => Promise<void> | void;
   isGeneratingCombined?: boolean;
   onCancelCombinedScript?: () => void;
   combinedCancelNotice?: string | null;
@@ -139,6 +144,7 @@ export const EditorialWorkspace: FC<Props> = ({
   onInsertGdeltChart,
   onSaveYoutubeDossier,
   onGenerateCombinedScript,
+  onEnrichWithFreeNews,
   isGeneratingCombined = false,
   onCancelCombinedScript,
   combinedCancelNotice,
@@ -154,11 +160,28 @@ export const EditorialWorkspace: FC<Props> = ({
   const [sourceSearchTerm, setSourceSearchTerm] = useState("");
   const [voiceOptions, setVoiceOptions] = useState<TtsVoiceOption[]>([]);
   const [kokoroAvailable, setKokoroAvailable] = useState(false);
+  const [kokoroConfigured, setKokoroConfigured] = useState(false);
+  const [kokoroCircuit, setKokoroCircuit] = useState<KokoroCircuitSummary | null>(null);
+  const [freeNewsEnriching, setFreeNewsEnriching] = useState(false);
   const [gdeltLoading, setGdeltLoading] = useState(false);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
   const [showIntelligenceDetails, setShowIntelligenceDetails] = useState(false);
   const [pendingFormatPlan, setPendingFormatPlan] = useState<ReturnType<typeof planTabFormatModeChange> | null>(null);
   const [formatApplying, setFormatApplying] = useState(false);
+
+  const dateConsistencyWarnings = useMemo(
+    () =>
+      detectScriptDateConsistencyWarnings({
+        segments: (tab.manuscript?.segments || []).map((s) => ({
+          id: s.id,
+          text: s.text,
+        })),
+        publishedAt: tab.originalArticle?.pubdate,
+        headline: tab.manuscript?.meta?.title || tab.originalArticle?.title,
+        eventDate: tab.originalArticle?.eventDate || tab.eventDate,
+      }),
+    [tab]
+  );
 
   useEffect(() => {
     let active = true;
@@ -166,6 +189,8 @@ export const EditorialWorkspace: FC<Props> = ({
       if (!active) return;
       setVoiceOptions(res.allVoices.length > 0 ? res.allVoices : res.voices);
       setKokoroAvailable(res.kokoroAvailable);
+      setKokoroConfigured(Boolean(res.kokoroConfigured));
+      setKokoroCircuit(res.kokoroCircuit ?? null);
     });
     return () => {
       active = false;
@@ -610,33 +635,54 @@ export const EditorialWorkspace: FC<Props> = ({
                 </Tag>
               )}
             </Flex>
-            {onGenerateCombinedScript && (
+            {(onGenerateCombinedScript || onEnrichWithFreeNews) && (
               <Space size={6} wrap>
-                <Tooltip
-                  title={
-                    !researchReadiness.canGenerate
-                      ? researchReadiness.blockingReasons[0] ||
-                        "Complétez le dossier et la source externe avant génération."
-                      : "Générer le script structuré (5-6 séquences) depuis RSS + YouTube"
-                  }
-                >
-                  <Button
-                    size="small"
-                    type="default"
-                    icon={<ThunderboltOutlined />}
-                    loading={isGeneratingCombined}
-                    disabled={
-                      isGeneratingCombined ||
-                      currentStatus === "approved" ||
+                {onEnrichWithFreeNews && (
+                  <Tooltip title="Corroborer ce sujet via FreeNewsApi (in_title ≤ 5 mots, max 3 sources, sans miniatures éditeur)">
+                    <Button
+                      size="small"
+                      type="default"
+                      icon={<GlobalOutlined />}
+                      loading={freeNewsEnriching}
+                      disabled={freeNewsEnriching || currentStatus === "approved"}
+                      onClick={() => {
+                        setFreeNewsEnriching(true);
+                        void Promise.resolve(onEnrichWithFreeNews()).finally(() =>
+                          setFreeNewsEnriching(false)
+                        );
+                      }}
+                    >
+                      Enrichir via FreeNewsApi
+                    </Button>
+                  </Tooltip>
+                )}
+                {onGenerateCombinedScript && (
+                  <Tooltip
+                    title={
                       !researchReadiness.canGenerate
+                        ? researchReadiness.blockingReasons[0] ||
+                          "Complétez le dossier et la source externe avant génération."
+                        : "Générer le script structuré (5-6 séquences) depuis RSS + YouTube"
                     }
-                    onClick={onGenerateCombinedScript}
                   >
-                    {isGeneratingCombined
-                      ? "Génération en cours..."
-                      : "Générer le script (RSS + YouTube)"}
-                  </Button>
-                </Tooltip>
+                    <Button
+                      size="small"
+                      type="default"
+                      icon={<ThunderboltOutlined />}
+                      loading={isGeneratingCombined}
+                      disabled={
+                        isGeneratingCombined ||
+                        currentStatus === "approved" ||
+                        !researchReadiness.canGenerate
+                      }
+                      onClick={onGenerateCombinedScript}
+                    >
+                      {isGeneratingCombined
+                        ? "Génération en cours..."
+                        : "Générer le script (RSS + YouTube)"}
+                    </Button>
+                  </Tooltip>
+                )}
                 {isGeneratingCombined && onCancelCombinedScript && (
                   <Button
                     size="small"
@@ -669,6 +715,21 @@ export const EditorialWorkspace: FC<Props> = ({
                 <ul className="list-disc list-inside mb-0">
                   {researchReadiness.blockingReasons.map((reason, idx) => (
                     <li key={`rr-${idx}`}>{reason}</li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
+          {dateConsistencyWarnings.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              className="text-xs"
+              title="Incohérence de date détectée dans le script"
+              description={
+                <ul className="list-disc list-inside mb-0">
+                  {dateConsistencyWarnings.map((warn, idx) => (
+                    <li key={`dc-w-${idx}`}>{warn}</li>
                   ))}
                 </ul>
               }
@@ -1248,10 +1309,27 @@ export const EditorialWorkspace: FC<Props> = ({
                 })),
               ]}
             />
-            {kokoroAvailable && (
-              <Tag color="purple" className="!mr-0 text-[10px]">
-                Kokoro-82M prêt
-              </Tag>
+            {(kokoroAvailable || kokoroCircuit?.open || kokoroConfigured) && (
+              <Tooltip
+                title={
+                  kokoroAvailable
+                    ? "Moteur local Kokoro-82M opérationnel en secours."
+                    : kokoroCircuit?.open
+                      ? `Kokoro-82M en pause automatique suite à un échec (${kokoroCircuit.lastErrorKind || "erreur"}).`
+                      : "Kokoro-82M configuré mais indisponible au dernier contrôle."
+                }
+              >
+                <Tag
+                  color={kokoroAvailable ? "purple" : kokoroCircuit?.open ? "orange" : "default"}
+                  className="!mr-0 text-[10px]"
+                >
+                  {kokoroAvailable
+                    ? "Kokoro-82M prêt"
+                    : kokoroCircuit?.open
+                      ? `Kokoro-82M indisponible (${Math.max(1, Math.ceil((kokoroCircuit.remainingMs || 0) / 1000))}s)`
+                      : "Kokoro-82M hors ligne"}
+                </Tag>
+              </Tooltip>
             )}
             {onChangeStylePreset && (
               <Flex align="center" gap={6}>

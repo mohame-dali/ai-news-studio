@@ -8,6 +8,7 @@ import {
   DEFAULT_FRENCH_TTS_VOICE,
   fetchAvailableTtsVoices,
   resolveEffectiveVoice,
+  type KokoroCircuitSummary,
   type TtsVoiceOption,
 } from "@/services/ttsService";
 import {
@@ -29,6 +30,8 @@ export const EditConfig: FC = () => {
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [voiceOptions, setVoiceOptions] = useState<TtsVoiceOption[]>([]);
   const [kokoroAvailable, setKokoroAvailable] = useState(false);
+  const [kokoroConfigured, setKokoroConfigured] = useState(false);
+  const [kokoroCircuit, setKokoroCircuit] = useState<KokoroCircuitSummary | null>(null);
   const [previewAsset, setPreviewAsset] = useState<{
     name: string;
     type: string;
@@ -42,6 +45,8 @@ export const EditConfig: FC = () => {
       if (!active) return;
       setVoiceOptions(res.allVoices.length > 0 ? res.allVoices : res.voices);
       setKokoroAvailable(res.kokoroAvailable);
+      setKokoroConfigured(Boolean(res.kokoroConfigured));
+      setKokoroCircuit(res.kokoroCircuit ?? null);
     });
     return () => {
       active = false;
@@ -303,8 +308,23 @@ export const EditConfig: FC = () => {
                     <span className="text-xs font-semibold flex items-center gap-1.5">
                       <SoundOutlined className="text-blue-600" /> Voix TTS globale par défaut (config.people.default.voice)
                     </span>
-                    <Tag color={kokoroAvailable ? "purple" : "default"} className="text-[11px] m-0">
-                      {kokoroAvailable ? "Kokoro-82M (ff_siwis) disponible" : "Edge-TTS actif"}
+                    <Tag
+                      color={
+                        kokoroAvailable
+                          ? "purple"
+                          : kokoroCircuit?.open
+                            ? "orange"
+                            : "default"
+                      }
+                      className="text-[11px] m-0"
+                    >
+                      {kokoroAvailable
+                        ? "Kokoro-82M (ff_siwis) prêt"
+                        : kokoroCircuit?.open
+                          ? `Kokoro-82M indisponible (${Math.max(1, Math.ceil((kokoroCircuit.remainingMs || 0) / 1000))}s)`
+                          : kokoroConfigured
+                            ? "Kokoro-82M hors ligne"
+                            : "Edge-TTS actif"}
                     </Tag>
                   </Flex>
                   <Select

@@ -38,8 +38,9 @@ import {
   normalizeNewsCategory,
 } from "@/types";
 import { buildCorroborationSummaryFr } from "@/lib/sourceIntelligence";
+import { buildFreeNewsInTitleQuery } from "@/lib/freeNewsQueryBuilder";
 
-export type SourceProviderFilter = "all" | "rss" | "worldnews" | "mediastack";
+export type SourceProviderFilter = "all" | "rss" | "worldnews" | "mediastack" | "freenewsapi";
 
 export interface SourceStatus {
   id: string;
@@ -76,10 +77,16 @@ interface Props {
   mediastackQuota?: MediastackQuotaStatus | null;
   mediastackLoading?: boolean;
   mediastackNotice?: string | null;
+  freeNewsConfigured?: boolean | null;
+  freeNewsSearchLoading?: boolean;
+  freeNewsNotice?: string | null;
+  freeNewsEnrichingId?: string | null;
   disabled?: boolean;
   onRefresh: () => void;
   onRefreshWorldNews?: () => void;
   onLoadMediastack?: () => void;
+  onSearchFreeNewsLive?: (rawQuery: string) => void;
+  onEnrichStoryWithFreeNews?: (item: RankedNewsItem) => void;
   onToggleSelect: (item: RankedNewsItem) => void;
   onSelectSuggested: () => void;
   onStartSingleStory: (item: RankedNewsItem) => void;
@@ -115,10 +122,16 @@ export const NewsroomQueue: FC<Props> = ({
   mediastackQuota,
   mediastackLoading = false,
   mediastackNotice = null,
+  freeNewsConfigured = null,
+  freeNewsSearchLoading = false,
+  freeNewsNotice = null,
+  freeNewsEnrichingId = null,
   disabled = false,
   onRefresh,
   onRefreshWorldNews,
   onLoadMediastack,
+  onSearchFreeNewsLive,
+  onEnrichStoryWithFreeNews,
   onToggleSelect,
   onSelectSuggested,
   onStartSingleStory,
@@ -133,6 +146,11 @@ export const NewsroomQueue: FC<Props> = ({
   const [addingRss, setAddingRss] = useState(false);
   const [rssForm] = Form.useForm<{ name: string; url: string; category: NewsCategory }>();
 
+  const freeNewsQueryPreview = useMemo(
+    () => buildFreeNewsInTitleQuery(searchQuery, { maxTokens: 5, stripStopWords: true }),
+    [searchQuery]
+  );
+
   const hasWorldNewsProvider = (item: RankedNewsItem): boolean =>
     item.sourceProvider === "worldnews" ||
     (item.clusterArticles || []).some((c) => c.sourceProvider === "worldnews");
@@ -140,6 +158,12 @@ export const NewsroomQueue: FC<Props> = ({
   const hasMediastackProvider = (item: RankedNewsItem): boolean =>
     item.sourceProvider === "mediastack" ||
     (item.clusterArticles || []).some((c) => c.sourceProvider === "mediastack");
+
+  const hasFreeNewsProvider = (item: RankedNewsItem): boolean =>
+    item.sourceProvider === "freenewsapi" ||
+    (item.clusterArticles || []).some(
+      (c) => c.sourceProvider === "freenewsapi" || c.sourceId === "freenewsapi"
+    );
 
   const hasRssProvider = (item: RankedNewsItem): boolean =>
     !item.sourceProvider ||
@@ -150,12 +174,14 @@ export const NewsroomQueue: FC<Props> = ({
     let rss = 0;
     let worldnews = 0;
     let mediastack = 0;
+    let freenewsapi = 0;
     for (const item of items) {
       if (hasRssProvider(item)) rss += 1;
       if (hasWorldNewsProvider(item)) worldnews += 1;
       if (hasMediastackProvider(item)) mediastack += 1;
+      if (hasFreeNewsProvider(item)) freenewsapi += 1;
     }
-    return { all: items.length, rss, worldnews, mediastack };
+    return { all: items.length, rss, worldnews, mediastack, freenewsapi };
   }, [items]);
 
   const categoryCounts = useMemo(() => {
@@ -171,6 +197,7 @@ export const NewsroomQueue: FC<Props> = ({
       if (activeSourceFilter === "rss" && !hasRssProvider(item)) continue;
       if (activeSourceFilter === "worldnews" && !hasWorldNewsProvider(item)) continue;
       if (activeSourceFilter === "mediastack" && !hasMediastackProvider(item)) continue;
+      if (activeSourceFilter === "freenewsapi" && !hasFreeNewsProvider(item)) continue;
       const cat = normalizeNewsCategory(item.category || item.region);
       counts[cat] += 1;
     }
@@ -183,6 +210,7 @@ export const NewsroomQueue: FC<Props> = ({
       if (activeSourceFilter === "rss" && !hasRssProvider(item)) return false;
       if (activeSourceFilter === "worldnews" && !hasWorldNewsProvider(item)) return false;
       if (activeSourceFilter === "mediastack" && !hasMediastackProvider(item)) return false;
+      if (activeSourceFilter === "freenewsapi" && !hasFreeNewsProvider(item)) return false;
 
       const cat = normalizeNewsCategory(item.category || item.region);
       if (activeCategory !== "all" && cat !== activeCategory) {
@@ -447,6 +475,13 @@ export const NewsroomQueue: FC<Props> = ({
               >
                 Mediastack ({sourceCounts.mediastack})
               </Button>
+              <Button
+                size="small"
+                type={activeSourceFilter === "freenewsapi" ? "primary" : "default"}
+                onClick={() => setActiveSourceFilter("freenewsapi")}
+              >
+                FreeNewsApi ({sourceCounts.freenewsapi})
+              </Button>
             </Flex>
           </Flex>
 
@@ -474,20 +509,71 @@ export const NewsroomQueue: FC<Props> = ({
             })}
           </Flex>
 
-          <Flex justify="space-between" align="center" wrap="wrap" gap="small">
-            <Input
-              allowClear
-              prefix={<SearchOutlined className="text-gray-400" />}
-              placeholder="Rechercher par titre ou source..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="max-w-md"
-              aria-label="Rechercher par titre"
-            />
-            <Typography.Text type="secondary" className="text-xs">
-              {filteredItems.length} sujet{filteredItems.length > 1 ? "s" : ""} affiché
-              {filteredItems.length > 1 ? "s" : ""} (liste complète sans troncature)
-            </Typography.Text>
+          <Flex vertical gap={6}>
+            <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+              <Space wrap size="small" className="flex-1 min-w-[260px]">
+                <Input
+                  allowClear
+                  prefix={<SearchOutlined className="text-gray-400" />}
+                  placeholder="Rechercher RSS local ou in_title FreeNewsApi..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onPressEnter={() => {
+                    if (
+                      onSearchFreeNewsLive &&
+                      freeNewsConfigured === true &&
+                      freeNewsQueryPreview.query
+                    ) {
+                      onSearchFreeNewsLive(searchQuery);
+                    }
+                  }}
+                  className="max-w-md w-full"
+                  aria-label="Rechercher par titre"
+                />
+                {onSearchFreeNewsLive && (
+                  <Tooltip
+                    title={
+                      freeNewsConfigured !== true
+                        ? "Non configuré — ajoutez FREENEWSAPI_KEY dans .env"
+                        : !freeNewsQueryPreview.query
+                          ? "Saisissez au moins un mot de 2+ caractères"
+                          : `Rechercher sur FreeNewsApi (in_title: « ${freeNewsQueryPreview.query} »)`
+                    }
+                  >
+                    <Button
+                      size="small"
+                      type="default"
+                      icon={<GlobalOutlined />}
+                      loading={freeNewsSearchLoading}
+                      disabled={
+                        disabled ||
+                        freeNewsConfigured !== true ||
+                        !freeNewsQueryPreview.query
+                      }
+                      onClick={() => onSearchFreeNewsLive(searchQuery)}
+                    >
+                      Rechercher via FreeNewsApi
+                    </Button>
+                  </Tooltip>
+                )}
+              </Space>
+              <Typography.Text type="secondary" className="text-xs">
+                {filteredItems.length} sujet{filteredItems.length > 1 ? "s" : ""} affiché
+                {filteredItems.length > 1 ? "s" : ""} (liste complète sans troncature)
+              </Typography.Text>
+            </Flex>
+            {searchQuery.trim() && freeNewsConfigured === true && (
+              <Typography.Text type="secondary" className="text-[11px]">
+                Requête <code>in_title</code> :{" "}
+                <strong>{freeNewsQueryPreview.query || "aucun mot valide"}</strong>{" "}
+                ({freeNewsQueryPreview.tokensUsed.length}/5 mots)
+                {freeNewsQueryPreview.droppedShortTokens.length > 0 &&
+                  ` · 1 car. ignoré(s) : ${freeNewsQueryPreview.droppedShortTokens.join(", ")}`}
+                {freeNewsQueryPreview.truncatedTokens.length > 0 &&
+                  ` · tronqué(s) : ${freeNewsQueryPreview.truncatedTokens.join(", ")}`}
+                {" · vignettes éditeur externes bloquées"}
+              </Typography.Text>
+            )}
           </Flex>
         </Flex>
       </Card>
@@ -495,6 +581,7 @@ export const NewsroomQueue: FC<Props> = ({
       {rankingNotice && <Alert className="mb-3" type="info" showIcon title={rankingNotice} />}
       {worldNewsNotice && <Alert className="mb-3" type="warning" showIcon title={worldNewsNotice} />}
       {mediastackNotice && <Alert className="mb-3" type="warning" showIcon title={mediastackNotice} />}
+      {freeNewsNotice && <Alert className="mb-3" type="info" showIcon title={freeNewsNotice} />}
       {error && (
         <Alert
           className="mb-3"
@@ -550,6 +637,13 @@ export const NewsroomQueue: FC<Props> = ({
                         <Tag color={catMeta.color} className="!mr-0">
                           {catMeta.label}
                         </Tag>
+                        {hasFreeNewsProvider(item) && (
+                          <Tooltip title="Enrichi ou issu de FreeNewsApi (miniature éditeur externe exclue)">
+                            <Tag color="geekblue" className="!mr-0">
+                              FreeNewsApi
+                            </Tag>
+                          </Tooltip>
+                        )}
                         {hasOfficial && (
                           <Tag color="gold" className="!mr-0">
                             Source officielle
@@ -665,15 +759,41 @@ export const NewsroomQueue: FC<Props> = ({
                         </Checkbox>
                       </Tooltip>
 
-                      <Button
-                        size="small"
-                        type="default"
-                        icon={<ThunderboltOutlined />}
-                        disabled={disabled || !item.link}
-                        onClick={() => onStartSingleStory(item)}
-                      >
-                        Sujet seul
-                      </Button>
+                      <Space size={6} wrap>
+                        {onEnrichStoryWithFreeNews && (
+                          <Tooltip
+                            title={
+                              freeNewsConfigured === true
+                                ? "Corroborer ce sujet via FreeNewsApi (in_title ≤ 5 mots, max 3 sources, sans vignettes éditeur)"
+                                : "Non configuré — ajoutez FREENEWSAPI_KEY dans .env"
+                            }
+                          >
+                            <Button
+                              size="small"
+                              type="default"
+                              icon={<GlobalOutlined />}
+                              loading={freeNewsEnrichingId === item.id}
+                              disabled={
+                                disabled ||
+                                freeNewsConfigured !== true ||
+                                (freeNewsEnrichingId !== null && freeNewsEnrichingId !== item.id)
+                              }
+                              onClick={() => onEnrichStoryWithFreeNews(item)}
+                            >
+                              Enrichir avec FreeNewsApi
+                            </Button>
+                          </Tooltip>
+                        )}
+                        <Button
+                          size="small"
+                          type="default"
+                          icon={<ThunderboltOutlined />}
+                          disabled={disabled || !item.link}
+                          onClick={() => onStartSingleStory(item)}
+                        >
+                          Sujet seul
+                        </Button>
+                      </Space>
                     </Flex>
                   </div>
                 </Flex>

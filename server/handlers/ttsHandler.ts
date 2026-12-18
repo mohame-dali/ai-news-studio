@@ -1664,11 +1664,13 @@ export async function handleTtsRequest(
       return true;
     }
     const kokoro = await probeKokoroAvailability();
+    const kokoroCircuit = getKokoroCircuitStatus();
+    const kokoroReady = kokoro.available && !kokoroCircuit.isOpen;
     const kokoroOption: TtsVoiceOption = {
       ...KOKORO_VOICE_OPTION,
-      available: kokoro.available,
+      available: kokoroReady,
     };
-    const voices = kokoro.available ? [...EDGE_VOICES, kokoroOption] : [...EDGE_VOICES];
+    const voices = kokoroReady ? [...EDGE_VOICES, kokoroOption] : [...EDGE_VOICES];
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(
@@ -1676,8 +1678,15 @@ export async function handleTtsRequest(
         defaultVoice: DEFAULT_EDGE_VOICE,
         voices,
         allVoices: [...EDGE_VOICES, kokoroOption],
-        kokoroAvailable: kokoro.available,
+        kokoroAvailable: kokoroReady,
+        kokoroConfigured: kokoro.available,
         kokoroMode: kokoro.mode,
+        kokoroCircuit: {
+          open: kokoroCircuit.isOpen,
+          remainingMs: kokoroCircuit.remainingMs,
+          consecutiveFailures: kokoroCircuit.consecutiveFailures,
+          lastErrorKind: kokoroCircuit.lastErrorKind,
+        },
       })
     );
     return true;

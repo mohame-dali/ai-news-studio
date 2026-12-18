@@ -1,5 +1,5 @@
 import React, { FC, useEffect, useMemo, useState } from "react";
-import { Alert, Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Card, Checkbox, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from "antd";
 import {
   ArrowDownOutlined,
   ArrowUpOutlined,
@@ -29,6 +29,9 @@ interface Props {
   onCancelEdition?: () => void;
   generating: boolean;
   progressText?: string;
+  freeNewsConfigured?: boolean | null;
+  enrichBeforeGenerate?: boolean;
+  onEnrichBeforeGenerateChange?: (checked: boolean) => void;
 }
 
 const BROADCAST_STYLE_OPTIONS: Array<{ value: EditionBroadcastStyle; label: string; hint: string }> = [
@@ -63,6 +66,9 @@ export const EditionTray: FC<Props> = ({
   onCancelEdition,
   generating,
   progressText,
+  freeNewsConfigured = null,
+  enrichBeforeGenerate = false,
+  onEnrichBeforeGenerateChange,
 }) => {
   const [ollamaHealth, setOllamaHealth] = useState<OllamaHealthStatus | null>(null);
   const [checkingOllama, setCheckingOllama] = useState(true);
@@ -268,6 +274,25 @@ export const EditionTray: FC<Props> = ({
               );
             })}
           </div>
+        )}
+
+        {onEnrichBeforeGenerateChange && (
+          <Tooltip
+            title={
+              freeNewsConfigured === true
+                ? "Corrobore chaque sujet sélectionné via FreeNewsApi (in_title ≤ 5 mots, max 3 sources, vignettes éditeur retirées) avant génération du script."
+                : "Non configuré — ajoutez FREENEWSAPI_KEY dans .env pour activer l'enrichissement automatique."
+            }
+          >
+            <Checkbox
+              checked={freeNewsConfigured === true && enrichBeforeGenerate}
+              disabled={generating || freeNewsConfigured !== true}
+              onChange={(e) => onEnrichBeforeGenerateChange(e.target.checked)}
+              className="text-xs"
+            >
+              Enrichir avant génération (FreeNewsApi)
+            </Checkbox>
+          </Tooltip>
         )}
 
         <Alert

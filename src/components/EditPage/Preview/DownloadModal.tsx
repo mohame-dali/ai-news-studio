@@ -32,9 +32,48 @@ import {
 } from "@/lib/storage";
 import { resolveTikTokMetadataFacts } from "@/lib/tiktokMetadata";
 import { buildEditionCaptionCues, downloadSubtitleSidecar } from "@/lib/subtitleSidecar";
+import {
+  ONE_MINUTE_BRIEF_EDITION_TITLE,
+  TOP_5_24H_EDITION_TITLE,
+} from "@/lib/editorialIntelligence";
 import type { Tab } from "@/types";
 
 export { resolveTikTokMetadataFacts };
+
+/**
+ * Generates a clean default export filename slug from the edition's lead headline
+ * rather than falling back to generic boilerplate titles like
+ * "L'actualité mondiale en 1 minute".
+ */
+export function buildExportFilenameSlug(params: {
+  editionTitle?: string | null;
+  leadHeadline?: string | null;
+  storyCount?: number;
+}): string {
+  const ed = (params.editionTitle || "").trim();
+  const lead = (params.leadHeadline || "").trim();
+  const isGenericDefault =
+    !ed ||
+    ed === ONE_MINUTE_BRIEF_EDITION_TITLE ||
+    ed === TOP_5_24H_EDITION_TITLE ||
+    /^édition\s+(?:du\s+)?\d/i.test(ed);
+
+  const chosen =
+    (params.storyCount !== undefined && params.storyCount <= 1 && lead) || (isGenericDefault && lead)
+      ? lead
+      : ed || lead || "sujet-actualite";
+
+  const slug = chosen
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 72)
+    .replace(/-+$/g, "");
+
+  return slug || "sujet-actualite";
+}
 
 const videoTypes = [
   {
@@ -97,11 +136,26 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     setDownloadUrl(nextUrl);
   }, []);
 
+  const defaultExportFilename = useMemo(
+    () =>
+      buildExportFilenameSlug({
+        editionTitle: edition?.editionTitle,
+        leadHeadline:
+          processedManuscripts[0]?.meta?.title ||
+          tabs[0]?.manuscript?.meta?.title ||
+          tabs[0]?.originalArticle?.title,
+        storyCount: tabs.length || processedManuscripts.length,
+      }),
+    [edition?.editionTitle, processedManuscripts, tabs]
+  );
+
   useEffect(() => {
-    if (!open) {
+    if (open) {
+      downloadForm.setFieldValue("title", defaultExportFilename);
+    } else {
       updateDownloadUrl(null);
     }
-  }, [open, updateDownloadUrl]);
+  }, [open, defaultExportFilename, downloadForm, updateDownloadUrl]);
 
   useEffect(() => {
     return () => {
@@ -731,10 +785,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
         onFinish={handleDownload}
         layout="vertical"
         initialValues={{
-          title:
-            edition?.editionTitle ||
-            processedManuscripts[0]?.meta?.title ||
-            "sujet-actualite",
+          title: defaultExportFilename,
           exportType: isApproved && !hasUnvalidatedRights ? "Vertical" : "Projet AI News Studio",
           logo: true,
           audio: true,

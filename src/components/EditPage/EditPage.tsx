@@ -55,6 +55,8 @@ import {
   regenerateTabScriptForFormat,
 } from "@/lib/articleGenerator";
 import { isOllamaCancelledError } from "@/services/ollamaClient";
+import { enrichRssStoryWithFreeNews } from "@/services/newsService";
+import { buildExternalSourceRefsFromFreeNews } from "@/lib/freeNewsQueryBuilder";
 import {
   editorialStylePresets,
   resolveEditorialStylePresetId,
@@ -743,6 +745,73 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     );
   };
 
+  const handleEnrichTabWithFreeNews = async (targetStoryId: string) => {
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const targetTab = currentTabs[targetIdx];
+    const headline = targetTab.manuscript?.meta?.title || targetTab.originalArticle?.title || "";
+    if (!headline.trim()) {
+      message.warning("Aucun titre disponible pour enrichir ce sujet via FreeNewsApi.");
+      return;
+    }
+
+    try {
+      const fakeRanked = {
+        id: targetStoryId,
+        title: headline,
+        link: targetTab.originalArticle?.url || "",
+        source: targetTab.originalArticle?.publisher || "RSS",
+        sourceId: "rss",
+        pubDate: targetTab.originalArticle?.pubdate || new Date().toISOString(),
+        region: "france" as const,
+        relatedSources: [targetTab.originalArticle?.publisher || "RSS"].filter(Boolean),
+        sourceCount: 1,
+        score: 8,
+        category: "france" as const,
+        reason: "",
+        isAiRanked: false,
+      };
+      const res = await enrichRssStoryWithFreeNews(fakeRanked, { maxCorroborating: 3 });
+      if (!res.success) {
+        message.info(res.notice || "Enrichissement FreeNewsApi indisponible.");
+        return;
+      }
+      if (res.dossiers.length === 0) {
+        message.info(res.notice || "Aucun article corroborant trouvé.");
+        return;
+      }
+
+      const nextExternalSources = buildExternalSourceRefsFromFreeNews(
+        res.dossiers,
+        targetTab.externalSources || []
+      );
+      const latestTabs = getLatestTabsSnapshot();
+      const latestIdx = findTabIndexByTarget(latestTabs, targetStoryId);
+      const applyIdx = latestIdx >= 0 ? latestIdx : targetIdx;
+      const updatedTab: Tab = {
+        ...latestTabs[applyIdx],
+        externalSources: nextExternalSources,
+        clusterArticles: res.enrichedStory.clusterArticles || latestTabs[applyIdx].clusterArticles,
+      };
+      const nextTabs = latestTabs.map((t, idx) => (idx === applyIdx ? updatedTab : t));
+      if (generationId) {
+        pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+        flushPendingSave();
+      }
+      form.setFieldValue("tabs", nextTabs);
+      setTabs(nextTabs);
+      message.success(
+        `${res.mergedSourcesCount} source(s) FreeNewsApi ajoutée(s) au dossier (miniatures éditeur exclues).`
+      );
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Erreur lors de l'enrichissement FreeNewsApi."
+      );
+    }
+  };
+
   const handleChangeStoryFormatMode = async (
     targetStoryId: string,
     targetMode: HybridEditorialFormatMode,
@@ -1219,6 +1288,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 }
                                 onGenerateCombinedScript={() =>
                                   handleGenerateCombinedScript(uniqueId)
+                                }
+                                onEnrichWithFreeNews={() =>
+                                  handleEnrichTabWithFreeNews(uniqueId)
                                 }
                                 isGeneratingCombined={combinedGenerating}
                                 onCancelCombinedScript={handleCancelCombinedScript}

@@ -5,6 +5,7 @@ import {
   Button,
   Card,
   Checkbox,
+  Collapse,
   Flex,
   Input,
   Select,
@@ -29,9 +30,12 @@ import {
   FreeNewsSearchItem,
   hydrateFreeNewsDetails,
   routeBatchFormat,
-  sanitizeClientInTitleInput,
   searchFreeNews,
 } from "@/services/newsService";
+import {
+  buildFreeNewsInTitleQuery,
+  resolveFreeNewsUiStatus,
+} from "@/lib/freeNewsQueryBuilder";
 import { assembleDailyEdition, FailedEditionStory } from "@/lib/editionBuilder";
 import {
   ONE_MINUTE_BRIEF_EDITION_TITLE,
@@ -103,7 +107,15 @@ export const FreeNewsApiPanel: FC<Props> = ({
       });
   }, []);
 
-  const titlePreview = useMemo(() => sanitizeClientInTitleInput(inTitle), [inTitle]);
+  const titlePreview = useMemo(
+    () => buildFreeNewsInTitleQuery(inTitle, { maxTokens: 5, stripStopWords: true }),
+    [inTitle]
+  );
+
+  const statusUi = useMemo(
+    () => resolveFreeNewsUiStatus({ configured, quota }),
+    [configured, quota]
+  );
 
   const routedFormatHint = useMemo(() => {
     if (selectedUuids.length === 0) return null;
@@ -236,20 +248,45 @@ export const FreeNewsApiPanel: FC<Props> = ({
           </div>
 
           <Space wrap size="small">
-            {configured === false ? (
-              <Tag color="default">Clé serveur FREENEWSAPI_KEY absente</Tag>
-            ) : quota ? (
-              <Tag color={quota.exhausted ? "red" : "blue"}>
-                Quota jour : {quota.dailyRemaining ?? "—"} / {quota.dailyLimit} req
-              </Tag>
-            ) : null}
-            {quota?.dailyResetAt && (
-              <Text type="secondary" className="text-xs">
-                Reset : {formatDateFr(quota.dailyResetAt)}
-              </Text>
+            {statusUi.mode === "unconfigured" ? (
+              <Tag color="default">{statusUi.label}</Tag>
+            ) : (
+              <>
+                <Tag color={statusUi.mode === "exhausted" ? "red" : "blue"}>
+                  {statusUi.showQuota && statusUi.quotaLabel
+                    ? statusUi.quotaLabel
+                    : statusUi.label}
+                </Tag>
+                {statusUi.showQuota && quota?.dailyResetAt && (
+                  <Text type="secondary" className="text-xs">
+                    Reset : {formatDateFr(quota.dailyResetAt)}
+                  </Text>
+                )}
+              </>
             )}
           </Space>
         </Flex>
+
+        {statusUi.mode === "unconfigured" && (
+          <Collapse
+            size="small"
+            items={[
+              {
+                key: "freenews-config-hint",
+                label: (
+                  <span className="text-xs text-gray-600 dark:text-gray-300">
+                    Configuration serveur requise (afficher l&apos;aide)
+                  </span>
+                ),
+                children: (
+                  <Text type="secondary" className="text-xs">
+                    {statusUi.hint}
+                  </Text>
+                ),
+              },
+            ]}
+          />
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end min-w-0">
           <div className="sm:col-span-2 min-w-0">
@@ -334,9 +371,16 @@ export const FreeNewsApiPanel: FC<Props> = ({
 
         <Text type="secondary" className="text-xs block">
           Recherche ciblée sur les titres (<code>in_title</code>, 5 mots max — les mots d&apos;1 caractère sont ignorés). Les vignettes éditeurs externes ne sont jamais auto-intégrées sans droits vérifiés.
-          {(titlePreview.truncated || titlePreview.droppedSingleCharCount > 0) && (
+          {(titlePreview.truncatedTokens.length > 0 || titlePreview.droppedShortTokens.length > 0) && (
             <span className="text-amber-600 ml-1">
-              Requête transmise : « {titlePreview.query || "aucun mot valide"} ».
+              Requête transmise : « {titlePreview.query || "aucun mot valide"} »
+              {titlePreview.droppedShortTokens.length > 0
+                ? ` · ignoré(s) : ${titlePreview.droppedShortTokens.join(", ")}`
+                : ""}
+              {titlePreview.truncatedTokens.length > 0
+                ? ` · tronqué(s) : ${titlePreview.truncatedTokens.join(", ")}`
+                : ""}
+              .
             </span>
           )}
         </Text>

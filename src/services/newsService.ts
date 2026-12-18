@@ -9,6 +9,10 @@ import {
   RankedNewsItem,
 } from "@/types";
 import { classifySourceTier, normalizeCanonicalPublisher } from "@/lib/sourceIntelligence";
+import {
+  buildFreeNewsInTitleQuery,
+  enrichStoryWithFreeNewsDossiers,
+} from "@/lib/freeNewsQueryBuilder";
 
 export interface FreeNewsSearchParams {
   in_title?: string;
@@ -488,3 +492,130 @@ export async function hydrateFreeNewsDetails(
   }
   return data;
 }
+
+export interface FreeNewsStoryEnrichActionResult {
+  success: boolean;
+  queryResult: ReturnType<typeof buildFreeNewsInTitleQuery>;
+  enrichedStory: RankedNewsItem;
+  dossiers: StructuredNewsDossier[];
+  quota: FreeNewsQuotaStatus | null;
+  mergedSourcesCount: number;
+  corroboratingFacts: string[];
+  verifiedDates: string[];
+  verifiedNumericSpans: string[];
+  whoWhatWhySummary: string;
+  excludedThumbnailsCount: number;
+  notice?: string;
+}
+
+/**
+ * Enriches an existing RSS story with up to 3 corroborating FreeNewsApi dossiers
+ * using a deterministic `in_title` query (<= 5 tokens, > 1 char), respecting server
+ * throttling, TTL cache, `<UNTRUSTED_SOURCE_DATA>` quarantine, and P0-A thumbnail stripping.
+ */
+export async function enrichRssStoryWithFreeNews(
+  story: RankedNewsItem,
+  options: {
+    language?: string;
+    maxCorroborating?: number;
+    refresh?: boolean;
+  } = {}
+): Promise<FreeNewsStoryEnrichActionResult> {
+  const maxCorroborating = Math.min(3, Math.max(1, Math.floor(options.maxCorroborating ?? 3)));
+  const queryResult = buildFreeNewsInTitleQuery(story.title, {
+    maxTokens: 5,
+    stripStopWords: true,
+    excludedThumbnailsCount: story.image ? 1 : 0,
+  });
+
+  if (!queryResult.query) {
+    return {
+      success: false,
+      queryResult,
+      enrichedStory: { ...story, image: undefined, licenseValidated: false },
+      dossiers: [],
+      quota: null,
+      mergedSourcesCount: 0,
+      corroboratingFacts: [],
+      verifiedDates: [],
+      verifiedNumericSpans: [],
+      whoWhatWhySummary: "",
+      excludedThumbnailsCount: queryResult.excludedThumbnailsCount,
+      notice: "Titre insuffisant pour construire une requête in_title pertinente.",
+    };
+  }
+
+  const searchRes = await searchFreeNews({
+    in_title: queryResult.query,
+    language: options.language || "fr",
+    order_by: "recent",
+    limit: 6,
+    refresh: options.refresh,
+  });
+
+  if (!searchRes.configured) {
+    return {
+      success: false,
+      queryResult,
+      enrichedStory: { ...story, image: undefined, licenseValidated: false },
+      dossiers: [],
+      quota: searchRes.quota,
+      mergedSourcesCount: 0,
+      corroboratingFacts: [],
+      verifiedDates: [],
+      verifiedNumericSpans: [],
+      whoWhatWhySummary: "",
+      excludedThumbnailsCount: queryResult.excludedThumbnailsCount,
+      notice: "FreeNewsApi non configuré — ajoutez FREENEWSAPI_KEY dans .env.",
+    };
+  }
+
+  const candidateUuids = searchRes.items
+    .map((item) => item.uuid)
+    .filter(Boolean)
+    .slice(0, maxCorroborating);
+
+  if (candidateUuids.length === 0) {
+    return {
+      success: true,
+      queryResult,
+      enrichedStory: { ...story, image: undefined, licenseValidated: false },
+      dossiers: [],
+      quota: searchRes.quota,
+      mergedSourcesCount: 0,
+      corroboratingFacts: [],
+      verifiedDates: [],
+      verifiedNumericSpans: [],
+      whoWhatWhySummary: "",
+      excludedThumbnailsCount: queryResult.excludedThumbnailsCount,
+      notice: `Aucun article corroborant trouvé pour « ${queryResult.query} ».`,
+    };
+  }
+
+  const detailsRes = await hydrateFreeNewsDetails(candidateUuids, Boolean(options.refresh));
+  const dossiers = detailsRes.dossierCandidates || detailsRes.articles || [];
+  const merged = enrichStoryWithFreeNewsDossiers({
+    story,
+    dossiers,
+    excludedThumbnailsCount: queryResult.excludedThumbnailsCount,
+  });
+
+  return {
+    success: true,
+    queryResult: {
+      ...queryResult,
+      excludedThumbnailsCount: merged.excludedThumbnailsCount,
+    },
+    enrichedStory: merged.enrichedStory,
+    dossiers,
+    quota: detailsRes.quota || searchRes.quota,
+    mergedSourcesCount: merged.mergedSourcesCount,
+    corroboratingFacts: merged.corroboratingFacts,
+    verifiedDates: merged.verifiedDates,
+    verifiedNumericSpans: merged.verifiedNumericSpans,
+    whoWhatWhySummary: merged.whoWhatWhySummary,
+    excludedThumbnailsCount: merged.excludedThumbnailsCount,
+    notice: `${merged.mergedSourcesCount} source(s) FreeNewsApi intégrée(s) (miniatures éditeur retirées : ${merged.excludedThumbnailsCount}).`,
+  };
+}
+
