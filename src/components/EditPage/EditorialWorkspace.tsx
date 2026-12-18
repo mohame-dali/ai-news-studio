@@ -73,7 +73,6 @@ import { computeEditionVisualSummary } from "@/lib/editorialVisualControl";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
 import {
   DEFAULT_FRENCH_TTS_VOICE,
-  evaluateTtsVoiceScriptAlignment,
   fetchAvailableTtsVoices,
   resolveEffectiveVoice,
   type TtsVoiceOption,
@@ -191,18 +190,6 @@ export const EditorialWorkspace: FC<Props> = ({
     configVoice: defaultVoice,
     kokoroActive: kokoroAvailable,
   });
-  const voiceScriptAlignment = useMemo(() => {
-    const narrationSample = segments
-      .map((s) => s.text || "")
-      .filter(Boolean)
-      .join(" ");
-    const activeVoice = selectedVoiceValue ?? effectiveDefaultVoice;
-    return evaluateTtsVoiceScriptAlignment({
-      text: narrationSample,
-      selectedVoice: activeVoice,
-      actualVoice: activeVoice,
-    });
-  }, [segments, selectedVoiceValue, effectiveDefaultVoice]);
   const activeBeats: EditorialBeats = useMemo(() => {
     const segBeats = segments.find((s) => s.editorialBeats)?.editorialBeats;
     return {
@@ -1265,14 +1252,6 @@ export const EditorialWorkspace: FC<Props> = ({
               <Tag color="purple" className="!mr-0 text-[10px]">
                 Kokoro-82M prêt
               </Tag>
-            )}
-            {voiceScriptAlignment.voiceMismatch && voiceScriptAlignment.voiceWarning && (
-              <Alert
-                type="warning"
-                showIcon
-                className="text-xs w-full mt-1"
-                title={voiceScriptAlignment.voiceWarning}
-              />
             )}
             {onChangeStylePreset && (
               <Flex align="center" gap={6}>

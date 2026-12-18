@@ -4,17 +4,6 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { extractCleanDomParagraphs } from "../../server/handlers/scrapingHandler.ts";
 import {
-  DEFAULT_ARABIC_EDGE_VOICE,
-  DEFAULT_FRENCH_EDGE_VOICE,
-  detectDominantScript,
-  evaluateTtsVoiceScriptAlignment,
-  isArabicVoiceId,
-  isFrenchVoiceId,
-  synthesizeSpeechServer,
-  resetTtsCacheForTesting,
-  resetEdgeTtsCircuitForTesting,
-} from "../../server/handlers/ttsHandler.ts";
-import {
   createLinkedAbortController,
   extractFactsWithOllama,
   generateSectionWithOllama,
@@ -23,7 +12,7 @@ import {
   rankNewsWithOllama,
 } from "@/services/ollamaClient";
 
-describe("Stabilization Batch 2 — Scraping Hygiene, Cancellable Ollama & Arabic TTS Alignment", () => {
+describe("Stabilization Batch 2 — Scraping Hygiene & Cancellable Ollama", () => {
   it("1. Strips hidden HTML elements ([hidden], aria-hidden=true, display:none, visibility:hidden), preserves visible content, and removes PR hype while keeping facts", () => {
     const html = `
       <html>
@@ -208,105 +197,5 @@ describe("Stabilization Batch 2 — Scraping Hygiene, Cancellable Ollama & Arabi
     assert.ok(editionTraySrc.includes("onCancelEdition"));
     assert.ok(editPageSrc.includes("handleCancelCombinedScript"));
     assert.ok(workspaceSrc.includes("onCancelCombinedScript"));
-  });
-
-  it("3. Detects Arabic narration, flags Arabic-on-French/Kokoro voice mismatch warnings, and auto-selects Arabic Edge voice only when unpinned", async () => {
-    const arabicSample = "أعلن البنك المركزي اليوم عن رفع أسعار الفائدة بنسبة نصف في المائة.";
-    const frenchSample = "La Banque centrale a annoncé aujourd'hui une hausse des taux de 0,5 %.";
-
-    assert.equal(detectDominantScript(arabicSample), "arabic");
-    assert.equal(detectDominantScript(frenchSample), "latin");
-    assert.equal(isArabicVoiceId(DEFAULT_ARABIC_EDGE_VOICE), true);
-    assert.equal(isFrenchVoiceId(DEFAULT_FRENCH_EDGE_VOICE), true);
-    assert.equal(isFrenchVoiceId("ff_siwis"), true);
-
-    // Arabic text + French Edge voice -> explicit mismatch warning
-    const frOnAr = evaluateTtsVoiceScriptAlignment({
-      text: arabicSample,
-      selectedVoice: "fr-FR-DeniseNeural",
-      actualVoice: "fr-FR-DeniseNeural",
-      providerUsed: "msedge-tts",
-      fallbackUsed: false,
-    });
-    assert.equal(frOnAr.scriptDetected, "arabic");
-    assert.equal(frOnAr.voiceMismatch, true);
-    assert.ok(frOnAr.voiceWarning?.includes("fr-FR-DeniseNeural"));
-
-    // Arabic text + Kokoro ff_siwis fallback -> explicit mismatch warning
-    const kokoroOnAr = evaluateTtsVoiceScriptAlignment({
-      text: arabicSample,
-      selectedVoice: DEFAULT_ARABIC_EDGE_VOICE,
-      actualVoice: "ff_siwis",
-      providerUsed: "kokoro",
-      fallbackUsed: true,
-    });
-    assert.equal(kokoroOnAr.scriptDetected, "arabic");
-    assert.equal(kokoroOnAr.voiceMismatch, true);
-    assert.ok(kokoroOnAr.voiceWarning?.includes("Kokoro-82M"));
-
-    // Arabic text + Arabic Edge voice -> matched cleanly
-    const arOnAr = evaluateTtsVoiceScriptAlignment({
-      text: arabicSample,
-      selectedVoice: "ar-MA-MounaNeural",
-      actualVoice: "ar-MA-MounaNeural",
-      providerUsed: "msedge-tts",
-    });
-    assert.equal(arOnAr.voiceMismatch, false);
-    assert.equal(arOnAr.voiceWarning, undefined);
-
-    // French text + French voice -> unchanged, no warning
-    const frOnFr = evaluateTtsVoiceScriptAlignment({
-      text: frenchSample,
-      selectedVoice: DEFAULT_FRENCH_EDGE_VOICE,
-      actualVoice: DEFAULT_FRENCH_EDGE_VOICE,
-      providerUsed: "msedge-tts",
-    });
-    assert.equal(frOnFr.scriptDetected, "latin");
-    assert.equal(frOnFr.voiceMismatch, false);
-    assert.equal(frOnFr.voiceWarning, undefined);
-
-    // Server synthesis: unpinned voice + Arabic narration auto-selects verified Arabic Edge voice
-    resetTtsCacheForTesting();
-    resetEdgeTtsCircuitForTesting();
-    let capturedVoice = "";
-    const autoRes = await synthesizeSpeechServer({
-      text: arabicSample,
-      edgeSynthesizer: async (cleanText, voice) => {
-        capturedVoice = voice;
-        return {
-          audioBase64: "data:audio/mp3;base64,AAA",
-          durationSec: 2,
-          words: [{ text: cleanText.split(" ")[0] || "أعلن", offsetSec: 0, durationSec: 0.5 }],
-          mimeType: "audio/mp3",
-          voice,
-          providerUsed: "msedge-tts",
-          engineUsed: "edge",
-        };
-      },
-    });
-    assert.equal(capturedVoice, DEFAULT_ARABIC_EDGE_VOICE);
-    assert.equal(autoRes.voice, DEFAULT_ARABIC_EDGE_VOICE);
-    assert.equal(autoRes.providerUsed, "msedge-tts");
-    assert.equal(autoRes.engineUsed, "edge");
-    assert.equal(autoRes.scriptDetected, "arabic");
-    assert.equal(autoRes.voiceMismatch, false);
-
-    // Server synthesis: pinned French voice on Arabic text keeps French voice and emits mismatch warning
-    const pinnedRes = await synthesizeSpeechServer({
-      text: arabicSample,
-      voice: "fr-FR-DeniseNeural",
-      edgeSynthesizer: async (_cleanText, voice) => ({
-        audioBase64: "data:audio/mp3;base64,BBB",
-        durationSec: 2,
-        words: [{ text: "أعلن", offsetSec: 0, durationSec: 0.5 }],
-        mimeType: "audio/mp3",
-        voice,
-        providerUsed: "msedge-tts",
-        engineUsed: "edge",
-      }),
-    });
-    assert.equal(pinnedRes.voice, "fr-FR-DeniseNeural");
-    assert.equal(pinnedRes.voiceMismatch, true);
-    assert.ok(Boolean(pinnedRes.voiceWarning));
   });
 });

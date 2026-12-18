@@ -34,23 +34,6 @@ import {
   syncManuscriptAudioTimeline,
   updateSegmentNarrationText,
 } from "@/lib/manuscriptProcessor";
-import {
-  DEFAULT_ARABIC_EDGE_VOICE,
-  type DetectedTextScript,
-  detectDominantScript,
-  evaluateTtsVoiceScriptAlignment,
-  isArabicVoiceId,
-  isFrenchVoiceId,
-} from "@/lib/ttsVoiceAlignment";
-
-export {
-  DEFAULT_ARABIC_EDGE_VOICE,
-  detectDominantScript,
-  evaluateTtsVoiceScriptAlignment,
-  isArabicVoiceId,
-  isFrenchVoiceId,
-  type DetectedTextScript,
-};
 
 export {
   invalidateSegmentAudioDuration,
@@ -82,9 +65,6 @@ export interface TtsSpeechData {
   fallbackUsed?: boolean;
   fallbackReason?: string;
   edgeCircuitOpen?: boolean;
-  scriptDetected?: DetectedTextScript;
-  voiceMismatch?: boolean;
-  voiceWarning?: string;
 }
 
 export class TtsUnavailableError extends Error {
@@ -402,15 +382,6 @@ export async function fetchEdgeTts(
           }
         : fallbackAlignment;
 
-      const resolvedVoice =
-        typeof data.voice === "string" && data.voice.trim() ? data.voice : voice;
-      const clientAlignment = evaluateTtsVoiceScriptAlignment({
-        text: clean,
-        selectedVoice: effectiveVoice,
-        actualVoice: resolvedVoice,
-        providerUsed: data.providerUsed,
-        fallbackUsed: Boolean(data.fallbackUsed),
-      });
       const speechData: TtsSpeechData = {
         audioBase64: data.audioBase64,
         durationSec,
@@ -418,7 +389,7 @@ export async function fetchEdgeTts(
         wordTimings: alignedWordTimings,
         alignment: alignedAlignment,
         mimeType: data.mimeType || "audio/mp3",
-        voice: resolvedVoice,
+        voice: typeof data.voice === "string" && data.voice.trim() ? data.voice : voice,
         providerUsed: data.providerUsed,
         engineUsed:
           data.engineUsed ||
@@ -426,15 +397,6 @@ export async function fetchEdgeTts(
         fallbackUsed: Boolean(data.fallbackUsed),
         fallbackReason: data.fallbackReason,
         edgeCircuitOpen: Boolean(data.edgeCircuitOpen),
-        scriptDetected: data.scriptDetected || clientAlignment.scriptDetected,
-        voiceMismatch:
-          typeof data.voiceMismatch === "boolean"
-            ? data.voiceMismatch
-            : clientAlignment.voiceMismatch,
-        voiceWarning:
-          typeof data.voiceWarning === "string" && data.voiceWarning.trim()
-            ? data.voiceWarning
-            : clientAlignment.voiceWarning,
       };
 
       clientTtsCache.set(cacheKey, speechData);
