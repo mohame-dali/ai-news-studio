@@ -112,7 +112,8 @@ export function isBuiltInPresetProject(
   projectOrId: Pick<ProjectOption, "id"> | string | null | undefined
 ): boolean {
   if (!projectOrId) return false;
-  const id = typeof projectOrId === "string" ? projectOrId : projectOrId.id;
+  const rawId = typeof projectOrId === "string" ? projectOrId : projectOrId.id;
+  const id = rawId?.trim();
   return Boolean(id && BUILT_IN_PRESET_PROJECT_IDS.has(id));
 }
 
@@ -918,7 +919,8 @@ export function deleteSavedProject(projectId: string): {
   deleted: boolean;
   projects: ProjectOption[];
 } {
-  if (!projectId || isBuiltInPresetProject(projectId)) {
+  const normalizedProjectId = projectId?.trim();
+  if (!normalizedProjectId || isBuiltInPresetProject(normalizedProjectId)) {
     return { deleted: false, projects: getProjectList() };
   }
 

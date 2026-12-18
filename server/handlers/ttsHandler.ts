@@ -443,7 +443,9 @@ function clampKokoroTimeoutMs(value: number): number {
 }
 
 export function resolveKokoroPythonTimeoutMs(
-  rawValue = process.env.KOKORO_PYTHON_TIMEOUT_MS
+  rawValue = process.env.KOKORO_PYTHON_TIMEOUT_MS?.trim()
+    ? process.env.KOKORO_PYTHON_TIMEOUT_MS
+    : process.env.KOKORO_TIMEOUT_MS
 ): number {
   if (!rawValue || !rawValue.trim()) {
     return KOKORO_PYTHON_TIMEOUT_DEFAULT_MS;
@@ -955,7 +957,7 @@ function validateSafeLocalEndpoint(rawUrl: string): URL {
   return parsed;
 }
 
-function sanitizeLocalServiceError(err: unknown, secrets: Array<string | undefined>): string {
+export function sanitizeLocalServiceError(err: unknown, secrets: Array<string | undefined>): string {
   let msg = err instanceof Error ? err.message : String(err);
   for (const s of secrets) {
     if (!s) continue;
@@ -968,6 +970,10 @@ function sanitizeLocalServiceError(err: unknown, secrets: Array<string | undefin
   msg = msg.replace(
     /(Command failed:\s*(?:"[^"]*"|'[^']*'|\S+)\s+-c\s+)[\s\S]*/i,
     '$1[SCRIPT_OMITTED]'
+  );
+  msg = msg.replace(
+    /(?:\s|^)-c\s+(?:import\s+base64|def\s+main\()[\s\S]*/i,
+    ' -c [SCRIPT_OMITTED]'
   );
   const homeDir = os.homedir();
   if (homeDir && homeDir.length >= 4) {

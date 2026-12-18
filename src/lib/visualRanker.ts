@@ -20,6 +20,24 @@ import type { MediaCategory } from "@/types";
 
 export type VisualRankerTier = 1 | 2 | 3 | 4;
 
+/**
+ * Audit marker for external Tier 1 provider slots whose ranking weights are reserved
+ * in classifyVisualTier(), while live fetch connectors remain intentionally unimplemented
+ * until post-smoke rollout.
+ */
+export const PLANNED_EXTERNAL_RANKER_PROVIDERS = {
+  dvids: {
+    implemented: false,
+    tier: 1 as VisualRankerTier,
+    note: "Inert ranking placeholder only; live DVIDS API connector deferred post-smoke.",
+  },
+  ecb: {
+    implemented: false,
+    tier: 1 as VisualRankerTier,
+    note: "Inert ranking placeholder only; live ECB Data Portal API connector deferred post-smoke.",
+  },
+} as const;
+
 export interface VisualRankerCandidate {
   id?: string | number;
   mediaId?: string;
@@ -248,7 +266,8 @@ export function classifyVisualTier(
     candidate.isExactFactualMatch === true ||
     matchesEntityOrCorpus(candidate, context.expectedEntities);
 
-  // Tier 1: ECB Data Portal (`d3-chart` / `big-number`) when marked as verified data portal
+  // Tier 1 placeholder (implemented: false): ECB Data Portal (`d3-chart` / `big-number`).
+  // Kept inert until live ECB API ingestion is added post-smoke.
   if (
     (prov === "ecb" || prov === "ecb-data-portal" || candidate.isDataPortal === true) &&
     (sceneType === "d3-chart" || sceneType === "big-number" || !sceneType)
@@ -262,7 +281,8 @@ export function classifyVisualTier(
     return { tier: 4, subPriority: procSub, tierLabel: `Tier 4 — Fallback procédural (${sceneType})` };
   }
 
-  // Tier 1: Exact factual match — Wikimedia Commons, NASA, DVIDS (on military/defense beats)
+  // Tier 1 placeholder (implemented: false): DVIDS (on military/defense beats).
+  // Kept inert until live DVIDS API connector is added post-smoke.
   if (
     prov === "dvids" &&
     (militaryBeat || candidate.isExactFactualMatch === true)

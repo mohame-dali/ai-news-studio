@@ -35,7 +35,7 @@ const OFFICIAL_DOMAINS = new Set([
   "legifrance.gouv.fr",
   "ec.europa.eu",
   "europarl.europa.eu",
-  "ecb.europa.eu",
+  "ecb.europa.eu", // Audit note: institutional press/RSS host tiering only (live ECB Data Portal API not implemented yet)
   "consilium.europa.eu",
 ]);
 

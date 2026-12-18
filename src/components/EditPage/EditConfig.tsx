@@ -19,6 +19,7 @@ import {
 import { applyEditorialStylePresetToConfig } from "@/lib/constants";
 import { getGeneration, revalidateApprovedTabs, updateSavedProject } from "@/lib/storage";
 import { ensureUniqueTabStoryIds } from "@/lib/scriptFingerprint";
+import { resolveEffectiveEditorialLayoutMode } from "@/scenes/renderSpec";
 
 const { TextArea } = Input;
 
@@ -139,6 +140,15 @@ export const EditConfig: FC = () => {
 
   const currentLayoutMode: EditorialLayoutMode | undefined =
     config?.config?.player?.editorialLayoutMode;
+  const activeTabManuscript = tabs?.[0]?.manuscript;
+  const activeSegment = activeTabManuscript?.segments?.[0];
+  const resolvedRuntimeLayoutMode: EditorialLayoutMode = resolveEffectiveEditorialLayoutMode({
+    playerConfig: config?.config?.player,
+    manuscript: activeTabManuscript,
+    segment: activeSegment,
+  });
+  const isLegacyUnsetClassicFallback =
+    !currentLayoutMode && resolvedRuntimeLayoutMode === "classic-bottom";
 
   const handleStylePresetChange = (nextPreset: EditorialStylePresetId) => {
     if (!config?.config) return;
@@ -255,14 +265,32 @@ export const EditConfig: FC = () => {
                     <span className="text-xs font-semibold flex items-center gap-1.5">
                       <LayoutOutlined className="text-rose-600" /> Architecture 9:16 (player.editorialLayoutMode)
                     </span>
-                    <Tag color={currentLayoutMode === "classic-bottom" ? "default" : "red"} className="text-[11px] m-0">
+                    <Tag
+                      color={
+                        currentLayoutMode === "broadcast-split"
+                          ? "red"
+                          : currentLayoutMode === "classic-bottom"
+                            ? "default"
+                            : isLegacyUnsetClassicFallback
+                              ? "orange"
+                              : "red"
+                      }
+                      className="text-[11px] m-0"
+                    >
                       {currentLayoutMode === "broadcast-split"
                         ? "Broadcast Split 3 Tiers"
                         : currentLayoutMode === "classic-bottom"
-                        ? "Classique"
-                        : "Par défaut (Broadcast Split 3 Tiers)"}
+                          ? "Classique"
+                          : isLegacyUnsetClassicFallback
+                            ? "Hérité : Classique (sous-titres en bas)"
+                            : "Par défaut (Broadcast Split 3 Tiers)"}
                     </Tag>
                   </Flex>
+                  {isLegacyUnsetClassicFallback && (
+                    <Typography.Text type="secondary" className="text-[11px] block">
+                      Projet enregistré sans <code>editorialLayoutMode</code> ni style récent : le moteur rend ce projet en mode « Classique (sous-titres en bas) » tant qu&apos;une architecture n&apos;est pas sélectionnée.
+                    </Typography.Text>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {(
                       [
@@ -278,7 +306,10 @@ export const EditConfig: FC = () => {
                         },
                       ]
                     ).map((opt) => {
-                      const effectiveLayoutMode = currentLayoutMode ?? "broadcast-split";
+                      const effectiveLayoutMode =
+                        tabs && tabs.length > 0
+                          ? (currentLayoutMode ?? resolvedRuntimeLayoutMode)
+                          : (currentLayoutMode ?? "broadcast-split");
                       const isSelected = effectiveLayoutMode === opt.id;
                       return (
                         <button

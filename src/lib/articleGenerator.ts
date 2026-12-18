@@ -100,6 +100,7 @@ import {
   evaluateScriptGenerationReadiness,
   type ScriptGenerationReadiness,
 } from "./editorialGate.ts";
+import { fnv1a64Hex, stableStringify } from "./contentHash.ts";
 import { invalidateSegmentAudioDuration } from "@/lib/manuscriptProcessor";
 
 export const PAYWALL_PARTIAL_WARNING =
@@ -1212,6 +1213,26 @@ export function resolveDefaultEditorialLayoutMode(params: {
   return "broadcast-split";
 }
 
+let deterministicProjectSequence = 0;
+
+function buildDeterministicProjectSuffix(
+  fetcherId: string,
+  inputs: Record<string, string>,
+  overrideArticle?: GenerateManuscriptOptions["overrideArticle"]
+): string {
+  deterministicProjectSequence += 1;
+  const hashSuffix = fnv1a64Hex(
+    stableStringify({
+      fetcherId,
+      inputs,
+      title: overrideArticle?.title || "",
+      url: overrideArticle?.url || "",
+      seq: deterministicProjectSequence,
+    })
+  ).slice(0, 8);
+  return `${hashSuffix}-${deterministicProjectSequence}`;
+}
+
 export async function generateManuscriptFromInput(
   fetcherId: string,
   inputs: Record<string, string>,
@@ -1248,8 +1269,8 @@ export async function generateManuscriptFromInput(
   let paywallReason: string | undefined = undefined;
   let canonicalPublisher: string | undefined = undefined;
   let sourceTier: SourceTier | undefined = undefined;
-  const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-  let projectId = `proj-${fetcherId}-${randomSuffix}`;
+  const projectSuffix = buildDeterministicProjectSuffix(fetcherId, inputs, options.overrideArticle);
+  let projectId = `proj-${fetcherId}-${projectSuffix}`;
 
   // STEP 1 — STRICT REAL DATA ACQUISITION (NO MOCK DATA)
   if (options.overrideArticle) {
@@ -1274,7 +1295,7 @@ export async function generateManuscriptFromInput(
       try {
         const pathnameParts = new URL(sourceUrl).pathname.split("/").filter(Boolean);
         const slug = pathnameParts[pathnameParts.length - 1] || "article";
-        projectId = `web-${slug.slice(0, 30).replace(/[^a-zA-Z0-9-]/g, "") || randomSuffix}`;
+        projectId = `web-${slug.slice(0, 30).replace(/[^a-zA-Z0-9-]/g, "") || projectSuffix}`;
       } catch {
         // keep default projectId
       }
@@ -1311,7 +1332,7 @@ export async function generateManuscriptFromInput(
 
     const pathnameParts = new URL(rawUrl).pathname.split("/").filter(Boolean);
     const slug = pathnameParts[pathnameParts.length - 1] || "article";
-    projectId = `web-${slug.slice(0, 30).replace(/[^a-zA-Z0-9-]/g, "") || randomSuffix}`;
+    projectId = `web-${slug.slice(0, 30).replace(/[^a-zA-Z0-9-]/g, "") || projectSuffix}`;
   } else if (fetcherId === "rss") {
     const rssUrl = inputs.rss_url?.trim();
     if (!rssUrl) {
@@ -1362,7 +1383,7 @@ export async function generateManuscriptFromInput(
 
     content = itemContent;
     byline = author ? `${author} / ${publisher}` : `Flux RSS / ${publisher}`;
-    projectId = `rss-${publisher.slice(0, 20).replace(/[^a-zA-Z0-9-]/g, "")}-${randomSuffix}`;
+    projectId = `rss-${publisher.slice(0, 20).replace(/[^a-zA-Z0-9-]/g, "")}-${projectSuffix}`;
   } else if (fetcherId === "reuters") {
     const ref = inputs.story_id?.trim();
     if (!ref) {
@@ -1380,7 +1401,7 @@ export async function generateManuscriptFromInput(
       pubdate = scraped.pubdate || pubdate;
       extractionMethod = scraped.extractionMethod;
       byline = author ? `${author} / Reuters` : "Fil d'Agence Reuters";
-      projectId = `reuters-${(inputs.project_id || randomSuffix).toString().replace(/[^a-zA-Z0-9-]/g, "")}`;
+      projectId = `reuters-${(inputs.project_id || projectSuffix).toString().replace(/[^a-zA-Z0-9-]/g, "")}`;
     } else {
       const searchRssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(ref + " site:reuters.com")}&hl=fr&gl=FR&ceid=FR:fr`;
       let rssResult;
@@ -1427,7 +1448,7 @@ export async function generateManuscriptFromInput(
       }
 
       content = extracted;
-      projectId = `reuters-${ref.replace(/[^a-zA-Z0-9-]/g, "") || randomSuffix}`;
+      projectId = `reuters-${ref.replace(/[^a-zA-Z0-9-]/g, "") || projectSuffix}`;
     }
   } else if (fetcherId === "ap") {
     const rawRef = inputs.article_url?.trim();
@@ -1447,7 +1468,7 @@ export async function generateManuscriptFromInput(
     pubdate = scraped.pubdate || pubdate;
     extractionMethod = scraped.extractionMethod;
     byline = author ? `${author} / AP` : "Correspondants Bureau AP";
-    projectId = `ap-${(inputs.project_id || "alerte").replace(/[^a-zA-Z0-9-]/g, "")}-${randomSuffix}`;
+    projectId = `ap-${(inputs.project_id || "alerte").replace(/[^a-zA-Z0-9-]/g, "")}-${projectSuffix}`;
   } else if (fetcherId === "manual") {
     const manualTitle = inputs.title?.trim();
     const manualBody = inputs.body?.trim();
