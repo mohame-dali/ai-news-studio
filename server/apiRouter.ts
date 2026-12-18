@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { loadEnvFiles } from './env.ts';
+import { handleNewsRequest } from './handlers/newsHandler.ts';
 import { handleScrapingRequest } from './handlers/scrapingHandler.ts';
 import { handleTtsRequest } from './handlers/ttsHandler.ts';
 import { handleMediaRequest } from './handlers/mediaHandler.ts';
@@ -25,6 +26,7 @@ export async function handleApiRequest(
     return false;
   }
 
+  if (await handleNewsRequest(req, res)) return true;
   if (await handleScrapingRequest(req, res)) return true;
   if (await handleTtsRequest(req, res)) return true;
   if (await handleMediaRequest(req, res)) return true;

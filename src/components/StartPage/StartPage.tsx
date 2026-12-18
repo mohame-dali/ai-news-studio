@@ -66,6 +66,7 @@ import {
 import { fr } from "@/lib/i18n";
 import NewsroomQueue, { SourceStatus } from "./NewsroomQueue";
 import EditionTray from "./EditionTray";
+import FreeNewsApiPanel from "./FreeNewsApiPanel";
 
 const { Title, Paragraph } = Typography;
 
@@ -557,8 +558,11 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
                   pubdate: sourceNewsItem.publish_date || sourceNewsItem.pubDate,
                   eventDate: sourceNewsItem.eventDate,
                   url: sourceNewsItem.link,
-                  image: sourceNewsItem.image,
-                  extractionMethod: "worldnews-api" as const,
+                  image: sourceNewsItem.sourceProvider === "freenewsapi" ? undefined : sourceNewsItem.image,
+                  extractionMethod:
+                    sourceNewsItem.sourceProvider === "freenewsapi"
+                      ? ("freenewsapi" as const)
+                      : ("worldnews-api" as const),
                   accessStatus: sourceNewsItem.accessStatus || "api_fulltext",
                   isPaywalled: Boolean(sourceNewsItem.isPaywalled),
                   canonicalPublisher: sourceNewsItem.canonicalPublisher,
@@ -922,6 +926,37 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
           />
         </div>
       </div>
+
+      {/* Live Discovery Panel (FreeNewsApi.io) */}
+      <FreeNewsApiPanel
+        disabled={anyBusy}
+        brand={selectedBrand || defaultBrands[0]}
+        prompt={form.getFieldValue("prompt") || selectedBrand?.scriptPrompt || defaultBrands[0].scriptPrompt}
+        onImportSuccess={({ record, failedStories, partialWarningCount, importedCount }) => {
+          saveGeneration(record);
+          setRecentProjects(getProjectList());
+          setConfig({ projectId: record.projectId, config: record.config });
+          setTabs(record.data);
+          setCustomPrompt(
+            form.getFieldValue("prompt") || selectedBrand?.scriptPrompt || defaultBrands[0].scriptPrompt
+          );
+          setCurrentTabIndex(0);
+          setGenerationId(record.id);
+          setSelectedProject(record.project);
+          setEdition(record.edition);
+          setEditionFailures(failedStories);
+
+          if (failedStories.length > 0 || partialWarningCount > 0 || wasOllamaFallbackUsed()) {
+            setCreatedEditionId(record.id);
+            message.warning(
+              `Dossier FreeNewsApi créé (${importedCount} sujet(s)) avec avertissements — vérifiez avant validation.`
+            );
+          } else {
+            message.success(`Dossier FreeNewsApi importé (${importedCount} sujet(s)) !`);
+            onNavigateToEditor(record.id);
+          }
+        }}
+      />
 
       {/* Preserved Single-Article Import & Configuration Form */}
       <Card

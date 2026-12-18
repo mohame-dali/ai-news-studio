@@ -213,7 +213,11 @@ export function classifySourceTier(params: {
     return "independent_press";
   }
 
-  if (params.sourceProvider === "worldnews" || params.sourceProvider === "mediastack") {
+  if (
+    params.sourceProvider === "worldnews" ||
+    params.sourceProvider === "mediastack" ||
+    params.sourceProvider === "freenewsapi"
+  ) {
     return "licensed_api";
   }
 

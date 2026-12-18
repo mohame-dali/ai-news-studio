@@ -632,12 +632,13 @@ export async function assembleDailyEdition(params: {
     }
 
     try {
-      // Stage 1: Full-text pass-through for World News API stories (>= 250 chars),
+      // Stage 1: Full-text pass-through for World News / FreeNewsApi stories,
       // otherwise attempt article scrape with deterministic paywall / <200 char RSS fallback
       const preloadedFullText = (story.text || "").trim();
+      const isFreeNewsStory = story.sourceProvider === "freenewsapi";
       let overrideArticle: GenerateManuscriptOptions["overrideArticle"];
 
-      if (preloadedFullText.length >= 250) {
+      if (preloadedFullText.length >= 250 || (isFreeNewsStory && preloadedFullText.length >= 80)) {
         overrideArticle = {
           title: story.title,
           content: preloadedFullText,
@@ -646,8 +647,8 @@ export async function assembleDailyEdition(params: {
           pubdate: story.publish_date || story.pubDate,
           eventDate: story.eventDate,
           url: story.link,
-          image: story.image,
-          extractionMethod: "worldnews-api",
+          image: isFreeNewsStory ? undefined : story.image,
+          extractionMethod: isFreeNewsStory ? "freenewsapi" : "worldnews-api",
           accessStatus: story.accessStatus || "api_fulltext",
           isPaywalled: false,
           canonicalPublisher: story.canonicalPublisher,
@@ -666,7 +667,7 @@ export async function assembleDailyEdition(params: {
             pubdate: scrape.pubdate || story.publish_date || story.pubDate,
             eventDate: story.eventDate,
             url: scrape.url || story.link,
-            image: scrape.image || story.image,
+            image: isFreeNewsStory ? undefined : scrape.image || story.image,
             extractionMethod: scrape.extractionMethod,
             accessStatus: scrape.accessStatus || "readable",
             isPaywalled: false,
@@ -696,7 +697,7 @@ export async function assembleDailyEdition(params: {
                 pubdate: altScrape.pubdate || preferredAlt.pubDate || story.pubDate,
                 eventDate: story.eventDate || preferredAlt.eventDate,
                 url: altScrape.url || preferredAlt.link,
-                image: altScrape.image || story.image,
+                image: isFreeNewsStory ? undefined : altScrape.image || story.image,
                 extractionMethod: altScrape.extractionMethod,
                 accessStatus: altScrape.accessStatus || "readable",
                 isPaywalled: false,
@@ -717,7 +718,7 @@ export async function assembleDailyEdition(params: {
                 pubdate: scrape.pubdate || story.publish_date || story.pubDate,
                 eventDate: story.eventDate,
                 url: story.link,
-                image: scrape.image || story.image,
+                image: isFreeNewsStory ? undefined : scrape.image || story.image,
                 extractionMethod: "rss-fallback",
                 extractionWarning: PAYWALL_PARTIAL_WARNING,
                 accessStatus: scrape.isPaywalled ? "paywalled" : "partial_rss",

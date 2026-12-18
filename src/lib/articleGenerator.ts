@@ -1471,6 +1471,14 @@ export async function generateManuscriptFromInput(
   options.onProgress?.("Extraction des faits");
   const facts = await extractFactsWithOllama(content, undefined, {
     allowPartialFallback: isPartialSource || sentenceCount < 5,
+    ...(extractionMethod === "freenewsapi"
+      ? {
+          sourceAttribution: {
+            publisher,
+            originalUrl: sourceUrl,
+          },
+        }
+      : {}),
   });
 
   options.onProgress?.("Analyse éditoriale et raisonnement");

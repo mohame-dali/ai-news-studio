@@ -1569,7 +1569,7 @@ export interface ClusterArticle {
   link: string;
   source: string;
   sourceId?: string;
-  sourceProvider?: "rss" | "worldnews" | "mediastack";
+  sourceProvider?: "rss" | "worldnews" | "mediastack" | "freenewsapi";
   pubDate: string;
   eventDate?: string;
   category?: NewsCategory;
@@ -1616,6 +1616,7 @@ export interface ArticleSourceData {
     | "rss-fallback"
     | "worldnews-api"
     | "worldnews-extract"
+    | "freenewsapi"
     | "manual";
   extractionWarning?: string;
   accessStatus?: SourceAccessStatus;
@@ -1662,13 +1663,27 @@ export interface MediastackQuotaStatus {
   updatedAt: string | null;
 }
 
+export interface FreeNewsQuotaStatus {
+  configured: boolean;
+  dailyLimit: number;
+  dailyUsed: number;
+  dailyRemaining: number | null;
+  dailyResetAt: string | null;
+  monthlyLimit: number | null;
+  monthlyRemaining: number | null;
+  monthlyResetAt: string | null;
+  exhausted: boolean;
+  warning?: string | null;
+  updatedAt: string | null;
+}
+
 export interface NewsGroupItem {
   id: string;
   title: string;
   link: string;
   source: string;
   sourceId: string;
-  sourceProvider?: "rss" | "worldnews" | "mediastack";
+  sourceProvider?: "rss" | "worldnews" | "mediastack" | "freenewsapi";
   pubDate: string;
   eventDate?: string;
   region: LegacyNewsRegion;
