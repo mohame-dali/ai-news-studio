@@ -37,6 +37,90 @@ export interface OllamaHealthStatus {
 
 let ollamaFallbackUsed = false;
 
+export class OllamaCancelledError extends Error {
+  readonly code = "OLLAMA_CANCELLED";
+  readonly isUserCancelled = true;
+
+  constructor(message = "Génération annulée par l'utilisateur.") {
+    super(message);
+    this.name = "OllamaCancelledError";
+  }
+}
+
+export function isOllamaCancelledError(err: unknown): boolean {
+  if (err instanceof OllamaCancelledError) return true;
+  if (!err || typeof err !== "object") return false;
+  const candidate = err as { code?: unknown; name?: unknown; isUserCancelled?: unknown };
+  return (
+    candidate.code === "OLLAMA_CANCELLED" ||
+    candidate.isUserCancelled === true ||
+    candidate.name === "OllamaCancelledError"
+  );
+}
+
+export interface LinkedAbortHandle {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  didCancel: () => boolean;
+  cleanup: () => void;
+}
+
+/**
+ * Combines an internal timeout AbortController with an optional external AbortSignal
+ * without relying on AbortSignal.any, and guarantees zero listener/timer leaks on cleanup.
+ */
+export function createLinkedAbortController(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): LinkedAbortHandle {
+  const controller = new AbortController();
+  let timedOut = false;
+  let cancelled = false;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let onExternalAbort: (() => void) | null = null;
+
+  const abortFromExternal = () => {
+    if (controller.signal.aborted) return;
+    cancelled = true;
+    controller.abort(new OllamaCancelledError());
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      abortFromExternal();
+    } else {
+      onExternalAbort = abortFromExternal;
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  if (!controller.signal.aborted) {
+    timeoutId = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      timedOut = true;
+      controller.abort(new Error(`Ollama timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+  }
+
+  const cleanup = () => {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+      onExternalAbort = null;
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    didCancel: () => cancelled,
+    cleanup,
+  };
+}
+
 const OLLAMA_FALLBACK_WARNING =
   "⚠️ Ollama a mis trop de temps. Utilisation du mode de secours (texte moins précis).";
 
@@ -367,10 +451,15 @@ export function fallbackRanking(
   };
 }
 
+export interface RankNewsOptions {
+  signal?: AbortSignal;
+}
+
 export async function rankNewsWithOllama(
   items: NewsGroupItem[],
   forceRefresh = false,
-  model = resolveDefaultOllamaModel()
+  model = resolveDefaultOllamaModel(),
+  options: RankNewsOptions = {}
 ): Promise<RankingResult> {
   if (!items || items.length === 0) {
     return {
@@ -417,15 +506,22 @@ Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exac
 
   const userPrompt = `Voici les sujets d'actualité détectés aujourd'hui :\n${JSON.stringify(simplifiedPayload)}\n\nÉvalue chaque identifiant avec une note de 1 à 10, la catégorie ("france" | "europe" | "international" | "economie" | "technologie" | "societe") et une raison explicative en français de 15 mots maximum. Réponds UNIQUEMENT en JSON strict.`;
 
+  if (options.signal?.aborted) {
+    throw new OllamaCancelledError();
+  }
+
+  let linked: LinkedAbortHandle | null = null;
   try {
     const status = await checkOllamaConnection(4000);
+    if (options.signal?.aborted) {
+      throw new OllamaCancelledError();
+    }
     if (!status.reachable) {
       markOllamaFallback("[Ollama Ranking] Serveur Ollama hors ligne — bascule déterministe.", false);
       return fallbackRanking(items, "Ollama indisponible — classement déterministe appliqué (sélection manuelle active)");
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 300000);
+    linked = createLinkedAbortController(300000, options.signal);
 
     const response = await fetch("/api/ollama/generate", {
       method: "POST",
@@ -443,10 +539,12 @@ Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exac
           num_predict: 1600,
         },
       }),
-      signal: controller.signal,
+      signal: linked.signal,
     });
 
-    clearTimeout(timeoutId);
+    if (linked.didCancel() || options.signal?.aborted) {
+      throw new OllamaCancelledError();
+    }
 
     if (!response.ok) {
       markOllamaFallback(`[Ollama Ranking] HTTP ${response.status}.`, false);
@@ -542,11 +640,21 @@ Réponds uniquement en JSON sous le format : {"items": [{"id": "identifiant_exac
 
     return finalResult;
   } catch (err) {
+    if (isOllamaCancelledError(err) || linked?.didCancel() || options.signal?.aborted) {
+      throw new OllamaCancelledError();
+    }
+    const reason = linked?.didTimeout()
+      ? "timeout Ollama (300 s)"
+      : err instanceof Error
+        ? err.message
+        : String(err);
     markOllamaFallback(
-      `[Ollama Ranking] Erreur de génération : ${err instanceof Error ? err.message : String(err)}`,
+      `[Ollama Ranking] Erreur de génération : ${reason}`,
       false
     );
     return fallbackRanking(items, "Ollama indisponible — classement déterministe appliqué (sélection manuelle active)");
+  } finally {
+    linked?.cleanup();
   }
 }
 
@@ -741,6 +849,7 @@ export function sanitizeSpokenFrenchSentence(raw: string, maxWords = 14): string
 
 export interface ExtractFactsOptions {
   allowPartialFallback?: boolean;
+  signal?: AbortSignal;
   sourceAttribution?: {
     publisher?: string;
     originalUrl?: string;
@@ -771,11 +880,18 @@ Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description fac
 
   const prompt = `${systemPrompt}\n\nArticle source :\n${wrappedSource}\n\nExtrais 5 à 8 faits bruts vérifiables en JSON.`;
 
+  if (options.signal?.aborted) {
+    throw new OllamaCancelledError();
+  }
+
+  let linked: LinkedAbortHandle | null = null;
   try {
     const status = await checkOllamaConnection(2000);
+    if (options.signal?.aborted) {
+      throw new OllamaCancelledError();
+    }
     if (status.reachable) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 300000);
+      linked = createLinkedAbortController(300000, options.signal);
 
       const res = await fetch("/api/ollama/generate", {
         method: "POST",
@@ -787,9 +903,12 @@ Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description fac
           format: "json",
           options: { temperature: 0.1, num_predict: 1024 },
         }),
-        signal: controller.signal,
+        signal: linked.signal,
       });
-      clearTimeout(timeoutId);
+
+      if (linked.didCancel() || options.signal?.aborted) {
+        throw new OllamaCancelledError();
+      }
 
       if (res.ok) {
         const data = await res.json();
@@ -807,7 +926,17 @@ Réponds UNIQUEMENT en JSON sous la forme : {"facts": [{"fact": "Description fac
       }
     }
   } catch (err) {
-    console.warn("[Fact Extraction] Échec Ollama :", err);
+    if (isOllamaCancelledError(err) || linked?.didCancel() || options.signal?.aborted) {
+      throw new OllamaCancelledError();
+    }
+    console.warn(
+      linked?.didTimeout()
+        ? "[Fact Extraction] Délai Ollama dépassé (300 s)."
+        : "[Fact Extraction] Échec Ollama :",
+      err
+    );
+  } finally {
+    linked?.cleanup();
   }
 
   markOllamaFallback("[Fact Extraction] Utilisation de l'extraction heuristique.");
@@ -859,6 +988,7 @@ export interface SectionEditorialContext {
   reasoningSummary?: string;
   customPromptDirective?: string;
   allowMultiSentence?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -921,14 +1051,21 @@ Consigne de section : ${sectionRules}
 Style broadcast oral français : voix active, ancrage géographique net en tête si un lieu vérifié existe, alternance entre phrase factuelle dense (10 à 16 mots) et chute brève (3 à 6 mots) si multi-phrases, zéro transition creuse ("en effet", "par ailleurs", "il est à noter que"), zéro formule d'ouverture robotique. N'ajoute aucun fait hors de la liste.
 Réponds uniquement en JSON sous le format : {"lines": ["Phrase orale factuelle et fluide."]}`;
 
+  if (editorialContext?.signal?.aborted) {
+    throw new OllamaCancelledError();
+  }
+
   let skipRetry = false;
+  let linked: LinkedAbortHandle | null = null;
   try {
     const status = await checkOllamaConnection(2000);
+    if (editorialContext?.signal?.aborted) {
+      throw new OllamaCancelledError();
+    }
     if (!status.reachable) {
       skipRetry = true;
     } else {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 300000);
+      linked = createLinkedAbortController(300000, editorialContext?.signal);
 
       const res = await fetch("/api/ollama/generate", {
         method: "POST",
@@ -940,9 +1077,12 @@ Réponds uniquement en JSON sous le format : {"lines": ["Phrase orale factuelle 
           format: "json",
           options: { temperature: 0.2, num_predict: 640 },
         }),
-        signal: controller.signal,
+        signal: linked.signal,
       });
-      clearTimeout(timeoutId);
+
+      if (linked.didCancel() || editorialContext?.signal?.aborted) {
+        throw new OllamaCancelledError();
+      }
 
       if (res.status === 503) {
         skipRetry = true;
@@ -980,7 +1120,17 @@ Réponds uniquement en JSON sous le format : {"lines": ["Phrase orale factuelle 
       }
     }
   } catch (err) {
-    console.warn(`[Section Script] Section "${sectionKey}" attempt ${attempt} error:`, err);
+    if (isOllamaCancelledError(err) || linked?.didCancel() || editorialContext?.signal?.aborted) {
+      throw new OllamaCancelledError();
+    }
+    console.warn(
+      linked?.didTimeout()
+        ? `[Section Script] Section "${sectionKey}" timeout (300 s).`
+        : `[Section Script] Section "${sectionKey}" attempt ${attempt} error:`,
+      err
+    );
+  } finally {
+    linked?.cleanup();
   }
 
   // If first attempt failed, retry once (Step 4.8) unless Ollama is unreachable
@@ -1060,7 +1210,8 @@ export async function synthesizeExplanatoryNarrativeWithOllama(params: {
   directQuotes?: Array<{ quote: string; speaker?: string; channelTitle?: string }>;
   model?: string;
   timeoutMs?: number;
-}): Promise<ExplanatorySynthesisResult> {
+  signal?: AbortSignal;
+}): Promise<ExplanatorySynthesisResult & { cancelled?: boolean }> {
   const {
     title,
     reasoning,
@@ -1069,6 +1220,7 @@ export async function synthesizeExplanatoryNarrativeWithOllama(params: {
     directQuotes = [],
     model = resolveDefaultOllamaModel(),
     timeoutMs = 45000,
+    signal: externalSignal,
   } = params;
 
   const resolvedFormat =
@@ -1147,8 +1299,24 @@ ${beatsJsonPreview}
   "editorialBeats": {"quoi": "...", "pourquoi": "...", "pourLaFrance": "..."}
 }`;
 
+  if (externalSignal?.aborted) {
+    return {
+      ok: false,
+      cancelled: true,
+      fallbackReason: "Génération annulée par l'utilisateur.",
+    };
+  }
+
+  let linked: LinkedAbortHandle | null = null;
   try {
     const status = await checkOllamaConnection(1500);
+    if (externalSignal?.aborted) {
+      return {
+        ok: false,
+        cancelled: true,
+        fallbackReason: "Génération annulée par l'utilisateur.",
+      };
+    }
     if (!status.reachable) {
       return {
         ok: false,
@@ -1156,8 +1324,7 @@ ${beatsJsonPreview}
       };
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    linked = createLinkedAbortController(timeoutMs, externalSignal);
     const res = await fetch("/api/ollama/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -1168,9 +1335,16 @@ ${beatsJsonPreview}
         format: "json",
         options: { temperature: 0.2, num_predict: 1200 },
       }),
-      signal: controller.signal,
+      signal: linked.signal,
     });
-    clearTimeout(timer);
+
+    if (linked.didCancel() || externalSignal?.aborted) {
+      return {
+        ok: false,
+        cancelled: true,
+        fallbackReason: "Génération annulée par l'utilisateur.",
+      };
+    }
 
     if (!res.ok) {
       return {
@@ -1201,12 +1375,22 @@ ${beatsJsonPreview}
 
     return { ok: true, data: validated.data };
   } catch (err) {
+    if (isOllamaCancelledError(err) || linked?.didCancel() || externalSignal?.aborted) {
+      return {
+        ok: false,
+        cancelled: true,
+        fallbackReason: "Génération annulée par l'utilisateur.",
+      };
+    }
     return {
       ok: false,
-      fallbackReason:
-        err instanceof Error
+      fallbackReason: linked?.didTimeout()
+        ? `Délai Ollama dépassé (${Math.round(timeoutMs / 1000)} s) — repli déterministe appliqué.`
+        : err instanceof Error
           ? `Synthèse Ollama indisponible (${err.message}) — repli déterministe appliqué.`
           : "Synthèse Ollama indisponible — repli déterministe appliqué.",
     };
+  } finally {
+    linked?.cleanup();
   }
 }

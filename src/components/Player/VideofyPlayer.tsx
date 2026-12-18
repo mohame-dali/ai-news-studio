@@ -631,11 +631,17 @@ export const VideofyPlayer: React.FC<Props> = ({
                 nextTtsBatch[segId] = alignedSpeechData;
               }
               if (data.fallbackUsed && data.providerUsed === "kokoro") {
+                const baseMsg =
+                  data.fallbackReason ||
+                  "Edge TTS indisponible — bascule locale vers Kokoro-82M.";
                 setTtsNotice({
-                  type: "fallback",
-                  message:
-                    data.fallbackReason ||
-                    "Edge TTS indisponible — bascule locale vers Kokoro-82M.",
+                  type: data.voiceMismatch ? "degraded" : "fallback",
+                  message: data.voiceWarning ? `${baseMsg} ${data.voiceWarning}` : baseMsg,
+                });
+              } else if (data.voiceMismatch && data.voiceWarning) {
+                setTtsNotice({
+                  type: "degraded",
+                  message: data.voiceWarning,
                 });
               } else if (!data.fallbackUsed) {
                 setTtsNotice(null);
@@ -990,11 +996,17 @@ export const VideofyPlayer: React.FC<Props> = ({
                 }));
                 setCurrentSpeech(alignedSpeechData);
                 if (data.fallbackUsed && data.providerUsed === "kokoro") {
+                  const baseMsg =
+                    data.fallbackReason ||
+                    "Edge TTS indisponible — bascule locale vers Kokoro-82M.";
                   setTtsNotice({
-                    type: "fallback",
-                    message:
-                      data.fallbackReason ||
-                      "Edge TTS indisponible — bascule locale vers Kokoro-82M.",
+                    type: data.voiceMismatch ? "degraded" : "fallback",
+                    message: data.voiceWarning ? `${baseMsg} ${data.voiceWarning}` : baseMsg,
+                  });
+                } else if (data.voiceMismatch && data.voiceWarning) {
+                  setTtsNotice({
+                    type: "degraded",
+                    message: data.voiceWarning,
                   });
                 } else if (!data.fallbackUsed) {
                   setTtsNotice(null);

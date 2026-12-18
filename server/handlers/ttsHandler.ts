@@ -20,6 +20,25 @@ import {
   requireStudioAccessAuth,
   sendJsonError,
 } from '../security.ts';
+import {
+  DEFAULT_ARABIC_EDGE_VOICE,
+  DEFAULT_FRENCH_EDGE_VOICE,
+  type DetectedTextScript,
+  detectDominantScript,
+  evaluateTtsVoiceScriptAlignment,
+  isArabicVoiceId,
+  isFrenchVoiceId,
+} from '../../src/lib/ttsVoiceAlignment.ts';
+
+export {
+  DEFAULT_ARABIC_EDGE_VOICE,
+  DEFAULT_FRENCH_EDGE_VOICE,
+  detectDominantScript,
+  evaluateTtsVoiceScriptAlignment,
+  isArabicVoiceId,
+  isFrenchVoiceId,
+  type DetectedTextScript,
+};
 
 export type { SegmentAudioAlignment, WordCue, WordTimingSpan };
 
@@ -58,6 +77,9 @@ export interface TtsCacheEntry {
   fallbackUsed?: boolean;
   fallbackReason?: string;
   edgeCircuitOpen?: boolean;
+  scriptDetected?: DetectedTextScript;
+  voiceMismatch?: boolean;
+  voiceWarning?: string;
 }
 
 export type EdgeTtsErrorKind = 'dns' | 'reset' | 'timeout' | 'other';
@@ -136,6 +158,80 @@ const EDGE_VOICES: TtsVoiceOption[] = [
     label: 'Eloise (Française - Dynamique)',
     gender: 'Female',
     provider: 'msedge-tts',
+    langCode: 'fr',
+    available: true,
+  },
+  // Verified Arabic Edge TTS voices (via msedge-tts getVoices())
+  {
+    id: 'ar-SA-HamedNeural',
+    name: 'Hamed (Arabe standard - Arabie saoudite)',
+    label: 'Hamed (Arabe standard)',
+    gender: 'Male',
+    provider: 'msedge-tts',
+    langCode: 'ar',
+    available: true,
+  },
+  {
+    id: 'ar-SA-ZariyahNeural',
+    name: 'Zariyah (Arabe standard - Arabie saoudite)',
+    label: 'Zariyah (Arabe standard)',
+    gender: 'Female',
+    provider: 'msedge-tts',
+    langCode: 'ar',
+    available: true,
+  },
+  {
+    id: 'ar-EG-SalmaNeural',
+    name: 'Salma (Arabe - Égypte)',
+    label: 'Salma (Arabe - Égypte)',
+    gender: 'Female',
+    provider: 'msedge-tts',
+    langCode: 'ar',
+    available: true,
+  },
+  {
+    id: 'ar-EG-ShakirNeural',
+    name: 'Shakir (Arabe - Égypte)',
+    label: 'Shakir (Arabe - Égypte)',
+    gender: 'Male',
+    provider: 'msedge-tts',
+    langCode: 'ar',
+    available: true,
+  },
+  {
+    id: 'ar-MA-MounaNeural',
+    name: 'Mouna (Arabe - Maroc)',
+    label: 'Mouna (Arabe - Maroc)',
+    gender: 'Female',
+    provider: 'msedge-tts',
+    langCode: 'ar',
+    available: true,
+  },
+  {
+    id: 'ar-MA-JamalNeural',
+    name: 'Jamal (Arabe - Maroc)',
+    label: 'Jamal (Arabe - Maroc)',
+    gender: 'Male',
+    provider: 'msedge-tts',
+    langCode: 'ar',
+    available: true,
+  },
+  {
+    id: 'ar-TN-ReemNeural',
+    name: 'Reem (Arabe - Tunisie)',
+    label: 'Reem (Arabe - Tunisie)',
+    gender: 'Female',
+    provider: 'msedge-tts',
+    langCode: 'ar',
+    available: true,
+  },
+  {
+    id: 'ar-DZ-AminaNeural',
+    name: 'Amina (Arabe - Algérie)',
+    label: 'Amina (Arabe - Algérie)',
+    gender: 'Female',
+    provider: 'msedge-tts',
+    langCode: 'ar',
     available: true,
   },
 ];
@@ -1104,6 +1200,7 @@ async function synthesizeWithEdgeTts(
 export async function synthesizeSpeechServer(options: {
   text: string;
   voice?: string;
+  language?: string;
   fetchImpl?: typeof fetch;
   pythonRunner?: (pythonPath: string, text: string, voice: string) => Promise<Buffer>;
   edgeSynthesizer?: (cleanText: string, voice: string) => Promise<TtsCacheEntry>;
@@ -1115,12 +1212,26 @@ export async function synthesizeSpeechServer(options: {
 }): Promise<TtsCacheEntry & { fromCache?: boolean }> {
   const cleanText = cleanTextForTts(options.text || '');
   const rawVoice = (options.voice || '').trim();
+  const detectedScript = detectDominantScript(cleanText);
+  const projectLangIsArabic = (options.language || '').trim().toLowerCase().startsWith('ar');
+  const shouldAutoSelectArabicVoice =
+    !rawVoice && (projectLangIsArabic || detectedScript === 'arabic');
+
   const useKokoro = isKokoroVoiceId(rawVoice);
   const canonicalVoice = useKokoro
     ? normalizeKokoroVoiceId(rawVoice)
-    : normalizeEdgeVoiceId(rawVoice);
+    : shouldAutoSelectArabicVoice
+      ? DEFAULT_ARABIC_EDGE_VOICE
+      : normalizeEdgeVoiceId(rawVoice);
 
   if (!cleanText) {
+    const emptyAlignment = evaluateTtsVoiceScriptAlignment({
+      text: '',
+      selectedVoice: canonicalVoice,
+      actualVoice: canonicalVoice,
+      providerUsed: useKokoro ? 'kokoro' : 'msedge-tts',
+      projectLanguage: options.language,
+    });
     return {
       audioBase64: '',
       durationSec: 0,
@@ -1135,6 +1246,9 @@ export async function synthesizeSpeechServer(options: {
       voice: canonicalVoice,
       providerUsed: useKokoro ? 'kokoro' : 'msedge-tts',
       engineUsed: useKokoro ? 'kokoro' : 'edge',
+      scriptDetected: emptyAlignment.scriptDetected,
+      voiceMismatch: emptyAlignment.voiceMismatch,
+      ...(emptyAlignment.voiceWarning ? { voiceWarning: emptyAlignment.voiceWarning } : {}),
     };
   }
 
@@ -1267,6 +1381,21 @@ export async function synthesizeSpeechServer(options: {
     }
   }
 
+  const scriptAlignment = evaluateTtsVoiceScriptAlignment({
+    text: cleanText,
+    selectedVoice: canonicalVoice,
+    actualVoice: resultPayload.voice || canonicalVoice,
+    providerUsed: resultPayload.providerUsed,
+    fallbackUsed: resultPayload.fallbackUsed,
+    projectLanguage: options.language,
+  });
+  resultPayload = {
+    ...resultPayload,
+    scriptDetected: scriptAlignment.scriptDetected,
+    voiceMismatch: scriptAlignment.voiceMismatch,
+    ...(scriptAlignment.voiceWarning ? { voiceWarning: scriptAlignment.voiceWarning } : {}),
+  };
+
   if (shouldCache) {
     if (ttsCache.size > 150) {
       const firstKey = ttsCache.keys().next().value;
@@ -1359,12 +1488,14 @@ export async function handleTtsRequest(
       const parsedBody = await readBoundedJsonBody<{
         text?: string;
         voice?: string;
+        language?: string;
         rate?: string | number;
       }>(req, 512 * 1024);
 
       const resultPayload = await synthesizeSpeechServer({
         text: typeof parsedBody.text === 'string' ? parsedBody.text : '',
         voice: typeof parsedBody.voice === 'string' ? parsedBody.voice : undefined,
+        language: typeof parsedBody.language === 'string' ? parsedBody.language : undefined,
       });
 
       res.statusCode = 200;

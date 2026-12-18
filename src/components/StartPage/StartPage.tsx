@@ -28,6 +28,7 @@ import { generateManuscriptFromInput } from "@/lib/articleGenerator";
 import { assembleDailyEdition, FailedEditionStory } from "@/lib/editionBuilder";
 import {
   fallbackRanking,
+  isOllamaCancelledError,
   rankNewsWithOllama,
   resetOllamaFallbackStatus,
   wasOllamaFallbackUsed,
@@ -103,6 +104,18 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   const [editionProgress, setEditionProgress] = useState("");
   const [editionFailures, setEditionFailures] = useState<FailedEditionStory[]>([]);
   const [createdEditionId, setCreatedEditionId] = useState<string | null>(null);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+  const newsAbortRef = useRef<AbortController | null>(null);
+  const editionAbortRef = useRef<AbortController | null>(null);
+  const singleGenAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      newsAbortRef.current?.abort();
+      editionAbortRef.current?.abort();
+      singleGenAbortRef.current?.abort();
+    };
+  }, []);
   const [storageFailure, setStorageFailure] = useState<StoragePersistenceStatus | null>(() => {
     const last = getLastStoragePersistenceStatus();
     return last && !last.ok ? last : null;
@@ -240,15 +253,28 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
   };
 
   const loadNewsroom = async (refresh = false) => {
+    newsAbortRef.current?.abort();
+    const controller = new AbortController();
+    newsAbortRef.current = controller;
+
     setNewsLoading(true);
     setNewsError(null);
     try {
-      const response = await fetch(`/api/news/trending${refresh ? "?refresh=true" : ""}`);
+      const response = await fetch(`/api/news/trending${refresh ? "?refresh=true" : ""}`, {
+        signal: controller.signal,
+      });
       const data = await response.json();
+      if (controller.signal.aborted || newsAbortRef.current !== controller) return;
       if (!response.ok || !data.success) {
         throw new Error(data.error || "Impossible de charger les sources d'actualité.");
       }
-      const ranking = await rankNewsWithOllama((data.items || []) as NewsGroupItem[], refresh);
+      const ranking = await rankNewsWithOllama(
+        (data.items || []) as NewsGroupItem[],
+        refresh,
+        undefined,
+        { signal: controller.signal }
+      );
+      if (controller.signal.aborted || newsAbortRef.current !== controller) return;
       setNewsItems(mergeWithLoadedMediastack(ranking.items, loadedMediastackRef.current));
       setSuggestedIds(ranking.suggestedIds || ranking.items.slice(0, MAX_EDITION_STORIES).map((i) => i.id));
       setSourceStatuses(data.sources || []);
@@ -260,9 +286,19 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         void fetchWorldNewsQuota();
       }
     } catch (error) {
+      if (
+        controller.signal.aborted ||
+        isOllamaCancelledError(error) ||
+        newsAbortRef.current !== controller
+      ) {
+        return;
+      }
       setNewsError(error instanceof Error ? error.message : "Impossible de charger les sources d'actualité.");
     } finally {
-      setNewsLoading(false);
+      if (newsAbortRef.current === controller) {
+        newsAbortRef.current = null;
+        setNewsLoading(false);
+      }
     }
   };
 
@@ -422,11 +458,37 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     }
   };
 
+  const handleCancelEditionGeneration = () => {
+    if (editionAbortRef.current) {
+      editionAbortRef.current.abort();
+      editionAbortRef.current = null;
+    }
+    setEditionGenerating(false);
+    setEditionProgress("");
+    setCancelNotice("Création de l'édition annulée. Votre sélection reste modifiable.");
+    message.info("Création de l'édition annulée.");
+  };
+
+  const handleCancelSingleGeneration = () => {
+    if (singleGenAbortRef.current) {
+      singleGenAbortRef.current.abort();
+      singleGenAbortRef.current = null;
+    }
+    setLoading(false);
+    setLoadingMessage(fr.start.generating);
+    setCancelNotice("Génération annulée. Vous pouvez modifier vos paramètres et relancer.");
+    message.info("Génération annulée.");
+  };
+
   const handleCreateDailyEdition = async () => {
     if (selectedStories.length === 0) {
       message.warning("Sélectionnez au moins un sujet avant de créer l'édition.");
       return;
     }
+
+    editionAbortRef.current?.abort();
+    const controller = new AbortController();
+    editionAbortRef.current = controller;
 
     const brandId = form.getFieldValue("brandId") || defaultBrands[0].id;
     const brand = defaultBrands.find((b) => b.id === brandId) || defaultBrands[0];
@@ -437,6 +499,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     setEditionFailures([]);
     setCreatedEditionId(null);
     setFallbackGenerationId(null);
+    setCancelNotice(null);
     resetOllamaFallbackStatus();
     setEditionProgress("Préparation des sujets de l'édition...");
 
@@ -448,17 +511,23 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         durationOption,
         editionTitle,
         broadcastStyle,
+        signal: controller.signal,
         onProgress: setEditionProgress,
         generateStory: async (story, baseConfig, idx, total, storyOptions) => {
           return generateManuscriptFromInput("web", { url: story.link }, baseConfig, {
             durationOption,
             ...storyOptions,
+            signal: controller.signal,
             onProgress: (stepMsg) => {
               setEditionProgress(`Sujet ${idx + 1}/${total} : ${stepMsg}`);
             },
           });
         },
       });
+
+      if (controller.signal.aborted || editionAbortRef.current !== controller) {
+        return;
+      }
 
       setEditionFailures(assembly.failedStories);
 
@@ -497,13 +566,22 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         onNavigateToEditor(record.id);
       }
     } catch (err) {
+      if (controller.signal.aborted || isOllamaCancelledError(err)) {
+        if (editionAbortRef.current === controller) {
+          setCancelNotice("Création de l'édition annulée. Votre sélection reste modifiable.");
+        }
+        return;
+      }
       message.error(
         err instanceof Error ? err.message : "Erreur lors de la création de l'édition du jour.",
         7
       );
     } finally {
-      setEditionGenerating(false);
-      setEditionProgress("");
+      if (editionAbortRef.current === controller) {
+        editionAbortRef.current = null;
+        setEditionGenerating(false);
+        setEditionProgress("");
+      }
     }
   };
 
@@ -512,14 +590,22 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
     const { fetcherId, brandId, prompt } = values;
     const brand = defaultBrands.find((b) => b.id === brandId) || defaultBrands[0];
 
+    singleGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    singleGenAbortRef.current = controller;
+
     setLoading(true);
     setFallbackGenerationId(null);
+    setCancelNotice(null);
     resetOllamaFallbackStatus();
     setLoadingMessage(fr.start.fetchingArticle);
 
     try {
       setLoadingMessage(fr.start.applyingBrand);
       await new Promise((res) => setTimeout(res, 300));
+      if (controller.signal.aborted || singleGenAbortRef.current !== controller) {
+        return;
+      }
 
       const baseConfig = buildDefaultConfig(brand.id);
       if (brand.config?.player) {
@@ -543,6 +629,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         {
           durationOption: values.durationOption || "standard",
           storyFormatMode: values.storyFormatMode || "AUTO",
+          signal: controller.signal,
           ...(category ? { newsCategory: category } : {}),
           ...(sourceNewsItem?.broadcastCategory
             ? { broadcastCategory: sourceNewsItem.broadcastCategory }
@@ -670,6 +757,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         createdDate: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
+      if (controller.signal.aborted || singleGenAbortRef.current !== controller) {
+        return;
+      }
+
       saveGeneration(generationRecord);
       setRecentProjects(getProjectList());
 
@@ -681,6 +772,10 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
       setSelectedProject(projectOption);
       setEdition(undefined);
 
+      if (controller.signal.aborted || singleGenAbortRef.current !== controller) {
+        return;
+      }
+
       if (wasOllamaFallbackUsed()) {
         setFallbackGenerationId(result.projectId);
       } else {
@@ -688,10 +783,19 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         onNavigateToEditor(result.projectId);
       }
     } catch (err) {
+      if (controller.signal.aborted || isOllamaCancelledError(err)) {
+        if (singleGenAbortRef.current === controller) {
+          setCancelNotice("Génération annulée. Vous pouvez modifier vos paramètres et relancer.");
+        }
+        return;
+      }
       message.error(err instanceof Error ? err.message : "Erreur de génération du sujet vidéo", 7);
     } finally {
-      setLoading(false);
-      setLoadingMessage(fr.start.generating);
+      if (singleGenAbortRef.current === controller) {
+        singleGenAbortRef.current = null;
+        setLoading(false);
+        setLoadingMessage(fr.start.generating);
+      }
     }
   };
 
@@ -921,6 +1025,7 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
             onRemoveStory={handleRemoveStory}
             onClearAll={() => setSelectedIds([])}
             onCreateEdition={() => void handleCreateDailyEdition()}
+            onCancelEdition={handleCancelEditionGeneration}
             generating={editionGenerating}
             progressText={editionProgress}
           />
@@ -964,6 +1069,17 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
         styles={{ body: { padding: "2rem" } }}
       >
         <Divider className="!mt-0">Importation unitaire &amp; paramètres éditoriaux</Divider>
+
+        {cancelNotice && (
+          <Alert
+            className="mb-4"
+            type="info"
+            showIcon
+            closable
+            onClose={() => setCancelNotice(null)}
+            title={cancelNotice}
+          />
+        )}
 
         {fallbackGenerationId && (
           <Alert
@@ -1076,16 +1192,26 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
 
           <Form.Item className="mb-0">
             {loading ? (
-              <Button
-                type="primary"
-                size="large"
-                icon={<LoadingOutlined spin />}
-                disabled
-                block
-                className="h-12 text-base font-semibold"
-              >
-                {loadingMessage}
-              </Button>
+              <Flex vertical gap={8}>
+                <Button
+                  type="primary"
+                  size="large"
+                  icon={<LoadingOutlined spin />}
+                  disabled
+                  block
+                  className="h-12 text-base font-semibold"
+                >
+                  {loadingMessage}
+                </Button>
+                <Button
+                  size="middle"
+                  block
+                  onClick={handleCancelSingleGeneration}
+                  aria-label="Annuler la génération du sujet"
+                >
+                  Annuler
+                </Button>
+              </Flex>
             ) : (
               <Button
                 htmlType="submit"

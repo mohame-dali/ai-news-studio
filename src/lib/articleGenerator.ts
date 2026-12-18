@@ -38,8 +38,12 @@ import {
 } from "@/types";
 import {
   checkOllamaConnection,
+  createLinkedAbortController,
   ExtractedFact,
   extractFactsWithOllama,
+  isOllamaCancelledError,
+  type LinkedAbortHandle,
+  OllamaCancelledError,
   sanitizeSpokenFrenchSentence,
   synthesizeExplanatoryNarrativeWithOllama,
 } from "@/services/ollamaClient";
@@ -308,6 +312,7 @@ export interface GenerateManuscriptOptions {
   usedExactKeys?: Set<string>;
   usedNearKeys?: Set<string>;
   mediaProviders?: MediaProviderId[];
+  signal?: AbortSignal;
   overrideArticle?: {
     title: string;
     content: string;
@@ -702,6 +707,7 @@ async function synthesizeTikTokStoryBeats(params: {
   reasoning?: EditorialReasoningAnalysis;
   dossier?: TraceableResearchDossier;
   storyFormatMode?: HybridEditorialFormatMode;
+  signal?: AbortSignal;
 }): Promise<SynthesizedTikTokBeats> {
   const {
     title,
@@ -713,6 +719,7 @@ async function synthesizeTikTokStoryBeats(params: {
     reasoning,
     dossier,
     storyFormatMode = "AUTO",
+    signal: externalSignal,
   } = params;
 
   const effectiveDossier =
@@ -793,11 +800,18 @@ Réponds UNIQUEMENT en JSON strict :
 
   let fallbackReason = "Ollama hors ligne — synthèse explicative déterministe appliquée.";
 
+  if (externalSignal?.aborted) {
+    throw new OllamaCancelledError();
+  }
+
+  let linked: LinkedAbortHandle | null = null;
   try {
     const status = await checkOllamaConnection(2000);
+    if (externalSignal?.aborted) {
+      throw new OllamaCancelledError();
+    }
     if (status.reachable) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 90000);
+      linked = createLinkedAbortController(90000, externalSignal);
       const res = await fetch("/api/ollama/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -808,9 +822,12 @@ Réponds UNIQUEMENT en JSON strict :
           format: "json",
           options: { temperature: 0.2, num_predict: 720 },
         }),
-        signal: controller.signal,
+        signal: linked.signal,
       });
-      clearTimeout(timeoutId);
+
+      if (linked.didCancel() || externalSignal?.aborted) {
+        throw new OllamaCancelledError();
+      }
 
       if (res.ok) {
         const data = await res.json();
@@ -948,11 +965,17 @@ Réponds UNIQUEMENT en JSON strict :
       }
     }
   } catch (err) {
-    fallbackReason =
-      err instanceof Error
+    if (isOllamaCancelledError(err) || linked?.didCancel() || externalSignal?.aborted) {
+      throw new OllamaCancelledError();
+    }
+    fallbackReason = linked?.didTimeout()
+      ? "Délai Ollama dépassé (90 s) — repli déterministe appliqué."
+      : err instanceof Error
         ? `Ollama indisponible (${err.message}) — repli déterministe appliqué.`
         : "Ollama indisponible — repli déterministe appliqué.";
     console.warn("[TikTok Scriptwriter] Repli déterministe :", err);
+  } finally {
+    linked?.cleanup();
   }
 
   // Deterministic fallback grounded strictly in reasoning + extracted facts (P3.1/P3.2)
@@ -1471,6 +1494,7 @@ export async function generateManuscriptFromInput(
   options.onProgress?.("Extraction des faits");
   const facts = await extractFactsWithOllama(content, undefined, {
     allowPartialFallback: isPartialSource || sentenceCount < 5,
+    signal: options.signal,
     ...(extractionMethod === "freenewsapi"
       ? {
           sourceAttribution: {
@@ -1883,6 +1907,7 @@ export async function generateManuscriptFromInput(
       isSensitive,
       broadcastCategory,
       teaseStoryTitle: options.includeColdOpenHook ? options.teaseStoryTitle : undefined,
+      signal: options.signal,
       reasoning,
       dossier: traceableDossier,
       storyFormatMode,
@@ -3212,6 +3237,7 @@ export async function generateScriptFromCombinedResearch(
     usedExactKeys?: Set<string>;
     usedNearKeys?: Set<string>;
     mediaProviders?: MediaProviderId[];
+    signal?: AbortSignal;
   } = {}
 ): Promise<CombinedResearchScriptResult> {
   const mediaOrientation: MediaOrientation = options.orientation || "portrait";
@@ -3426,7 +3452,12 @@ export async function generateScriptFromCombinedResearch(
     reasoning,
     isSensitive,
     directQuotes: cappedQuotes,
+    signal: options.signal,
   });
+
+  if (ollamaCombined.cancelled || options.signal?.aborted) {
+    throw new OllamaCancelledError();
+  }
 
   if (ollamaCombined.ok && ollamaCombined.data) {
     const findBeat = (role: string) =>

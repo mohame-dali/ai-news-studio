@@ -73,6 +73,7 @@ import { computeEditionVisualSummary } from "@/lib/editorialVisualControl";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
 import {
   DEFAULT_FRENCH_TTS_VOICE,
+  evaluateTtsVoiceScriptAlignment,
   fetchAvailableTtsVoices,
   resolveEffectiveVoice,
   type TtsVoiceOption,
@@ -101,6 +102,10 @@ interface Props {
   onInsertGdeltChart?: (spec: NewsSceneSpec) => void;
   onSaveYoutubeDossier?: (dossier: TranscriptDossier | undefined) => void;
   onGenerateCombinedScript?: () => void;
+  isGeneratingCombined?: boolean;
+  onCancelCombinedScript?: () => void;
+  combinedCancelNotice?: string | null;
+  onDismissCombinedCancelNotice?: () => void;
   onChangeStoryFormatMode?: (
     targetMode: HybridEditorialFormatMode,
     action: "preference_only" | "restructure"
@@ -135,6 +140,10 @@ export const EditorialWorkspace: FC<Props> = ({
   onInsertGdeltChart,
   onSaveYoutubeDossier,
   onGenerateCombinedScript,
+  isGeneratingCombined = false,
+  onCancelCombinedScript,
+  combinedCancelNotice,
+  onDismissCombinedCancelNotice,
   onChangeStoryFormatMode,
   isSplitView,
   onToggleSplitView,
@@ -182,6 +191,18 @@ export const EditorialWorkspace: FC<Props> = ({
     configVoice: defaultVoice,
     kokoroActive: kokoroAvailable,
   });
+  const voiceScriptAlignment = useMemo(() => {
+    const narrationSample = segments
+      .map((s) => s.text || "")
+      .filter(Boolean)
+      .join(" ");
+    const activeVoice = selectedVoiceValue ?? effectiveDefaultVoice;
+    return evaluateTtsVoiceScriptAlignment({
+      text: narrationSample,
+      selectedVoice: activeVoice,
+      actualVoice: activeVoice,
+    });
+  }, [segments, selectedVoiceValue, effectiveDefaultVoice]);
   const activeBeats: EditorialBeats = useMemo(() => {
     const segBeats = segments.find((s) => s.editorialBeats)?.editorialBeats;
     return {
@@ -603,26 +624,54 @@ export const EditorialWorkspace: FC<Props> = ({
               )}
             </Flex>
             {onGenerateCombinedScript && (
-              <Tooltip
-                title={
-                  !researchReadiness.canGenerate
-                    ? researchReadiness.blockingReasons[0] ||
-                      "Complétez le dossier et la source externe avant génération."
-                    : "Générer le script structuré (5-6 séquences) depuis RSS + YouTube"
-                }
-              >
-                <Button
-                  size="small"
-                  type="default"
-                  icon={<ThunderboltOutlined />}
-                  disabled={currentStatus === "approved" || !researchReadiness.canGenerate}
-                  onClick={onGenerateCombinedScript}
+              <Space size={6} wrap>
+                <Tooltip
+                  title={
+                    !researchReadiness.canGenerate
+                      ? researchReadiness.blockingReasons[0] ||
+                        "Complétez le dossier et la source externe avant génération."
+                      : "Générer le script structuré (5-6 séquences) depuis RSS + YouTube"
+                  }
                 >
-                  Générer le script (RSS + YouTube)
-                </Button>
-              </Tooltip>
+                  <Button
+                    size="small"
+                    type="default"
+                    icon={<ThunderboltOutlined />}
+                    loading={isGeneratingCombined}
+                    disabled={
+                      isGeneratingCombined ||
+                      currentStatus === "approved" ||
+                      !researchReadiness.canGenerate
+                    }
+                    onClick={onGenerateCombinedScript}
+                  >
+                    {isGeneratingCombined
+                      ? "Génération en cours..."
+                      : "Générer le script (RSS + YouTube)"}
+                  </Button>
+                </Tooltip>
+                {isGeneratingCombined && onCancelCombinedScript && (
+                  <Button
+                    size="small"
+                    onClick={onCancelCombinedScript}
+                    aria-label="Annuler la génération du script combiné"
+                  >
+                    Annuler
+                  </Button>
+                )}
+              </Space>
             )}
           </Flex>
+          {combinedCancelNotice && (
+            <Alert
+              type="info"
+              showIcon
+              closable
+              onClose={onDismissCombinedCancelNotice}
+              className="text-xs"
+              title={combinedCancelNotice}
+            />
+          )}
           {researchBlocksApproval && researchReadiness.blockingReasons.length > 0 && (
             <Alert
               type="warning"
@@ -1216,6 +1265,14 @@ export const EditorialWorkspace: FC<Props> = ({
               <Tag color="purple" className="!mr-0 text-[10px]">
                 Kokoro-82M prêt
               </Tag>
+            )}
+            {voiceScriptAlignment.voiceMismatch && voiceScriptAlignment.voiceWarning && (
+              <Alert
+                type="warning"
+                showIcon
+                className="text-xs w-full mt-1"
+                title={voiceScriptAlignment.voiceWarning}
+              />
             )}
             {onChangeStylePreset && (
               <Flex align="center" gap={6}>

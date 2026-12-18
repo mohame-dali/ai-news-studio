@@ -25,6 +25,7 @@ import {
   storyInvolvesFrance,
   scrapeArticleViaApi,
 } from "@/lib/articleGenerator";
+import { isOllamaCancelledError, OllamaCancelledError } from "@/services/ollamaClient";
 import {
   buildGeographicTransitionBridge,
   buildGroundedClosingSynthesis,
@@ -550,6 +551,7 @@ export async function assembleDailyEdition(params: {
     storyOptions?: GenerateManuscriptOptions
   ) => Promise<SingleStoryGenerationResult>;
   onProgress?: (message: string) => void;
+  signal?: AbortSignal;
 }): Promise<DailyEditionAssemblyResult> {
   const {
     stories,
@@ -560,6 +562,7 @@ export async function assembleDailyEdition(params: {
     broadcastStyle,
     generateStory,
     onProgress,
+    signal,
   } = params;
 
   const editionId = `edition-${Date.now().toString(36)}`;
@@ -769,10 +772,15 @@ export async function assembleDailyEdition(params: {
         usedExactKeys,
         usedNearKeys,
         overrideArticle,
+        signal,
         onProgress: (stepMsg) => {
           onProgress?.(`Sujet ${storyNumber}/${targetStories.length} : ${stepMsg}`);
         },
       };
+
+      if (signal?.aborted) {
+        throw new OllamaCancelledError();
+      }
 
       const result = generateStory
         ? await generateStory(story, baseConfig, i, targetStories.length, storyOptions)
@@ -790,6 +798,9 @@ export async function assembleDailyEdition(params: {
         selectedCategories.push(tab.category);
       }
     } catch (err) {
+      if (isOllamaCancelledError(err) || signal?.aborted) {
+        throw new OllamaCancelledError();
+      }
       failedStories.push({
         story,
         index: i,

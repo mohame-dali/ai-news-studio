@@ -26,6 +26,7 @@ interface Props {
   onRemoveStory: (id: string) => void;
   onClearAll: () => void;
   onCreateEdition: () => void;
+  onCancelEdition?: () => void;
   generating: boolean;
   progressText?: string;
 }
@@ -59,6 +60,7 @@ export const EditionTray: FC<Props> = ({
   onRemoveStory,
   onClearAll,
   onCreateEdition,
+  onCancelEdition,
   generating,
   progressText,
 }) => {
@@ -276,17 +278,29 @@ export const EditionTray: FC<Props> = ({
           description="Chaque sujet généré démarre en statut « Script généré » et devra être relu et validé avant toute publication."
         />
 
-        <Button
-          type="primary"
-          size="large"
-          block
-          icon={generating ? <LoadingOutlined spin /> : <ThunderboltOutlined />}
-          disabled={selectedStories.length === 0 || generating}
-          onClick={onCreateEdition}
-          className="h-11 font-semibold"
-        >
-          {generating ? progressText || "Création de l'édition en cours..." : "Créer l'édition du jour"}
-        </Button>
+        <Flex vertical gap={8}>
+          <Button
+            type="primary"
+            size="large"
+            block
+            icon={generating ? <LoadingOutlined spin /> : <ThunderboltOutlined />}
+            disabled={selectedStories.length === 0 || generating}
+            onClick={onCreateEdition}
+            className="h-11 font-semibold"
+          >
+            {generating ? progressText || "Création de l'édition en cours..." : "Créer l'édition du jour"}
+          </Button>
+          {generating && onCancelEdition && (
+            <Button
+              size="middle"
+              block
+              onClick={onCancelEdition}
+              aria-label="Annuler la génération de l'édition"
+            >
+              Annuler
+            </Button>
+          )}
+        </Flex>
       </Flex>
     </Card>
   );

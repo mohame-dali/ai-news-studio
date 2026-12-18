@@ -54,6 +54,7 @@ import {
   generateScriptFromCombinedResearch,
   regenerateTabScriptForFormat,
 } from "@/lib/articleGenerator";
+import { isOllamaCancelledError } from "@/services/ollamaClient";
 import {
   editorialStylePresets,
   resolveEditorialStylePresetId,
@@ -94,6 +95,8 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSplitView, setIsSplitView] = useState(false);
   const [revocationNotice, setRevocationNotice] = useState<string | null>(null);
+  const [combinedGenerating, setCombinedGenerating] = useState(false);
+  const [combinedCancelNotice, setCombinedCancelNotice] = useState<string | null>(null);
   const [storageFailure, setStorageFailure] = useState<StoragePersistenceStatus | null>(() => {
     const last = getLastStoragePersistenceStatus();
     return last && !last.ok ? last : null;
@@ -103,6 +106,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const saveDebounceTimerRef = useRef<number | null>(null);
   const pendingSaveRef = useRef<{ id: string; tabs: Tab[] } | null>(null);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
+  const combinedGenAbortRef = useRef<AbortController | null>(null);
   const [form] = Form.useForm();
 
   const flushPendingSave = () => {
@@ -123,6 +127,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => {
+      combinedGenAbortRef.current?.abort();
       window.removeEventListener("beforeunload", handleBeforeUnload);
       flushPendingSave();
     };
@@ -668,21 +673,54 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     setTabs(nextTabs);
   };
 
+  const handleCancelCombinedScript = () => {
+    if (combinedGenAbortRef.current) {
+      combinedGenAbortRef.current.abort();
+      combinedGenAbortRef.current = null;
+    }
+    setCombinedGenerating(false);
+    setCombinedCancelNotice("Génération annulée. Votre script actuel reste intact et modifiable.");
+    message.info("Génération annulée.");
+  };
+
   const handleGenerateCombinedScript = async (targetStoryId: string) => {
     const currentTabs = getLatestTabsSnapshot();
     const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
     if (targetIdx < 0) return;
 
+    combinedGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    combinedGenAbortRef.current = controller;
+    setCombinedGenerating(true);
+    setCombinedCancelNotice(null);
+
     const targetTab = currentTabs[targetIdx];
     let generated: Awaited<ReturnType<typeof generateScriptFromCombinedResearch>>;
     try {
-      generated = await generateScriptFromCombinedResearch(targetTab);
+      generated = await generateScriptFromCombinedResearch(targetTab, {
+        signal: controller.signal,
+      });
     } catch (err) {
+      if (controller.signal.aborted || isOllamaCancelledError(err)) {
+        if (combinedGenAbortRef.current === controller) {
+          setCombinedCancelNotice("Génération annulée. Votre script actuel reste intact et modifiable.");
+        }
+        return;
+      }
       message.error(
         err instanceof Error
           ? err.message
           : "Impossible de générer le script combiné tant que le dossier n'est pas validé."
       );
+      return;
+    } finally {
+      if (combinedGenAbortRef.current === controller) {
+        combinedGenAbortRef.current = null;
+        setCombinedGenerating(false);
+      }
+    }
+
+    if (controller.signal.aborted) {
       return;
     }
 
@@ -1182,6 +1220,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 onGenerateCombinedScript={() =>
                                   handleGenerateCombinedScript(uniqueId)
                                 }
+                                isGeneratingCombined={combinedGenerating}
+                                onCancelCombinedScript={handleCancelCombinedScript}
+                                combinedCancelNotice={combinedCancelNotice}
+                                onDismissCombinedCancelNotice={() => setCombinedCancelNotice(null)}
                                 onChangeStoryFormatMode={(targetMode, action) =>
                                   handleChangeStoryFormatMode(uniqueId, targetMode, action)
                                 }

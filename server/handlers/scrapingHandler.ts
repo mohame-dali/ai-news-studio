@@ -36,6 +36,79 @@ import {
   normalizeCanonicalPublisher,
   selectPreferredClusterArticle,
 } from '../../src/lib/sourceIntelligence.ts';
+import { stripPrHype } from './newsHandler.ts';
+
+const HIDDEN_STYLE_RE = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)/i;
+
+/**
+ * Cleans structural chrome and hidden elements from untrusted HTML before extracting
+ * visible article paragraphs, applying stripPrHype while preserving numbers, quotes,
+ * and factual attribution.
+ */
+export function extractCleanDomParagraphs(html: string): string[] {
+  const $clean = cheerio.load(html);
+  $clean(
+    'script, style, noscript, iframe, svg, nav, header, footer, aside, .ad, .ads, .advertisement, .cookie-banner, .social-share, .share-buttons, .newsletter, .subscription-box'
+  ).remove();
+
+  // Strip explicitly hidden DOM nodes without removing valid visible elements
+  // (e.g., aria-hidden="false" or style="display: block").
+  $clean('[hidden]').remove();
+  $clean('[aria-hidden]').each((_, el) => {
+    const val = ($clean(el).attr('aria-hidden') || '').trim().toLowerCase();
+    if (val === 'true') {
+      $clean(el).remove();
+    }
+  });
+  $clean('[style]').each((_, el) => {
+    const styleAttr = $clean(el).attr('style') || '';
+    if (HIDDEN_STYLE_RE.test(styleAttr)) {
+      $clean(el).remove();
+    }
+  });
+
+  const domParagraphs: string[] = [];
+  const isBoilerplate = (text: string) => {
+    const lower = text.toLowerCase();
+    return (
+      lower.includes('cookie') ||
+      lower.includes('droits réservés') ||
+      lower.includes('abonn') ||
+      lower.includes('newsletter') ||
+      lower.includes('accepter et continuer') ||
+      lower.includes('politique de confidentialité')
+    );
+  };
+
+  const articleContainers = [
+    'article',
+    'main',
+    '[role="main"]',
+    '.article-body',
+    '.story-body',
+    '.post-content',
+    '.content-body',
+    '#article-body',
+    '.entry-content',
+  ];
+
+  for (const selector of articleContainers) {
+    if ($clean(selector).length > 0) {
+      $clean(selector)
+        .find('p')
+        .each((_, el) => {
+          const rawText = $clean(el).text().replace(/\s+/g, ' ').trim();
+          const text = stripPrHype(rawText);
+          if (text.length > 25 && !isBoilerplate(text) && !domParagraphs.includes(text)) {
+            domParagraphs.push(text);
+          }
+        });
+      if (domParagraphs.join('\n\n').length >= 200) break;
+    }
+  }
+
+  return domParagraphs;
+}
 
 export const NEWS_CATEGORIES = [
   'france',
@@ -2069,7 +2142,11 @@ export async function handleScrapingRequest(
           }
         });
 
-        const jsonLdCombined = Array.from(new Set(jsonLdTexts)).join('\n\n').trim();
+        const jsonLdCombined = Array.from(new Set(jsonLdTexts))
+          .map((t) => stripPrHype(t))
+          .filter(Boolean)
+          .join('\n\n')
+          .trim();
         if (jsonLdCombined.length >= 200) {
           content = jsonLdCombined;
           paragraphs = jsonLdCombined.split(/\n\s*\n/).filter(Boolean);
@@ -2080,49 +2157,7 @@ export async function handleScrapingRequest(
       }
 
       if (content.length < 200) {
-        const $clean = cheerio.load(html);
-        $clean(
-          'script, style, noscript, iframe, svg, nav, header, footer, aside, .ad, .ads, .advertisement, .cookie-banner, .social-share, .share-buttons, .newsletter, .subscription-box'
-        ).remove();
-
-        const domParagraphs: string[] = [];
-        const isBoilerplate = (text: string) => {
-          const lower = text.toLowerCase();
-          return (
-            lower.includes('cookie') ||
-            lower.includes('droits réservés') ||
-            lower.includes('abonn') ||
-            lower.includes('newsletter') ||
-            lower.includes('accepter et continuer') ||
-            lower.includes('politique de confidentialité')
-          );
-        };
-
-        const articleContainers = [
-          'article',
-          'main',
-          '[role="main"]',
-          '.article-body',
-          '.story-body',
-          '.post-content',
-          '.content-body',
-          '#article-body',
-          '.entry-content',
-        ];
-
-        for (const selector of articleContainers) {
-          if ($clean(selector).length > 0) {
-            $clean(selector)
-              .find('p')
-              .each((_, el) => {
-                const text = $clean(el).text().replace(/\s+/g, ' ').trim();
-                if (text.length > 25 && !isBoilerplate(text) && !domParagraphs.includes(text)) {
-                  domParagraphs.push(text);
-                }
-              });
-            if (domParagraphs.join('\n\n').length >= 200) break;
-          }
-        }
+        const domParagraphs = extractCleanDomParagraphs(html);
 
         const domCombined = domParagraphs.join('\n\n').trim();
         if (domCombined.length >= 200) {
