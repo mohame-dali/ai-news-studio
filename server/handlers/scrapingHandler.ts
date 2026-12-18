@@ -611,7 +611,7 @@ async function fetchWorldNewsRateLimited(
   url: string,
   apiKey: string,
   timeoutMs = 12000
-): Promise<Response> {
+): Promise<SafeFetchResponse> {
   const run = worldNewsRateLimitQueue.then(async () => {
     const now = Date.now();
     const waitMs = Math.max(0, worldNewsLastCallAt + WORLD_NEWS_MIN_INTERVAL_MS - now);
@@ -619,12 +619,18 @@ async function fetchWorldNewsRateLimited(
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
     worldNewsLastCallAt = Date.now();
-    const response = await fetch(url, {
+    const response = await fetchWithValidatedRedirects(url, {
+      method: 'GET',
       headers: {
         'x-api-key': apiKey,
         Accept: 'application/json',
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      allowedHosts: ['api.worldnewsapi.com'],
+      allowedPorts: [443],
+      maxRedirects: 3,
+      maxBytes: 4 * 1024 * 1024,
+      timeoutMs,
+      perHopTimeoutMs: timeoutMs,
     });
     updateQuotaFromHeaders(response.headers, response.status);
     return response;
@@ -791,7 +797,12 @@ async function fetchWorldNewsSearch(options: WorldNewsSearchOptions = {}): Promi
     }
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => '');
+      let errText = '';
+      try {
+        errText = response.text();
+      } catch {
+        errText = '';
+      }
       return {
         ok: false,
         configured: true,
@@ -1116,16 +1127,27 @@ export async function fetchMediastackNews(options: {
   endpoint.searchParams.set('sort', 'published_desc');
 
   try {
-    const response = await fetch(endpoint.toString(), {
+    const response = await fetchWithValidatedRedirects(endpoint.toString(), {
+      method: 'GET',
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(12000),
+      allowedHosts: ['api.mediastack.com'],
+      allowedPorts: [443],
+      maxRedirects: 3,
+      maxBytes: 4 * 1024 * 1024,
+      timeoutMs: 12_000,
+      perHopTimeoutMs: 12_000,
     });
 
     // Record every outbound authenticated Mediastack call against the monthly quota
     incrementMediastackUsage();
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => '');
+      let errText = '';
+      try {
+        errText = response.text();
+      } catch {
+        errText = '';
+      }
       return {
         ok: false,
         configured: true,

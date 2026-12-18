@@ -2366,9 +2366,15 @@ export async function searchEuropeanaServer(
       endpoint.searchParams.set('reusability', 'open');
     }
 
-    const res = await fetch(endpoint.toString(), {
+    const res = await fetchWithValidatedRedirects(endpoint.toString(), {
+      method: 'GET',
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(12000),
+      allowedHosts: ['api.europeana.eu'],
+      allowedPorts: [443],
+      maxRedirects: 3,
+      maxBytes: 4 * 1024 * 1024,
+      timeoutMs: 12_000,
+      perHopTimeoutMs: 12_000,
     });
 
     if (!res.ok) {

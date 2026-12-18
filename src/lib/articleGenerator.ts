@@ -1612,6 +1612,7 @@ export async function generateManuscriptFromInput(
         [hrMediaList, hrSubBeatLists] = await Promise.all([
           fetchMediaCollectionForSegments(title, sentences, content, {
             orientation: mediaOrientation,
+            editorialLayoutMode: resolvedEditorialLayoutMode,
             providers: options.mediaProviders,
             facts: normalizedFacts,
             visualRequirements: preliminaryHrPlan.requirements,
@@ -2454,6 +2455,7 @@ export async function generateManuscriptFromInput(
         [openverseMediaList, leJourSubBeatLists] = await Promise.all([
           fetchMediaCollectionForSegments(title, sentences, content, {
             orientation: mediaOrientation,
+            editorialLayoutMode: resolvedEditorialLayoutMode,
             providers: options.mediaProviders,
             facts: normalizedFacts,
             visualRequirements: preliminaryVisualPlan.requirements,
@@ -2948,6 +2950,7 @@ export async function generateManuscriptFromInput(
   try {
     openverseMediaList = await fetchMediaCollectionForSegments(title, sentences, content, {
       orientation: mediaOrientation,
+      editorialLayoutMode: resolvedEditorialLayoutMode,
       providers: options.mediaProviders,
       facts: normalizedFacts,
       visualRequirements: preliminaryVisualPlan.requirements,

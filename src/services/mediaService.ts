@@ -13,9 +13,16 @@ import {
   inferDocumentaryMediaRole,
   selectBestCandidateWithDeduplication,
 } from "@/lib/mediaIntelligence";
+import {
+  isMilitaryDefenseBeat,
+  rankVisualCandidatesDeterministic,
+  type RankedVisualCandidate,
+  type VisualRankerContext,
+} from "@/lib/visualRanker";
 import type {
   AiVisualStatus,
   AspectRatioPreset,
+  EditorialLayoutMode,
   EditionMediaDeduplicationWarning,
   MediaAsset,
   MediaCategory,
@@ -120,6 +127,11 @@ export interface MediaResult {
   artist?: string;
   downloadLocationUrl?: string;
   isGenericStock?: boolean;
+  rankerTier?: 1 | 2 | 3 | 4;
+  rankerScore?: number;
+  penalizedForSensitivity?: boolean;
+  sensitivePenalty?: number;
+  usedGenericFallbackQuery?: boolean;
 }
 
 const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
@@ -937,56 +949,502 @@ const FRENCH_STOP_WORDS = new Set([
   "qui", "que", "quoi", "dont", "où", "est", "sont", "ont", "fait", "faire", "ete", "été",
   "plus", "moins", "tres", "très", "bien", "apres", "après", "avant", "pendant", "depuis",
   "contre", "entre", "vers", "chez", "selon", "comme", "alors", "donc", "mais", "car", "ni",
+  "devant", "hors", "lors", "afin", "ainsi", "aussi", "meme", "même", "peut", "doit",
+  "etait", "était", "sera", "avoir", "etre", "être", "deux", "trois",
   "nous", "vous", "ils", "elles", "tout", "tous", "toute", "toutes", "autre", "autres",
   "france", "info", "direct", "actualite", "actualités", "journal", "video", "vidéo", "reportage",
   "edition", "dossier", "flash", "alerte", "live", "news",
 ]);
 
+const ARABIC_STOP_WORDS = new Set([
+  "في", "من", "على", "الى", "عن", "مع", "هذا", "هذه", "ذلك", "تلك", "التي", "الذي",
+  "الذين", "كما", "لكن", "او", "ان", "أن", "إلى", "ما", "لا", "لم", "لن", "قد", "بعد",
+  "قبل", "عند", "بين", "حول", "ضد", "نحو", "خلال", "منذ", "بسبب", "رغم", "ضمان",
+  "قال", "قالت", "أكد", "اكد", "أعلن", "اعلن", "اليوم", "امس", "غدا", "جديد", "جديدة",
+  "اخبار", "عاجل", "مباشر", "تقرير", "المزيد", "ايضا", "هناك", "هنا", "وهي", "وهو",
+]);
+
 /**
- * Extracts 2 to 3 strong topical keywords from the article title and text.
+ * Deterministic zero-dependency FR/AR -> EN news-topic dictionary for English-biased
+ * stock media APIs (Pexels, Pixabay, Unsplash, NASA). Keys must be normalized via
+ * `normalizeTopicLookupToken`.
  */
-export function extractKeywords(title: string, text: string = ""): string[] {
-  const combined = `${title} ${text.slice(0, 300)}`;
+const FR_AR_TO_EN_TOPIC_MAP: Record<string, string> = {
+  // Politics & Governance
+  politique: "politics",
+  parlement: "parliament",
+  parlementaire: "parliament",
+  election: "election",
+  elections: "elections",
+  electoral: "election",
+  scrutin: "voting",
+  gouvernement: "government",
+  gouvernemental: "government",
+  president: "president",
+  presidentiel: "president",
+  ministre: "minister",
+  ministere: "ministry",
+  senat: "senate",
+  assemblee: "parliament",
+  depute: "lawmaker",
+  loi: "legislation",
+  reforme: "reform",
+  vote: "vote",
+  democratie: "democracy",
+  سياسه: "politics",
+  برلمان: "parliament",
+  انتخاب: "election",
+  انتخابات: "elections",
+  حكومه: "government",
+  رييس: "president",
+  وزير: "minister",
+  قانون: "law",
+  تصويت: "vote",
+  مجلس: "parliament",
 
-  const tokens = combined
+  // Justice, Courts & Crime
+  tribunal: "courthouse",
+  proces: "trial",
+  justice: "justice",
+  judiciaire: "court",
+  juge: "judge",
+  magistrat: "judge",
+  cour: "courthouse",
+  verdict: "verdict",
+  jugement: "verdict",
+  avocat: "lawyer",
+  parquet: "prosecutor",
+  procureur: "prosecutor",
+  enquete: "investigation",
+  prison: "prison",
+  detention: "prison",
+  arrestation: "arrest",
+  fraude: "fraud",
+  corruption: "corruption",
+  crime: "crime",
+  criminel: "crime",
+  penal: "court",
+  محكمه: "courthouse",
+  محاكمه: "trial",
+  قضاء: "justice",
+  قاضي: "judge",
+  حكم: "verdict",
+  سجن: "prison",
+  اعتقال: "arrest",
+  فساد: "corruption",
+  جريمه: "crime",
+  تحقيق: "investigation",
+
+  // Economy, Finance & Energy
+  economie: "economy",
+  economique: "economy",
+  inflation: "inflation",
+  taux: "interest-rates",
+  marche: "stock-market",
+  marches: "stock-market",
+  bourse: "stock-market",
+  banque: "bank",
+  banques: "bank",
+  bancaire: "banking",
+  finance: "finance",
+  financier: "finance",
+  budget: "budget",
+  dette: "debt",
+  petrole: "oil",
+  gaz: "natural-gas",
+  energie: "energy",
+  electricite: "electricity",
+  nucleaire: "nuclear",
+  solaire: "solar-energy",
+  eolien: "wind-energy",
+  commerce: "trade",
+  industrie: "industry",
+  usine: "factory",
+  logement: "housing",
+  immobilier: "real-estate",
+  emploi: "employment",
+  chomage: "unemployment",
+  prix: "prices",
+  salaires: "wages",
+  croissance: "economic-growth",
+  tarif: "tariff",
+  douane: "customs",
+  اقتصاد: "economy",
+  تضخم: "inflation",
+  فائده: "interest-rates",
+  سوق: "market",
+  اسواق: "stock-market",
+  بنك: "bank",
+  مصرف: "bank",
+  نفط: "oil",
+  بترول: "oil",
+  غاز: "natural-gas",
+  طاقه: "energy",
+  كهرباء: "electricity",
+  ميزانيه: "budget",
+  ديون: "debt",
+  تجاره: "trade",
+  صناعه: "industry",
+
+  // Military & Defense
+  militaire: "military",
+  armee: "army",
+  defense: "defense",
+  missile: "missile",
+  missiles: "missiles",
+  drone: "drone",
+  drones: "drones",
+  navire: "warship",
+  fregate: "warship",
+  avion: "aircraft",
+  chasseur: "fighter-jet",
+  base: "airbase",
+  frontiere: "border",
+  frontieres: "border",
+  soldat: "soldiers",
+  soldats: "soldiers",
+  troupes: "troops",
+  guerre: "war",
+  frappe: "airstrike",
+  artillerie: "artillery",
+  radar: "radar",
+  جيش: "army",
+  عسكري: "military",
+  عسكريه: "military",
+  دفاع: "defense",
+  صاروخ: "missile",
+  صواريخ: "missiles",
+  طايره: "aircraft",
+  مسيره: "drone",
+  حدود: "border",
+  حرب: "war",
+  جنود: "soldiers",
+  اسطول: "navy",
+  سفينه: "warship",
+
+  // Tech, Cyber & Space
+  technologie: "technology",
+  numerique: "digital",
+  intelligence: "artificial-intelligence",
+  artificielle: "ai",
+  robot: "robot",
+  robots: "robotics",
+  robotique: "robotics",
+  cyber: "cybersecurity",
+  cyberattaque: "cybersecurity",
+  piratage: "cybersecurity",
+  espace: "space",
+  spatial: "space",
+  satellite: "satellite",
+  satellites: "satellites",
+  fusee: "rocket",
+  semiconducteur: "semiconductor",
+  puce: "microchip",
+  puces: "microchip",
+  donnees: "data",
+  logiciel: "software",
+  تكنولوجيا: "technology",
+  تقنيه: "technology",
+  ذكاء: "ai",
+  اصطناعي: "artificial-intelligence",
+  روبوت: "robot",
+  سيبراني: "cybersecurity",
+  فضاء: "space",
+  صاروخي: "rocket",
+  قمر: "satellite",
+  رقاقه: "microchip",
+  بيانات: "data",
+
+  // Diplomacy & International
+  diplomatie: "diplomacy",
+  diplomatique: "diplomacy",
+  sommet: "summit",
+  sanction: "sanctions",
+  sanctions: "sanctions",
+  traite: "treaty",
+  accord: "agreement",
+  cessez: "ceasefire",
+  treve: "ceasefire",
+  paix: "peace",
+  negociation: "negotiations",
+  negociations: "negotiations",
+  ambassade: "embassy",
+  alliance: "alliance",
+  coalition: "coalition",
+  دبلوماسيه: "diplomacy",
+  قمه: "summit",
+  عقوبات: "sanctions",
+  معاهده: "treaty",
+  اتفاق: "agreement",
+  هدنه: "ceasefire",
+  سلام: "peace",
+  مفاوضات: "negotiations",
+  سفاره: "embassy",
+  تحالف: "alliance",
+
+  // Protests, Security & Society
+  manifestation: "protest",
+  manifestations: "protest",
+  manifestant: "protest",
+  manifestants: "protest",
+  greve: "strike",
+  police: "police",
+  policier: "police",
+  securite: "security",
+  emeute: "riot",
+  syndicat: "union",
+  pompiers: "firefighters",
+  مظاهره: "protest",
+  مظاهرات: "protest",
+  احتجاج: "protest",
+  احتجاجات: "protest",
+  اضراب: "strike",
+  شرطه: "police",
+  امن: "security",
+
+  // Climate & Disasters
+  climat: "climate",
+  climatique: "climate",
+  inondation: "flood",
+  inondations: "flood",
+  seisme: "earthquake",
+  tremblement: "earthquake",
+  incendie: "wildfire",
+  incendies: "wildfire",
+  secheresse: "drought",
+  tempete: "storm",
+  ouragan: "hurricane",
+  canicule: "heatwave",
+  pollution: "pollution",
+  emissions: "emissions",
+  glacier: "glacier",
+  مناخ: "climate",
+  فيضان: "flood",
+  فيضانات: "flood",
+  زلزال: "earthquake",
+  حريق: "wildfire",
+  حرايق: "wildfire",
+  جفاف: "drought",
+  عاصفه: "storm",
+  اعصار: "hurricane",
+  تلوث: "pollution",
+
+  // Health & Transport
+  sante: "healthcare",
+  hopital: "hospital",
+  hopitaux: "hospital",
+  vaccin: "vaccine",
+  epidemie: "outbreak",
+  ferroviaire: "railway",
+  train: "train",
+  trains: "train",
+  aviation: "aviation",
+  aeroport: "airport",
+  port: "port",
+  autoroute: "highway",
+  صحه: "healthcare",
+  مستشفي: "hospital",
+  لقاح: "vaccine",
+  قطار: "train",
+  مطار: "airport",
+  ميناء: "port",
+};
+
+function isArabicToken(value: string): boolean {
+  return /[\u0600-\u06FF]/.test(value);
+}
+
+function normalizeTopicLookupToken(raw: string): string {
+  let clean = raw
+    .trim()
     .toLowerCase()
-    .replace(/[«»"'\(\)\[\],.;:!?\/\\]/g, " ")
-    .split(/\s+/)
-    .map((w) => w.trim())
-    .filter((w) => w.length > 3 && !FRENCH_STOP_WORDS.has(w) && !/^\d+$/.test(w));
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[أإآٱ]/g, "ا")
+    .replace(/ؤ/g, "و")
+    .replace(/ئ/g, "ي")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه")
+    .replace(/^['’`-]+|['’`-]+$/g, "");
+  // Strip Arabic conjunction + definite article ("وال") or definite article ("ال")
+  if (isArabicToken(clean)) {
+    if (clean.length > 5 && clean.startsWith("وال")) {
+      clean = clean.slice(3);
+    } else if (clean.length > 4 && clean.startsWith("ال")) {
+      clean = clean.slice(2);
+    }
+  }
+  return clean;
+}
 
-  const freqMap = new Map<string, number>();
-  tokens.forEach((t) => {
-    freqMap.set(t, (freqMap.get(t) || 0) + 1);
+function isProperNounToken(rawToken: string, normalized: string, tokenIndex: number): boolean {
+  if (!rawToken || isArabicToken(rawToken)) return false;
+  if (FR_AR_TO_EN_TOPIC_MAP[normalized]) return false;
+  if (FRENCH_STOP_WORDS.has(normalized)) return false;
+  // All-caps acronyms (BCE, OTAN, NASA, UE, ONU) or capitalized non-stop words
+  if (/^[A-Z]{2,}$/.test(rawToken)) return true;
+  if (tokenIndex > 0 && /^[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'-]{2,}$/.test(rawToken)) return true;
+  return false;
+}
+
+export interface ExtractedKeywordResult {
+  keywords: string[];
+  originalKeywords: string[];
+  stockKeywords: string[];
+  usedGenericFallbackQuery: boolean;
+}
+
+/**
+ * Extracts deterministic topical keywords with FR/AR -> EN mapping for English-biased
+ * stock APIs, preserving proper nouns intact and explicitly signaling generic fallback mode.
+ */
+export function extractKeywordsWithMeta(
+  title: string,
+  text: string = ""
+): ExtractedKeywordResult {
+  const combined = `${title} ${text.slice(0, 300)}`.trim();
+  const tokenize = (src: string) =>
+    src
+      .replace(/[«»"“”„()[\],.;:!?/\\|•—–]+/g, " ")
+      .replace(/\b(?:l|d|j|n|m|t|s|c|qu)['’]/gi, " ")
+      .split(/\s+/)
+      .map((w) => w.trim().replace(/^['’`-]+|['’`-]+$/g, ""))
+      .filter(Boolean);
+
+  const titleRawTokens = tokenize(title);
+  const allRawTokens = tokenize(combined);
+
+  const properNouns: string[] = [];
+  const properNounKeys = new Set<string>();
+  const englishMapped: string[] = [];
+  const englishMappedKeys = new Set<string>();
+  const originalTokens: string[] = [];
+  const originalKeys = new Set<string>();
+  const freqMap = new Map<string, { display: string; count: number; isMapped: boolean }>();
+
+  const pushUnique = (arr: string[], seen: Set<string>, value: string) => {
+    const key = normalizeTopicLookupToken(value);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    arr.push(value);
+  };
+
+  allRawTokens.forEach((rawToken, idx) => {
+    const norm = normalizeTopicLookupToken(rawToken);
+    if (!norm || /^\d+$/.test(norm)) return;
+    if (FRENCH_STOP_WORDS.has(norm) || ARABIC_STOP_WORDS.has(norm)) return;
+    if (norm.length < 3) return;
+    // Allow 3-char all-caps acronyms (BCE, ONU) and mapped 3-char nouns (gaz, loi, cpu, ai),
+    // but skip generic 3-char unmapped lowercase words.
+    const mapped = FR_AR_TO_EN_TOPIC_MAP[norm];
+    const isAcronym = /^[A-Z]{2,}$/.test(rawToken);
+    if (!mapped && !isAcronym && norm.length <= 3) return;
+
+    const isProper = isProperNounToken(rawToken, norm, idx);
+    if (isProper) {
+      pushUnique(properNouns, properNounKeys, rawToken);
+    }
+
+    const display = mapped || (isProper ? rawToken : norm);
+    const existing = freqMap.get(display.toLowerCase());
+    if (existing) {
+      existing.count += 1;
+    } else {
+      freqMap.set(display.toLowerCase(), { display, count: 1, isMapped: Boolean(mapped) });
+    }
   });
 
-  const titleTokens = title
-    .replace(/[«»"'\(\)\[\],.;:!?\/\\]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length > 3 && !FRENCH_STOP_WORDS.has(w.toLowerCase()));
+  // Prioritize title proper nouns & mapped English topical terms first
+  titleRawTokens.forEach((rawToken, idx) => {
+    const norm = normalizeTopicLookupToken(rawToken);
+    if (!norm || /^\d+$/.test(norm)) return;
+    if (FRENCH_STOP_WORDS.has(norm) || ARABIC_STOP_WORDS.has(norm)) return;
+    const mapped = FR_AR_TO_EN_TOPIC_MAP[norm];
+    const isProper = isProperNounToken(rawToken, norm, idx);
+    if (mapped) {
+      pushUnique(englishMapped, englishMappedKeys, mapped);
+      pushUnique(originalTokens, originalKeys, rawToken.toLowerCase());
+    } else if (isProper) {
+      pushUnique(englishMapped, englishMappedKeys, rawToken);
+      pushUnique(originalTokens, originalKeys, rawToken);
+    } else if (norm.length > 3) {
+      pushUnique(englishMapped, englishMappedKeys, norm);
+      pushUnique(originalTokens, originalKeys, rawToken.toLowerCase());
+    }
+  });
 
-  const prioritized: string[] = [];
+  // Add remaining body tokens sorted deterministically by (mapped first, freq desc, key asc)
+  const sortedBody = Array.from(freqMap.entries()).sort((a, b) => {
+    if (a[1].isMapped !== b[1].isMapped) return a[1].isMapped ? -1 : 1;
+    if (b[1].count !== a[1].count) return b[1].count - a[1].count;
+    return a[0].localeCompare(b[0]);
+  });
+  for (const [, entry] of sortedBody) {
+    if (englishMapped.length >= 4) break;
+    pushUnique(englishMapped, englishMappedKeys, entry.display);
+  }
+  for (const p of properNouns) {
+    if (englishMapped.length >= 4) break;
+    pushUnique(englishMapped, englishMappedKeys, p);
+  }
 
-  for (const t of titleTokens) {
-    const clean = t.toLowerCase();
-    if (!prioritized.includes(clean)) {
-      prioritized.push(clean);
-      if (prioritized.length >= 2) break;
+  // Re-ensure preserved proper nouns aren't crowded out of the top 4
+  const finalStockKeywords: string[] = [];
+  const finalSeen = new Set<string>();
+  const properKeys = new Set(properNouns.map((p) => normalizeTopicLookupToken(p)));
+  for (const tok of englishMapped) {
+    if (finalStockKeywords.length >= 4) break;
+    pushUnique(finalStockKeywords, finalSeen, tok);
+  }
+  for (const p of properNouns) {
+    const pKey = normalizeTopicLookupToken(p);
+    if (finalSeen.has(pKey)) continue;
+    if (finalStockKeywords.length < 4) {
+      pushUnique(finalStockKeywords, finalSeen, p);
+      continue;
+    }
+    // Prefer evicting an unmapped lowercase token, then the last non-proper-noun token
+    let replaceIdx = -1;
+    for (let j = finalStockKeywords.length - 1; j >= 0; j--) {
+      const k = normalizeTopicLookupToken(finalStockKeywords[j]);
+      if (!properKeys.has(k)) {
+        replaceIdx = j;
+        break;
+      }
+    }
+    if (replaceIdx >= 0) {
+      finalSeen.delete(normalizeTopicLookupToken(finalStockKeywords[replaceIdx]));
+      finalStockKeywords[replaceIdx] = p;
+      finalSeen.add(pKey);
     }
   }
 
-  const sortedByFreq = Array.from(freqMap.entries())
-    .sort((a, b) => b[1] - a[1])
-    .map(([w]) => w);
-
-  for (const w of sortedByFreq) {
-    if (!prioritized.includes(w)) {
-      prioritized.push(w);
-      if (prioritized.length >= 3) break;
-    }
+  if (finalStockKeywords.length === 0) {
+    return {
+      keywords: ["world", "news"],
+      originalKeywords: ["actualite", "monde"],
+      stockKeywords: ["world", "news"],
+      usedGenericFallbackQuery: true,
+    };
   }
 
-  return prioritized.length > 0 ? prioritized.slice(0, 3) : ["actualite", "monde"];
+  return {
+    keywords: finalStockKeywords.slice(0, 4),
+    originalKeywords:
+      originalTokens.length > 0 ? originalTokens.slice(0, 4) : finalStockKeywords.slice(0, 4),
+    stockKeywords: finalStockKeywords.slice(0, 4),
+    usedGenericFallbackQuery: false,
+  };
+}
+
+/**
+ * Extracts 2 to 4 deterministic topical keywords from the article title and text,
+ * mapping common French and Arabic news topics to English stock keywords while
+ * preserving proper nouns.
+ */
+export function extractKeywords(title: string, text: string = ""): string[] {
+  return extractKeywordsWithMeta(title, text).keywords;
 }
 
 /**
@@ -1395,6 +1853,8 @@ export interface SegmentMediaAcquisitionOptions {
   entityVaultManifest?: LocalEntityVaultManifest;
   usedExactKeys?: Set<string>;
   usedNearKeys?: Set<string>;
+  usedAssetKeys?: Set<string>;
+  editorialLayoutMode?: EditorialLayoutMode;
   continuityEntities?: string[];
   requireVerifiedLicense?: boolean;
   requireDocumentaryProof?: boolean;
@@ -1431,10 +1891,18 @@ export async function fetchMediaCollectionForSegments(
   options: SegmentMediaAcquisitionOptions = {}
 ): Promise<(MediaResult | null)[]> {
   const results: (MediaResult | null)[] = [];
-  const articleKeywords = extractKeywords(title, articleText);
+  const articleMeta = extractKeywordsWithMeta(title, articleText);
+  const articleKeywords = articleMeta.keywords;
   const { orientation, aspectRatio } = resolveMediaOrientationOptions(options);
   const usedExactKeys = options.usedExactKeys ?? new Set<string>();
   const usedNearKeys = options.usedNearKeys ?? new Set<string>();
+  const usedAssetKeys = options.usedAssetKeys ?? new Set<string>();
+  const preferredOrientation: VisualRankerContext["preferredOrientation"] =
+    options.editorialLayoutMode === "broadcast-split"
+      ? "landscape"
+      : orientation === "portrait"
+        ? "portrait"
+        : "landscape";
 
   const defaultContinuity =
     options.continuityEntities ||
@@ -1456,11 +1924,19 @@ export async function fetchMediaCollectionForSegments(
     }
 
     const sentence = sentences[i];
-    const sentenceKeywords = extractKeywords(sentence);
-    const fallbackQuery =
-      sentenceKeywords.length > 0
-        ? `${sentenceKeywords[0]} ${articleKeywords[0] || ""}`.trim()
-        : articleKeywords.join(" ");
+    const sentenceMeta = extractKeywordsWithMeta(sentence);
+    const sentenceKeywords = sentenceMeta.keywords;
+    const usedGenericFallbackQuery =
+      sentenceMeta.usedGenericFallbackQuery && articleMeta.usedGenericFallbackQuery;
+    if (usedGenericFallbackQuery) {
+      console.warn(
+        `[MediaService] Requête générique de repli utilisée pour le segment ${i + 1} (« world news »).`
+      );
+    }
+
+    const fallbackQuery = !sentenceMeta.usedGenericFallbackQuery
+      ? `${sentenceKeywords[0]} ${!articleMeta.usedGenericFallbackQuery ? articleKeywords[0] || "" : ""}`.trim()
+      : articleKeywords.join(" ");
 
     const segmentQueries = [
       ...(req?.searchQueries || []),
@@ -1483,7 +1959,39 @@ export async function fetchMediaCollectionForSegments(
       continue;
     }
 
-    const { selected, warning } = selectBestCandidateWithDeduplication(mediaList, {
+    const beatText = `${title} ${sentence}`.trim();
+    const rankerContext: VisualRankerContext = {
+      beatText,
+      isMilitaryOrDefenseBeat: isMilitaryDefenseBeat(beatText),
+      expectedEntities: entityNames,
+      preferredOrientation,
+      usedAssetKeys,
+    };
+
+    const rankedCandidates = rankVisualCandidatesDeterministic(mediaList, rankerContext);
+    if (rankedCandidates.length === 0) {
+      results.push(null);
+      continue;
+    }
+
+    const rankedByUrl = new Map<string, RankedVisualCandidate<MediaResult>>();
+    for (const rc of rankedCandidates) {
+      if (rc.item.url) {
+        rankedByUrl.set(rc.item.url.trim().toLowerCase(), rc);
+      }
+    }
+
+    const nonDuplicateRanked = rankedCandidates.filter((rc) => !rc.isDuplicate);
+    const unpenalizedNonDup = nonDuplicateRanked.filter((rc) => !rc.penalizedForSensitivity);
+    const candidatePoolForSelection = (
+      unpenalizedNonDup.length > 0
+        ? unpenalizedNonDup
+        : nonDuplicateRanked.length > 0
+          ? nonDuplicateRanked
+          : rankedCandidates
+    ).map((rc) => rc.item);
+
+    const { selected, warning } = selectBestCandidateWithDeduplication(candidatePoolForSelection, {
       queryTokens: [...sentenceKeywords, ...articleKeywords],
       segmentText: sentence,
       articleTitle: title,
@@ -1510,6 +2018,13 @@ export async function fetchMediaCollectionForSegments(
     chosenKeys.exactKeys.forEach((k) => usedExactKeys.add(k));
     chosenKeys.nearKeys.forEach((k) => usedNearKeys.add(k));
 
+    const rankedMeta = rankedByUrl.get(selected.item.url.trim().toLowerCase());
+    if (rankedMeta?.assetKey) {
+      usedAssetKeys.add(rankedMeta.assetKey);
+    } else if (chosenKeys.primaryKey) {
+      usedAssetKeys.add(chosenKeys.primaryKey);
+    }
+
     if (warning && options.deduplicationWarningsOut) {
       options.deduplicationWarningsOut.push(warning);
     }
@@ -1520,6 +2035,15 @@ export async function fetchMediaCollectionForSegments(
       mediaCategory: selected.evaluation.mediaCategory,
       mediaEvaluation: selected.evaluation,
       mediaRole: inferDocumentaryMediaRole(selected.item, options.facts, sentence),
+      ...(rankedMeta
+        ? {
+            rankerTier: rankedMeta.tier,
+            rankerScore: rankedMeta.score,
+            penalizedForSensitivity: rankedMeta.penalizedForSensitivity,
+            sensitivePenalty: rankedMeta.sensitivePenalty,
+          }
+        : {}),
+      ...(usedGenericFallbackQuery ? { usedGenericFallbackQuery: true } : {}),
     });
   }
 
