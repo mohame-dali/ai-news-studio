@@ -55,6 +55,8 @@ import {
 } from "@/lib/manuscriptProcessor";
 import { verifyCachedAiMediaSidecar } from "@/services/mediaService";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
+import { updateGenerationData } from "@/lib/storage";
+import { buildAppliedVideoSegmentUpdate } from "@/lib/videoModalUtils";
 import {
   hydrateSegmentBroll,
   removeSubBeatAssetOnSegment,
@@ -97,7 +99,7 @@ export const Segment: FC<SegmentProps> = ({
     width: "100%",
   };
 
-  const { setTabs } = useGlobalState();
+  const { setTabs, generationId } = useGlobalState();
   const form = Form.useFormInstance();
   const allMedia =
     form?.getFieldValue(["tabs", manuscriptIndex, "manuscript", "media"]) || [];
@@ -502,7 +504,7 @@ export const Segment: FC<SegmentProps> = ({
                   aiCandidates: nextCandidates,
                 });
               }}
-              onChange={(nextMedia) => {
+              onChange={(nextMedia, updatedSubBeatAssets) => {
                 const currentTab =
                   (form.getFieldValue(["tabs", manuscriptIndex]) as Tab | undefined) || watchedTab;
                 const baseSegment =
@@ -526,6 +528,27 @@ export const Segment: FC<SegmentProps> = ({
                   });
                   return;
                 }
+                if (nextMedia?.type === "video") {
+                  const appliedVideo = buildAppliedVideoSegmentUpdate({
+                    segment: baseSegment,
+                    videoPayload: nextMedia,
+                    subBeatAssets: updatedSubBeatAssets,
+                    tab: currentTab,
+                  });
+                  syncSegmentUpdate(appliedVideo.segment);
+                  const latestTabs = form.getFieldValue("tabs") as Tab[] | undefined;
+                  if (generationId && Array.isArray(latestTabs)) {
+                    updateGenerationData(generationId, latestTabs);
+                  }
+                  if (appliedVideo.missingSourceOrLicense) {
+                    message.warning(
+                      "Extrait vidéo appliqué, mais la source ou la licence est manquante pour certifier la Carte de Droits (P0-A)."
+                    );
+                  } else {
+                    message.success("Extrait vidéo appliqué et prévisualisation actualisée.");
+                  }
+                  return;
+                }
                 const applied = applyValidatedReplacementMediaToSegment(
                   baseSegment,
                   currentTab,
@@ -533,6 +556,10 @@ export const Segment: FC<SegmentProps> = ({
                   { confirmed: true }
                 );
                 syncSegmentUpdate(applied.segment);
+                const latestTabs = form.getFieldValue("tabs") as Tab[] | undefined;
+                if (generationId && Array.isArray(latestTabs)) {
+                  updateGenerationData(generationId, latestTabs);
+                }
               }}
             />
           </div>

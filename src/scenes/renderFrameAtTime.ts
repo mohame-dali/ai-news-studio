@@ -538,10 +538,22 @@ export function renderFrameAtTime(
     !isVideoMedia && mediaUrl && !isFallbackDataUrl
       ? loadedImages?.get(mediaUrl) ?? null
       : null;
+  const mainMediaPosterUrl =
+    isVideoMedia &&
+    activeMedia &&
+    "posterUrl" in activeMedia &&
+    typeof activeMedia.posterUrl === "string"
+      ? activeMedia.posterUrl.trim()
+      : "";
+  const posterImgElem =
+    mainMediaPosterUrl && !mainMediaPosterUrl.startsWith("data:image/svg+xml")
+      ? loadedImages?.get(mainMediaPosterUrl) ?? null
+      : null;
+  const effectiveImgElem = imgElem ?? posterImgElem;
 
   const hasRealExternalMedia = Boolean(
     (videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) ||
-      (imgElem && imgElem.naturalWidth > 0)
+      (effectiveImgElem && effectiveImgElem.naturalWidth > 0)
   );
 
   const parentReasoning = parentManuscript?.meta?.editorialIntelligence?.reasoning;
@@ -997,8 +1009,8 @@ export function renderFrameAtTime(
       }
     }
 
-    if (!drewSplitPrimary && imgElem && imgElem.naturalWidth > 0) {
-      drewSplitPrimary = drawCoverElementInRect(ctx, imgElem, viewportRect, {
+    if (!drewSplitPrimary && effectiveImgElem && effectiveImgElem.naturalWidth > 0) {
+      drewSplitPrimary = drawCoverElementInRect(ctx, effectiveImgElem, viewportRect, {
         kenBurnsScale: subBeat.kenBurnsScale,
         hotspot: renderSpec.hotspot,
         blurRegions: primaryBlurRegions,
@@ -1249,197 +1261,214 @@ export function renderFrameAtTime(
   // 3. Draw background media (Ken Burns + Hotspot + RGPD blur) OR unified procedural scene
   if (isGlobeOpenerActive && !isGlobeOpenerCrossfading) {
     drawGlobeOpenerOverlay();
-  } else if (
-    hasActiveMediaRender &&
-    videoElem &&
-    (videoElem.readyState >= 2 || videoElem.videoWidth > 0)
-  ) {
-    ctx.save();
-
-    let scale = styleTokens.kenBurns.baseScale + 0.01;
-    let transX = 0;
-    let transY = 0;
-    const vZoom = styleTokens.kenBurns.videoZoomDelta;
-    const vPan = styleTokens.kenBurns.videoPanRatio;
-
-    switch (seg.cameraMovement) {
-      case "zoom-in":
-        scale = 1.0 + progress * vZoom;
-        break;
-      case "zoom-out":
-        scale = 1.0 + vZoom - progress * vZoom;
-        break;
-      case "pan-left":
-        scale = 1.0 + vZoom * 0.67;
-        transX = (0.5 - progress) * (width * vPan);
-        break;
-      case "pan-right":
-        scale = 1.0 + vZoom * 0.67;
-        transX = -(0.5 - progress) * (width * vPan);
-        break;
-      case "pan-up":
-        scale = 1.0 + vZoom * 0.67;
-        transY = (0.5 - progress) * (height * vPan);
-        break;
-      case "pan-down":
-        scale = 1.0 + vZoom * 0.67;
-        transY = -(0.5 - progress) * (height * vPan);
-        break;
-      default:
-        scale = styleTokens.kenBurns.baseScale;
-    }
-
-    const totalScale = scale * renderSpec.hotspot.scale;
-    ctx.translate(width / 2 + transX, height / 2 + transY);
-    ctx.scale(totalScale, totalScale);
+  } else {
+    let drewClassicMedia = false;
 
     if (
-      syncVideoElementTime &&
-      videoElem.duration &&
-      Number.isFinite(videoElem.duration) &&
-      videoElem.duration > 0
+      hasActiveMediaRender &&
+      videoElem &&
+      (videoElem.readyState >= 2 || videoElem.videoWidth > 0)
     ) {
-      const targetVideoTime = segTime % videoElem.duration;
-      if (Math.abs(videoElem.currentTime - targetVideoTime) > 0.02) {
-        videoElem.currentTime = targetVideoTime;
+      ctx.save();
+
+      let scale = styleTokens.kenBurns.baseScale + 0.01;
+      let transX = 0;
+      let transY = 0;
+      const vZoom = styleTokens.kenBurns.videoZoomDelta;
+      const vPan = styleTokens.kenBurns.videoPanRatio;
+
+      switch (seg.cameraMovement) {
+        case "zoom-in":
+          scale = 1.0 + progress * vZoom;
+          break;
+        case "zoom-out":
+          scale = 1.0 + vZoom - progress * vZoom;
+          break;
+        case "pan-left":
+          scale = 1.0 + vZoom * 0.67;
+          transX = (0.5 - progress) * (width * vPan);
+          break;
+        case "pan-right":
+          scale = 1.0 + vZoom * 0.67;
+          transX = -(0.5 - progress) * (width * vPan);
+          break;
+        case "pan-up":
+          scale = 1.0 + vZoom * 0.67;
+          transY = (0.5 - progress) * (height * vPan);
+          break;
+        case "pan-down":
+          scale = 1.0 + vZoom * 0.67;
+          transY = -(0.5 - progress) * (height * vPan);
+          break;
+        default:
+          scale = styleTokens.kenBurns.baseScale;
+      }
+
+      const totalScale = scale * renderSpec.hotspot.scale;
+      ctx.translate(width / 2 + transX, height / 2 + transY);
+      ctx.scale(totalScale, totalScale);
+
+      if (
+        syncVideoElementTime &&
+        videoElem.duration &&
+        Number.isFinite(videoElem.duration) &&
+        videoElem.duration > 0
+      ) {
+        const targetVideoTime = segTime % videoElem.duration;
+        if (Math.abs(videoElem.currentTime - targetVideoTime) > 0.02) {
+          videoElem.currentTime = targetVideoTime;
+        }
+      }
+
+      const vW = videoElem.videoWidth || 1080;
+      const vH = videoElem.videoHeight || 1920;
+      const vidRatio = vW / vH;
+      const canvasRatio = width / height;
+      let renderW = width;
+      let renderH = height;
+
+      if (vidRatio > canvasRatio) {
+        renderW = height * vidRatio;
+      } else {
+        renderH = width / vidRatio;
+      }
+
+      const anchorX = (renderSpec.hotspot.x - 0.5) * renderW;
+      const anchorY = (renderSpec.hotspot.y - 0.5) * renderH;
+      const drawX = -renderW / 2 - anchorX * 0.35;
+      const drawY = -renderH / 2 - anchorY * 0.35;
+
+      try {
+        ctx.drawImage(videoElem, drawX, drawY, renderW, renderH);
+        const videoBlurRegions =
+          (activeMedia && "blurRegions" in activeMedia
+            ? activeMedia.blurRegions
+            : undefined) || seg.blurRegions;
+        drawBlurredRegions(
+          ctx,
+          videoElem,
+          drawX,
+          drawY,
+          renderW,
+          renderH,
+          videoBlurRegions
+        );
+        drewClassicMedia = true;
+      } catch {
+        drewClassicMedia = false;
+      }
+
+      ctx.restore();
+      if (drewClassicMedia) {
+        renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
       }
     }
 
-    const vW = videoElem.videoWidth || 1080;
-    const vH = videoElem.videoHeight || 1920;
-    const vidRatio = vW / vH;
-    const canvasRatio = width / height;
-    let renderW = width;
-    let renderH = height;
+    if (
+      !drewClassicMedia &&
+      hasActiveMediaRender &&
+      effectiveImgElem &&
+      effectiveImgElem.naturalWidth > 0
+    ) {
+      ctx.save();
 
-    if (vidRatio > canvasRatio) {
-      renderW = height * vidRatio;
-    } else {
-      renderH = width / vidRatio;
-    }
+      let scale = styleTokens.kenBurns.baseScale + 0.02;
+      let transX = 0;
+      let transY = 0;
+      let rotateRad = 0;
+      const iZoom = styleTokens.kenBurns.zoomDelta;
+      const iPan = styleTokens.kenBurns.panRatio;
+      const iRot = styleTokens.kenBurns.rotateDeg;
 
-    const anchorX = (renderSpec.hotspot.x - 0.5) * renderW;
-    const anchorY = (renderSpec.hotspot.y - 0.5) * renderH;
-    const drawX = -renderW / 2 - anchorX * 0.35;
-    const drawY = -renderH / 2 - anchorY * 0.35;
+      switch (seg.cameraMovement) {
+        case "zoom-in":
+          scale = 1.0 + progress * iZoom;
+          break;
+        case "zoom-out":
+          scale = 1.0 + iZoom - progress * iZoom;
+          break;
+        case "pan-left":
+          scale = 1.0 + iZoom * 0.67;
+          transX = (0.5 - progress) * (width * iPan);
+          break;
+        case "pan-right":
+          scale = 1.0 + iZoom * 0.67;
+          transX = -(0.5 - progress) * (width * iPan);
+          break;
+        case "pan-up":
+          scale = 1.0 + iZoom * 0.67;
+          transY = (0.5 - progress) * (height * iPan);
+          break;
+        case "pan-down":
+          scale = 1.0 + iZoom * 0.67;
+          transY = -(0.5 - progress) * (height * iPan);
+          break;
+        case "zoom-rotate-left":
+          scale = 1.0 + progress * (iZoom * 0.8);
+          rotateRad = (-progress * iRot * Math.PI) / 180;
+          break;
+        case "zoom-rotate-right":
+          scale = 1.0 + progress * (iZoom * 0.8);
+          rotateRad = (progress * iRot * Math.PI) / 180;
+          break;
+        default:
+          scale = styleTokens.kenBurns.baseScale;
+      }
 
-    try {
-      ctx.drawImage(videoElem, drawX, drawY, renderW, renderH);
-      const videoBlurRegions =
+      const totalScale = scale * renderSpec.hotspot.scale;
+      ctx.translate(width / 2 + transX, height / 2 + transY);
+      if (rotateRad !== 0) {
+        ctx.rotate(rotateRad);
+      }
+      ctx.scale(totalScale, totalScale);
+
+      const imgRatio = effectiveImgElem.naturalWidth / effectiveImgElem.naturalHeight;
+      const canvasRatio = width / height;
+      let renderW = width;
+      let renderH = height;
+
+      if (imgRatio > canvasRatio) {
+        renderW = height * imgRatio;
+      } else {
+        renderH = width / imgRatio;
+      }
+
+      const anchorX = (renderSpec.hotspot.x - 0.5) * renderW;
+      const anchorY = (renderSpec.hotspot.y - 0.5) * renderH;
+      const drawX = -renderW / 2 - anchorX * 0.35;
+      const drawY = -renderH / 2 - anchorY * 0.35;
+
+      ctx.drawImage(effectiveImgElem, drawX, drawY, renderW, renderH);
+
+      const imgBlurRegions =
         (activeMedia && "blurRegions" in activeMedia
           ? activeMedia.blurRegions
           : undefined) || seg.blurRegions;
       drawBlurredRegions(
         ctx,
-        videoElem,
+        effectiveImgElem,
         drawX,
         drawY,
         renderW,
         renderH,
-        videoBlurRegions
+        imgBlurRegions
       );
-    } catch {
-      // Silent fallback if cross-origin prevents reading video pixels
+
+      ctx.restore();
+      drewClassicMedia = true;
+      renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
     }
 
-    ctx.restore();
-    renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
-  } else if (hasActiveMediaRender && imgElem && imgElem.naturalWidth > 0) {
-    ctx.save();
-
-    let scale = styleTokens.kenBurns.baseScale + 0.02;
-    let transX = 0;
-    let transY = 0;
-    let rotateRad = 0;
-    const iZoom = styleTokens.kenBurns.zoomDelta;
-    const iPan = styleTokens.kenBurns.panRatio;
-    const iRot = styleTokens.kenBurns.rotateDeg;
-
-    switch (seg.cameraMovement) {
-      case "zoom-in":
-        scale = 1.0 + progress * iZoom;
-        break;
-      case "zoom-out":
-        scale = 1.0 + iZoom - progress * iZoom;
-        break;
-      case "pan-left":
-        scale = 1.0 + iZoom * 0.67;
-        transX = (0.5 - progress) * (width * iPan);
-        break;
-      case "pan-right":
-        scale = 1.0 + iZoom * 0.67;
-        transX = -(0.5 - progress) * (width * iPan);
-        break;
-      case "pan-up":
-        scale = 1.0 + iZoom * 0.67;
-        transY = (0.5 - progress) * (height * iPan);
-        break;
-      case "pan-down":
-        scale = 1.0 + iZoom * 0.67;
-        transY = -(0.5 - progress) * (height * iPan);
-        break;
-      case "zoom-rotate-left":
-        scale = 1.0 + progress * (iZoom * 0.8);
-        rotateRad = (-progress * iRot * Math.PI) / 180;
-        break;
-      case "zoom-rotate-right":
-        scale = 1.0 + progress * (iZoom * 0.8);
-        rotateRad = (progress * iRot * Math.PI) / 180;
-        break;
-      default:
-        scale = styleTokens.kenBurns.baseScale;
+    if (!drewClassicMedia) {
+      renderVisualSceneFrame(
+        ctx,
+        resolvedScene || {
+          type: "actu-direct",
+          provenance: isActiveAiMedia ? "AI_RECONSTRUCTION" : "ORIGINAL_GRAPHIC",
+        },
+        sceneContext
+      );
     }
-
-    const totalScale = scale * renderSpec.hotspot.scale;
-    ctx.translate(width / 2 + transX, height / 2 + transY);
-    if (rotateRad !== 0) {
-      ctx.rotate(rotateRad);
-    }
-    ctx.scale(totalScale, totalScale);
-
-    const imgRatio = imgElem.naturalWidth / imgElem.naturalHeight;
-    const canvasRatio = width / height;
-    let renderW = width;
-    let renderH = height;
-
-    if (imgRatio > canvasRatio) {
-      renderW = height * imgRatio;
-    } else {
-      renderH = width / imgRatio;
-    }
-
-    const anchorX = (renderSpec.hotspot.x - 0.5) * renderW;
-    const anchorY = (renderSpec.hotspot.y - 0.5) * renderH;
-    const drawX = -renderW / 2 - anchorX * 0.35;
-    const drawY = -renderH / 2 - anchorY * 0.35;
-
-    ctx.drawImage(imgElem, drawX, drawY, renderW, renderH);
-
-    const imgBlurRegions =
-      (activeMedia && "blurRegions" in activeMedia
-        ? activeMedia.blurRegions
-        : undefined) || seg.blurRegions;
-    drawBlurredRegions(
-      ctx,
-      imgElem,
-      drawX,
-      drawY,
-      renderW,
-      renderH,
-      imgBlurRegions
-    );
-
-    ctx.restore();
-    renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
-  } else {
-    renderVisualSceneFrame(
-      ctx,
-      resolvedScene || {
-        type: "actu-direct",
-        provenance: isActiveAiMedia ? "AI_RECONSTRUCTION" : "ORIGINAL_GRAPHIC",
-      },
-      sceneContext
-    );
   }
 
   if (isGlobeOpenerCrossfading) {

@@ -40,6 +40,17 @@ export const OPEN_SOURCE_MEDIA_ALLOWED_HOSTS = [
   'api.pexels.com',
 ] as const;
 
+export const MEDIA_PROXY_ALLOWED_HOSTS = [
+  ...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS,
+  'videos.pexels.com',
+  'images.pexels.com',
+  'cdn.pixabay.com',
+  'pixabay.com',
+  'vod-progressive.akamaized.net',
+  'images.unsplash.com',
+  'api.openverse.org',
+] as const;
+
 export type MediaProvenance =
   | 'VERIFIED_PRESS'
   | 'PUBLIC_DATA'
@@ -2270,6 +2281,119 @@ export async function handleMediaRequest(
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ success: true, providers: getMediaProvidersStatus() }));
     return true;
+  }
+
+  if (fullUrl.pathname === '/api/media/proxy') {
+    if (req.method !== 'GET') {
+      sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
+      return true;
+    }
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'media-proxy',
+        getConfiguredHourlyQuota('MEDIA_PROXY_RATE_LIMIT_PER_HOUR', 240)
+      )
+    ) {
+      return true;
+    }
+
+    const rawTarget = (fullUrl.searchParams.get('url') || '').trim();
+    if (!rawTarget) {
+      sendJsonError(res, 400, 'Paramètre url manquant.');
+      return true;
+    }
+
+    let parsedTarget: URL;
+    try {
+      parsedTarget = new URL(rawTarget);
+    } catch {
+      sendJsonError(res, 400, 'URL média invalide.');
+      return true;
+    }
+
+    if (parsedTarget.protocol !== 'https:') {
+      sendJsonError(res, 403, 'Seules les URL HTTPS autorisées sont relayées.');
+      return true;
+    }
+
+    if (
+      !MEDIA_PROXY_ALLOWED_HOSTS.includes(
+        parsedTarget.hostname.toLowerCase() as (typeof MEDIA_PROXY_ALLOWED_HOSTS)[number]
+      )
+    ) {
+      sendJsonError(
+        res,
+        403,
+        'Domaine média non autorisé sur le proxy sécurisé.'
+      );
+      return true;
+    }
+
+    try {
+      const rangeHeader =
+        typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/i.test(req.headers.range.trim())
+          ? req.headers.range.trim()
+          : undefined;
+      const upstream = await fetchWithValidatedRedirects(parsedTarget.toString(), {
+        method: 'GET',
+        allowedPorts: [443],
+        allowedHosts: [...MEDIA_PROXY_ALLOWED_HOSTS],
+        maxRedirects: 5,
+        maxBytes: 40 * 1024 * 1024,
+        timeoutMs: 25_000,
+        perHopTimeoutMs: 10_000,
+        headers: rangeHeader
+          ? { Range: rangeHeader, Accept: 'video/*,image/*,*/*' }
+          : { Accept: 'video/*,image/*,*/*' },
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        sendJsonError(res, 502, `Flux média distant indisponible (HTTP ${upstream.status}).`);
+        return true;
+      }
+
+      const contentType = (upstream.headers.get('content-type') || 'application/octet-stream')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (
+        !contentType.startsWith('video/') &&
+        !contentType.startsWith('image/') &&
+        contentType !== 'application/octet-stream' &&
+        contentType !== 'application/ogg'
+      ) {
+        sendJsonError(res, 415, 'Type MIME distant non pris en charge par le proxy média.');
+        return true;
+      }
+
+      res.statusCode = upstream.status === 206 ? 206 : 200;
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Content-Length', String(upstream.body.byteLength));
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) {
+        res.setHeader('Content-Range', contentRange);
+      }
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      if (acceptRanges) {
+        res.setHeader('Accept-Ranges', acceptRanges);
+      }
+      res.end(upstream.body);
+      return true;
+    } catch (err) {
+      if (err instanceof SafeFetchError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      sendJsonError(res, 502, 'Erreur de récupération sécurisée du média distant.');
+      return true;
+    }
   }
 
   if (fullUrl.pathname === '/api/media/unsplash/download') {

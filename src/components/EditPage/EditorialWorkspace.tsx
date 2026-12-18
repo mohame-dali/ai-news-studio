@@ -415,7 +415,7 @@ export const EditorialWorkspace: FC<Props> = ({
   };
 
   return (
-    <div className="mb-4 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl p-3 shadow-xs">
+    <div className="mb-4 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl p-3 shadow-xs min-w-0 max-w-full overflow-hidden">
       {/* Top Editorial Toolbar */}
       <Flex justify="space-between" align="center" wrap="wrap" gap="small">
         <Flex align="center" gap="small" wrap="wrap">
@@ -1119,10 +1119,10 @@ export const EditorialWorkspace: FC<Props> = ({
         </Row>
 
         {hookVariants.length > 1 && (
-          <div className="p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/70 space-y-1.5">
-            <Flex justify="space-between" align="center" wrap="wrap" gap="small">
-              <Space size={6}>
-                <ThunderboltOutlined className="text-amber-600" />
+          <div className="hook-variant-card p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/70 space-y-1.5 min-w-0 max-w-full overflow-hidden">
+            <Flex justify="space-between" align="center" wrap="wrap" gap="small" className="min-w-0">
+              <Space size={6} className="min-w-0">
+                <ThunderboltOutlined className="text-amber-600 shrink-0" />
                 <Text strong className="text-[11px] uppercase tracking-wider text-amber-900 dark:text-amber-200">
                   Variantes d&apos;accroche A/B (0–3s)
                 </Text>
@@ -1131,7 +1131,7 @@ export const EditorialWorkspace: FC<Props> = ({
                 Basculez en 1 clic l&apos;accroche d&apos;ouverture du sujet
               </Text>
             </Flex>
-            <Flex vertical gap={4}>
+            <Flex vertical gap={4} className="min-w-0 w-full max-w-full">
               {hookVariants.map((variant, vIdx) => {
                 const isActive = firstSegment?.text?.trim() === variant.trim();
                 const letter = String.fromCharCode(65 + vIdx);
@@ -1142,10 +1142,20 @@ export const EditorialWorkspace: FC<Props> = ({
                     type={isActive ? "primary" : "default"}
                     disabled={currentStatus === "approved"}
                     onClick={() => onSelectHookVariant?.(variant)}
-                    className="text-left justify-start h-auto py-1 px-2.5 whitespace-normal"
+                    className="hook-variant-btn w-full max-w-full min-w-0 text-left justify-start h-auto py-1.5 px-2.5 whitespace-normal break-words"
+                    style={{
+                      width: "100%",
+                      maxWidth: "100%",
+                      minWidth: 0,
+                      height: "auto",
+                      whiteSpace: "normal",
+                      wordBreak: "break-word",
+                      overflowWrap: "anywhere",
+                      textAlign: "left",
+                    }}
                   >
-                    <span className="font-bold mr-1.5">Accroche {letter} :</span>
-                    <span>{variant}</span>
+                    <span className="font-bold mr-1.5 shrink-0">Accroche {letter} :</span>
+                    <span className="min-w-0 whitespace-normal break-words">{variant}</span>
                   </Button>
                 );
               })}

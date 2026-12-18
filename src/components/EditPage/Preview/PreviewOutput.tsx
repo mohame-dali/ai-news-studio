@@ -26,6 +26,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
   const [error, setError] = useState<string | null>(null);
   const [previewType, setPreviewType] = useState<"Vertical" | "Horizontal">("Vertical");
   const [downloadOpen, setDownloadOpen] = useState(false);
+  const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
 
   const {
     config: { config },
@@ -103,6 +104,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
 
   const updatePreview = async () => {
     await fetchData(true);
+    setPreviewRefreshKey((k) => k + 1);
     if (generationId) {
       updateGenerationData(generationId, tabs);
       message.success(fr.preview.updatedAndSaved);
@@ -155,6 +157,8 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
             manuscripts={processedManuscripts || []}
             playerConfig={playerConfig}
             defaultVoice={config?.people?.default?.voice}
+            editionKey={generationId}
+            refreshKey={previewRefreshKey}
             onAudioBuffersMeasured={handleAudioBuffersMeasured}
             style={{
               maxHeight: previewType === "Vertical" ? "75vh" : "50vh",

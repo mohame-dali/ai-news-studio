@@ -177,7 +177,7 @@ export const EditConfig: FC = () => {
   };
 
   return (
-    <Card title={fr.config.panelTitle} className="w-full">
+    <Card title={fr.config.panelTitle} className="w-full min-w-0 max-w-full overflow-hidden">
       <Tabs
         defaultActiveKey="json"
         items={[
@@ -185,8 +185,8 @@ export const EditConfig: FC = () => {
             key: "json",
             label: fr.config.jsonTab,
             children: (
-              <Flex vertical gap="middle">
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <Flex vertical gap="middle" className="min-w-0 max-w-full">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2.5 min-w-0 max-w-full overflow-hidden">
                   <Flex justify="space-between" align="center" wrap="wrap" gap="small">
                     <span className="text-xs font-semibold flex items-center gap-1.5">
                       <BgColorsOutlined className="text-indigo-600" /> Style visuel éditorial (player.stylePreset)

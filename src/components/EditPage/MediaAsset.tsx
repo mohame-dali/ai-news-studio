@@ -1,6 +1,13 @@
 import React, { FC, useEffect, useRef, useState } from "react";
 import { Button, Dropdown, MenuProps, Space, Tooltip } from "antd";
-import { AiImageCandidate, MediaAssetType, SegmentType, Tab } from "@/types";
+import type {
+  AiImageCandidate,
+  MediaAsset as StockMediaAsset,
+  MediaAssetType,
+  SegmentType,
+  Tab,
+} from "@/types";
+import { buildMediaProxyUrl } from "@/lib/videoModalUtils";
 import {
   CaretRightOutlined,
   DownOutlined,
@@ -20,7 +27,7 @@ import { fr } from "@/lib/i18n";
 
 interface Props {
   value?: MediaAssetType;
-  onChange?: (value?: MediaAssetType) => void;
+  onChange?: (value?: MediaAssetType, updatedSubBeatAssets?: StockMediaAsset[]) => void;
   allMedia?: MediaAssetType[];
   editable?: boolean;
   segment?: SegmentType;
@@ -46,6 +53,7 @@ export const MediaAsset: FC<Props> = ({
   const [isEditAssetOpen, setIsEditAssetOpen] = useState(false);
   const [addType, setAddType] = useState<string | null>(null);
   const [hasVideoError, setHasVideoError] = useState(false);
+  const [triedProxyFallback, setTriedProxyFallback] = useState(false);
   const [hasImageError, setHasImageError] = useState(false);
   const [isVideoReady, setIsVideoReady] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -56,6 +64,7 @@ export const MediaAsset: FC<Props> = ({
 
   useEffect(() => {
     setHasVideoError(false);
+    setTriedProxyFallback(false);
     setHasImageError(false);
     setIsVideoReady(false);
     setIsPlaying(false);
@@ -138,12 +147,15 @@ export const MediaAsset: FC<Props> = ({
           )}
           <video
             ref={videoRef}
-            src={preview.videoSrc}
+            src={
+              triedProxyFallback
+                ? buildMediaProxyUrl(mediaUrlKey) || preview.videoSrc
+                : preview.videoSrc
+            }
             poster={preview.posterUrl}
             preload="metadata"
             muted
             playsInline
-            crossOrigin="anonymous"
             className={`relative z-[1] w-full h-full object-cover transition-opacity duration-200 ${
               isVideoReady || preview.posterUrl ? "opacity-100" : "opacity-0"
             }`}
@@ -154,6 +166,11 @@ export const MediaAsset: FC<Props> = ({
             onPause={() => setIsPlaying(false)}
             onEnded={() => setIsPlaying(false)}
             onError={() => {
+              if (!triedProxyFallback && buildMediaProxyUrl(mediaUrlKey)) {
+                setTriedProxyFallback(true);
+                setIsVideoReady(false);
+                return;
+              }
               setHasVideoError(true);
               setIsVideoReady(false);
               setIsPlaying(false);
@@ -259,8 +276,8 @@ export const MediaAsset: FC<Props> = ({
           tab={tab}
           initialSearchQuery={initialSearchQuery}
           onClose={closeEditModal}
-          onSave={(asset) => {
-            onChange(asset);
+          onSave={(asset, updatedSubBeatAssets) => {
+            onChange(asset, updatedSubBeatAssets);
             closeEditModal();
           }}
           alternativeMedia={allMedia}

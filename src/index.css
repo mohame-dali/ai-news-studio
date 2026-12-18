@@ -5,3 +5,32 @@ html, body, #root {
   margin: 0;
   padding: 0;
 }
+
+.hook-variant-card {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.hook-variant-btn.ant-btn {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto !important;
+  min-height: 32px;
+  white-space: normal !important;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  text-align: left;
+  justify-content: flex-start;
+  align-items: flex-start;
+  display: flex;
+}
+
+.hook-variant-btn.ant-btn > span {
+  white-space: normal !important;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  text-align: left;
+}

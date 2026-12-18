@@ -104,19 +104,16 @@ export const sampleNewsStories: Record<string, ManuscriptType> = {
           },
         ],
         mainMedia: {
-          type: "video",
-          url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4",
+          type: "image",
+          url: "https://images.unsplash.com/photo-1518837695005-2083093ee35b?auto=format&fit=crop&w=1200&q=80",
           byline: "Mission Océanographique Internationale",
-          description: "Navire de recherche polaire manœuvrant en haute mer",
-          startFrom: 1,
-          endAt: 7,
-          videoAsset: {
-            id: "video-glider-deploy",
-            title: "Déploiement des sondes océanographiques",
-            duration: 15,
-            streamUrls: {
-              mp4: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4",
-            },
+          source: "Unsplash",
+          license: "Unsplash License",
+          licenseValidated: true,
+          description: "Navire et courants océaniques en haute mer polaire",
+          imageAsset: {
+            id: "ocean-glider-deploy",
+            size: { width: 1200, height: 800 },
           },
         },
         start: 9.6,

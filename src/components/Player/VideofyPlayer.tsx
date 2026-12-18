@@ -9,6 +9,10 @@ import {
   rescaleSegmentAudioAlignment,
   wordCuesToTimedWords,
 } from "@/lib/wordHighlight";
+import {
+  buildMediaProxyUrl,
+  clampPreviewTimestamp,
+} from "@/lib/videoModalUtils";
 import { createSceneGeometryCache } from "@/scenes/registry";
 import {
   getMediaAssetUrl,
@@ -45,6 +49,8 @@ interface Props {
   height?: number;
   playerConfig?: PlayerConfig;
   defaultVoice?: string;
+  editionKey?: string | null;
+  refreshKey?: number;
   style?: React.CSSProperties;
   voice?: boolean;
   backgroundMusic?: boolean;
@@ -58,6 +64,8 @@ export const VideofyPlayer: React.FC<Props> = ({
   height = 1920,
   playerConfig,
   defaultVoice,
+  editionKey,
+  refreshKey,
   style,
   voice = true,
   backgroundMusic = true,
@@ -217,64 +225,95 @@ export const VideofyPlayer: React.FC<Props> = ({
       img.src = url;
     };
 
+    const preloadVideoWithFallback = (targetUrl: string) => {
+      if (loadedVideosRef.current.has(targetUrl)) return;
+      loadedVideosRef.current.set(targetUrl, null);
+      const video = document.createElement("video");
+      video.crossOrigin = "anonymous";
+      video.muted = true;
+      video.playsInline = true;
+      video.loop = true;
+      video.preload = "auto";
+      video.src = targetUrl;
+      const onReady = (readyVideo: HTMLVideoElement) => {
+        loadedVideosRef.current.set(targetUrl, readyVideo);
+        bump();
+      };
+      video.addEventListener("loadeddata", () => onReady(video), { once: true });
+      video.addEventListener("canplay", () => onReady(video), { once: true });
+      video.addEventListener(
+        "error",
+        () => {
+          const fallback = document.createElement("video");
+          fallback.muted = true;
+          fallback.playsInline = true;
+          fallback.loop = true;
+          fallback.preload = "auto";
+          fallback.src = targetUrl;
+          fallback.addEventListener("loadeddata", () => onReady(fallback), { once: true });
+          fallback.addEventListener(
+            "error",
+            () => {
+              const proxiedUrl = buildMediaProxyUrl(targetUrl);
+              if (!proxiedUrl) return;
+              const proxiedVideo = document.createElement("video");
+              proxiedVideo.muted = true;
+              proxiedVideo.playsInline = true;
+              proxiedVideo.loop = true;
+              proxiedVideo.preload = "auto";
+              proxiedVideo.src = proxiedUrl;
+              proxiedVideo.addEventListener(
+                "loadeddata",
+                () => onReady(proxiedVideo),
+                { once: true }
+              );
+              proxiedVideo.load();
+            },
+            { once: true }
+          );
+          fallback.load();
+        },
+        { once: true }
+      );
+      video.load();
+    };
+
     for (const m of manuscripts || []) {
       for (const seg of m?.segments || []) {
         const media =
           getRenderedMedia(seg)[0] ??
           (!isVectorOrDataScene(seg) ? seg.mainMedia : undefined);
         const mediaUrl = getMediaAssetUrl(media);
-        if (!mediaUrl || mediaUrl.startsWith("data:image/svg+xml")) continue;
+        if (mediaUrl && !mediaUrl.startsWith("data:image/svg+xml")) {
+          const isVideo =
+            media?.type === "video" ||
+            mediaUrl.includes(".mp4") ||
+            mediaUrl.includes(".webm");
 
-        const isVideo =
-          media?.type === "video" ||
-          mediaUrl.includes(".mp4") ||
-          mediaUrl.includes(".webm");
-
-        if (isVideo) {
-          if (!loadedVideosRef.current.has(mediaUrl)) {
-            loadedVideosRef.current.set(mediaUrl, null);
-            const video = document.createElement("video");
-            video.crossOrigin = "anonymous";
-            video.muted = true;
-            video.playsInline = true;
-            video.loop = true;
-            video.preload = "auto";
-            video.src = mediaUrl;
-            const onReady = () => {
-              loadedVideosRef.current.set(mediaUrl, video);
+          if (isVideo) {
+            preloadVideoWithFallback(mediaUrl);
+            const mainPosterUrl =
+              media && "posterUrl" in media && typeof media.posterUrl === "string"
+                ? media.posterUrl.trim()
+                : "";
+            if (
+              mainPosterUrl &&
+              !mainPosterUrl.startsWith("data:image/svg+xml") &&
+              !loadedImagesRef.current.has(mainPosterUrl)
+            ) {
+              loadedImagesRef.current.set(mainPosterUrl, null);
+              loadImg(mainPosterUrl, (img) => {
+                loadedImagesRef.current.set(mainPosterUrl, img);
+                bump();
+              });
+            }
+          } else if (!loadedImagesRef.current.has(mediaUrl)) {
+            loadedImagesRef.current.set(mediaUrl, null);
+            loadImg(mediaUrl, (img) => {
+              loadedImagesRef.current.set(mediaUrl, img);
               bump();
-            };
-            video.addEventListener("loadeddata", onReady, { once: true });
-            video.addEventListener("canplay", onReady, { once: true });
-            video.addEventListener(
-              "error",
-              () => {
-                const fallback = document.createElement("video");
-                fallback.muted = true;
-                fallback.playsInline = true;
-                fallback.loop = true;
-                fallback.preload = "auto";
-                fallback.src = mediaUrl;
-                fallback.addEventListener(
-                  "loadeddata",
-                  () => {
-                    loadedVideosRef.current.set(mediaUrl, fallback);
-                    bump();
-                  },
-                  { once: true }
-                );
-                fallback.load();
-              },
-              { once: true }
-            );
-            video.load();
+            });
           }
-        } else if (!loadedImagesRef.current.has(mediaUrl)) {
-          loadedImagesRef.current.set(mediaUrl, null);
-          loadImg(mediaUrl, (img) => {
-            loadedImagesRef.current.set(mediaUrl, img);
-            bump();
-          });
         }
         const subAssets = seg.subBeatAssets || [];
         for (const sub of subAssets) {
@@ -285,44 +324,7 @@ export const VideofyPlayer: React.FC<Props> = ({
             subUrl.includes(".mp4") ||
             subUrl.includes(".webm");
           if (isSubVideo) {
-            if (!loadedVideosRef.current.has(subUrl)) {
-              loadedVideosRef.current.set(subUrl, null);
-              const video = document.createElement("video");
-              video.crossOrigin = "anonymous";
-              video.muted = true;
-              video.playsInline = true;
-              video.loop = true;
-              video.preload = "auto";
-              video.src = subUrl;
-              const onReady = () => {
-                loadedVideosRef.current.set(subUrl, video);
-                bump();
-              };
-              video.addEventListener("loadeddata", onReady, { once: true });
-              video.addEventListener("canplay", onReady, { once: true });
-              video.addEventListener(
-                "error",
-                () => {
-                  const fallback = document.createElement("video");
-                  fallback.muted = true;
-                  fallback.playsInline = true;
-                  fallback.loop = true;
-                  fallback.preload = "auto";
-                  fallback.src = subUrl;
-                  fallback.addEventListener(
-                    "loadeddata",
-                    () => {
-                      loadedVideosRef.current.set(subUrl, fallback);
-                      bump();
-                    },
-                    { once: true }
-                  );
-                  fallback.load();
-                },
-                { once: true }
-              );
-              video.load();
-            }
+            preloadVideoWithFallback(subUrl);
           } else if (!loadedImagesRef.current.has(subUrl)) {
             loadedImagesRef.current.set(subUrl, null);
             loadImg(subUrl, (img) => {
@@ -694,8 +696,9 @@ export const VideofyPlayer: React.FC<Props> = ({
     lastRenderedSegIdxRef.current = currentSegmentIndex;
     lastRenderedTimeRef.current = currentTime;
 
+    const safeRenderTime = clampPreviewTimestamp(currentTime, totalDuration);
     renderFrameAtTime(ctx, {
-      timeSec: currentTime,
+      timeSec: safeRenderTime,
       manuscripts: rawTimeline.manuscripts,
       timelineSpec,
       width,
@@ -714,6 +717,7 @@ export const VideofyPlayer: React.FC<Props> = ({
     });
   }, [
     currentTime,
+    totalDuration,
     currentSegmentIndex,
     currentSegment,
     currentSpeech,
@@ -728,6 +732,25 @@ export const VideofyPlayer: React.FC<Props> = ({
     assetRevision,
     isPlaying,
   ]);
+
+  // Reset playback clock to 0 when switching editions; clamp away from tail frame on refresh/duration changes
+  useEffect(() => {
+    setIsPlaying(false);
+    currentSegmentIdRef.current = null;
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      try {
+        ttsAudioRef.current.currentTime = 0;
+      } catch {
+        // ignore
+      }
+    }
+    setCurrentTime(0);
+  }, [editionKey]);
+
+  useEffect(() => {
+    setCurrentTime((prev) => clampPreviewTimestamp(prev, totalDuration));
+  }, [refreshKey, totalDuration]);
 
   // The narration element is the preview clock while speech is playing.
   useEffect(() => {
@@ -759,7 +782,7 @@ export const VideofyPlayer: React.FC<Props> = ({
             : previousTime + delta;
         if (audioClockTime >= totalDuration) {
           setIsPlaying(false);
-          return totalDuration;
+          return clampPreviewTimestamp(totalDuration, totalDuration);
         }
         return audioClockTime;
       });
@@ -988,7 +1011,8 @@ export const VideofyPlayer: React.FC<Props> = ({
   ]);
 
   const togglePlay = () => {
-    if (currentTime >= totalDuration && totalDuration > 0) {
+    const tailFloor = clampPreviewTimestamp(totalDuration, totalDuration);
+    if (totalDuration > 0 && currentTime >= tailFloor - 0.01) {
       currentSegmentIdRef.current = null;
       if (ttsAudioRef.current) {
         ttsAudioRef.current.pause();
@@ -1006,7 +1030,7 @@ export const VideofyPlayer: React.FC<Props> = ({
   };
 
   const seek = (time: number) => {
-    const clamped = Math.max(0, Math.min(time, totalDuration));
+    const clamped = clampPreviewTimestamp(time, totalDuration);
     setCurrentTime(clamped);
 
     const targetSeg = allSegments.find(
@@ -1079,7 +1103,13 @@ export const VideofyPlayer: React.FC<Props> = ({
         onTimeUpdate={() => {
           const audio = ttsAudioRef.current;
           if (!audio || !voice || isMuted || audio.paused) return;
-          setCurrentTime(activeTrackStartRef.current + audio.currentTime);
+          const nextTime = activeTrackStartRef.current + audio.currentTime;
+          if (totalDuration > 0 && nextTime >= totalDuration) {
+            setIsPlaying(false);
+            setCurrentTime(clampPreviewTimestamp(totalDuration, totalDuration));
+          } else {
+            setCurrentTime(nextTime);
+          }
         }}
       />
 

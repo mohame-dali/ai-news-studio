@@ -1079,7 +1079,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         {/* Main Workspace Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left Column: Player & Preview Output */}
-          <div className="lg:col-span-5 w-full">
+          <div className="lg:col-span-5 w-full min-w-0 max-w-full overflow-hidden">
             <Form.Item noStyle shouldUpdate>
               {({ getFieldsValue }) => {
                 const currentTabs = getFieldsValue(true).tabs || tabs;
@@ -1089,9 +1089,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           </div>
 
           {/* Right Column: Story Navigation + Article Tabs & Segment Editors OR Theme Config */}
-          <div className="lg:col-span-7 w-full">
+          <div className="lg:col-span-7 w-full min-w-0 max-w-full overflow-hidden">
             {!editTheme ? (
-              <div>
+              <div className="min-w-0 max-w-full">
                 {isMultiStoryWorkspace && (
                   <EditionStoryNav
                     tabs={tabs}
@@ -1142,7 +1142,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                             </span>
                           ),
                           children: tab ? (
-                            <div className="space-y-4">
+                            <div className="space-y-4 min-w-0 max-w-full">
                               <EditorialWorkspace
                                 tab={tab}
                                 storyOrder={isMultiStoryWorkspace ? idx + 1 : undefined}
