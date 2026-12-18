@@ -1,4 +1,4 @@
-import flagPalettesData from "../../../public/assets/geo/flag-palettes.json";
+import flagPalettesData from "../../assets/geo/flag-palettes.json";
 
 export interface GeoFlagPalette {
   layout:

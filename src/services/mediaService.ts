@@ -1633,3 +1633,115 @@ export async function fetchSubBeatMediaForSegments(
 
   return out;
 }
+
+export interface SegmentBrollSearchOptions {
+  query?: string;
+  headline?: string;
+  segmentText?: string;
+  entityNames?: string[];
+  visualRequirement?: SegmentVisualRequirement;
+  providers?: MediaProviderId[];
+  limit?: number;
+  includeImageFallback?: boolean;
+}
+
+/**
+ * Fetches up to `limit` (default 4) deduplicated, commercial-safe B-roll assets for
+ * a single segment, querying Wikimedia Commons Videos, NASA Video Library, and unified
+ * Pexels/Pixabay video search before optionally falling back to documentary images.
+ */
+export async function fetchSegmentVideoBrollCandidates(
+  options: SegmentBrollSearchOptions
+): Promise<MediaAsset[]> {
+  const maxAssets = Math.max(1, Math.min(4, options.limit ?? 4));
+  const headline = (options.headline || "").trim();
+  const segmentText = (options.segmentText || "").trim();
+  const req = options.visualRequirement;
+  const keywords = extractKeywords(
+    [options.query || "", segmentText, headline].filter(Boolean).join(" "),
+    `${headline} ${segmentText}`
+  );
+  const entityNames =
+    options.entityNames && options.entityNames.length > 0
+      ? options.entityNames
+      : extractSegmentEntityNames(`${headline} ${segmentText}`, undefined, req);
+
+  const primaryQuery =
+    (options.query || "").trim() ||
+    req?.searchQueries?.[0]?.trim() ||
+    entityNames[0] ||
+    keywords.join(" ").trim() ||
+    headline;
+
+  if (!primaryQuery) return [];
+
+  const videoProviders = (
+    options.providers && options.providers.length > 0
+      ? options.providers
+      : (["wikimedia", "nasa", "pexels", "pixabay"] as MediaProviderId[])
+  ).filter((p) => p !== "generated");
+
+  const videoPool: MediaResult[] = [];
+  try {
+    const [wikiVideos, nasaVideos, unifiedVideos] = await Promise.all([
+      videoProviders.includes("wikimedia") ? searchWikimediaVideos(primaryQuery, 6) : Promise.resolve([]),
+      videoProviders.includes("nasa") ? searchNasaVideos(primaryQuery, 4) : Promise.resolve([]),
+      searchUnifiedMedia(primaryQuery, {
+        providers: videoProviders,
+        type: "video",
+        limit: 6,
+        entity: entityNames[0],
+      }),
+    ]);
+    videoPool.push(...wikiVideos, ...nasaVideos, ...(unifiedVideos.items || []));
+  } catch {
+    // Degrade gracefully when offline or upstream APIs fail
+  }
+
+  const safeVideos = dedupeMediaCandidatePool(videoPool)
+    .filter(isCommercialSafeSubBeatCandidate)
+    .sort((a, b) => {
+      const aVid = a.mediaType === "video" || a.type === "video" ? 0 : 1;
+      const bVid = b.mediaType === "video" || b.type === "video" ? 0 : 1;
+      return aVid - bVid;
+    });
+
+  let combinedPool = [...safeVideos];
+
+  if (combinedPool.length < maxAssets && options.includeImageFallback !== false) {
+    try {
+      const imagePool = await acquireMultiProviderMediaCandidates(
+        [
+          primaryQuery,
+          ...(req?.searchQueries || []),
+          ...(keywords.length > 0 ? [keywords.join(" ")] : []),
+        ],
+        {
+          providers: options.providers,
+          type: "image",
+          limit: 6,
+          entityNames,
+        }
+      );
+      const safeImages = dedupeMediaCandidatePool(imagePool).filter(
+        isCommercialSafeSubBeatCandidate
+      );
+      combinedPool = [...combinedPool, ...safeImages];
+    } catch {
+      // Ignore secondary image fallback error
+    }
+  }
+
+  const seenUrls = new Set<string>();
+  const normalized: MediaAsset[] = [];
+  for (const candidate of combinedPool) {
+    if (normalized.length >= maxAssets) break;
+    const key = candidate.url.trim().toLowerCase();
+    if (!key || seenUrls.has(key)) continue;
+    seenUrls.add(key);
+    normalized.push(toNormalizedMediaAsset(candidate));
+  }
+
+  return normalized;
+}
+

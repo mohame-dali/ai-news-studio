@@ -1,4 +1,4 @@
-import React, { FC, useState } from "react";
+import React, { FC, useEffect, useRef, useState } from "react";
 import { Bars3Icon } from "@heroicons/react/20/solid";
 import {
   Alert,
@@ -20,11 +20,15 @@ import {
 import {
   CheckCircleOutlined,
   CloseCircleOutlined,
+  CloseOutlined,
   CopyOutlined,
   DeleteOutlined,
   ExclamationCircleOutlined,
+  PictureOutlined,
   PlusOutlined,
   SafetyCertificateOutlined,
+  SearchOutlined,
+  VideoCameraOutlined,
 } from "@ant-design/icons";
 import { cameraMovements, moods, textPlacements } from "@/lib/constants";
 import { useSortable } from "@dnd-kit/sortable";
@@ -51,6 +55,12 @@ import {
 } from "@/lib/manuscriptProcessor";
 import { verifyCachedAiMediaSidecar } from "@/services/mediaService";
 import { saveRightsAuditRecord } from "@/lib/indexedDbStorage";
+import {
+  hydrateSegmentBroll,
+  removeSubBeatAssetOnSegment,
+  segmentNeedsBrollHydration,
+  selectSubBeatAssetOnSegment,
+} from "@/lib/sceneVideoHydration";
 
 interface SegmentProps {
   id: string | number;
@@ -104,6 +114,8 @@ export const Segment: FC<SegmentProps> = ({
 
   const [mediaModalOpen, setMediaModalOpen] = useState(false);
   const [replaceInitialQuery, setReplaceInitialQuery] = useState<string | undefined>(undefined);
+  const [brollLoading, setBrollLoading] = useState(false);
+  const autoHydratedKeysRef = useRef<Set<string>>(new Set());
   const [pendingMediaChange, setPendingMediaChange] = useState<{
     nextMedia: MediaAssetType | undefined;
     reasons: string[];
@@ -117,6 +129,154 @@ export const Segment: FC<SegmentProps> = ({
     const latestTabs = form.getFieldValue("tabs") as Tab[] | undefined;
     if (Array.isArray(latestTabs)) {
       setTabs([...latestTabs]);
+    }
+  };
+
+  useEffect(() => {
+    if (!watchedSegment) return;
+    if (watchedTab?.editorialStatus === "approved") return;
+    if (!segmentNeedsBrollHydration(watchedSegment)) return;
+    if (watchedSegment.visualControl?.manualSceneProtected) return;
+    const sceneType = watchedSegment.scene?.type;
+    if (
+      sceneType &&
+      sceneType !== "kinetic-type" &&
+      sceneType !== "actu-direct"
+    ) {
+      return;
+    }
+
+    const tabKey =
+      watchedTab?.projectId ||
+      watchedTab?.storyId ||
+      watchedTab?.manuscript?.meta?.uniqueId ||
+      `tab-${manuscriptIndex}`;
+    const hydrationKey = `${tabKey}:${String(watchedSegment.id || position)}`;
+    if (autoHydratedKeysRef.current.has(hydrationKey)) return;
+    autoHydratedKeysRef.current.add(hydrationKey);
+
+    let cancelled = false;
+    setBrollLoading(true);
+    void hydrateSegmentBroll({
+      segment: watchedSegment,
+      tab: watchedTab,
+    })
+      .then((res) => {
+        if (cancelled || !res.hydrated) return;
+        const latestTab = form.getFieldValue([
+          "tabs",
+          manuscriptIndex,
+        ]) as Tab | undefined;
+        if (latestTab?.editorialStatus === "approved") return;
+        const latestSegment = form.getFieldValue([
+          "tabs",
+          manuscriptIndex,
+          "manuscript",
+          "segments",
+          position,
+        ]) as SegmentType | undefined;
+        if (!latestSegment || !segmentNeedsBrollHydration(latestSegment)) {
+          return;
+        }
+        const applied = hydrateWithFallbackPreserve(latestSegment, res.segment);
+        syncSegmentUpdate(applied);
+      })
+      .catch(() => {
+        // Keep silent on background auto-hydration errors; user can retry manually.
+      })
+      .finally(() => {
+        if (!cancelled) setBrollLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      setBrollLoading(false);
+    };
+  }, [
+    form,
+    manuscriptIndex,
+    position,
+    watchedSegment?.id,
+    watchedSegment?.mainMedia,
+    watchedSegment?.subBeatAssets,
+    watchedTab?.editorialStatus,
+    watchedTab?.projectId,
+    watchedTab?.storyId,
+  ]);
+
+  function hydrateWithFallbackPreserve(
+    latestSegment: SegmentType,
+    hydratedSegment: SegmentType
+  ): SegmentType {
+    return {
+      ...latestSegment,
+      subBeatAssets: hydratedSegment.subBeatAssets,
+      mainMedia: hydratedSegment.mainMedia,
+      images: hydratedSegment.images,
+      scene: hydratedSegment.scene,
+      graphicMode: hydratedSegment.graphicMode,
+      licenseValidated: hydratedSegment.licenseValidated,
+      rightsAudit: hydratedSegment.rightsAudit,
+    };
+  }
+
+  const handleManualBrollSearch = async () => {
+    const currentTab =
+      (form.getFieldValue(["tabs", manuscriptIndex]) as Tab | undefined) ||
+      watchedTab;
+    const baseSegment =
+      (form.getFieldValue([
+        "tabs",
+        manuscriptIndex,
+        "manuscript",
+        "segments",
+        position,
+      ]) as SegmentType | undefined) || watchedSegment;
+    if (!baseSegment) return;
+
+    setBrollLoading(true);
+    try {
+      const res = await hydrateSegmentBroll({
+        segment: baseSegment,
+        tab: currentTab,
+        force: true,
+      });
+      if (!res.hydrated) {
+        message.info("Aucun extrait vidéo libre de droits trouvé pour cette scène.");
+        return;
+      }
+
+      const plan = planVisualControlActionConfirmation({
+        tab: currentTab,
+        segment: baseSegment,
+        action: "select_alternative_media",
+      });
+      if (plan.approvalWillReset) {
+        const latestSeg = {
+          ...baseSegment,
+          subBeatAssets: res.segment.subBeatAssets,
+        };
+        syncSegmentUpdate(latestSeg);
+        setPendingMediaChange({
+          nextMedia: res.segment.mainMedia,
+          reasons: plan.reasons,
+        });
+        return;
+      }
+
+      syncSegmentUpdate(res.segment);
+      const videoCount = (res.assets || []).filter(
+        (a) => a.mediaType === "video"
+      ).length;
+      message.success(
+        videoCount > 0
+          ? `${res.assets.length} média(s) B-Roll activé(s) (${videoCount} vidéo${videoCount > 1 ? "s" : ""}).`
+          : `${res.assets.length} visuel(s) documentaire(s) activé(s).`
+      );
+    } catch {
+      message.error("Erreur lors de la recherche d'extraits vidéo B-Roll.");
+    } finally {
+      setBrollLoading(false);
     }
   };
 
@@ -263,6 +423,9 @@ export const Segment: FC<SegmentProps> = ({
             </Form.Item>
             <Form.Item name={[position, "mainMedia"]} hidden>
               <Input />
+            </Form.Item>
+            <Form.Item name={[position, "subBeatAssets"]} hidden>
+              <HiddenFormField />
             </Form.Item>
             <Form.Item name={[position, "audioDuration"]} hidden>
               <Input />
@@ -572,9 +735,127 @@ export const Segment: FC<SegmentProps> = ({
                       )}
                     </>
                   )}
+                  <div className="mt-2 pt-1.5 border-t border-blue-200/70 dark:border-blue-800/70">
+                    <Button
+                      size="small"
+                      block
+                      loading={brollLoading}
+                      icon={<SearchOutlined />}
+                      onClick={() => void handleManualBrollSearch()}
+                      className="text-[11px]"
+                    >
+                      Rechercher des extraits vidéo (B-Roll)
+                    </Button>
+                  </div>
                 </div>
               </Col>
             </Row>
+
+            {Array.isArray(watchedSegment?.subBeatAssets) &&
+              watchedSegment.subBeatAssets.length > 0 && (
+                <div className="mb-2 p-2 rounded-md bg-slate-50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1.5 flex items-center justify-between gap-2">
+                    <span>
+                      Clips B-Roll du segment ({watchedSegment.subBeatAssets.length}/4)
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Cliquez pour prévisualiser ou activer
+                    </span>
+                  </div>
+                  <Flex gap={6} wrap="wrap">
+                    {watchedSegment.subBeatAssets.map((clip, clipIdx) => {
+                      const activeUrl =
+                        watchedSegment.mainMedia &&
+                        "url" in watchedSegment.mainMedia
+                          ? watchedSegment.mainMedia.url?.trim().toLowerCase()
+                          : "";
+                      const isActive =
+                        Boolean(activeUrl) &&
+                        clip.url.trim().toLowerCase() === activeUrl;
+                      const isVideoClip = clip.mediaType === "video";
+                      return (
+                        <div
+                          key={`${clip.url}-${clipIdx}`}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] transition-colors ${
+                            isActive
+                              ? "border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-200"
+                              : "border-slate-300 bg-white text-slate-700 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const currentTab =
+                                (form.getFieldValue([
+                                  "tabs",
+                                  manuscriptIndex,
+                                ]) as Tab | undefined) || watchedTab;
+                              const baseSegment =
+                                (form.getFieldValue([
+                                  "tabs",
+                                  manuscriptIndex,
+                                  "manuscript",
+                                  "segments",
+                                  position,
+                                ]) as SegmentType | undefined) || watchedSegment;
+                              if (!baseSegment) return;
+                              const nextSeg = selectSubBeatAssetOnSegment(
+                                baseSegment,
+                                clipIdx
+                              );
+                              const plan = planVisualControlActionConfirmation({
+                                tab: currentTab,
+                                segment: baseSegment,
+                                action: "select_alternative_media",
+                              });
+                              if (plan.approvalWillReset) {
+                                setPendingMediaChange({
+                                  nextMedia: nextSeg.mainMedia,
+                                  reasons: plan.reasons,
+                                });
+                                return;
+                              }
+                              syncSegmentUpdate(nextSeg);
+                            }}
+                            className="inline-flex items-center gap-1 bg-transparent border-0 p-0 text-inherit cursor-pointer"
+                            title={clip.attribution || clip.provider}
+                          >
+                            {isVideoClip ? (
+                              <VideoCameraOutlined />
+                            ) : (
+                              <PictureOutlined />
+                            )}
+                            <span>
+                              {isVideoClip ? "Vidéo" : "Image"} #{clipIdx + 1}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Retirer le clip ${clipIdx + 1}`}
+                            onClick={() => {
+                              const baseSegment =
+                                (form.getFieldValue([
+                                  "tabs",
+                                  manuscriptIndex,
+                                  "manuscript",
+                                  "segments",
+                                  position,
+                                ]) as SegmentType | undefined) || watchedSegment;
+                              if (!baseSegment) return;
+                              syncSegmentUpdate(
+                                removeSubBeatAssetOnSegment(baseSegment, clipIdx)
+                              );
+                            }}
+                            className="inline-flex items-center justify-center ml-0.5 text-slate-400 hover:text-red-500 bg-transparent border-0 p-0 cursor-pointer"
+                          >
+                            <CloseOutlined className="text-[10px]" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </Flex>
+                </div>
+              )}
 
             <Form.Item name={[position, "scene"]} className="mb-2 mt-1">
               <SceneConfigPanel
