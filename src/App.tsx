@@ -1,41 +1,46 @@
-import React, { useEffect, useState } from "react";
-import { App as AntdApp, ConfigProvider, theme } from "antd";
+import React, { Suspense, lazy, useEffect, useState } from "react";
+import { App as AntdApp, ConfigProvider, Spin, theme } from "antd";
 import StartPage from "./components/StartPage/StartPage";
 import EditPage from "./components/EditPage/EditPage";
 import { hydrateStorageFromIndexedDb, initializeStorage } from "./lib/storage";
 
+const LazyUiLabPage = lazy(() => import("./components/UiLab/UiLabPage"));
+
+function resolvePageFromLocation(): {
+  page: "start" | "edit" | "ui-lab";
+  generationId: string | null;
+} {
+  const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
+  if (path === "ui-lab") {
+    return { page: "ui-lab", generationId: null };
+  }
+  const searchParams = new URLSearchParams(window.location.search);
+  const genParam = searchParams.get("generation") || path;
+  if (genParam && genParam !== "start" && genParam !== "") {
+    return { page: "edit", generationId: genParam };
+  }
+  return { page: "start", generationId: null };
+}
+
 export function App() {
-  const [currentPage, setCurrentPage] = useState<"start" | "edit">("start");
+  const [currentPage, setCurrentPage] = useState<"start" | "edit" | "ui-lab">("start");
   const [currentGenerationId, setCurrentGenerationId] = useState<string>("arctic-climate-summit");
 
   useEffect(() => {
     initializeStorage();
     void hydrateStorageFromIndexedDb();
 
-    // Check initial path or query
-    const path = window.location.pathname.replace(/^\//, "");
-    const searchParams = new URLSearchParams(window.location.search);
-    const genParam = searchParams.get("generation") || path;
-
-    if (genParam && genParam !== "start" && genParam !== "") {
-      setCurrentGenerationId(genParam);
-      setCurrentPage("edit");
-    }
-
-    const handlePopState = () => {
-      const updatedPath = window.location.pathname.replace(/^\//, "");
-      const params = new URLSearchParams(window.location.search);
-      const id = params.get("generation") || updatedPath;
-      if (id && id !== "start" && id !== "") {
-        setCurrentGenerationId(id);
-        setCurrentPage("edit");
-      } else {
-        setCurrentPage("start");
+    const syncFromUrl = () => {
+      const resolved = resolvePageFromLocation();
+      setCurrentPage(resolved.page);
+      if (resolved.generationId) {
+        setCurrentGenerationId(resolved.generationId);
       }
     };
 
-    window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
+    syncFromUrl();
+    window.addEventListener("popstate", syncFromUrl);
+    return () => window.removeEventListener("popstate", syncFromUrl);
   }, []);
 
   const navigateToEditor = (generationId: string) => {
@@ -47,6 +52,11 @@ export function App() {
   const navigateToStart = () => {
     setCurrentPage("start");
     window.history.pushState({}, "", "/");
+  };
+
+  const navigateToUiLab = () => {
+    setCurrentPage("ui-lab");
+    window.history.pushState({}, "", "/ui-lab");
   };
 
   return (
@@ -64,7 +74,20 @@ export function App() {
       <AntdApp>
         <div className="min-h-screen bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100 flex flex-col">
           {currentPage === "start" ? (
-            <StartPage onNavigateToEditor={navigateToEditor} />
+            <StartPage
+              onNavigateToEditor={navigateToEditor}
+              onNavigateToUiLab={navigateToUiLab}
+            />
+          ) : currentPage === "ui-lab" ? (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center min-h-[50vh]">
+                  <Spin size="large" />
+                </div>
+              }
+            >
+              <LazyUiLabPage onNavigateHome={navigateToStart} />
+            </Suspense>
           ) : (
             <EditPage
               generationParamId={currentGenerationId}

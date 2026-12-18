@@ -90,11 +90,12 @@ type FormType = {
 
 interface Props {
   onNavigateToEditor: (generationId: string) => void;
+  onNavigateToUiLab?: () => void;
 }
 
 const MAX_EDITION_STORIES = 5;
 
-export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
+export const StartPage: FC<Props> = ({ onNavigateToEditor, onNavigateToUiLab }) => {
   const { message } = App.useApp();
   const [form] = Form.useForm<FormType>();
   const [loading, setLoading] = useState(false);
@@ -1600,6 +1601,19 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor }) => {
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {onNavigateToUiLab && (
+        <div className="w-full max-w-[80ch] mt-10 pt-4 border-t border-gray-200/70 dark:border-gray-800/70 flex justify-end">
+          <Button
+            type="link"
+            size="small"
+            className="text-xs text-gray-400 hover:text-blue-600 px-1"
+            onClick={onNavigateToUiLab}
+          >
+            UI Lab
+          </Button>
         </div>
       )}
     </Flex>
