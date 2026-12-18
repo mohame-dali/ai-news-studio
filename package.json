@@ -11,6 +11,8 @@
     "lint": "tsc --noEmit",
     "test": "npx tsx --test src/lib/*.test.ts",
     "check:env": "node scripts/check-environment.js",
+    "smoke": "node scripts/smoke-production.mjs",
+    "smoke:live": "node scripts/smoke-production.mjs --live",
     "preview": "vite preview --host 0.0.0.0 --port 3000"
   },
   "dependencies": {

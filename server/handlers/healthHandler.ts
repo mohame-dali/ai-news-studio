@@ -1,0 +1,157 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
+import { URL } from 'node:url';
+import { resolveOllamaBaseUrl } from '../lib/ollamaProcessManager.ts';
+import {
+  getEdgeTtsCircuitStatus,
+  getKokoroCircuitStatus,
+  probeKokoroAvailability,
+} from './ttsHandler.ts';
+
+function resolveFfprobeExecutable(ffmpegPath: string): string {
+  if (!ffmpegPath || ffmpegPath === 'ffmpeg') return 'ffprobe';
+  const dir = path.dirname(ffmpegPath);
+  if (!dir || dir === '.') return 'ffprobe';
+  const ext = path.extname(ffmpegPath);
+  return path.join(dir, `ffprobe${ext}`);
+}
+
+function checkBinaryAvailable(command: string, args: string[], timeoutMs = 2000): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      execFile(command, args, { timeout: timeoutMs }, (err) => {
+        resolve(!err);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function sanitizeUrlForStatus(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return 'invalid-url';
+  }
+}
+
+function isNonEmptyFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function sendJson(res: ServerResponse, statusCode: number, method: string, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(body);
+}
+
+export async function handleHealthRequest(
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<boolean> {
+  if (!req.url) return false;
+  const url = new URL(req.url, 'http://127.0.0.1:3000');
+  const method = req.method || 'GET';
+
+  if (url.pathname === '/api/health') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, method, { success: false, error: 'Méthode non autorisée.' });
+      return true;
+    }
+    sendJson(res, 200, method, {
+      ok: true,
+      status: 'ok',
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+    return true;
+  }
+
+  if (url.pathname === '/api/ready') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, method, { success: false, error: 'Méthode non autorisée.' });
+      return true;
+    }
+
+    const cwd = process.cwd();
+    const distIndexExists = isNonEmptyFile(path.resolve(cwd, 'dist', 'index.html'));
+    const distLogoExists = isNonEmptyFile(path.resolve(cwd, 'dist', 'brand-logo.svg'));
+    const publicLogoExists = isNonEmptyFile(path.resolve(cwd, 'public', 'brand-logo.svg'));
+
+    const ffmpegBin = process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
+    const ffprobeBin = resolveFfprobeExecutable(ffmpegBin);
+
+    const [ffmpegAvailable, ffprobeAvailable, kokoro] = await Promise.all([
+      checkBinaryAvailable(ffmpegBin, ['-version']),
+      checkBinaryAvailable(ffprobeBin, ['-version']),
+      probeKokoroAvailability().catch(() => ({
+        available: false,
+        mode: 'none' as const,
+        defaultVoice: 'ff_siwis' as const,
+      })),
+    ]);
+
+    const edgeCircuit = getEdgeTtsCircuitStatus();
+    const kokoroCircuit = getKokoroCircuitStatus();
+    const distReady = distIndexExists && distLogoExists;
+    const ready = distReady && ffmpegAvailable && ffprobeAvailable;
+    const kokoroConfigured =
+      kokoro.mode !== 'none' ||
+      Boolean(process.env.KOKORO_BASE_URL?.trim() || process.env.KOKORO_PYTHON_PATH?.trim());
+
+    sendJson(res, 200, method, {
+      ok: true,
+      ready,
+      status: ready ? 'ready' : 'degraded',
+      checks: {
+        dist: {
+          ready: distReady,
+          indexHtml: distIndexExists,
+          distBrandLogo: distLogoExists,
+          publicBrandLogo: publicLogoExists,
+        },
+        ffmpeg: {
+          available: ffmpegAvailable,
+          ffprobeAvailable,
+        },
+        tts: {
+          defaultProvider: 'msedge-tts',
+          edgeCircuitOpen: edgeCircuit.isOpen,
+          kokoroConfigured,
+          kokoroMode: kokoro.mode,
+          kokoroAvailable: Boolean(kokoro.available),
+          kokoroCircuitOpen: kokoroCircuit.isOpen,
+        },
+        ollama: {
+          baseUrl: sanitizeUrlForStatus(resolveOllamaBaseUrl()),
+        },
+        providers: {
+          freeNewsApiConfigured: Boolean(process.env.FREENEWSAPI_KEY?.trim()),
+          unsplashConfigured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()),
+          pixabayConfigured: Boolean(process.env.PIXABAY_API_KEY?.trim()),
+          studioAuthEnabled: Boolean(process.env.STUDIO_ACCESS_TOKEN?.trim()),
+        },
+      },
+      timestamp: new Date().toISOString(),
+    });
+    return true;
+  }
+
+  return false;
+}
