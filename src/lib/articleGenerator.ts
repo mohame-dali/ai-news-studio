@@ -1196,6 +1196,22 @@ function attachDocumentaryMediaToScene(
   };
 }
 
+/**
+ * Resolves the default editorial layout mode for newly generated stories.
+ * Preserves explicit options/config overrides and defaults otherwise to "broadcast-split".
+ * Note: low-level renderSpec fallback remains "classic-bottom" for unannotated raw manuscripts
+ * tested in p41BroadcastVideoBrollAndSplitLayout.test.ts:662-684.
+ */
+export function resolveDefaultEditorialLayoutMode(params: {
+  explicitMode?: EditorialLayoutMode;
+  configMode?: EditorialLayoutMode;
+  broadcastStyle?: EditionBroadcastStyle;
+} = {}): EditorialLayoutMode {
+  if (params.explicitMode) return params.explicitMode;
+  if (params.configMode) return params.configMode;
+  return "broadcast-split";
+}
+
 export async function generateManuscriptFromInput(
   fetcherId: string,
   inputs: Record<string, string>,
@@ -1557,11 +1573,11 @@ export async function generateManuscriptFromInput(
 
   const broadcastStyle: EditionBroadcastStyle | undefined = options.broadcastStyle;
   const resolvedEditorialLayoutMode: EditorialLayoutMode =
-    options.editorialLayoutMode ||
-    config?.player?.editorialLayoutMode ||
-    (broadcastStyle === "TOP_5_24H" || broadcastStyle === "ONE_MINUTE_BRIEF"
-      ? "broadcast-split"
-      : "classic-bottom");
+    resolveDefaultEditorialLayoutMode({
+      explicitMode: options.editorialLayoutMode,
+      configMode: config?.player?.editorialLayoutMode,
+      broadcastStyle,
+    });
 
   // ============================================================================
   // P3.4b HIGH-RETENTION EDITION FORMATS (TOP_5_24H & ONE_MINUTE_BRIEF)
@@ -2601,9 +2617,7 @@ export async function generateManuscriptFromInput(
         uniqueId: `tab-${projectId}-${Date.now()}`,
         durationOption,
         editorialFormat: options.editorialFormat,
-        ...(resolvedEditorialLayoutMode !== "classic-bottom" || options.editorialLayoutMode
-          ? { editorialLayoutMode: resolvedEditorialLayoutMode }
-          : {}),
+        editorialLayoutMode: resolvedEditorialLayoutMode,
         storyFormatMode,
         appliedStoryFormat: resolvedStoryFormat,
         isSensitive,
@@ -2640,9 +2654,7 @@ export async function generateManuscriptFromInput(
       editorialIntelligence,
       visualPlan,
       broadcastCategory,
-      ...(resolvedEditorialLayoutMode !== "classic-bottom" || options.editorialLayoutMode
-        ? { editorialLayoutMode: resolvedEditorialLayoutMode }
-        : {}),
+      editorialLayoutMode: resolvedEditorialLayoutMode,
       storyFormatMode,
       appliedStoryFormat: resolvedStoryFormat,
     };
@@ -3149,6 +3161,7 @@ export async function generateManuscriptFromInput(
       uniqueId: `tab-${projectId}-${Date.now()}`,
       durationOption,
       editorialFormat: options.editorialFormat,
+      editorialLayoutMode: resolvedEditorialLayoutMode,
       storyFormatMode,
       appliedStoryFormat: resolvedStoryFormat,
       isSensitive,
@@ -3185,6 +3198,7 @@ export async function generateManuscriptFromInput(
     editorialIntelligence,
     visualPlan,
     broadcastCategory,
+    editorialLayoutMode: resolvedEditorialLayoutMode,
     storyFormatMode,
     appliedStoryFormat: resolvedStoryFormat,
   };

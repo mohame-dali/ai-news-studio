@@ -250,12 +250,12 @@ export const EditConfig: FC = () => {
                     <span className="text-xs font-semibold flex items-center gap-1.5">
                       <LayoutOutlined className="text-rose-600" /> Architecture 9:16 (player.editorialLayoutMode)
                     </span>
-                    <Tag color={currentLayoutMode === "broadcast-split" ? "red" : "default"} className="text-[11px] m-0">
+                    <Tag color={currentLayoutMode === "classic-bottom" ? "default" : "red"} className="text-[11px] m-0">
                       {currentLayoutMode === "broadcast-split"
                         ? "Broadcast Split 3 Tiers"
                         : currentLayoutMode === "classic-bottom"
                         ? "Classique"
-                        : "Auto (Broadcast Split sur Top 5 / 1 min)"}
+                        : "Par défaut (Broadcast Split 3 Tiers)"}
                     </Tag>
                   </Flex>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -273,7 +273,8 @@ export const EditConfig: FC = () => {
                         },
                       ]
                     ).map((opt) => {
-                      const isSelected = currentLayoutMode === opt.id;
+                      const effectiveLayoutMode = currentLayoutMode ?? "broadcast-split";
+                      const isSelected = effectiveLayoutMode === opt.id;
                       return (
                         <button
                           key={opt.id}

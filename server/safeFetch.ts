@@ -640,6 +640,7 @@ export async function safeFetchUrl(
   let currentBody = options.body;
   let currentHeaders = { ...(options.headers || {}) };
   let redirects = 0;
+  let mustStayHttps = false;
   const visitedHopKeys = new Set<string>();
 
   while (true) {
@@ -648,6 +649,10 @@ export async function safeFetchUrl(
       allowedHosts: options.allowedHosts,
       lookupImpl: options.lookupImpl,
     });
+
+    if (resolved.parsed.protocol === 'https:') {
+      mustStayHttps = true;
+    }
 
     const hopKey = `${currentMethod}:${resolved.parsed.toString()}`;
     if (visitedHopKeys.has(hopKey)) {
@@ -741,6 +746,13 @@ export async function safeFetchUrl(
         nextUrl = new URL(location, currentUrl);
       } catch {
         throw new SafeFetchError('URL de redirection invalide.', 403, 'INVALID_REDIRECT');
+      }
+      if (mustStayHttps && nextUrl.protocol === 'http:') {
+        throw new SafeFetchError(
+          'Rétrogradation de protocole HTTPS vers HTTP interdite lors d’une redirection.',
+          403,
+          'HTTPS_DOWNGRADE_BLOCKED'
+        );
       }
       currentHeaders = buildHopHeaders(currentHeaders, resolved.parsed.origin, nextUrl.origin);
       if (status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST')) {
