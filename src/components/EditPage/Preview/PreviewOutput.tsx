@@ -14,14 +14,22 @@ import { Button, Segmented, Spin, Tooltip, message, Alert } from "antd";
 import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
 
 const LazyDownloadModal = lazy(() => import("./DownloadModal"));
-import { evaluateEditionGate } from "@/lib/editorialGate";
+import {
+  type ExportBlockerActionTarget,
+  summarizeEditionExportBlockers,
+} from "@/lib/exportBlockers";
 import { fr } from "@/lib/i18n";
 
 interface Props {
   tabs: Tab[];
+  onJumpToBlocker?: (target: {
+    storyId?: string;
+    segmentId?: string;
+    actionTarget: ExportBlockerActionTarget;
+  }) => void;
 }
 
-export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
+export const PreviewOutput: React.FC<Props> = ({ tabs, onJumpToBlocker }) => {
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,8 +51,11 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
   const hasManuscriptsRef = useRef(false);
   hasManuscriptsRef.current = processedManuscripts.length > 0;
 
-  const gate = useMemo(() => evaluateEditionGate(tabs, config), [tabs, config]);
-  const isApproved = gate.canExport;
+  const blockerSummary = useMemo(
+    () => summarizeEditionExportBlockers({ tabs, productionContext: config }),
+    [tabs, config]
+  );
+  const isApproved = blockerSummary.canExportCertified;
 
   const fetchData = useCallback(
     async (isUpdate = false) => {
@@ -212,24 +223,41 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
         </Button>
       </div>
 
-      {!isApproved && (
+      {!isApproved && blockerSummary.blockers.length > 0 && (
         <Alert
-          type="warning"
-          title={
-            gate.totalCount > 1
-              ? `${fr.editorial.approvalRequiredForDownload} (${gate.validCount}/${gate.totalCount} sujets validés)`
-              : fr.editorial.approvalRequiredForDownload
-          }
+          type={blockerSummary.mediaRights.canExport ? "warning" : "error"}
+          title={blockerSummary.headline}
           description={
-            gate.totalCount > 1 && gate.blockingReasons.length > 0 ? (
-              <ul className="list-disc list-inside text-xs mt-1 space-y-0.5">
-                {gate.blockingReasons.map((reason, idx) => (
-                  <li key={idx}>{reason}</li>
+            <div className="space-y-1.5 mt-1 text-xs">
+              <ul className="space-y-1">
+                {blockerSummary.blockers.slice(0, 4).map((b) => (
+                  <li key={b.id} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0">{b.message}</span>
+                    {onJumpToBlocker && (
+                      <Button
+                        size="small"
+                        type="link"
+                        className="!px-1 !h-auto shrink-0 text-[11px] font-semibold"
+                        onClick={() =>
+                          onJumpToBlocker({
+                            storyId: b.storyId,
+                            segmentId: b.segmentId,
+                            actionTarget: b.actionTarget,
+                          })
+                        }
+                      >
+                        {b.actionLabel}
+                      </Button>
+                    )}
+                  </li>
                 ))}
               </ul>
-            ) : (
-              gate.blockingReasons[0] || fr.editorial.approvalRequiredForDownloadDesc
-            )
+              {blockerSummary.blockers.length > 4 && (
+                <div className="text-[11px] text-gray-600 dark:text-gray-400">
+                  + {blockerSummary.blockers.length - 4} autre(s) verrou(x) dans la fenêtre d&apos;export.
+                </div>
+              )}
+            </div>
           }
           showIcon
           className="mt-3 text-xs w-full"
@@ -246,7 +274,11 @@ export const PreviewOutput: React.FC<Props> = ({ tabs }) => {
             ) : null
           }
         >
-          <LazyDownloadModal open={downloadOpen} setOpen={setDownloadOpen} />
+          <LazyDownloadModal
+            open={downloadOpen}
+            setOpen={setDownloadOpen}
+            onJumpToBlocker={onJumpToBlocker}
+          />
         </Suspense>
       )}
     </div>

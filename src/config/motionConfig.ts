@@ -39,12 +39,12 @@ export const motionConfig = {
     ACTU_60S: {
       id: "ACTU_60S",
       label: "Actu 60s",
-      description: "Brève verticale percutante (20–45 s)",
-      minDurationSec: 20,
-      maxDurationSec: 45,
-      targetDurationSec: 35,
+      description: "Brève verticale calibrée pour 1 minute (45–70 s)",
+      minDurationSec: 45,
+      maxDurationSec: 70,
+      targetDurationSec: 60,
       defaultMotionPreset: "Actu",
-      maxWordsPerSegment: 18,
+      maxWordsPerSegment: 24,
     },
     ACTU_DECODEE: {
       id: "ACTU_DECODEE",

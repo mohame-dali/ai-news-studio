@@ -30,7 +30,11 @@ import {
   Tab,
   TranscriptDossier,
 } from "@/types";
-import { DURATION_PRESETS } from "./constants";
+import {
+  DURATION_PRESETS,
+  ONE_MINUTE_BRIEF_MAX_WORDS,
+  getSpeechWordsPerSecond,
+} from "./constants";
 import { verifyScriptAgainstSource } from "./editorialVerifier";
 import {
   extractSafeTopicTitle,
@@ -3561,7 +3565,11 @@ export function buildHighRetentionStoryBeats(params: {
         reasoning.uncertaintyAndNextSteps.pendingDecisionsOrDeadlines[0]
       : undefined;
 
-    const storyBudget = Math.max(22, Math.min(44, targetStoryWords ?? 30));
+    const wps = getSpeechWordsPerSecond(broadcastStyle);
+    const isLongSingleBrief = typeof targetStoryWords === "number" && targetStoryWords > 44;
+    const storyBudget = isLongSingleBrief
+      ? Math.max(45, Math.min(ONE_MINUTE_BRIEF_MAX_WORDS, Math.round(targetStoryWords)))
+      : Math.max(22, Math.min(44, targetStoryWords ?? 30));
     const coreBudget = Math.max(
       14,
       storyBudget - disclosureWords - (upcomingCandidate ? 11 : 0)
@@ -3569,14 +3577,20 @@ export function buildHighRetentionStoryBeats(params: {
 
     const leadRaw = reasoning.centralStory.mostImportantFact || facts[0]?.fact || dossier.title;
     const anchoredLead = buildGeoAnchoredOpening(leadRaw, dossier, facts);
+    const leadCap = isLongSingleBrief ? Math.min(28, coreBudget) : Math.min(22, coreBudget);
     const mainText = trimTextToWordCap(
-      composeNaturalSpokenBeat([anchoredLead, leadRaw], Math.min(22, coreBudget), {
-        maxSentenceWords: 16,
+      composeNaturalSpokenBeat([anchoredLead, leadRaw], leadCap, {
+        maxSentenceWords: isLongSingleBrief ? 20 : 16,
       }) || anchoredLead,
-      Math.min(22, coreBudget),
+      leadCap,
       { minWords: 8 }
     );
     markUsed(mainText, leadRaw);
+
+    const leadWords = countSpokenWords(mainText);
+    const leadMaxSec = isLongSingleBrief
+      ? Math.max(8.5, Math.round((leadWords / wps + 0.6) * 10) / 10)
+      : 8.5;
 
     const beats: HighRetentionBeatDraft[] = [
       {
@@ -3590,12 +3604,87 @@ export function buildHighRetentionStoryBeats(params: {
             : [],
         sourceIds: facts[0]?.sourceId ? [facts[0].sourceId] : [],
         minSec: 4.5,
-        maxSec: 8.5,
+        maxSec: leadMaxSec,
       },
     ];
 
-    const remainingCoreBudget = coreBudget - countSpokenWords(mainText);
-    if (remainingCoreBudget >= 8) {
+    let remainingCoreBudget = coreBudget - leadWords;
+    if (isLongSingleBrief) {
+      // Expand cleanly into distinct grounded beats from verified facts / reasoning (zero filler)
+      const groundedCandidates: Array<{
+        text: string;
+        role: EditorialNarrativeBeatRole;
+        label: string;
+        fact?: PersistedExtractedFact;
+      }> = [];
+
+      const pushCandidate = (
+        text: string | undefined,
+        role: EditorialNarrativeBeatRole,
+        label: string,
+        fact?: PersistedExtractedFact
+      ) => {
+        const clean = (text || "").trim();
+        if (clean.length < 18 || countSpokenWords(clean) < 5) return;
+        groundedCandidates.push({ text: clean, role, label, fact });
+      };
+
+      const impactCand = reasoning.consequencesAndImpact.mechanismToPublicImpact;
+      if (
+        impactCand &&
+        !impactCand.startsWith("Impact direct non") &&
+        !impactCand.startsWith("Les sources disponibles")
+      ) {
+        pushCandidate(impactCand, "CONCRETE_IMPACT", "IMPACT");
+      }
+
+      for (const link of reasoning.causalAnalysis.links) {
+        const linkText = link.mechanism || link.label;
+        if (linkText) {
+          pushCandidate(linkText, "WHY_HOW", "CONTEXTE");
+        }
+      }
+
+      for (const fact of facts) {
+        const role: EditorialNarrativeBeatRole = fact.quote
+          ? "QUOTES"
+          : fact.number
+            ? "CONTEXT"
+            : "CONCRETE_IMPACT";
+        const label = fact.quote ? "DÉCLARATION" : fact.number ? "CHIFFRE CLÉ" : "FAIT VÉRIFIÉ";
+        pushCandidate(fact.fact, role, label, fact);
+      }
+
+      const maxExtraBeats = 5;
+      for (const cand of groundedCandidates) {
+        if (beats.length - 1 >= maxExtraBeats || remainingCoreBudget < 8) break;
+        if (!isDistinctCandidate(cand.text)) continue;
+
+        const beatCap = Math.min(28, remainingCoreBudget);
+        const beatText = trimTextToWordCap(
+          composeNaturalSpokenBeat([cand.text], beatCap, {
+            maxSentenceWords: beatCap,
+          }) || cleanSpokenClause(cand.text),
+          beatCap,
+          { minWords: 6 }
+        );
+        const wc = countSpokenWords(beatText);
+        if (!beatText || wc < 5 || !isDistinctCandidate(beatText)) continue;
+
+        markUsed(beatText, cand.text);
+        const estDur = Math.round((wc / wps + 0.5) * 10) / 10;
+        beats.push({
+          role: cand.role,
+          label: cand.label,
+          text: beatText,
+          factIds: cand.fact?.id ? [cand.fact.id] : [],
+          sourceIds: cand.fact?.sourceId ? [cand.fact.sourceId] : [],
+          minSec: Math.max(3.0, Math.round((wc / wps) * 10) / 10),
+          maxSec: Math.max(6.5, estDur + 1.5),
+        });
+        remainingCoreBudget -= wc;
+      }
+    } else if (remainingCoreBudget >= 8) {
       const secondaryFact =
         facts.find((f) => isDistinctCandidate(f.fact)) ||
         facts.find((f) => normalizeText(f.fact) !== normalizeText(leadRaw) && isDistinctCandidate(f.fact));
@@ -3668,7 +3757,7 @@ export function buildHighRetentionStoryBeats(params: {
     }
 
     const totalWords = beats.reduce((sum, b) => sum + countSpokenWords(b.text), 0);
-    const estimatedDurationSec = Math.round((totalWords / 2.65 + beats.length * 0.25) * 10) / 10;
+    const estimatedDurationSec = Math.round((totalWords / wps + beats.length * 0.25) * 10) / 10;
 
     return {
       broadcastStyle,
@@ -3855,7 +3944,9 @@ export function buildHighRetentionStoryBeats(params: {
   }
 
   const finalTotalWords = draftBeats.reduce((sum, b) => sum + countSpokenWords(b.text), 0);
-  const estimatedDurationSec = Math.round((finalTotalWords / 2.55 + draftBeats.length * 0.35) * 10) / 10;
+  const estimatedDurationSec =
+    Math.round((finalTotalWords / getSpeechWordsPerSecond(broadcastStyle) + draftBeats.length * 0.35) * 10) /
+    10;
 
   return {
     broadcastStyle,

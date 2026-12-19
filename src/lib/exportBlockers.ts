@@ -1,0 +1,350 @@
+import type { ApprovalProductionContext, Config, Tab } from "../types/index.ts";
+import {
+  ONE_MINUTE_BRIEF_MIN_WORDS,
+  ONE_MINUTE_BRIEF_TARGET_SEC,
+  getSpeechWordsPerSecond,
+} from "./constants.ts";
+import {
+  type EditionGateEvaluation,
+  evaluateEditionGate,
+} from "./editorialGate.ts";
+import {
+  type EditionMediaRightsEvaluation,
+  evaluateEditionMediaRights,
+} from "./renderedMedia.ts";
+
+export type ExportBlockerKind =
+  | "empty_edition"
+  | "missing_script"
+  | "approval_required"
+  | "approval_invalidated"
+  | "unapproved_ai_media"
+  | "research_blocker"
+  | "media_rights";
+
+export type ExportBlockerActionTarget =
+  | "approve_story"
+  | "open_segment_rights"
+  | "open_story";
+
+export interface ExportBlockerItem {
+  id: string;
+  kind: ExportBlockerKind;
+  severity: "blocking";
+  storyId?: string;
+  storyIndex?: number;
+  storyOrder?: number;
+  storyTitle?: string;
+  segmentId?: string;
+  segmentIndex?: number;
+  message: string;
+  actionLabel: string;
+  actionTarget: ExportBlockerActionTarget;
+}
+
+export interface InformativeEditorialNote {
+  id: string;
+  severity: "info";
+  storyOrder?: number;
+  storyTitle?: string;
+  label: string;
+  detail?: string;
+}
+
+export interface EditionExportBlockerSummary {
+  canExportCertified: boolean;
+  gate: EditionGateEvaluation;
+  mediaRights: EditionMediaRightsEvaluation;
+  blockers: ExportBlockerItem[];
+  informativeNotes: InformativeEditorialNote[];
+  headline: string;
+}
+
+export interface EditionDurationSummary {
+  totalWords: number;
+  estimatedSec: number;
+  hasMeasuredAudio: boolean;
+  targetSec: number | null;
+  isBelowTarget: boolean;
+  displayLabel: string;
+  shortfallWarning: string | null;
+}
+
+export function countSpokenWordsSimple(text: string): number {
+  const cleaned = (text || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[^\p{L}\p{N}'’-]+/gu, " ")
+    .trim();
+  if (!cleaned) return 0;
+  return cleaned.split(/\s+/).filter(Boolean).length;
+}
+
+/**
+ * Ensures draft export filenames always carry the `_BROUILLON` marker
+ * immediately before the file extension without duplicating it.
+ */
+export function buildDraftFilename(baseTitle: string | null | undefined, extension: string): string {
+  const cleanExt = extension.replace(/^\.+/, "").trim() || "mp4";
+  const rawBase = (baseTitle || "video-actualite")
+    .trim()
+    .replace(new RegExp(`\\.${cleanExt}$`, "i"), "");
+  const safeBase = rawBase || "video-actualite";
+  const withSuffix = /_BROUILLON$/i.test(safeBase) ? safeBase : `${safeBase}_BROUILLON`;
+  return `${withSuffix}.${cleanExt}`;
+}
+
+/**
+ * Computes estimated vs target duration for a project or edition.
+ * Prefers measured TTS `seg.audioDuration` when available, otherwise uses the single
+ * shared `getSpeechWordsPerSecond` rate.
+ */
+export function estimateEditionDurationSummary(params: {
+  tabs: Tab[];
+  broadcastStyle?: string;
+  targetDurationSec?: number | null;
+}): EditionDurationSummary {
+  const { tabs, broadcastStyle } = params;
+  const wps = getSpeechWordsPerSecond(broadcastStyle);
+  let totalWords = 0;
+  let totalEstimatedSec = 0;
+  let hasMeasuredAudio = false;
+
+  for (const tab of tabs || []) {
+    for (const seg of tab?.manuscript?.segments || []) {
+      const text = seg.text || seg.texts?.[0]?.displayText || seg.texts?.[0]?.text || "";
+      const wc = countSpokenWordsSimple(text);
+      totalWords += wc;
+      if (typeof seg.audioDuration === "number" && Number.isFinite(seg.audioDuration) && seg.audioDuration > 0) {
+        hasMeasuredAudio = true;
+        totalEstimatedSec += seg.audioDuration;
+      } else if (wc > 0) {
+        totalEstimatedSec += wc / wps;
+      }
+    }
+  }
+
+  const estimatedSec = Math.round(totalEstimatedSec);
+  const resolvedTarget =
+    params.targetDurationSec !== undefined
+      ? params.targetDurationSec
+      : broadcastStyle === "ONE_MINUTE_BRIEF"
+        ? ONE_MINUTE_BRIEF_TARGET_SEC
+        : null;
+
+  const isOneMinuteBrief = broadcastStyle === "ONE_MINUTE_BRIEF" || resolvedTarget === ONE_MINUTE_BRIEF_TARGET_SEC;
+  const isBelowTarget =
+    resolvedTarget !== null &&
+    (isOneMinuteBrief
+      ? estimatedSec < resolvedTarget - 8 || totalWords < ONE_MINUTE_BRIEF_MIN_WORDS
+      : estimatedSec < resolvedTarget * 0.8);
+
+  const displayLabel =
+    resolvedTarget !== null
+      ? `${estimatedSec} s estimées / ${resolvedTarget} s cible`
+      : `${estimatedSec} s estimées`;
+
+  const shortfallWarning =
+    resolvedTarget !== null && isBelowTarget
+      ? `Durée estimée insuffisante (${estimatedSec} s / ${resolvedTarget} s cible) : matière source factuelle limitée, aucun fait inventé.`
+      : null;
+
+  return {
+    totalWords,
+    estimatedSec,
+    hasMeasuredAudio,
+    targetSec: resolvedTarget,
+    isBelowTarget,
+    displayLabel,
+    shortfallWarning,
+  };
+}
+
+/**
+ * Single shared source of truth summarizing true export blockers (which lock certified export)
+ * separately from informative editorial indicators (which never block export).
+ */
+export function summarizeEditionExportBlockers(params: {
+  tabs: Tab[];
+  productionContext?: ApprovalProductionContext | Config | null;
+  gate?: EditionGateEvaluation;
+  mediaRights?: EditionMediaRightsEvaluation;
+}): EditionExportBlockerSummary {
+  const safeTabs = Array.isArray(params.tabs) ? params.tabs : [];
+  const gate = params.gate ?? evaluateEditionGate(safeTabs, params.productionContext);
+  const mediaRights = params.mediaRights ?? evaluateEditionMediaRights(safeTabs);
+  const blockers: ExportBlockerItem[] = [];
+  const informativeNotes: InformativeEditorialNote[] = [];
+
+  if (safeTabs.length === 0) {
+    blockers.push({
+      id: "empty-edition",
+      kind: "empty_edition",
+      severity: "blocking",
+      message: "L'édition ne contient aucun sujet.",
+      actionLabel: "Retour à l'éditeur",
+      actionTarget: "open_story",
+    });
+  }
+
+  for (const story of gate.stories) {
+    const prefix =
+      safeTabs.length > 1 ? `Sujet #${story.order} (« ${story.title} »)` : `« ${story.title} »`;
+
+    if (!story.hasValidScript) {
+      blockers.push({
+        id: `missing-script-${story.storyId}`,
+        kind: "missing_script",
+        severity: "blocking",
+        storyId: story.storyId,
+        storyIndex: story.index,
+        storyOrder: story.order,
+        storyTitle: story.title,
+        message: `${prefix} : aucun script valide.`,
+        actionLabel: "Ouvrir le sujet",
+        actionTarget: "open_story",
+      });
+    }
+
+    if (!story.isApprovedStatus) {
+      blockers.push({
+        id: `approval-req-${story.storyId}`,
+        kind: "approval_required",
+        severity: "blocking",
+        storyId: story.storyId,
+        storyIndex: story.index,
+        storyOrder: story.order,
+        storyTitle: story.title,
+        message: `${prefix} : validation éditoriale requise.`,
+        actionLabel: safeTabs.length > 1 ? `Valider #${story.order}` : "Valider le sujet",
+        actionTarget: "approve_story",
+      });
+    } else if (!story.isApprovalIntegrityValid) {
+      const reasonMsg =
+        story.invalidationReason === "metadata_changed"
+          ? "métadonnées sources modifiées depuis la validation."
+          : story.invalidationReason === "missing_snapshot"
+            ? "empreinte de validation manquante, revalidation requise."
+            : story.invalidationReason === "production_changed"
+              ? "modification après validation : l’approbation a été révoquée."
+              : "script modifié depuis la validation.";
+      blockers.push({
+        id: `approval-inv-${story.storyId}`,
+        kind: "approval_invalidated",
+        severity: "blocking",
+        storyId: story.storyId,
+        storyIndex: story.index,
+        storyOrder: story.order,
+        storyTitle: story.title,
+        message: `${prefix} : ${reasonMsg}`,
+        actionLabel: safeTabs.length > 1 ? `Revalider #${story.order}` : "Revalider",
+        actionTarget: "approve_story",
+      });
+    }
+
+    if (story.hasUnapprovedAiMedia) {
+      story.aiBlockingReasons.forEach((reason, idx) => {
+        blockers.push({
+          id: `ai-media-${story.storyId}-${idx}`,
+          kind: "unapproved_ai_media",
+          severity: "blocking",
+          storyId: story.storyId,
+          storyIndex: story.index,
+          storyOrder: story.order,
+          storyTitle: story.title,
+          message: `${prefix} : ${reason}`,
+          actionLabel: "Vérifier l'IA",
+          actionTarget: "open_story",
+        });
+      });
+    }
+
+    if (story.hasResearchBlocker) {
+      story.researchBlockingReasons.forEach((reason, idx) => {
+        blockers.push({
+          id: `research-${story.storyId}-${idx}`,
+          kind: "research_blocker",
+          severity: "blocking",
+          storyId: story.storyId,
+          storyIndex: story.index,
+          storyOrder: story.order,
+          storyTitle: story.title,
+          message: `${prefix} : ${reason}`,
+          actionLabel: "Ouvrir le dossier",
+          actionTarget: "open_story",
+        });
+      });
+    }
+
+    // Collect informative (non-blocking) quality / attention indicators separately
+    const tab = safeTabs[story.index];
+    const sq = tab?.manuscript?.meta?.scriptQuality ?? tab?.sourceMetadata?.scriptQuality;
+    if (sq) {
+      const sqScore = Math.round(
+        (sq.hookStrength + sq.factualDensity + sq.readability + sq.contextCoverage) / 4
+      );
+      informativeNotes.push({
+        id: `info-sq-${story.storyId}`,
+        severity: "info",
+        storyOrder: safeTabs.length > 1 ? story.order : undefined,
+        storyTitle: story.title,
+        label: `Qualité script : ${sqScore}%`,
+        detail:
+          sq.warnings?.length > 0
+            ? `${sq.warnings.length} point(s) d'attention (non bloquant)`
+            : "Indicateur éditorial non bloquant",
+      });
+    }
+
+    const ei = tab?.editorialIntelligence ?? tab?.manuscript?.meta?.editorialIntelligence;
+    if (ei?.valueAssessment) {
+      informativeNotes.push({
+        id: `info-ei-${story.storyId}`,
+        severity: "info",
+        storyOrder: safeTabs.length > 1 ? story.order : undefined,
+        storyTitle: story.title,
+        label: `Valeur éditoriale : ${Math.round(ei.valueAssessment.overallScore)}%`,
+        detail:
+          ei.valueAssessment.warnings?.length > 0
+            ? `${ei.valueAssessment.warnings.length} point(s) d'attention (non bloquant)`
+            : "Indicateur éditorial non bloquant",
+      });
+    }
+  }
+
+  for (const item of mediaRights.blockingIssues) {
+    blockers.push({
+      id: `rights-${item.storyId}-${item.segmentId}`,
+      kind: "media_rights",
+      severity: "blocking",
+      storyId: item.storyId,
+      storyIndex: item.tabIndex,
+      storyOrder: item.storyOrder,
+      storyTitle: item.storyTitle,
+      segmentId: item.segmentId,
+      segmentIndex: item.globalSegmentIndex,
+      message: `${safeTabs.length > 1 ? `Sujet #${item.storyOrder} · ` : ""}Séquence ${item.globalSegmentIndex} (${item.segmentTitle}) : ${item.source} · ${item.license} — ${item.reason}`,
+      actionLabel: `Séquence #${item.globalSegmentIndex}`,
+      actionTarget: "open_segment_rights",
+    });
+  }
+
+  const canExportCertified = gate.canExport && mediaRights.canExport;
+  const headline = canExportCertified
+    ? "Tous les verrous de publication certifiée sont levés."
+    : !mediaRights.canExport && !gate.canExport
+      ? `Export certifié bloqué : ${blockers.length} verrou(x) (validation éditoriale et droits médias)`
+      : !mediaRights.canExport
+        ? `Export certifié bloqué : droits médias non certifiés (${mediaRights.blockingIssues.length})`
+        : gate.totalCount > 1
+          ? `Export certifié bloqué : ${gate.validCount}/${gate.totalCount} sujets validés`
+          : "Export certifié bloqué : validation éditoriale requise";
+
+  return {
+    canExportCertified,
+    gate,
+    mediaRights,
+    blockers,
+    informativeNotes,
+    headline,
+  };
+}

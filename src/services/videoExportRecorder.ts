@@ -58,6 +58,8 @@ export const MULTI_PASS_DURATION_THRESHOLD_SEC = 55;
 export const MULTI_PASS_FRAME_THRESHOLD = 1650;
 export const MAX_BATCH_SEGMENT_FRAMES = 1650;
 
+export const DRAFT_WATERMARK_TEXT = "BROUILLON NON CERTIFIÉ";
+
 export interface ExportOptions {
   title: string;
   exportType: "Vertical" | "Horizontal" | string;
@@ -66,6 +68,7 @@ export interface ExportOptions {
   voice: boolean;
   music: boolean;
   defaultVoice?: string;
+  isDraft?: boolean;
 }
 
 export interface ExportProgress {
@@ -419,6 +422,7 @@ export function encodeFrameSequenceBundle(params: {
   frameBlobs: Blob[];
   authMetadata?: ExportFrameBundleMetadata;
   audioMixMetadata?: ExportAudioMixMetadata;
+  isDraft?: boolean;
 }): Blob {
   const headerJson = JSON.stringify({
     fps: params.fps,
@@ -428,6 +432,7 @@ export function encodeFrameSequenceBundle(params: {
     expectedDuration: params.expectedDuration,
     frameFormat: params.frameFormat,
     audioByteLength: params.audioWavBlob.size,
+    ...(params.isDraft ? { isDraft: true } : {}),
     ...(params.audioMixMetadata ? params.audioMixMetadata : {}),
     ...(params.authMetadata ? params.authMetadata : {}),
   });
@@ -788,8 +793,9 @@ export async function prepareExportSession(
   onProgress?: (progress: ExportProgress) => void
 ): Promise<PreparedExportSession> {
   const isVertical = options.exportType === "Vertical";
-  const width = isVertical ? 1080 : 1920;
-  const height = isVertical ? 1920 : 1080;
+  const isDraft = Boolean(options.isDraft);
+  const width = isDraft ? (isVertical ? 540 : 960) : isVertical ? 1080 : 1920;
+  const height = isDraft ? (isVertical ? 960 : 540) : isVertical ? 1920 : 1080;
   const fps = DEFAULT_RENDER_FPS;
 
   onProgress?.({ percent: 5, message: "Préparation des visuels et médias..." });
@@ -989,9 +995,28 @@ export async function prepareExportSession(
   );
   const timelineSpec = buildTimelineSpecFromCues(audioSchedule.cues);
   const totalDuration = audioSchedule.totalMixedDuration;
-  const plan = planEditionExportBatches(audioSchedule.cues, fps, {
+  const basePlan = planEditionExportBatches(audioSchedule.cues, fps, {
     storyCount: manuscripts.length,
   });
+  const plan =
+    isDraft && basePlan.totalFrames <= 1800
+      ? {
+          ...basePlan,
+          strategy: "single_pass" as const,
+          batches: [
+            {
+              batchIndex: 0,
+              tabIndices: Array.from(new Set(audioSchedule.cues.map((c) => c.tabIndex))),
+              startFrame: 0,
+              endFrame: basePlan.totalFrames,
+              frameCount: basePlan.totalFrames,
+              startSec: 0,
+              endSec: totalDuration,
+              durationSec: totalDuration,
+            },
+          ],
+        }
+      : basePlan;
 
   onProgress?.({
     percent: 22,
@@ -1144,7 +1169,15 @@ async function renderFrameRangeFromPrepared(
       syncVideoElementTime: false,
     });
 
-    const frameBlob = await canvasToBlob(canvas, "image/jpeg", 0.92);
+    if (session.options.isDraft) {
+      drawDraftWatermark(ctx, width, height);
+    }
+
+    const frameBlob = await canvasToBlob(
+      canvas,
+      "image/jpeg",
+      session.options.isDraft ? 0.78 : 0.92
+    );
     frameBlobs.push(frameBlob);
 
     if ((frameIndex - startFrame) % 4 === 0 || frameIndex === endFrame - 1) {
@@ -1154,6 +1187,43 @@ async function renderFrameRangeFromPrepared(
   }
 
   return frameBlobs;
+}
+
+/**
+ * Draws a deterministic, persistent full-frame watermark on draft/test MP4 exports
+ * so uncertified drafts can never be mistaken for approved broadcast videos.
+ */
+export function drawDraftWatermark(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number
+): void {
+  const minDim = Math.min(width, height);
+  const bannerH = Math.max(28, Math.round(minDim * 0.065));
+  const bannerFont = Math.max(12, Math.round(bannerH * 0.48));
+  ctx.save();
+
+  // Top red/amber draft banner
+  ctx.fillStyle = "rgba(180, 83, 9, 0.88)";
+  ctx.fillRect(0, 0, width, bannerH);
+  ctx.fillStyle = "#FFFFFF";
+  ctx.font = `800 ${bannerFont}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(DRAFT_WATERMARK_TEXT, width / 2, bannerH / 2 + 0.5);
+
+  // Diagonal translucent center watermark across the frame
+  ctx.translate(width / 2, height / 2);
+  ctx.rotate((-24 * Math.PI) / 180);
+  const diagFont = Math.max(22, Math.round(minDim * 0.062));
+  ctx.font = `900 ${diagFont}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.fillStyle = "rgba(255, 255, 255, 0.34)";
+  ctx.strokeStyle = "rgba(15, 23, 42, 0.38)";
+  ctx.lineWidth = Math.max(2, Math.round(diagFont * 0.08));
+  ctx.strokeText(DRAFT_WATERMARK_TEXT, 0, 0);
+  ctx.fillText(DRAFT_WATERMARK_TEXT, 0, 0);
+
+  ctx.restore();
 }
 
 /**
@@ -1213,6 +1283,7 @@ export async function renderPreparedSinglePass(
     frameBlobs,
     authMetadata,
     audioMixMetadata: session.audioMixMetadata,
+    isDraft: Boolean(session.options.isDraft),
   });
   frameBlobs.length = 0;
   return bundleBlob;

@@ -37,6 +37,37 @@ export const cameraMovements: { id: CameraMovement; name: string }[] = [
 
 export const WORDS_PER_SECOND = 2.4;
 
+export const SPEECH_WORDS_PER_SECOND = {
+  default: WORDS_PER_SECOND,
+  ONE_MINUTE_BRIEF: WORDS_PER_SECOND,
+  TOP_5_24H: WORDS_PER_SECOND,
+} as const;
+
+export const ONE_MINUTE_BRIEF_TARGET_SEC = 60;
+export const ONE_MINUTE_BRIEF_MIN_WORDS = 145;
+export const ONE_MINUTE_BRIEF_MAX_WORDS = 170;
+export const ONE_MINUTE_BRIEF_TARGET_WORDS = 158;
+
+export function getSpeechWordsPerSecond(broadcastStyle?: string): number {
+  if (broadcastStyle === "ONE_MINUTE_BRIEF") {
+    return SPEECH_WORDS_PER_SECOND.ONE_MINUTE_BRIEF;
+  }
+  if (broadcastStyle === "TOP_5_24H") {
+    return SPEECH_WORDS_PER_SECOND.TOP_5_24H;
+  }
+  return SPEECH_WORDS_PER_SECOND.default;
+}
+
+export function estimateSpokenDurationSec(
+  wordCount: number,
+  options?: { broadcastStyle?: string; segmentCount?: number; pausePerSegmentSec?: number }
+): number {
+  const wps = getSpeechWordsPerSecond(options?.broadcastStyle);
+  const words = Math.max(0, Number.isFinite(wordCount) ? wordCount : 0);
+  const pauses = Math.max(0, options?.segmentCount ?? 0) * (options?.pausePerSegmentSec ?? 0);
+  return Math.round((words / wps + pauses) * 10) / 10;
+}
+
 export interface DurationPreset {
   id: "court" | "standard" | "long";
   label: string;

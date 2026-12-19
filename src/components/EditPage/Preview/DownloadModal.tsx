@@ -1,6 +1,6 @@
 import React, { FC, useState, useMemo, useRef, useEffect, useCallback } from "react";
-import { Alert, Button, Form, Input, Modal, Progress, Radio, Switch, Typography, message } from "antd";
-import { DownloadOutlined, FileProtectOutlined, FileTextOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
+import { Alert, Button, Divider, Form, Input, Modal, Progress, Radio, Switch, Tag, Typography, message } from "antd";
+import { DownloadOutlined, ExperimentOutlined, FileProtectOutlined, FileTextOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
 import {
@@ -14,7 +14,13 @@ import {
   syncEditionAudioTimeline,
 } from "@/services/ttsService";
 import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from "@/services/ollamaClient";
-import { evaluateEditionGate, validateExportExecution } from "@/lib/editorialGate";
+import { validateExportExecution } from "@/lib/editorialGate";
+import {
+  buildDraftFilename,
+  estimateEditionDurationSummary,
+  type ExportBlockerActionTarget,
+  summarizeEditionExportBlockers,
+} from "@/lib/exportBlockers";
 import { evaluateEditionMediaRights } from "@/lib/renderedMedia";
 import {
   computeEditionExportFingerprints,
@@ -98,9 +104,36 @@ const videoTypes = [
   },
 ];
 
+const draftTypes = [
+  {
+    name: "draft-vertical",
+    label: "MP4 brouillon Vertical (9:16)",
+    description: "Test rapide 540×960, filigrane « BROUILLON NON CERTIFIÉ », suffixe _BROUILLON",
+  },
+  {
+    name: "draft-horizontal",
+    label: "MP4 brouillon Horizontal (16:9)",
+    description: "Test rapide 960×540, filigrane « BROUILLON NON CERTIFIÉ », suffixe _BROUILLON",
+  },
+  {
+    name: "draft-audio",
+    label: "Voix off brouillon (.wav)",
+    description: "Test de rythme, prononciation et durée réelle (_BROUILLON, non certifié)",
+  },
+];
+
+function isDraftExportType(exportType?: string): boolean {
+  return exportType === "draft-vertical" || exportType === "draft-horizontal" || exportType === "draft-audio";
+}
+
 interface Props {
   open: boolean;
   setOpen: (open: boolean) => void;
+  onJumpToBlocker?: (target: {
+    storyId?: string;
+    segmentId?: string;
+    actionTarget: ExportBlockerActionTarget;
+  }) => void;
 }
 
 type FormType = {
@@ -112,7 +145,7 @@ type FormType = {
   title: string;
 };
 
-export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
+export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => {
   const { tabs, processedManuscripts, config, edition, generationId, setTabs } = useGlobalState();
   const [downloadForm] = Form.useForm<FormType>();
   const selectedExportType = Form.useWatch("exportType", downloadForm);
@@ -167,10 +200,13 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     };
   }, []);
 
-  // Single source of truth for rendered media rights & attributions across the edition
-  const mediaRights = useMemo(() => evaluateEditionMediaRights(tabs), [tabs]);
+  // Single shared source of truth for real export blockers vs informative notes
+  const blockerSummary = useMemo(
+    () => summarizeEditionExportBlockers({ tabs, productionContext: config?.config }),
+    [tabs, config?.config]
+  );
+  const mediaRights = blockerSummary.mediaRights;
   const mediaAttributions = mediaRights.attributions;
-  const unvalidatedSegments = mediaRights.blockingIssues;
   const hasUnvalidatedRights = !mediaRights.canExport;
   const metadataFacts = useMemo<ExtractedFact[]>(
     () => resolveTikTokMetadataFacts(tabs, processedManuscripts),
@@ -192,9 +228,19 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
   ))];
 
   // Strict multi-story / single-story edition approval gate
-  const gate = useMemo(() => evaluateEditionGate(tabs, config?.config), [tabs, config?.config]);
+  const gate = blockerSummary.gate;
   const editorialStatus = gate.derivedEditorialStatus;
   const isApproved = gate.canExport;
+
+  const durationSummary = useMemo(
+    () =>
+      estimateEditionDurationSummary({
+        tabs,
+        broadcastStyle: edition?.broadcastStyle,
+        targetDurationSec: edition?.broadcastStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+      }),
+    [tabs, edition?.broadcastStyle]
+  );
 
   const buildCompleteBackupRecord = (): GenerationRecord => {
     const existing = generationId ? getGeneration(generationId) : null;
@@ -245,7 +291,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     setOpen(false);
   };
 
-  const downloadAudio = async (title: string) => {
+  const downloadAudio = async (title: string, options?: { isDraft?: boolean }) => {
     const { synced, wav } = await buildSynchronizedAudioOnlyExport(tabs, {
       voice: config?.config?.people?.default?.voice,
     });
@@ -260,10 +306,16 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
     const url = URL.createObjectURL(wav.blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${title || "narration-voix"}.wav`;
+    a.download = options?.isDraft
+      ? buildDraftFilename(title || "narration-voix", "wav")
+      : `${title || "narration-voix"}.wav`;
     a.click();
     URL.revokeObjectURL(url);
-    message.success("Piste audio synchronisée téléchargée avec succès (.wav)");
+    message.success(
+      options?.isDraft
+        ? "Piste audio brouillon téléchargée (.wav — non certifiée)"
+        : "Piste audio synchronisée téléchargée avec succès (.wav)"
+    );
     setOpen(false);
   };
 
@@ -392,6 +444,85 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       if (values.exportType === "Projet AI News Studio") {
         // JSON export is always allowed (backup/export, not publication)
         downloadAsJsonProject(values.title);
+        return;
+      }
+
+      // Separate non-certified Draft / Test export flow (NEVER calls /api/export/authorize)
+      if (isDraftExportType(values.exportType)) {
+        if (values.exportType === "draft-audio") {
+          if (!values.audio || !values.voice) {
+            message.error("Activez l'audio principal et la voix off pour exporter la piste audio brouillon.");
+            setIsProcessing(false);
+            return;
+          }
+          await downloadAudio(values.title, { isDraft: true });
+          return;
+        }
+
+        if (!processedManuscripts || processedManuscripts.length === 0) {
+          message.error("Aucune prévisualisation prête pour l'export brouillon.");
+          setIsProcessing(false);
+          return;
+        }
+
+        const draftOrientation = values.exportType === "draft-vertical" ? "Vertical" : "Horizontal";
+        const session = await prepareExportSession(
+          processedManuscripts,
+          config?.config?.player,
+          {
+            title: values.title || "video-actualite",
+            exportType: draftOrientation,
+            logo: Boolean(values.logo),
+            audio: Boolean(values.audio),
+            voice: Boolean(values.voice),
+            music: Boolean(values.music),
+            defaultVoice: config?.config?.people?.default?.voice,
+            isDraft: true,
+          },
+          (prog) => setExportProgress(prog)
+        );
+
+        const draftBundleBlob = await renderPreparedSinglePass(
+          session,
+          undefined,
+          (prog) => setExportProgress(prog)
+        );
+
+        setExportProgress({
+          percent: 96,
+          message: "Encodage brouillon rapide FFmpeg (-preset superfast, filigrane incrusté)...",
+        });
+
+        const draftRes = await fetch("/api/transcode/draft", {
+          method: "POST",
+          headers: {
+            "Content-Type": draftBundleBlob.type || "application/x-ainews-frame-sequence",
+            "X-Expected-Duration": String(session.totalMixedDuration > 0 ? session.totalMixedDuration : 10),
+          },
+          body: draftBundleBlob,
+        });
+        if (!draftRes.ok) {
+          const errorBody = await draftRes.json().catch(() => null);
+          throw new Error(errorBody?.error || `HTTP ${draftRes.status}`);
+        }
+        const draftMp4Blob = await draftRes.blob();
+        if (draftMp4Blob.type !== "video/mp4" || draftMp4Blob.size === 0) {
+          throw new Error("La réponse du serveur brouillon n’est pas un MP4 valide.");
+        }
+
+        const draftFilename = buildDraftFilename(
+          `${values.title || "video-actualite"}-${draftOrientation.toLowerCase()}`,
+          "mp4"
+        );
+        const draftUrl = URL.createObjectURL(draftMp4Blob);
+        updateDownloadUrl(draftUrl);
+        const a = document.createElement("a");
+        a.href = draftUrl;
+        a.download = draftFilename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        message.success("Export brouillon téléchargé (_BROUILLON, filigrané et non certifié).");
         return;
       }
 
@@ -712,56 +843,85 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
       width={560}
       title={<Typography.Title level={3} style={{ margin: 0 }}>{fr.download.modalTitle}</Typography.Title>}
     >
-      {hasUnvalidatedRights && (
+      {/* Duration estimate vs target before export */}
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+        <Tag color={durationSummary.isBelowTarget ? "warning" : "blue"} className="!mr-0 font-semibold">
+          {durationSummary.displayLabel}
+        </Tag>
+        <span className="text-gray-500 dark:text-gray-400">
+          {durationSummary.totalWords} mots
+          {durationSummary.hasMeasuredAudio ? " (audio mesuré)" : " (estimation)"}
+        </span>
+      </div>
+      {durationSummary.shortfallWarning && (
         <Alert
-          type="error"
+          type="warning"
           showIcon
-          icon={<LockOutlined />}
-          title="Droits d'auteur & licences non certifiés"
-          description={
-            <div className="space-y-1.5 mt-1">
-              <p className="text-xs text-red-800 dark:text-red-300">
-                L'export vidéo/audio est <strong>bloqué</strong> tant que la conformité juridique des médias externes n'est pas confirmée.
-              </p>
-              <ul className="list-disc list-inside text-xs text-red-900 dark:text-red-200 font-medium">
-                {unvalidatedSegments.map((item, idx) => (
-                  <li key={`${item.storyId}-${item.segmentId}-${idx}`}>
-                    {tabs.length > 1 ? `Sujet #${item.storyOrder} · ` : ""}Séquence {item.globalSegmentIndex} ({item.segmentTitle}) : {item.source} · {item.license} — {item.reason}
-                  </li>
-                ))}
-              </ul>
-              <p className="text-[11px] text-gray-600 dark:text-gray-400">
-                💡 Ouvrez les séquences concernées dans l'éditeur et cochez la case de certification des droits ou activez le mode <strong>Carte Graphique</strong> (Grand Chiffre / Citation).
-              </p>
-            </div>
-          }
-          className="mb-4"
+          className="mb-3 text-xs"
+          title={durationSummary.shortfallWarning}
         />
       )}
 
-      {!isApproved && (
+      {/* Blocking locks (real export blockers with direct jump actions) */}
+      {blockerSummary.blockers.length > 0 && (
         <Alert
-          type="warning"
-          title={
-            gate.totalCount > 1
-              ? `${fr.editorial.approvalRequiredForDownload} (${gate.validCount}/${gate.totalCount} sujets validés)`
-              : fr.editorial.approvalRequiredForDownload
-          }
-          description={
-            gate.totalCount > 1 && gate.blockingReasons.length > 0 ? (
-              <ul className="list-disc list-inside text-xs mt-1 space-y-0.5">
-                {gate.blockingReasons.map((reason, idx) => (
-                  <li key={idx}>{reason}</li>
-                ))}
-              </ul>
-            ) : (
-              gate.blockingReasons[0] || fr.editorial.approvalRequiredForDownloadDesc
-            )
-          }
+          type={hasUnvalidatedRights ? "error" : "warning"}
           showIcon
           icon={<LockOutlined />}
-          className="mb-4"
+          title={blockerSummary.headline}
+          description={
+            <div className="space-y-2 mt-1">
+              <p className="text-xs text-gray-700 dark:text-gray-300 mb-0">
+                Ces verrous bloquent uniquement l&apos;<strong>export Production certifié</strong>. L&apos;<strong>export Brouillon / Test</strong> et la sauvegarde <code>.json</code> restent accessibles.
+              </p>
+              <ul className="space-y-1.5 text-xs mb-0">
+                {blockerSummary.blockers.map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex items-start justify-between gap-2 rounded border border-red-200/70 dark:border-red-900/50 bg-white/60 dark:bg-gray-900/40 px-2 py-1"
+                  >
+                    <span className="min-w-0 font-medium">{item.message}</span>
+                    {onJumpToBlocker && (
+                      <Button
+                        size="small"
+                        type="link"
+                        className="!px-1 !py-0 !h-auto shrink-0 text-xs font-semibold"
+                        onClick={() => {
+                          setOpen(false);
+                          onJumpToBlocker({
+                            storyId: item.storyId,
+                            segmentId: item.segmentId,
+                            actionTarget: item.actionTarget,
+                          });
+                        }}
+                      >
+                        {item.actionLabel}
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          }
+          className="mb-3"
         />
+      )}
+
+      {/* Informative notes (strictly non-blocking) */}
+      {blockerSummary.informativeNotes.length > 0 && (
+        <div className="mb-4 p-2.5 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50/70 dark:bg-gray-800/40">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+            Indicateurs informatifs (ne bloquent pas l&apos;export)
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {blockerSummary.informativeNotes.map((note) => (
+              <Tag key={note.id} color="default" className="!mr-0 text-[11px]" title={note.detail}>
+                {note.storyOrder ? `#${note.storyOrder} · ` : ""}
+                {note.label}
+              </Tag>
+            ))}
+          </div>
+        </div>
       )}
 
       {backupWarnings.length > 0 && (
@@ -799,14 +959,17 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
 
         <Form.Item name="exportType" label={fr.download.formatLabel}>
           <Radio.Group className="w-full flex flex-col gap-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+              Export Production certifié
+            </div>
             {videoTypes.map((t) => {
               const isBlockedByApproval = t.name !== "Projet AI News Studio" && !isApproved;
               const isBlockedByRights = t.name !== "Projet AI News Studio" && hasUnvalidatedRights;
               const isExportRestricted = isBlockedByApproval || isBlockedByRights;
               return (
-                <Radio 
-                  key={t.name} 
-                  value={t.name} 
+                <Radio
+                  key={t.name}
+                  value={t.name}
                   className="p-2 rounded border border-gray-100 hover:border-blue-400"
                   disabled={isExportRestricted}
                 >
@@ -825,6 +988,21 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
                 </Radio>
               );
             })}
+
+            <Divider className="!my-1" />
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
+              <ExperimentOutlined /> Export Brouillon / Test (non certifié)
+            </div>
+            {draftTypes.map((t) => (
+              <Radio
+                key={t.name}
+                value={t.name}
+                className="p-2 rounded border border-amber-200 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 hover:border-amber-400"
+              >
+                <div className="font-semibold text-sm text-amber-950 dark:text-amber-200">{t.label}</div>
+                <div className="text-xs text-amber-800/80 dark:text-amber-300/80">{t.description}</div>
+              </Radio>
+            ))}
           </Radio.Group>
         </Form.Item>
 
@@ -957,9 +1135,14 @@ export const DownloadModal: FC<Props> = ({ open, setOpen }) => {
               htmlType="submit"
               size="large"
               loading={isProcessing}
+              className={isDraftExportType(selectedExportType) ? "bg-amber-600 hover:bg-amber-500" : undefined}
               icon={isProcessing ? <LoadingOutlined /> : <DownloadOutlined />}
             >
-              {isProcessing ? fr.download.renderingInProgress : fr.download.downloadVideo}
+              {isProcessing
+                ? fr.download.renderingInProgress
+                : isDraftExportType(selectedExportType)
+                  ? "Exporter le brouillon"
+                  : fr.download.downloadVideo}
             </Button>
           </div>
         </div>

@@ -50,6 +50,7 @@ import {
   evaluateScriptGenerationReadiness,
   evaluateStoryReadiness,
 } from "@/lib/editorialGate";
+import type { ExportBlockerActionTarget } from "@/lib/exportBlockers";
 import {
   applyFormatModePreferenceOnly,
   generateScriptFromCombinedResearch,
@@ -353,6 +354,35 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     const idx = findTabIndexByTarget(latest, storyId);
     setSelectedTabKey(storyId);
     setCurrentTabIndex(idx >= 0 ? idx : 0);
+  };
+
+  const handleJumpToBlocker = (target: {
+    storyId?: string;
+    segmentId?: string;
+    actionTarget: ExportBlockerActionTarget;
+  }) => {
+    if (editTheme) {
+      setEditTheme(false);
+    }
+    if (target.storyId) {
+      handleSelectStory(target.storyId);
+    }
+    window.setTimeout(() => {
+      if (target.segmentId) {
+        const segEl = document.getElementById(target.segmentId);
+        if (segEl) {
+          segEl.scrollIntoView({ behavior: "smooth", block: "center" });
+          return;
+        }
+      }
+      const approveBtn = document.querySelector<HTMLElement>("[data-editorial-approve-btn]");
+      if (approveBtn && target.actionTarget === "approve_story") {
+        approveBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+        approveBtn.focus();
+        return;
+      }
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }, 80);
   };
 
   const handleMoveStory = (fromIndex: number, toIndex: number) => {
@@ -1237,7 +1267,12 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             <Form.Item noStyle shouldUpdate>
               {({ getFieldsValue }) => {
                 const currentTabs = getFieldsValue(true).tabs || tabs;
-                return <PreviewOutput tabs={currentTabs} />;
+                return (
+                  <PreviewOutput
+                    tabs={currentTabs}
+                    onJumpToBlocker={handleJumpToBlocker}
+                  />
+                );
               }}
             </Form.Item>
           </div>
@@ -1304,6 +1339,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 tab={tab}
                                 storyOrder={isMultiStoryWorkspace ? idx + 1 : undefined}
                                 totalStories={isMultiStoryWorkspace ? tabItems.length : undefined}
+                                broadcastStyle={edition?.broadcastStyle}
                                 defaultVoice={config?.config?.people?.default?.voice}
                                 stylePreset={resolveEditorialStylePresetId(
                                   undefined,

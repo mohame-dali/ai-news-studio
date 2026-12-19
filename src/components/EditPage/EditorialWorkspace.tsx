@@ -72,6 +72,7 @@ import {
   evaluateScriptGenerationReadiness,
   hasValidStoryScript,
 } from "@/lib/editorialGate";
+import { estimateEditionDurationSummary } from "@/lib/exportBlockers";
 import { evaluateSegmentMediaRights } from "@/lib/renderedMedia";
 import { computeEditionVisualSummary } from "@/lib/editorialVisualControl";
 import { CATEGORY_META } from "@/components/StartPage/NewsroomQueue";
@@ -96,6 +97,7 @@ interface Props {
   tab: Tab;
   storyOrder?: number;
   totalStories?: number;
+  broadcastStyle?: string;
   defaultVoice?: string;
   stylePreset?: EditorialStylePresetId;
   onChangeStylePreset?: (preset: EditorialStylePresetId) => void;
@@ -136,6 +138,7 @@ export const EditorialWorkspace: FC<Props> = ({
   tab,
   storyOrder,
   totalStories,
+  broadcastStyle,
   defaultVoice,
   stylePreset = DEFAULT_EDITORIAL_STYLE_PRESET,
   onChangeStylePreset,
@@ -600,6 +603,7 @@ export const EditorialWorkspace: FC<Props> = ({
               <Button
                 size="small"
                 type="primary"
+                data-editorial-approve-btn="true"
                 disabled={!hasValidScript || researchBlocksApproval}
                 className="bg-emerald-600 hover:bg-emerald-500 font-semibold"
                 icon={<SafetyCertificateOutlined />}
@@ -615,6 +619,43 @@ export const EditorialWorkspace: FC<Props> = ({
           )}
         </Flex>
       </Flex>
+
+      {/* Duration Estimate & Informative (non-blocking) Quality Strip */}
+      {(() => {
+        const durSummary = estimateEditionDurationSummary({
+          tabs: [tab],
+          broadcastStyle,
+          targetDurationSec: broadcastStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+        });
+        return (
+          <div className="mt-2.5 pt-2 border-t border-gray-100 dark:border-gray-800 space-y-2">
+            <Flex align="center" justify="space-between" wrap="wrap" gap="small">
+              <Flex align="center" gap={6} wrap="wrap">
+                <Text type="secondary" className="text-[11px] uppercase tracking-wider font-semibold">
+                  Indicateurs informatifs (non bloquants) :
+                </Text>
+                <Tag
+                  color={durSummary.isBelowTarget ? "warning" : "blue"}
+                  className="!mr-0 text-[11px] font-medium"
+                >
+                  {durSummary.displayLabel}
+                </Tag>
+                <Text type="secondary" className="text-[11px]">
+                  ({durSummary.totalWords} mots)
+                </Text>
+              </Flex>
+            </Flex>
+            {durSummary.shortfallWarning && (
+              <Alert
+                type="warning"
+                showIcon
+                className="text-xs py-1.5"
+                title={durSummary.shortfallWarning}
+              />
+            )}
+          </div>
+        );
+      })()}
 
       {/* Partial / Paywall Extraction Warning */}
       {extractionWarning && (

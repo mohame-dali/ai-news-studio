@@ -11,7 +11,15 @@ import {
   Tab,
   normalizeNewsCategory,
 } from "@/types";
-import { buildDefaultConfig, defaultBrands } from "@/lib/constants";
+import {
+  buildDefaultConfig,
+  defaultBrands,
+  getSpeechWordsPerSecond,
+  ONE_MINUTE_BRIEF_MAX_WORDS,
+  ONE_MINUTE_BRIEF_MIN_WORDS,
+  ONE_MINUTE_BRIEF_TARGET_SEC,
+  ONE_MINUTE_BRIEF_TARGET_WORDS,
+} from "@/lib/constants";
 import {
   deriveSavedProjectDisplayTitle,
   extractLeadHeadlineFromTabs,
@@ -363,8 +371,9 @@ export function buildStoryTabFromResult(
 }
 
 function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
-  const MIN_WORDS = 145;
-  const MAX_WORDS = 170;
+  const MIN_WORDS = ONE_MINUTE_BRIEF_MIN_WORDS;
+  const MAX_WORDS = ONE_MINUTE_BRIEF_MAX_WORDS;
+  const wps = getSpeechWordsPerSecond("ONE_MINUTE_BRIEF");
   const updated = tabs.map((tab) => ({
     ...tab,
     manuscript: {
@@ -467,7 +476,7 @@ function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
       seg.texts[0].text = shortened;
       seg.texts[0].displayText = shortened;
     }
-    const duration = Math.max(3.2, Math.round((newWords / 2.65 + 0.3) * 10) / 10);
+    const duration = Math.max(3.2, Math.round((newWords / wps + 0.3) * 10) / 10);
     const start = seg.start ?? 0;
     seg.end = Math.round((start + duration) * 10) / 10;
     touchedTabs.add(bestTabIdx);
@@ -502,10 +511,15 @@ function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
       const addon = trimTextToWordCap(unusedFact.fact, maxAdd, { minWords: 5 });
       if (!addon || !isCompleteFrenchSentence(addon)) continue;
 
-      const targetSegIdx = tab.manuscript.segments.findIndex(
-        (s) => !isProtectedSegment(s.text || "")
-      );
-      if (targetSegIdx < 0) continue;
+      // For short editions (1–3 stories), prefer adding grounded facts to the shortest non-protected segment
+      const candidateIndices = tab.manuscript.segments
+        .map((s, idx) => ({ idx, protected: isProtectedSegment(s.text || ""), words: countSpokenWords(s.text || "") }))
+        .filter((item) => !item.protected);
+      if (candidateIndices.length === 0) continue;
+      const targetSegIdx =
+        updated.length <= 3
+          ? candidateIndices.sort((a, b) => a.words - b.words)[0].idx
+          : candidateIndices[0].idx;
       const seg = tab.manuscript.segments[targetSegIdx];
       const base = (seg.text || "").trim();
       const baseWithoutClosure = base.startsWith(UNVERIFIED_CLAIM_DISCLOSURE_FR)
@@ -519,6 +533,9 @@ function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
         seg.texts[0].text = combined;
         seg.texts[0].displayText = combined;
       }
+      const newSegWords = countSpokenWords(combined);
+      const start = seg.start ?? 0;
+      seg.end = Math.round((start + Math.max(3.2, newSegWords / wps + 0.3)) * 10) / 10;
       if (unusedFact.id) {
         seg.sourceFactIds = Array.from(new Set([...(seg.sourceFactIds || []), unusedFact.id]));
       }
@@ -529,8 +546,47 @@ function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
     if (!expandedOne) break;
   }
 
+  // Re-anchor sequential start/end times on touched tabs
   for (const tIdx of touchedTabs) {
+    let cursor = 0;
+    for (const seg of updated[tIdx].manuscript.segments) {
+      const segWords = countSpokenWords(seg.text || "");
+      const segDur = Math.max(3.2, Math.round((segWords / wps + 0.3) * 10) / 10);
+      seg.start = Math.round(cursor * 10) / 10;
+      seg.end = Math.round((cursor + segDur) * 10) / 10;
+      if (seg.texts && seg.texts[0]) {
+        seg.texts[0].start = seg.start;
+        seg.texts[0].end = seg.end;
+      }
+      cursor = seg.end;
+    }
     syncTabSnapshots(updated[tIdx]);
+  }
+
+  // Zero-hallucination safeguard: if grounded source facts are insufficient to reach 60s target,
+  // keep the factual script untouched and attach an explicit editorial duration warning.
+  const finalTotalWords = countTotal();
+  if (finalTotalWords < MIN_WORDS && updated.length > 0) {
+    const estimatedSec = Math.round(finalTotalWords / wps);
+    const shortfallMsg = `Durée estimée insuffisante (${estimatedSec} s estimées / ${ONE_MINUTE_BRIEF_TARGET_SEC} s cible) : matière source factuelle limitée, aucun fait inventé.`;
+    const leadTab = updated[0];
+    if (!leadTab.extractionWarning?.includes("Durée estimée insuffisante")) {
+      leadTab.extractionWarning = leadTab.extractionWarning
+        ? `${leadTab.extractionWarning} ${shortfallMsg}`
+        : shortfallMsg;
+    }
+    const ei = leadTab.editorialIntelligence || leadTab.manuscript.meta.editorialIntelligence;
+    if (ei && !ei.valueAssessment.warnings.includes(shortfallMsg)) {
+      const updatedEi = {
+        ...ei,
+        valueAssessment: {
+          ...ei.valueAssessment,
+          warnings: [...ei.valueAssessment.warnings, shortfallMsg],
+        },
+      };
+      leadTab.editorialIntelligence = updatedEi;
+      leadTab.manuscript.meta.editorialIntelligence = updatedEi;
+    }
   }
 
   return updated;
@@ -587,7 +643,15 @@ export async function assembleDailyEdition(params: {
 
   const basePerStoryWords =
     broadcastStyle === "ONE_MINUTE_BRIEF"
-      ? Math.max(24, Math.min(42, Math.floor(158 / Math.max(1, targetStories.length))))
+      ? targetStories.length >= 4
+        ? Math.max(24, Math.min(42, Math.floor(ONE_MINUTE_BRIEF_TARGET_WORDS / Math.max(1, targetStories.length))))
+        : Math.max(
+            24,
+            Math.min(
+              ONE_MINUTE_BRIEF_TARGET_WORDS,
+              Math.floor(ONE_MINUTE_BRIEF_TARGET_WORDS / Math.max(1, targetStories.length))
+            )
+          )
       : broadcastStyle === "TOP_5_24H"
         ? 48
         : undefined;
@@ -820,7 +884,7 @@ export async function assembleDailyEdition(params: {
 
   const deduplicated = applyEditionMediaDeduplication(succeededTabs);
   const calibratedTabs =
-    broadcastStyle === "ONE_MINUTE_BRIEF" && deduplicated.tabs.length >= 4
+    broadcastStyle === "ONE_MINUTE_BRIEF"
       ? calibrateOneMinuteBriefTabs(deduplicated.tabs)
       : deduplicated.tabs;
 

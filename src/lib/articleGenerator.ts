@@ -51,6 +51,7 @@ import {
   DURATION_PRESETS,
   EDITORIAL_RULES_PROMPT,
   WORDS_PER_SECOND,
+  getSpeechWordsPerSecond,
   isSensitiveTopic,
 } from "./constants";
 import { resolveDefaultOllamaModel } from "@/config/ollamaConfig";
@@ -1700,7 +1701,7 @@ export async function generateManuscriptFromInput(
       }
     }
 
-    const wordsPerSec = broadcastStyle === "ONE_MINUTE_BRIEF" ? 2.65 : 2.55;
+    const wordsPerSec = getSpeechWordsPerSecond(broadcastStyle);
     let currentTime = 0;
     let prevHrSceneType: NewsSceneSpec["type"] | undefined;
     let prevHrBeatInput: { text: string; directorCue?: SegmentDirectorCue; category?: string } | null = null;
@@ -2547,7 +2548,14 @@ export async function generateManuscriptFromInput(
     let currentTime = 0;
     let previousSceneType: NewsSceneSpec["type"] | undefined;
     const segments: SegmentType[] = plannedSlots.map((slot, index) => {
-      const segDuration = estimateSpokenDuration(slot.text, slot.minSec, slot.maxSec);
+      const naturalMaxSec =
+        !broadcastStyle && durationOption === "standard"
+          ? Math.max(
+              slot.maxSec,
+              Math.round((countSpokenWords(slot.text) / WORDS_PER_SECOND + 0.5) * 10) / 10
+            )
+          : slot.maxSec;
+      const segDuration = estimateSpokenDuration(slot.text, slot.minSec, naturalMaxSec);
       const start = Math.round(currentTime * 10) / 10;
       const end = Math.round((currentTime + segDuration) * 10) / 10;
       currentTime = end;

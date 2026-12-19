@@ -72,6 +72,7 @@ export interface FrameSequenceHeader {
   mediaRightsFingerprint?: string;
   aiReviewFingerprint?: string;
   nonce?: string;
+  isDraft?: boolean;
 }
 
 export interface JsonFrameSequencePayload {
@@ -91,6 +92,7 @@ export interface JsonFrameSequencePayload {
   mediaRightsFingerprint?: string;
   aiReviewFingerprint?: string;
   nonce?: string;
+  isDraft?: boolean;
 }
 
 export interface CommandResult {
@@ -576,6 +578,7 @@ export function buildMuxFfmpegArgs(params: {
   musicVolume?: number;
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
+  draftMode?: boolean;
 }): string[] {
   const normalizedFramePattern = normalizeFfmpegPath(params.framePattern);
   const normalizedAudioPath = normalizeFfmpegPath(params.audioPath);
@@ -633,9 +636,9 @@ export function buildMuxFfmpegArgs(params: {
     '-c:v',
     'libx264',
     '-crf',
-    '18',
+    params.draftMode ? '26' : '18',
     '-preset',
-    'fast',
+    params.draftMode ? 'superfast' : 'fast',
     '-pix_fmt',
     'yuv420p',
     '-c:a',
@@ -997,6 +1000,7 @@ export async function muxFrameSequenceToMp4(params: {
   musicVolume?: number;
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
+  draftMode?: boolean;
   timeoutMs?: number;
   sigkillDelayMs?: number;
   abortSignal?: AbortSignal;
@@ -1035,6 +1039,7 @@ export async function muxFrameSequenceToMp4(params: {
     musicVolume: params.musicVolume,
     musicStartOffsetSec: params.musicStartOffsetSec,
     transitionCueTimestampsSec: params.transitionCueTimestampsSec,
+    draftMode: params.draftMode,
   });
 
   console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} (${params.fps} FPS)`);
@@ -1315,12 +1320,20 @@ export async function handleTranscodeRequest(
   if (!req.url) return false;
   const url = new URL(req.url, 'http://127.0.0.1:3000');
   const isSinglePass = url.pathname === '/api/transcode';
+  const isDraftTranscode = url.pathname === '/api/transcode/draft';
   const isBatchStart = url.pathname === '/api/transcode/batch/start';
   const isBatchSegment = url.pathname === '/api/transcode/batch/segment';
   const isBatchFinalize = url.pathname === '/api/transcode/batch/finalize';
   const isBatchAbort = url.pathname === '/api/transcode/batch/abort';
 
-  if (!isSinglePass && !isBatchStart && !isBatchSegment && !isBatchFinalize && !isBatchAbort) {
+  if (
+    !isSinglePass &&
+    !isDraftTranscode &&
+    !isBatchStart &&
+    !isBatchSegment &&
+    !isBatchFinalize &&
+    !isBatchAbort
+  ) {
     return false;
   }
 
@@ -1771,7 +1784,7 @@ export async function handleTranscodeRequest(
     return true;
   }
 
-  if (!parseExportAuthorizationHeader(exportAuthHeader)) {
+  if (!isDraftTranscode && !parseExportAuthorizationHeader(exportAuthHeader)) {
     sendJsonError(
       res,
       403,
@@ -1860,14 +1873,35 @@ export async function handleTranscodeRequest(
       audioPath = written.audioPath;
     }
 
-    const authCheck = verifyAndConsumeExportAuthorization(
-      exportAuthHeader,
-      extractFrameBundleMeta(header)
-    );
-    if (!authCheck.ok) {
-      await cleanupWorkDir();
-      sendJsonError(res, authCheck.statusCode, authCheck.error);
-      return true;
+    if (isDraftTranscode) {
+      if (header.isDraft !== true) {
+        await cleanupWorkDir();
+        sendJsonError(
+          res,
+          400,
+          'En-tête brouillon invalide : la route brouillon exige isDraft=true.'
+        );
+        return true;
+      }
+      if (Math.max(header.width, header.height) > 960) {
+        await cleanupWorkDir();
+        sendJsonError(
+          res,
+          400,
+          'Résolution brouillon non autorisée : maximum 960 px sur le grand côté (ex. 540×960 ou 960×540).'
+        );
+        return true;
+      }
+    } else {
+      const authCheck = verifyAndConsumeExportAuthorization(
+        exportAuthHeader,
+        extractFrameBundleMeta(header)
+      );
+      if (!authCheck.ok) {
+        await cleanupWorkDir();
+        sendJsonError(res, authCheck.statusCode, authCheck.error);
+        return true;
+      }
     }
 
     const expectedDuration =
@@ -1887,12 +1921,13 @@ export async function handleTranscodeRequest(
       musicVolume: header.musicVolume,
       musicStartOffsetSec: header.musicStartOffsetSec,
       transitionCueTimestampsSec: header.transitionCueTimestampsSec,
+      draftMode: isDraftTranscode,
       abortSignal: abortController.signal,
     });
 
     const stat = await fs.promises.stat(outputPath);
     console.log(
-      `[FFmpeg Frame Mux] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${header.frameCount} frames @ ${header.fps}fps)`
+      `[FFmpeg ${isDraftTranscode ? 'Draft' : 'Frame'} Mux] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${header.frameCount} frames @ ${header.fps}fps)`
     );
 
     if (!res.headersSent) {
@@ -1900,7 +1935,16 @@ export async function handleTranscodeRequest(
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('Content-Length', stat.size);
       res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Disposition', 'attachment; filename="video-actualite-broadcast.mp4"');
+      res.setHeader(
+        'X-Export-Mode',
+        isDraftTranscode ? 'draft-non-certified' : 'certified'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        isDraftTranscode
+          ? 'attachment; filename="video-actualite_BROUILLON.mp4"'
+          : 'attachment; filename="video-actualite-broadcast.mp4"'
+      );
     }
 
     await streamFileToResponse(outputPath, res);
