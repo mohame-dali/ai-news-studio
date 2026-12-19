@@ -8,6 +8,7 @@ import {
   getEdgeTtsCircuitStatus,
   getKokoroCircuitStatus,
   probeKokoroAvailability,
+  resolveKokoroConfiguredUrl,
 } from './ttsHandler.ts';
 
 function resolveFfprobeExecutable(ffmpegPath: string): string {
@@ -113,7 +114,7 @@ export async function handleHealthRequest(
     const ready = distReady && ffmpegAvailable && ffprobeAvailable;
     const kokoroConfigured =
       kokoro.mode !== 'none' ||
-      Boolean(process.env.KOKORO_BASE_URL?.trim() || process.env.KOKORO_PYTHON_PATH?.trim());
+      Boolean(resolveKokoroConfiguredUrl() || process.env.KOKORO_PYTHON_PATH?.trim());
 
     sendJson(res, 200, method, {
       ok: true,

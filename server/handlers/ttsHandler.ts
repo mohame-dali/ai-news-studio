@@ -941,10 +941,14 @@ export function validateAndNormalizeWordAlignment(options: {
   };
 }
 
+export function resolveKokoroConfiguredUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return env.KOKORO_TTS_URL?.trim() || env.KOKORO_BASE_URL?.trim() || undefined;
+}
+
 function getKokoroEnvConfig(): { ttsUrl?: string; pythonPath?: string } {
   loadEnvFiles();
   return {
-    ttsUrl: process.env.KOKORO_TTS_URL?.trim() || undefined,
+    ttsUrl: resolveKokoroConfiguredUrl(),
     pythonPath: process.env.KOKORO_PYTHON_PATH?.trim() || undefined,
   };
 }

@@ -225,6 +225,55 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
   return server;
 }
 
+export interface BindExposureEvaluation {
+  normalizedHost: string;
+  isLoopback: boolean;
+  authConfigured: boolean;
+  exposedWithoutAuth: boolean;
+  warning?: string;
+}
+
+/**
+ * Evaluates whether binding the standalone HTTP server to `host` with the given
+ * `accessToken` exposes API routes beyond loopback without authentication.
+ * Never includes the secret token value in the returned object or warning.
+ */
+export function evaluateBindExposure(
+  host?: string | null,
+  accessToken?: string | null
+): BindExposureEvaluation {
+  const rawTrimmed = typeof host === 'string' ? host.trim() : '';
+  const lower = rawTrimmed.toLowerCase();
+  const unwrapped =
+    lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1).trim() : lower;
+  const normalizedHost = unwrapped || '127.0.0.1';
+
+  const isLoopback =
+    normalizedHost === '127.0.0.1' ||
+    normalizedHost === 'localhost' ||
+    normalizedHost === '::1' ||
+    normalizedHost === '::ffff:127.0.0.1' ||
+    /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(normalizedHost);
+
+  const authConfigured = typeof accessToken === 'string' && accessToken.trim().length > 0;
+  const exposedWithoutAuth = !isLoopback && !authConfigured;
+
+  return {
+    normalizedHost,
+    isLoopback,
+    authConfigured,
+    exposedWithoutAuth,
+    ...(exposedWithoutAuth
+      ? {
+          warning:
+            `[AI News Studio] AVERTISSEMENT SÉCURITÉ : le serveur écoute sur "${normalizedHost}" ` +
+            `(non-loopback) sans STUDIO_ACCESS_TOKEN défini. Configurez STUDIO_ACCESS_TOKEN ` +
+            `ou utilisez HOST=127.0.0.1 pour limiter l'accès au poste local.`,
+        }
+      : {}),
+  };
+}
+
 const isEntrypoint =
   typeof process.argv[1] === 'string' &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
@@ -232,12 +281,19 @@ const isEntrypoint =
 if (isEntrypoint) {
   loadEnvFiles();
   const port = Number(process.env.PORT) || 3000;
-  const host = process.env.HOST || '0.0.0.0';
+  const rawHost = process.env.HOST?.trim();
+  const host = rawHost || '127.0.0.1';
+  const exposure = evaluateBindExposure(host, process.env.STUDIO_ACCESS_TOKEN);
+  const listenHost =
+    exposure.normalizedHost === '::1' ? '::1' : exposure.normalizedHost;
+  if (exposure.exposedWithoutAuth && exposure.warning) {
+    console.warn(exposure.warning);
+  }
   const server = createAppServer();
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
       console.error(
-        `[AI News Studio] Erreur : le port ${port} sur ${host} est déjà utilisé (EADDRINUSE). ` +
+        `[AI News Studio] Erreur : le port ${port} sur ${listenHost} est déjà utilisé (EADDRINUSE). ` +
           `Arrêtez le processus existant (ex. \`npm run dev\` ou un autre serveur sur le port ${port}) ` +
           `ou spécifiez un autre port via \`PORT=3001 npm start\`.`
       );
@@ -246,8 +302,9 @@ if (isEntrypoint) {
     console.error('[AI News Studio] Erreur au démarrage du serveur :', err);
     process.exit(1);
   });
-  server.listen(port, host, () => {
-    console.log(`[AI News Studio] Standalone server listening on http://${host}:${port}`);
+  const displayHost = listenHost.includes(':') ? `[${listenHost}]` : listenHost;
+  server.listen(port, listenHost, () => {
+    console.log(`[AI News Studio] Standalone server listening on http://${displayHost}:${port}`);
     void ensureOllamaRunning()
       .then((result) => {
         if (result.running) {

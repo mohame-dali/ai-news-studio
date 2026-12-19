@@ -446,7 +446,11 @@ async function main() {
       ]);
       const kokoroConfigured =
         kokoro.mode !== 'none' ||
-        Boolean(process.env.KOKORO_BASE_URL?.trim() || process.env.KOKORO_PYTHON_PATH?.trim());
+        Boolean(
+          process.env.KOKORO_TTS_URL?.trim() ||
+            process.env.KOKORO_BASE_URL?.trim() ||
+            process.env.KOKORO_PYTHON_PATH?.trim()
+        );
       console.log(
         `[LIVE ${edgeTcp.ok ? 'PASS' : 'INFO'}] Edge TTS TCP 443: ${edgeTcp.ok ? `reachable (${edgeTcp.latencyMs}ms)` : edgeTcp.detail} | Kokoro-82M: configured=${kokoroConfigured}, mode=${kokoro.mode}, available=${Boolean(kokoro.available)}`
       );
