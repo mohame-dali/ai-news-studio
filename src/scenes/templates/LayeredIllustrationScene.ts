@@ -667,6 +667,9 @@ export const layeredIllustrationRenderer: SceneTemplateRenderer<LayeredIllustrat
         minTopY: framedTopY,
         maxBottomY: stage.bottom - 14,
         compactInset: Boolean(activePressCard),
+        suppressAttributionPill: Boolean(
+          context.suppressAttributionPill || context.editorialLayoutMode === "broadcast-split"
+        ),
       });
     }
   },

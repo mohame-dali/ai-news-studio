@@ -30,6 +30,8 @@ export interface FramedMediaOverlayOptions {
   avoidRect?: { x: number; y: number; width: number; height: number } | null;
   /** Inset mode (smaller floating frame on maps) vs hero showcase mode on layered illustrations */
   compactInset?: boolean;
+  /** Suppresses the internal attribution pill when an outer layout owns attribution rendering */
+  suppressAttributionPill?: boolean;
 }
 
 export interface FramedMediaBounds {
@@ -68,6 +70,136 @@ export function formatSceneMediaAttribution(
     return `${primary} · ${rawLicense}`;
   }
   return primary || rawLicense || "";
+}
+
+const TRAILING_PAREN_LICENSE_RE =
+  /^(.*?)\s*(\([^()]{0,30}(?:CC[\s-]?BY|CC0|Public\s+Domain|Domaine\s+public|\bPD\b|Unsplash|Pixabay|Pexels|GFDL|MIT|Apache|licen[cs]e)[^()]{0,20}\))\s*$/i;
+const TRAILING_BULLET_LICENSE_RE =
+  /^(.*?)\s*([·•|])\s*((?:CC[\s-]?[A-Z0-9 .+-]{1,22}|Public\s+Domain|Domaine\s+public|\bPD\b|Unsplash\s+License|Pixabay\s+License|Pexels\s+License|GFDL))\s*$/i;
+
+/**
+ * Truncates long attribution text cleanly on a word boundary while keeping
+ * any trailing license tag (e.g. `(CC BY 4.0)` or `· CC BY 4.0`) intact.
+ */
+export function truncateAttributionText(text: string, maxChars: number): string {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const limit = Math.max(8, Math.floor(maxChars));
+  if (clean.length <= limit) return clean;
+
+  const parenMatch = TRAILING_PAREN_LICENSE_RE.exec(clean);
+  const bulletMatch = !parenMatch ? TRAILING_BULLET_LICENSE_RE.exec(clean) : null;
+  const suffix = parenMatch
+    ? ` ${parenMatch[2].trim()}`
+    : bulletMatch
+    ? ` · ${bulletMatch[3].trim()}`
+    : "";
+  const body = parenMatch
+    ? parenMatch[1].trim()
+    : bulletMatch
+    ? bulletMatch[1].trim()
+    : clean;
+
+  if (suffix) {
+    const bodyBudget = limit - suffix.length - 1;
+    if (bodyBudget <= 0) {
+      return suffix.trim().slice(0, limit);
+    }
+    if (body.length <= bodyBudget) {
+      return `${body}${suffix}`;
+    }
+    const rawSlice = body.slice(0, bodyBudget);
+    const lastBreak = Math.max(
+      rawSlice.lastIndexOf(" "),
+      rawSlice.lastIndexOf("·"),
+      rawSlice.lastIndexOf("•")
+    );
+    const trimmed = (lastBreak >= Math.max(3, Math.floor(bodyBudget * 0.35))
+      ? rawSlice.slice(0, lastBreak)
+      : rawSlice
+    ).replace(/[\s,;:·•\-–—]+$/, "");
+    return trimmed ? `${trimmed}…${suffix}` : `…${suffix}`;
+  }
+
+  const rawSlice = clean.slice(0, limit - 1);
+  const lastSpace = rawSlice.lastIndexOf(" ");
+  const trimmed = (lastSpace >= Math.max(3, Math.floor((limit - 1) * 0.35))
+    ? rawSlice.slice(0, lastSpace)
+    : rawSlice
+  ).replace(/[\s,;:·•\-–—]+$/, "");
+  return `${trimmed || clean.slice(0, Math.max(1, limit - 1))}…`;
+}
+
+/**
+ * Truncates text so its rendered width fits within `maxTextWidth`, cutting on
+ * word boundaries and preserving any trailing license tag.
+ */
+export function fitAttributionTextToWidth(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxTextWidth: number
+): string {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (maxTextWidth <= 12) return "…";
+  if (ctx.measureText(clean).width <= maxTextWidth) return clean;
+
+  let lo = 8;
+  let hi = clean.length;
+  let best = truncateAttributionText(clean, lo);
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = truncateAttributionText(clean, mid);
+    if (ctx.measureText(candidate).width <= maxTextWidth) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+export interface PillBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/**
+ * Computes a bounded attribution pill rect strictly inside `stage` / `[topBound, bottomBound]`.
+ */
+export function computeFramedAttributionPillRect(params: {
+  frame: { x: number; y: number; width: number; height: number };
+  stage: SafeZoneRect;
+  topBound: number;
+  bottomBound: number;
+  pillH: number;
+  maxAttrW: number;
+  isLeaderPortrait: boolean;
+}): { x: number; y: number; maxWidth: number } {
+  const { frame, stage, topBound, bottomBound, pillH, maxAttrW, isLeaderPortrait } = params;
+  const attrY = Math.max(
+    topBound,
+    Math.min(bottomBound - pillH - 2, frame.y + frame.height + 8)
+  );
+  const rawAttrX = isLeaderPortrait
+    ? Math.max(stage.left, frame.x + frame.width / 2 - Math.min(stage.width * 0.45, 160) / 2)
+    : frame.x;
+  const attrX = Math.max(
+    stage.left,
+    Math.min(rawAttrX, stage.right - Math.min(maxAttrW, stage.width))
+  );
+  return {
+    x: attrX,
+    y: attrY,
+    maxWidth: Math.min(maxAttrW, stage.right - attrX),
+  };
 }
 
 function drawCoverImageInRect(
@@ -145,7 +277,9 @@ function drawCompactPill(
   ctx.font = `700 ${fontSize}px ${fontFamily}`;
   const padX = Math.max(8, Math.round(fontSize * 0.65));
   const padY = Math.max(4, Math.round(fontSize * 0.35));
-  const measured = ctx.measureText(clean).width;
+  const maxTextW = Math.max(12, maxWidth - padX * 2);
+  const display = fitAttributionTextToWidth(ctx, clean, maxTextW);
+  const measured = ctx.measureText(display).width;
   const pillW = Math.min(maxWidth, Math.round(measured + padX * 2));
   const pillH = Math.round(fontSize + padY * 2);
   const pillX = options.alignRight ? x - pillW : x;
@@ -166,7 +300,7 @@ function drawCompactPill(
   ctx.fillStyle = options.fg;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(clean, pillX + padX, y + pillH / 2 + 0.5, Math.max(12, pillW - padX * 2));
+  ctx.fillText(display, pillX + padX, y + pillH / 2 + 0.5, maxTextW);
   ctx.restore();
 
   return { x: pillX, y, width: pillW, height: pillH };
@@ -199,6 +333,7 @@ export function drawFramedDocumentaryMedia(
     maxBottomY,
     avoidRect,
     compactInset = false,
+    suppressAttributionPill = false,
   } = opts;
 
   const styleTokens = getEditorialStyleTokens(stylePreset);
@@ -432,23 +567,30 @@ export function drawFramedDocumentaryMedia(
 
   // 5. Compact source/license attribution pill directly below frame corner (strictly inside primaryStage)
   const cleanAttr = (attributionText || "").trim();
-  if (cleanAttr) {
+  if (cleanAttr && !suppressAttributionPill) {
     const estPillH = Math.round(badgeFontSize + Math.max(4, Math.round(badgeFontSize * 0.35)) * 2);
-    const attrY = Math.max(topBound, Math.min(bottomBound - estPillH - 2, frameY + frameH + 8));
-    const maxAttrW = Math.max(180, Math.min(stage.width, Math.max(frameW, 320)));
-    const rawAttrX = isLeaderPortrait
-      ? Math.max(stage.left, frameX + frameW / 2 - Math.min(stage.width * 0.45, 160) / 2)
-      : frameX;
-    const attrX = Math.max(
-      stage.left,
-      Math.min(rawAttrX, stage.right - Math.min(maxAttrW, stage.width))
+    const maxAttrW = Math.max(
+      180,
+      Math.min(
+        stage.width,
+        Math.max(frameW, Math.round(canvasWidth * (isVertical ? 0.55 : 0.45)))
+      )
     );
+    const placed = computeFramedAttributionPillRect({
+      frame: { x: frameX, y: frameY, width: frameW, height: frameH },
+      stage,
+      topBound,
+      bottomBound,
+      pillH: estPillH,
+      maxAttrW,
+      isLeaderPortrait,
+    });
     drawCompactPill(
       ctx,
       cleanAttr,
-      attrX,
-      attrY,
-      Math.min(maxAttrW, stage.right - attrX),
+      placed.x,
+      placed.y,
+      placed.maxWidth,
       badgeFontSize,
       fontFamily,
       {

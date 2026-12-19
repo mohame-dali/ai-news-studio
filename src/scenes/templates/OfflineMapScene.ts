@@ -973,6 +973,7 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
         maxBottomY: maxPillBottomY,
         avoidRect: calloutRect,
         compactInset: true,
+        suppressAttributionPill: Boolean(context.suppressAttributionPill || isBroadcastSplit),
       });
     }
 

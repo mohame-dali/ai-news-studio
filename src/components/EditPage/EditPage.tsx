@@ -50,7 +50,10 @@ import {
   evaluateScriptGenerationReadiness,
   evaluateStoryReadiness,
 } from "@/lib/editorialGate";
-import type { ExportBlockerActionTarget } from "@/lib/exportBlockers";
+import {
+  type ExportBlockerActionTarget,
+  shouldResetEditionSwitchState,
+} from "@/lib/exportBlockers";
 import {
   applyFormatModePreferenceOnly,
   generateScriptFromCombinedResearch,
@@ -75,6 +78,8 @@ interface Props {
   generationParamId?: string;
   onNavigateHome?: () => void;
 }
+
+export { shouldResetEditionSwitchState };
 
 export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const {
@@ -154,6 +159,16 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     if (loadedTargetIdRef.current === targetId && tabs.length > 0 && config) {
       setLoadingGeneration(false);
       return;
+    }
+
+    if (shouldResetEditionSwitchState(loadedTargetIdRef.current, targetId)) {
+      flushPendingSave();
+      combinedGenAbortRef.current?.abort();
+      combinedGenAbortRef.current = null;
+      setCombinedGenerating(false);
+      setRevocationNotice(null);
+      setCombinedCancelNotice(null);
+      setEditTheme(false);
     }
 
     let cancelled = false;

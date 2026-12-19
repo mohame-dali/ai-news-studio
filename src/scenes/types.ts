@@ -87,6 +87,8 @@ export interface SceneRenderContext {
   editorialLayoutMode?: EditorialLayoutMode;
   mapViewportRect?: SafeZoneRect;
   brandLogoLeftX?: number;
+  /** When true, nested templates skip drawing their own attribution pill so a single owner renders it. */
+  suppressAttributionPill?: boolean;
 }
 
 export interface SceneTemplateRenderer<

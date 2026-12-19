@@ -18,8 +18,10 @@ import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from 
 import { validateExportExecution } from "@/lib/editorialGate";
 import {
   buildDraftFilename,
+  buildExportFilenameSlug,
   estimateEditionDurationSummary,
   type ExportBlockerActionTarget,
+  shouldResetModalMetadata,
   summarizeEditionExportBlockers,
 } from "@/lib/exportBlockers";
 import { evaluateEditionMediaRights } from "@/lib/renderedMedia";
@@ -39,48 +41,9 @@ import {
 } from "@/lib/storage";
 import { resolveTikTokMetadataFacts } from "@/lib/tiktokMetadata";
 import { buildEditionCaptionCues, downloadSubtitleSidecar } from "@/lib/subtitleSidecar";
-import {
-  ONE_MINUTE_BRIEF_EDITION_TITLE,
-  TOP_5_24H_EDITION_TITLE,
-} from "@/lib/editorialIntelligence";
 import type { Tab } from "@/types";
 
-export { resolveTikTokMetadataFacts };
-
-/**
- * Generates a clean default export filename slug from the edition's lead headline
- * rather than falling back to generic boilerplate titles like
- * "L'actualité mondiale en 1 minute".
- */
-export function buildExportFilenameSlug(params: {
-  editionTitle?: string | null;
-  leadHeadline?: string | null;
-  storyCount?: number;
-}): string {
-  const ed = (params.editionTitle || "").trim();
-  const lead = (params.leadHeadline || "").trim();
-  const isGenericDefault =
-    !ed ||
-    ed === ONE_MINUTE_BRIEF_EDITION_TITLE ||
-    ed === TOP_5_24H_EDITION_TITLE ||
-    /^édition\s+(?:du\s+)?\d/i.test(ed);
-
-  const chosen =
-    (params.storyCount !== undefined && params.storyCount <= 1 && lead) || (isGenericDefault && lead)
-      ? lead
-      : ed || lead || "sujet-actualite";
-
-  const slug = chosen
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 72)
-    .replace(/-+$/g, "");
-
-  return slug || "sujet-actualite";
-}
+export { resolveTikTokMetadataFacts, buildExportFilenameSlug, shouldResetModalMetadata };
 
 const videoTypes = [
   {
@@ -170,6 +133,9 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
   const cancelNotifiedRef = useRef(false);
   const [tiktokMetadata, setTiktokMetadata] = useState<TikTokMetadata | null>(null);
   const [isMetadataLoading, setIsMetadataLoading] = useState(false);
+  const metadataGenerationIdRef = useRef<string | null>(generationId || null);
+  const metadataRequestIdRef = useRef(0);
+  const prevOpenRef = useRef(open);
   const [muxElapsedSec, setMuxElapsedSec] = useState(0);
   const [exportProgress, setExportProgress] = useState<ExportProgress>({
     percent: 0,
@@ -248,6 +214,22 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
       }),
     [edition?.editionTitle, processedManuscripts, tabs]
   );
+
+  useEffect(() => {
+    const shouldReset = shouldResetModalMetadata({
+      prevGenerationId: metadataGenerationIdRef.current,
+      nextGenerationId: generationId,
+      prevOpen: prevOpenRef.current,
+      nextOpen: open,
+    });
+    if (shouldReset) {
+      metadataRequestIdRef.current += 1;
+      metadataGenerationIdRef.current = generationId || null;
+      setTiktokMetadata(null);
+      setIsMetadataLoading(false);
+    }
+    prevOpenRef.current = open;
+  }, [generationId, open]);
 
   useEffect(() => {
     if (open) {
@@ -403,14 +385,25 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
   };
 
   const handleGenerateMetadata = async () => {
+    const requestId = ++metadataRequestIdRef.current;
+    const requestedGenerationId = generationId || null;
     setIsMetadataLoading(true);
     try {
       const generated = await generateTikTokMetadata(metadataScript, metadataFacts, metadataSources);
-      setTiktokMetadata(generated);
+      if (
+        metadataRequestIdRef.current === requestId &&
+        (metadataGenerationIdRef.current || null) === requestedGenerationId
+      ) {
+        setTiktokMetadata(generated);
+      }
     } catch (error) {
-      message.error(error instanceof Error ? error.message : "Impossible de générer les métadonnées TikTok.");
+      if (metadataRequestIdRef.current === requestId) {
+        message.error(error instanceof Error ? error.message : "Impossible de générer les métadonnées TikTok.");
+      }
     } finally {
-      setIsMetadataLoading(false);
+      if (metadataRequestIdRef.current === requestId) {
+        setIsMetadataLoading(false);
+      }
     }
   };
 
@@ -1118,21 +1111,23 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
                 <Radio
                   key={t.name}
                   value={t.name}
-                  className="p-2 rounded border border-gray-100 hover:border-blue-400"
+                  className="w-full !mr-0 flex items-start p-2 rounded border border-gray-100 hover:border-blue-400"
                   disabled={isExportRestricted}
                 >
-                  <div className="font-semibold text-sm">{t.label}</div>
-                  <div className="text-xs text-gray-500">{t.description}</div>
-                  {isBlockedByRights && (
-                    <div className="text-xs text-red-600 font-semibold mt-1 flex items-center gap-1">
-                      <LockOutlined /> Licence média externe non certifiée
-                    </div>
-                  )}
-                  {isBlockedByApproval && !isBlockedByRights && (
-                    <div className="text-xs text-orange-600 mt-1 flex items-center gap-1">
-                      <LockOutlined /> {fr.editorial.approvalRequired}
-                    </div>
-                  )}
+                  <div className="w-full">
+                    <div className="font-semibold text-sm">{t.label}</div>
+                    <div className="text-xs text-gray-500">{t.description}</div>
+                    {isBlockedByRights && (
+                      <div className="text-xs text-red-600 font-semibold mt-1 flex items-center gap-1">
+                        <LockOutlined /> Licence média externe non certifiée
+                      </div>
+                    )}
+                    {isBlockedByApproval && !isBlockedByRights && (
+                      <div className="text-xs text-orange-600 mt-1 flex items-center gap-1">
+                        <LockOutlined /> {fr.editorial.approvalRequired}
+                      </div>
+                    )}
+                  </div>
                 </Radio>
               );
             })}
@@ -1145,10 +1140,12 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
               <Radio
                 key={t.name}
                 value={t.name}
-                className="p-2 rounded border border-amber-200 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 hover:border-amber-400"
+                className="w-full !mr-0 flex items-start p-2 rounded border border-amber-200 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 hover:border-amber-400"
               >
-                <div className="font-semibold text-sm text-amber-950 dark:text-amber-200">{t.label}</div>
-                <div className="text-xs text-amber-800/80 dark:text-amber-300/80">{t.description}</div>
+                <div className="w-full">
+                  <div className="font-semibold text-sm text-amber-950 dark:text-amber-200">{t.label}</div>
+                  <div className="text-xs text-amber-800/80 dark:text-amber-300/80">{t.description}</div>
+                </div>
               </Radio>
             ))}
           </Radio.Group>

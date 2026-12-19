@@ -1,6 +1,7 @@
 import {
   getEditorialStyleTokens,
   getSafeZoneRect,
+  motionConfig,
   resolveEditorialStylePresetId,
   type SafeZoneRect,
 } from "@/config/motionConfig";
@@ -567,11 +568,19 @@ export function getBroadcastSplitGrid(
     const lowerW = Math.round(960 * scaleX);
     const lowerLeft = Math.round((canvasWidth - lowerW) / 2);
     const lowerRight = lowerLeft + lowerW;
+    // Honor TikTok/Reels/Shorts right safe-zone rail (15% => xMax <= 918 on 1080px)
+    // while keeping lowerViewportZone centered at 960px wide (intentional asymmetry).
+    const maxSubRight = Math.min(
+      lowerRight,
+      safeZone.right,
+      Math.round(canvasWidth * (1 - motionConfig.safeZones.rightPercent / 100))
+    );
+    const subRight = Math.max(lowerLeft + 1, maxSubRight);
 
     return {
       safeZone,
       upperMapZone: makeZoneRect(0, upperTop, canvasWidth, upperBottom),
-      subtitleZone: makeZoneRect(lowerLeft, subTop, lowerRight, subBottom),
+      subtitleZone: makeZoneRect(lowerLeft, subTop, subRight, subBottom),
       lowerViewportZone: makeZoneRect(lowerLeft, lowerTop, lowerRight, lowerBottom),
       lowerViewportRadius: Math.max(8, Math.round(18 * Math.min(scaleX, scaleY))),
       lowerViewportBorderWidth: Math.max(1.5, Math.round(3 * Math.min(scaleX, scaleY))),

@@ -12,6 +12,10 @@ import {
   type EditionMediaRightsEvaluation,
   evaluateEditionMediaRights,
 } from "./renderedMedia.ts";
+import {
+  ONE_MINUTE_BRIEF_EDITION_TITLE,
+  TOP_5_24H_EDITION_TITLE,
+} from "./editorialIntelligence.ts";
 
 export type ExportBlockerKind =
   | "empty_edition"
@@ -91,6 +95,89 @@ export function buildDraftFilename(baseTitle: string | null | undefined, extensi
   const safeBase = rawBase || "video-actualite";
   const withSuffix = /_BROUILLON$/i.test(safeBase) ? safeBase : `${safeBase}_BROUILLON`;
   return `${withSuffix}.${cleanExt}`;
+}
+
+/**
+ * Generates a clean default export filename slug from the edition's lead headline
+ * rather than falling back to generic boilerplate titles like
+ * "L'actualité mondiale en 1 minute". Truncates cleanly on a word/hyphen boundary
+ * and reserves space for `_BROUILLON` when `isDraft` is true.
+ */
+export function buildExportFilenameSlug(params: {
+  editionTitle?: string | null;
+  leadHeadline?: string | null;
+  storyCount?: number;
+  isDraft?: boolean;
+  maxLength?: number;
+}): string {
+  const ed = (params.editionTitle || "").trim();
+  const lead = (params.leadHeadline || "").trim();
+  const isGenericDefault =
+    !ed ||
+    ed === ONE_MINUTE_BRIEF_EDITION_TITLE ||
+    ed === TOP_5_24H_EDITION_TITLE ||
+    /^édition\s+(?:du\s+)?\d/i.test(ed);
+
+  const chosen =
+    (params.storyCount !== undefined && params.storyCount <= 1 && lead) || (isGenericDefault && lead)
+      ? lead
+      : ed || lead || "sujet-actualite";
+
+  const DRAFT_SUFFIX = "_BROUILLON";
+  const maxTotal = Math.max(16, Math.floor(params.maxLength ?? 72));
+  const maxBaseLength = Math.max(
+    12,
+    maxTotal - (params.isDraft ? DRAFT_SUFFIX.length : 0)
+  );
+
+  const normalized = chosen
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+  let slug = normalized;
+  if (slug.length > maxBaseLength) {
+    const slice = slug.slice(0, maxBaseLength);
+    if (normalized[maxBaseLength] !== "-") {
+      const lastHyphen = slice.lastIndexOf("-");
+      slug = lastHyphen > 0 ? slice.slice(0, lastHyphen) : slice;
+    } else {
+      slug = slice;
+    }
+    slug = slug.replace(/-+$/g, "");
+  }
+
+  return slug || "sujet-actualite";
+}
+
+/**
+ * Determines whether cached TikTok metadata in DownloadModal must be reset
+ * when switching editions or reopening the modal for a different edition.
+ */
+export function shouldResetModalMetadata(params: {
+  prevGenerationId: string | null | undefined;
+  nextGenerationId: string | null | undefined;
+  prevOpen: boolean;
+  nextOpen: boolean;
+}): boolean {
+  const prevId = params.prevGenerationId || null;
+  const nextId = params.nextGenerationId || null;
+  if (prevId !== nextId) return true;
+  if (!params.prevOpen && params.nextOpen && prevId !== nextId) return true;
+  return false;
+}
+
+/**
+ * Returns true when switching to a different edition ID without unmounting EditPage,
+ * requiring pending saves to flush, in-flight generation to abort, and notices to reset.
+ */
+export function shouldResetEditionSwitchState(
+  previousTargetId: string | null | undefined,
+  nextTargetId: string | null | undefined
+): boolean {
+  return Boolean(previousTargetId && nextTargetId && previousTargetId !== nextTargetId);
 }
 
 /**

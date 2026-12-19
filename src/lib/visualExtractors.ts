@@ -239,7 +239,7 @@ function findGeoMatchesWithOffsets(text: string): Array<{ match: GeoTargetMatch;
 }
 
 const BILATERAL_OR_ROUTE_CUE_RE =
-  /\b(?:entre|et|vers|depuis|contre|face\s+a|liaison|ligne|route|axe|corridor|trajet|reliant|relie|relier|bilateral|bilaterale|bilateraux|accord|sommet|traite|dialogue|echange|echanges|exportation|importation|tension|tensions|conflit|transfert|sommet\s+de)\b/i;
+  /\b(?:entre|vers|depuis|contre|face\s+a|liaison|ligne|route|vol|vols|axe|corridor|trajet|reliant|relie|relier|bilateral|bilaterale|bilateraux|sommet|traite|exportation|exportations|importation|importations|frontiere|frontieres|sanction|sanctions|tension|tensions|conflit|sommet\s+de)\b/i;
 
 function computeGeoDistanceDeg(a: GeoTargetMatch, b: GeoTargetMatch): number {
   return Math.hypot(a.lat - b.lat, a.lon - b.lon);
@@ -327,7 +327,8 @@ export function resolveGeoPairFromText(params: {
       const clauseHits = findGeoMatchesWithOffsets(clause);
       if (clauseHits.length < 2) continue;
       const normClause = normalizeExtractorText(clause);
-      const hasDashPair = /[a-z0-9]\s*[-–—]\s*[a-z0-9]/i.test(normClause);
+      const hasDashPair =
+        /\s[-–—]\s/.test(normClause) || /[a-z0-9]\s*[–—]\s*[a-z0-9]/i.test(normClause);
       if (!hasDashPair && !BILATERAL_OR_ROUTE_CUE_RE.test(normClause)) {
         continue;
       }

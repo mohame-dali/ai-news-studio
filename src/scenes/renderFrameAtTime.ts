@@ -17,6 +17,7 @@ import {
   isVectorOrDataScene,
 } from "@/lib/renderedMedia";
 import { resolveGeoPairFromText } from "@/lib/visualExtractors";
+import { classifyStoryVisualArchetype } from "@/lib/visualDirector";
 import {
   estimateProportionalWordTimings,
   isTimedWordsCompatibleWithText,
@@ -39,7 +40,11 @@ import {
   type SegmentTransitionInput,
   type SegmentTransitionState,
 } from "@/scenes/kineticTypography";
-import { formatSceneMediaAttribution } from "@/scenes/templates/framedMediaOverlay";
+import {
+  fitAttributionTextToWidth,
+  formatSceneMediaAttribution,
+  truncateAttributionText,
+} from "@/scenes/templates/framedMediaOverlay";
 import { render3DGlobeOpener } from "@/scenes/globeOpener";
 import { offlineMapRenderer } from "@/scenes/templates/OfflineMapScene";
 import {
@@ -381,7 +386,7 @@ function formatSubBeatAttributionText(asset?: MediaAsset | null): string {
     .replace(/\s+/g, " ")
     .trim();
   const hasPrefix = /^(?:photo|vid[ée]o)\s*:/i.test(rawAttr);
-  const credit = rawAttr.length > 42 ? `${rawAttr.slice(0, 41)}…` : rawAttr;
+  const credit = truncateAttributionText(rawAttr, 42);
   const license = asset.license?.trim();
   const withPrefix = hasPrefix ? credit : `${prefix} : ${credit}`;
   return license && !withPrefix.toLowerCase().includes(license.toLowerCase())
@@ -389,46 +394,286 @@ function formatSubBeatAttributionText(asset?: MediaAsset | null): string {
     : withPrefix;
 }
 
+export type BroadcastSplitTier1Mode = "map" | "scene" | "media" | "editorial-card";
+
+/**
+ * Decides the deterministic Tier 1 (upper stage) visual mode in `broadcast-split`.
+ * Never forces a France map on non-GEO_INCIDENT stories without a verified anchor.
+ */
+export function resolveBroadcastSplitTier1Mode(params: {
+  resolvedSceneType?: NewsSceneSpec["type"] | null;
+  storyArchetype?: string | null;
+  hasVerifiedGeoAnchor: boolean;
+  hasDocumentaryMedia: boolean;
+}): BroadcastSplitTier1Mode {
+  if (params.resolvedSceneType === "offline-map") return "map";
+  if (params.storyArchetype === "GEO_INCIDENT" && params.hasVerifiedGeoAnchor) return "map";
+  if (params.resolvedSceneType) return "scene";
+  if (params.hasDocumentaryMedia) return "media";
+  return "editorial-card";
+}
+
+export interface SimpleRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function doSimpleRectsOverlap(a: SimpleRect, b: SimpleRect): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+/**
+ * Computes a bounded, disjoint attribution pill rect strictly inside `viewport`.
+ */
+export function computeBroadcastSplitAttributionRect(params: {
+  textWidth: number;
+  fontSize: number;
+  pos: { x: number; y: number };
+  viewport: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  avoidRects?: Array<SimpleRect | null | undefined>;
+}): { x: number; y: number; width: number; height: number; left: number; top: number; right: number; bottom: number } {
+  const { textWidth, fontSize, pos, viewport, avoidRects = [] } = params;
+  const padX = Math.round(fontSize * 0.8);
+  const padY = Math.round(fontSize * 0.42);
+  const pillH = fontSize + padY * 2;
+  const minLeft = viewport.left + 12;
+  const maxRight = viewport.right - 16;
+  const minTop = viewport.top + 8;
+  const maxBottom = viewport.bottom - 8;
+
+  let pillX = Math.max(minLeft, Math.min(pos.x, maxRight - Math.min(120, Math.max(1, maxRight - minLeft))));
+  const maxW = Math.max(80, maxRight - pillX);
+  let pillW = Math.min(maxW, Math.max(fontSize * 4, Math.ceil(textWidth) + padX * 2));
+  let pillY = Math.min(maxBottom - pillH, Math.max(minTop, pos.y - pillH / 2));
+
+  for (const avoid of avoidRects) {
+    if (!avoid) continue;
+    const candidate: SimpleRect = {
+      left: pillX,
+      top: pillY,
+      right: pillX + pillW,
+      bottom: pillY + pillH,
+    };
+    if (!doSimpleRectsOverlap(candidate, avoid)) continue;
+
+    // Prefer narrowing to the left of the obstacle if enough space remains.
+    const leftAvailable = avoid.left - 8 - pillX;
+    if (leftAvailable >= fontSize * 6) {
+      pillW = Math.min(pillW, Math.floor(leftAvailable));
+      continue;
+    }
+    // Otherwise lift cleanly above the obstacle if still inside viewport bounds.
+    const liftedY = avoid.top - pillH - 8;
+    if (liftedY >= minTop) {
+      pillY = liftedY;
+      continue;
+    }
+    // Fallback: shift right of the obstacle if room exists.
+    const shiftedX = avoid.right + 8;
+    if (shiftedX + fontSize * 4 <= maxRight) {
+      pillX = shiftedX;
+      pillW = Math.min(pillW, maxRight - pillX);
+    }
+  }
+
+  return {
+    x: pillX,
+    y: pillY,
+    width: pillW,
+    height: pillH,
+    left: pillX,
+    top: pillY,
+    right: pillX + pillW,
+    bottom: pillY + pillH,
+  };
+}
+
+function wrapEditorialTitleLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number
+): string[] {
+  const words = text.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (!current || ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      if (lines.length === maxLines - 1) {
+        current = word;
+        break;
+      }
+      current = word;
+    }
+  }
+  if (current) {
+    if (lines.length >= maxLines) {
+      lines[maxLines - 1] = truncateAttributionText(
+        `${lines[maxLines - 1]} ${current}`,
+        Math.max(12, Math.floor(maxWidth / 12))
+      );
+    } else {
+      lines.push(current);
+    }
+  }
+  return lines.slice(0, maxLines);
+}
+
+function drawDeterministicSplitEditorialCard(
+  ctx: CanvasRenderingContext2D,
+  rect: { left: number; top: number; right: number; bottom: number; width: number; height: number },
+  params: {
+    category?: string;
+    headline: string;
+    subtitle?: string;
+    sourceLabel?: string;
+    safeRight?: number;
+  }
+): void {
+  const grad = ctx.createLinearGradient(rect.left, rect.top, rect.right, rect.bottom);
+  grad.addColorStop(0, "#0F172A");
+  grad.addColorStop(0.55, "#1E293B");
+  grad.addColorStop(1, "#0B1120");
+  ctx.fillStyle = grad;
+  ctx.fillRect(rect.left, rect.top, rect.width, rect.height);
+
+  // Subtle deterministic editorial grid lines (no randomness)
+  ctx.save();
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+  ctx.lineWidth = 1;
+  const step = Math.max(48, Math.round(rect.width * 0.08));
+  for (let x = rect.left + step; x < rect.right; x += step) {
+    ctx.beginPath();
+    ctx.moveTo(x, rect.top);
+    ctx.lineTo(x, rect.bottom);
+    ctx.stroke();
+  }
+  for (let y = rect.top + step; y < rect.bottom; y += step) {
+    ctx.beginPath();
+    ctx.moveTo(rect.left, y);
+    ctx.lineTo(rect.right, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const padX = Math.max(28, Math.round(rect.width * 0.06));
+  const contentLeft = rect.left + padX;
+  const contentRight = Math.min(rect.right - padX, params.safeRight ?? rect.right - padX);
+  const contentW = Math.max(160, contentRight - contentLeft);
+  const accentColor = "#EF4444";
+
+  // Accent bar
+  const barY = rect.top + Math.round(rect.height * 0.24);
+  ctx.save();
+  ctx.fillStyle = accentColor;
+  ctx.fillRect(contentLeft, barY, 56, 6);
+
+  const catText = (params.category || "ACTUALITÉ").toUpperCase();
+  const catFont = Math.max(14, Math.round(rect.width * 0.022));
+  ctx.font = `800 ${catFont}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.fillStyle = "#CBD5E1";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(catText, contentLeft + 70, barY + 10);
+
+  const titleFont = Math.max(24, Math.min(54, Math.round(rect.width * 0.048)));
+  const lineH = Math.round(titleFont * 1.18);
+  ctx.font = `800 ${titleFont}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.fillStyle = "#F8FAFC";
+  ctx.textBaseline = "top";
+  const titleLines = wrapEditorialTitleLines(
+    ctx,
+    params.headline || "Point d'actualité vérifié",
+    contentW,
+    3
+  );
+  let cursorY = barY + 32;
+  for (const line of titleLines) {
+    ctx.fillText(line, contentLeft, cursorY);
+    cursorY += lineH;
+  }
+
+  if (params.subtitle) {
+    const subFont = Math.max(16, Math.min(26, Math.round(rect.width * 0.024)));
+    ctx.font = `500 ${subFont}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.fillStyle = "#94A3B8";
+    const subLines = wrapEditorialTitleLines(ctx, params.subtitle, contentW, 2);
+    cursorY += 16;
+    for (const line of subLines) {
+      if (cursorY + subFont > rect.bottom - 54) break;
+      ctx.fillText(line, contentLeft, cursorY);
+      cursorY += Math.round(subFont * 1.32);
+    }
+  }
+
+  if (params.sourceLabel) {
+    const srcFont = Math.max(13, Math.round(rect.width * 0.019));
+    ctx.font = `600 ${srcFont}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.fillStyle = "#CBD5E1";
+    ctx.fillText(
+      fitAttributionTextToWidth(ctx, params.sourceLabel, contentW),
+      contentLeft,
+      rect.bottom - 38
+    );
+  }
+  ctx.restore();
+}
+
 function drawBroadcastSplitAttributionPill(
   ctx: CanvasRenderingContext2D,
   text: string,
   pos: { x: number; y: number },
-  viewport: { left: number; top: number; right: number; bottom: number; width: number; height: number }
-): void {
+  viewport: { left: number; top: number; right: number; bottom: number; width: number; height: number },
+  avoidRects?: Array<SimpleRect | null | undefined>
+): SimpleRect | null {
   const clean = text.trim();
-  if (!clean) return;
+  if (!clean) return null;
   const fontSize = Math.max(12, Math.round(viewport.width * 0.019));
   const padX = Math.round(fontSize * 0.8);
-  const padY = Math.round(fontSize * 0.42);
-  const pillH = fontSize + padY * 2;
 
   ctx.save();
   ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-  const textW = ctx.measureText(clean).width;
-  const maxW = Math.max(120, viewport.right - pos.x - 16);
-  const pillW = Math.min(maxW, Math.max(fontSize * 4, Math.ceil(textW) + padX * 2));
-  const pillX = Math.max(viewport.left + 12, pos.x);
-  const pillY = Math.min(
-    viewport.bottom - pillH - 8,
-    Math.max(viewport.top + 8, pos.y - pillH / 2)
+  const rawMaxW = Math.max(120, viewport.right - Math.max(viewport.left + 12, pos.x) - 16);
+  const display = fitAttributionTextToWidth(ctx, clean, Math.max(24, rawMaxW - padX * 2));
+  const textW = ctx.measureText(display).width;
+  const rect = computeBroadcastSplitAttributionRect({
+    textWidth: textW,
+    fontSize,
+    pos,
+    viewport,
+    avoidRects,
+  });
+
+  const fittedDisplay = fitAttributionTextToWidth(
+    ctx,
+    clean,
+    Math.max(24, rect.width - padX * 2)
   );
 
   ctx.fillStyle = "rgba(11, 15, 25, 0.86)";
   ctx.beginPath();
-  ctx.roundRect(pillX, pillY, pillW, pillH, 8);
+  ctx.roundRect(rect.x, rect.y, rect.width, rect.height, 8);
   ctx.fill();
   ctx.lineWidth = 1;
   ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
   ctx.stroke();
 
   ctx.beginPath();
-  ctx.rect(pillX, pillY, pillW - padX * 0.4, pillH);
+  ctx.rect(rect.x, rect.y, Math.max(8, rect.width - padX * 0.4), rect.height);
   ctx.clip();
   ctx.fillStyle = "#F8FAFC";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(clean, pillX + padX, pillY + pillH / 2 + 0.5);
+  ctx.fillText(fittedDisplay, rect.x + padX, rect.y + rect.height / 2 + 0.5);
   ctx.restore();
+  return rect;
 }
 
 /**
@@ -907,55 +1152,189 @@ export function renderFrameAtTime(
     let splitStatRendered = false;
 
     if (!isGlobeOpenerActive || isGlobeOpenerCrossfading) {
-    // Tier 1: Upper Map Stage (y: 120..890)
+    // Tier 1: Upper Stage (y: 120..890) — respect P3.5a (no forced France map on non-geo stories)
+    const effectiveArchetype =
+      parentManuscript?.meta?.visualPlan?.storyArchetype ||
+      classifyStoryVisualArchetype({
+        title: parentManuscript?.meta?.title,
+        facts: parentReasoning?.traceableFacts,
+        category: seg.category as BroadcastNewsCategory,
+        text: cleanCaption,
+        directorCue: seg.directorCue,
+      });
+    const isGeoArchetype = effectiveArchetype === "GEO_INCIDENT";
     const fallbackGeo =
-      resolvedScene?.type === "offline-map"
+      resolvedScene?.type === "offline-map" || !isGeoArchetype
         ? null
         : resolveGeoPairFromText({
             text: `${parentManuscript?.meta?.title || ""} ${cleanCaption}`,
             facts: parentReasoning?.traceableFacts,
             category: seg.category as BroadcastNewsCategory,
           });
-    const tier1MapSpec: OfflineMapSceneSpec =
-      resolvedScene?.type === "offline-map"
-        ? resolvedScene
-        : fallbackGeo
-        ? {
-            type: "offline-map",
-            provenance: "PUBLIC_DATA",
-            location: {
-              lat: fallbackGeo.primary.lat,
-              lon: fallbackGeo.primary.lon,
-              zoomStart: fallbackGeo.zoomStart,
-            },
-            ...(fallbackGeo.secondary
-              ? {
-                  secondaryLocation: {
-                    lat: fallbackGeo.secondary.lat,
-                    lon: fallbackGeo.secondary.lon,
-                  },
-                  secondaryLabel: fallbackGeo.secondary.placeName,
-                }
-              : {}),
-            placeName: fallbackGeo.primary.placeName,
-            countryCode: fallbackGeo.primary.countryCode,
-            regionFocus: fallbackGeo.regionFocus,
-          }
-        : {
-            type: "offline-map",
-            provenance: "PUBLIC_DATA",
-            location: { lat: 48.8566, lon: 2.3522, zoomStart: 5.5 },
-            placeName: "France",
-            countryCode: "FR",
-            regionFocus: "france",
-          };
+    const hasDocumentaryMedia = Boolean(
+      subBeat.primaryAsset ||
+        (videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) ||
+        (effectiveImgElem && effectiveImgElem.naturalWidth > 0) ||
+        (scenePrimaryImg && scenePrimaryImg.naturalWidth > 0)
+    );
+    const tier1Mode = resolveBroadcastSplitTier1Mode({
+      resolvedSceneType: resolvedScene?.type ?? null,
+      storyArchetype: effectiveArchetype,
+      hasVerifiedGeoAnchor: Boolean(fallbackGeo),
+      hasDocumentaryMedia,
+    });
+    const um = splitGrid.upperMapZone;
+    const upperRect = { x: um.left, y: um.top, width: um.width, height: um.height };
+    let tier1RenderedSceneType: NewsSceneSpec["type"] | null = null;
 
-    const tier1Context: SceneRenderContext = {
-      ...sceneContext,
-      editorialLayoutMode: "broadcast-split",
-      mapViewportRect: splitGrid.upperMapZone,
-    };
-    offlineMapRenderer.render(ctx, sanitizeSceneForCaptionParity(tier1MapSpec, cleanCaption) as OfflineMapSceneSpec, tier1Context);
+    if (tier1Mode === "map") {
+      const tier1MapSpec: OfflineMapSceneSpec | null =
+        resolvedScene?.type === "offline-map"
+          ? resolvedScene
+          : fallbackGeo
+          ? {
+              type: "offline-map",
+              provenance: "PUBLIC_DATA",
+              location: {
+                lat: fallbackGeo.primary.lat,
+                lon: fallbackGeo.primary.lon,
+                zoomStart: fallbackGeo.zoomStart,
+              },
+              ...(fallbackGeo.secondary
+                ? {
+                    secondaryLocation: {
+                      lat: fallbackGeo.secondary.lat,
+                      lon: fallbackGeo.secondary.lon,
+                    },
+                    secondaryLabel: fallbackGeo.secondary.placeName,
+                  }
+                : {}),
+              placeName: fallbackGeo.primary.placeName,
+              countryCode: fallbackGeo.primary.countryCode,
+              regionFocus: fallbackGeo.regionFocus,
+            }
+          : null;
+
+      if (tier1MapSpec) {
+        const tier1Context: SceneRenderContext = {
+          ...sceneContext,
+          editorialLayoutMode: "broadcast-split",
+          mapViewportRect: um,
+          suppressAttributionPill: true,
+        };
+        offlineMapRenderer.render(
+          ctx,
+          sanitizeSceneForCaptionParity(tier1MapSpec, cleanCaption) as OfflineMapSceneSpec,
+          tier1Context
+        );
+        tier1RenderedSceneType = "offline-map";
+      }
+    } else if (tier1Mode === "scene" && resolvedScene && resolvedScene.type !== "offline-map") {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(um.left, um.top, um.width, um.height);
+      ctx.clip();
+      ctx.fillStyle = "#0F172A";
+      ctx.fillRect(um.left, um.top, um.width, um.height);
+      ctx.translate(um.left, um.top);
+      const t1PadX = Math.max(24, Math.round(um.width * 0.045));
+      const t1PadY = Math.max(18, Math.round(um.height * 0.04));
+      const tier1SceneContext: SceneRenderContext = {
+        ...sceneContext,
+        segmentId: `${sceneContext.segmentId}:split-t1`,
+        editorialLayoutMode: "broadcast-split",
+        width: um.width,
+        height: um.height,
+        isVertical: false,
+        suppressAttributionPill: true,
+        safeZone: {
+          left: t1PadX,
+          top: t1PadY,
+          right: Math.min(um.width - t1PadX, sceneContext.safeZone.right - um.left),
+          bottom: um.height - t1PadY,
+          width: Math.max(
+            120,
+            Math.min(um.width - t1PadX, sceneContext.safeZone.right - um.left) - t1PadX
+          ),
+          height: um.height - t1PadY * 2,
+        },
+      };
+      renderVisualSceneFrame(ctx, resolvedScene, tier1SceneContext, { skipBroadcastChrome: true });
+      ctx.restore();
+      tier1RenderedSceneType = resolvedScene.type;
+    } else if (tier1Mode === "media") {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(um.left, um.top, um.width, um.height);
+      ctx.clip();
+      ctx.fillStyle = "#0F172A";
+      ctx.fillRect(um.left, um.top, um.width, um.height);
+      let drewUpperMedia = false;
+      if (subBeat.primaryAsset) {
+        drewUpperMedia = drawSubBeatAssetInRect(ctx, subBeat.primaryAsset, upperRect, {
+          localTimeSec: subBeat.localTimeSec,
+          kenBurnsScale: subBeat.kenBurnsScale,
+          syncVideoElementTime,
+          loadedImages,
+          loadedVideos,
+          blurRegions: seg.blurRegions,
+        });
+      }
+      if (!drewUpperMedia && videoElem && (videoElem.readyState >= 2 || videoElem.videoWidth > 0)) {
+        seekVideoDeterministically(videoElem, segTime, { syncCurrentTime: syncVideoElementTime });
+        drewUpperMedia = drawCoverElementInRect(ctx, videoElem, upperRect, {
+          kenBurnsScale: subBeat.kenBurnsScale,
+          hotspot: renderSpec.hotspot,
+          blurRegions: seg.blurRegions,
+        });
+      }
+      if (!drewUpperMedia && effectiveImgElem && effectiveImgElem.naturalWidth > 0) {
+        drewUpperMedia = drawCoverElementInRect(ctx, effectiveImgElem, upperRect, {
+          kenBurnsScale: subBeat.kenBurnsScale,
+          hotspot: renderSpec.hotspot,
+          blurRegions: seg.blurRegions,
+        });
+      }
+      if (!drewUpperMedia && scenePrimaryImg && scenePrimaryImg.naturalWidth > 0) {
+        drewUpperMedia = drawCoverElementInRect(ctx, scenePrimaryImg, upperRect, {
+          kenBurnsScale: subBeat.kenBurnsScale,
+          blurRegions: seg.blurRegions,
+        });
+      }
+      if (drewUpperMedia) {
+        const scrim = ctx.createLinearGradient(0, um.top, 0, um.bottom);
+        scrim.addColorStop(0, "rgba(11, 15, 25, 0.45)");
+        scrim.addColorStop(0.5, "rgba(11, 15, 25, 0.12)");
+        scrim.addColorStop(1, "rgba(11, 15, 25, 0.65)");
+        ctx.fillStyle = scrim;
+        ctx.fillRect(um.left, um.top, um.width, um.height);
+      } else {
+        drawDeterministicSplitEditorialCard(ctx, um, {
+          category: enrichedSegment.category,
+          headline: parentManuscript?.meta?.title || cleanCaption,
+          subtitle: slot.sourceDate || undefined,
+          safeRight: sceneContext.safeZone.right,
+        });
+      }
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(um.left, um.top, um.width, um.height);
+      ctx.clip();
+      const firstFactSource = parentManuscript?.meta?.sources?.[0]?.name;
+      drawDeterministicSplitEditorialCard(ctx, um, {
+        category: enrichedSegment.category,
+        headline: parentManuscript?.meta?.title || cleanCaption,
+        subtitle:
+          parentManuscript?.meta?.title && cleanCaption !== parentManuscript.meta.title
+            ? cleanCaption
+            : slot.sourceDate || undefined,
+        sourceLabel: firstFactSource || slot.sourceDate || undefined,
+        safeRight: sceneContext.safeZone.right,
+      });
+      ctx.restore();
+    }
 
     // Subtle crisp horizon divider at bottom edge of Tier 1 map stage
     ctx.save();
@@ -1096,7 +1475,12 @@ export function renderFrameAtTime(
       }
     }
 
-    if (!drewSplitPrimary && resolvedScene && resolvedScene.type !== "offline-map") {
+    if (
+      !drewSplitPrimary &&
+      resolvedScene &&
+      resolvedScene.type !== "offline-map" &&
+      tier1RenderedSceneType !== resolvedScene.type
+    ) {
       ctx.save();
       ctx.translate(lv.left, lv.top);
       const padX = Math.max(16, Math.round(lv.width * 0.028));
@@ -1107,6 +1491,7 @@ export function renderFrameAtTime(
         width: lv.width,
         height: lv.height,
         isVertical: false,
+        suppressAttributionPill: true,
         safeZone: {
           left: padX,
           top: padY,
@@ -1121,12 +1506,26 @@ export function renderFrameAtTime(
       if ("sourceLabel" in resolvedScene && resolvedScene.sourceLabel) {
         activeAttrText = resolvedScene.sourceLabel;
       }
+    } else if (!drewSplitPrimary && tier1RenderedSceneType && tier1RenderedSceneType === resolvedScene?.type) {
+      const firstFactSource = parentManuscript?.meta?.sources?.[0]?.name;
+      drawDeterministicSplitEditorialCard(ctx, lv, {
+        category: enrichedSegment.category || "SYNTHÈSE",
+        headline: cleanCaption || parentManuscript?.meta?.title || "Repère éditorial",
+        sourceLabel:
+          (resolvedScene && "sourceLabel" in resolvedScene && resolvedScene.sourceLabel) ||
+          firstFactSource ||
+          slot.sourceDate ||
+          undefined,
+      });
+      if (resolvedScene && "sourceLabel" in resolvedScene && resolvedScene.sourceLabel) {
+        activeAttrText = resolvedScene.sourceLabel;
+      }
     } else if (!drewSplitPrimary) {
-      const grad = ctx.createLinearGradient(lv.left, lv.top, lv.right, lv.bottom);
-      grad.addColorStop(0, "#1E293B");
-      grad.addColorStop(1, "#0B0F19");
-      ctx.fillStyle = grad;
-      ctx.fillRect(lv.left, lv.top, lv.width, lv.height);
+      drawDeterministicSplitEditorialCard(ctx, lv, {
+        category: enrichedSegment.category,
+        headline: cleanCaption || parentManuscript?.meta?.title || "Point d'actualité",
+        sourceLabel: slot.sourceDate || undefined,
+      });
     }
 
     ctx.restore();
@@ -1140,6 +1539,12 @@ export function renderFrameAtTime(
     ctx.stroke();
     ctx.restore();
 
+    const keyStatActive = Boolean(
+      !isGlobeOpenerActive &&
+        keyStatCard &&
+        keyStatMotion.visible &&
+        keyStatMotion.alpha > 0
+    );
     const fallbackLegal = formatMediaAttributionText(activeMedia);
     effectiveSplitAttr = activeAttrText || (drewSplitPrimary ? fallbackLegal : "");
     if (effectiveSplitAttr) {
@@ -1147,7 +1552,17 @@ export function renderFrameAtTime(
         ctx,
         effectiveSplitAttr,
         splitGrid.attributionPos,
-        lv
+        lv,
+        keyStatActive
+          ? [
+              {
+                left: keyStatRect.x,
+                top: keyStatRect.y,
+                right: keyStatRect.right,
+                bottom: keyStatRect.bottom,
+              },
+            ]
+          : undefined
       );
     }
 
