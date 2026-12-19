@@ -748,6 +748,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   };
 
   const handleEnrichTabWithFreeNews = async (targetStoryId: string) => {
+    if (combinedGenAbortRef.current) {
+      message.info("Veuillez attendre la fin de la génération en cours avant d'enrichir.");
+      return;
+    }
     const currentTabs = getLatestTabsSnapshot();
     const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
     if (targetIdx < 0) return;
@@ -812,6 +816,44 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         err instanceof Error ? err.message : "Erreur lors de l'enrichissement FreeNewsApi."
       );
     }
+  };
+
+  const handleAcknowledgeHistoricalDateWarning = (targetStoryId: string, warningText: string) => {
+    const cleanWarning = String(warningText || "").trim();
+    if (!cleanWarning) return;
+
+    const currentTabs = getLatestTabsSnapshot();
+    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    if (targetIdx < 0) return;
+
+    const nextTabs = currentTabs.map((tabItem, idx) => {
+      if (idx !== targetIdx) return tabItem;
+      const existing = Array.isArray(tabItem.verifiedHistoricalDateWarnings)
+        ? tabItem.verifiedHistoricalDateWarnings
+        : [];
+      if (existing.some((item) => item.warning === cleanWarning)) {
+        return tabItem;
+      }
+      return {
+        ...tabItem,
+        verifiedHistoricalDateWarnings: [
+          ...existing,
+          {
+            warning: cleanWarning,
+            acknowledgedAt: new Date().toISOString(),
+            acknowledgedBy: "Rédaction",
+          },
+        ],
+      };
+    });
+
+    if (generationId) {
+      pendingSaveRef.current = { id: generationId, tabs: nextTabs };
+      flushPendingSave();
+    }
+    form.setFieldValue("tabs", nextTabs);
+    setTabs(nextTabs);
+    message.success("Date historique confirmée et enregistrée dans la trace éditoriale.");
   };
 
   const handleChangeStoryFormatMode = async (
@@ -1085,7 +1127,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
               level={4}
               style={{ margin: 0, cursor: "pointer" }}
               onClick={onNavigateHome}
-              className="font-bold tracking-tight text-blue-600"
+              className="font-bold tracking-tight text-blue-600 whitespace-nowrap shrink-0"
             >
               {fr.app.title}
             </Typography.Title>
@@ -1101,7 +1143,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
               ref={importFileInputRef}
               type="file"
               accept="application/json,.json"
-              className="hidden"
+              className="sr-only"
+              style={{ display: "none" }}
+              aria-hidden="true"
+              tabIndex={-1}
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 e.target.value = "";
@@ -1303,6 +1348,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 onDismissCombinedCancelNotice={() => setCombinedCancelNotice(null)}
                                 onChangeStoryFormatMode={(targetMode, action) =>
                                   handleChangeStoryFormatMode(uniqueId, targetMode, action)
+                                }
+                                onAcknowledgeHistoricalDateWarning={(warning) =>
+                                  handleAcknowledgeHistoricalDateWarning(uniqueId, warning)
                                 }
                                 isSplitView={isSplitView}
                                 onToggleSplitView={() => setIsSplitView(!isSplitView)}

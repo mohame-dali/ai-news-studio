@@ -488,3 +488,68 @@ export function selectTopVisualCandidate<T extends VisualRankerCandidate>(
   }
   return top;
 }
+
+const BLOCKED_COMMERCIAL_AUTO_DOMAINS = [
+  "parliamentlive.tv",
+  "cgtn.com",
+  "webtv.un.org",
+  "media.un.org",
+];
+
+/**
+ * Blocks domains excluded from commercial auto-ingestion (e.g. Parliament Live TV,
+ * CGTN, UN Web TV) unless explicitly cleared manually by the editor.
+ */
+export function isBlockedCommercialAutoDomain(
+  url?: string | null,
+  options: { manualCleared?: boolean } = {}
+): boolean {
+  if (options.manualCleared) return false;
+  const clean = String(url || "").trim().toLowerCase();
+  if (!clean) return false;
+  try {
+    const parsed = new URL(clean);
+    const host = parsed.hostname.replace(/^www\./, "");
+    return BLOCKED_COMMERCIAL_AUTO_DOMAINS.some(
+      (domain) => host === domain || host.endsWith(`.${domain}`)
+    );
+  } catch {
+    return BLOCKED_COMMERCIAL_AUTO_DOMAINS.some((domain) => clean.includes(domain));
+  }
+}
+
+/**
+ * Generates targeted documentary Wikimedia search queries for institutional,
+ * judicial, European Parliament, Russian, and Chinese beats.
+ */
+export function expandTargetedDocumentaryQueries(params: {
+  title?: string;
+  caption?: string;
+  entities?: string[];
+  location?: string;
+  periodOrDate?: string;
+  category?: string;
+}): string[] {
+  const combined = normalizeForMatch(
+    [params.title, params.caption, params.location, params.category, ...(params.entities || [])]
+      .filter(Boolean)
+      .join(" ")
+  );
+  const queries: string[] = [];
+
+  if (/\b(parlement europeen|european parliament|strasbourg|hemicycle|eurodepute)\b/i.test(combined)) {
+    queries.push("European Parliament Strasbourg plenary");
+  }
+  if (/\b(cour de justice|cjue|cedh|echr|cour europeenne|la haye|icj|cpi|icc)\b/i.test(combined)) {
+    queries.push("International Court of Justice The Hague");
+  }
+  if (/\b(kremlin|moscou|russie|duma|poutine)\b/i.test(combined)) {
+    queries.push("Moscow Kremlin Red Square");
+  }
+  if (/\b(pekin|beijing|chine|assemblee populaire|zhongnanhai|xi jinping)\b/i.test(combined)) {
+    queries.push("Great Hall of the People Beijing");
+  }
+
+  return Array.from(new Set(queries));
+}
+

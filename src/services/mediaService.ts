@@ -45,6 +45,7 @@ export interface MediaProviderStatus {
   unsplash: boolean;
   europeana: boolean;
   pexels?: boolean;
+  dvids?: boolean;
   generated?: boolean;
 }
 
@@ -132,6 +133,10 @@ export interface MediaResult {
   penalizedForSensitivity?: boolean;
   sensitivePenalty?: number;
   usedGenericFallbackQuery?: boolean;
+  clipStartSec?: number;
+  virin?: string;
+  nonEndorsementDisclaimer?: string;
+  stateOfficialSource?: boolean;
 }
 
 const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
@@ -142,6 +147,7 @@ const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
   wikimedia: "Wikimedia Commons",
   nasa: "NASA",
   pexels: "Pexels",
+  dvids: "DVIDS",
   generated: "Reconstitution visuelle (IA)",
 };
 

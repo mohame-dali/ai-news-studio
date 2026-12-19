@@ -22,6 +22,7 @@ import {
   parseExplicitFrenchDatesFromText,
   resolveGeoContextFromText,
 } from "@/lib/visualExtractors";
+import { isBlockedCommercialAutoDomain } from "@/lib/visualRanker";
 
 const EVIDENCE_STOP_WORDS = new Set([
   "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux", "et", "ou",
@@ -86,6 +87,10 @@ export interface MediaEvidenceCandidateInput {
   stylePreset?: string;
   visualIntent?: string;
   visualStatus?: "pending_review" | "approved" | "rejected";
+  manualCleared?: boolean;
+  virin?: string;
+  nonEndorsementDisclaimer?: string;
+  stateOfficialSource?: boolean;
 }
 
 export interface MediaEvidenceContext {
@@ -315,6 +320,7 @@ export function classifyMediaCandidateCategory(
   if (
     candidate.provider === "wikimedia" ||
     candidate.provider === "nasa" ||
+    candidate.provider === "dvids" ||
     candidate.provider === "europeana" ||
     candidate.provenance === "VERIFIED_PRESS" ||
     candidate.provenance === "PUBLIC_DATA"
@@ -415,7 +421,18 @@ export function evaluateMediaCandidateEvidence(
     );
   }
 
-  if (!cleanUrl || cleanUrl.startsWith("data:image/svg+xml")) {
+  if (
+    !cleanUrl ||
+    cleanUrl.startsWith("data:image/svg+xml") ||
+    isBlockedCommercialAutoDomain(cleanUrl, { manualCleared: candidate.manualCleared }) ||
+    isBlockedCommercialAutoDomain(candidate.sourceUrl, { manualCleared: candidate.manualCleared })
+  ) {
+    const isBlockedDomain =
+      isBlockedCommercialAutoDomain(cleanUrl, { manualCleared: candidate.manualCleared }) ||
+      isBlockedCommercialAutoDomain(candidate.sourceUrl, { manualCleared: candidate.manualCleared });
+    const msg = isBlockedDomain
+      ? "Domaine exclu de l'ingestion commerciale automatique (licence de diffusion restreinte)."
+      : "URL média absente ou placeholder SVG interne non exploitable.";
     return {
       overallScore: 0,
       accepted: false,
@@ -437,8 +454,8 @@ export function evaluateMediaCandidateEvidence(
         deduplicationPenalty: 0,
       },
       matchedEntities: [],
-      warnings: ["URL média absente ou placeholder SVG interne non exploitable."],
-      reasons: ["URL média absente ou placeholder SVG non documentaire."],
+      warnings: [msg],
+      reasons: [msg],
       advisoryOnly: true,
     };
   }

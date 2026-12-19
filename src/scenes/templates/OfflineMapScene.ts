@@ -34,6 +34,48 @@ export function computeFlagTerrainDissolveAlpha(progress: number): number {
   return 0.88 - t * (0.88 - 0.28);
 }
 
+function normalizeDatePillToken(raw?: string | null): string {
+  return String(raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+/**
+ * Suppresses the standalone top-right map date stamp pill when the top-left
+ * broadcast TV chrome already displays the same date (e.g. "18 décembre").
+ */
+export function shouldRenderMapDateStampPill(params: {
+  dateLabel?: string | null;
+  sourceDate?: string | null;
+  hasBroadcastChromeDate?: boolean;
+}): boolean {
+  const effective = String(params.dateLabel || params.sourceDate || "").trim();
+  if (!effective) return false;
+
+  const chromeDate = params.hasBroadcastChromeDate
+    ? String(params.sourceDate || "").trim()
+    : "";
+  if (!chromeDate) return true;
+
+  const normEffective = normalizeDatePillToken(effective);
+  const normChrome = normalizeDatePillToken(chromeDate);
+  if (!normEffective) return false;
+  if (normEffective === normChrome) return false;
+
+  // Treat "18 decembre 2025" vs "18 decembre" as duplicates
+  const dayMonthRe = /^(\d{1,2}\s+[a-z]+)/;
+  const effDm = normEffective.match(dayMonthRe)?.[1];
+  const chromeDm = normChrome.match(dayMonthRe)?.[1];
+  if (effDm && chromeDm && effDm === chromeDm) {
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * Determines whether a dual-entity/opponent `VS` map overlay should render.
  * Strictly returns `false` for single-country domestic beats (e.g., France / Paris)
@@ -840,7 +882,14 @@ export const offlineMapRenderer: SceneTemplateRenderer<OfflineMapSceneSpec> = {
       }
     } else {
       const effectiveDate = spec.dateLabel || context.sourceDate;
-      if (effectiveDate) {
+      if (
+        effectiveDate &&
+        shouldRenderMapDateStampPill({
+          dateLabel: spec.dateLabel,
+          sourceDate: context.sourceDate,
+          hasBroadcastChromeDate: Boolean(context.sourceDate && context.sourceDate.trim()),
+        })
+      ) {
         drawDateStampPill(
           ctx,
           effectiveDate,

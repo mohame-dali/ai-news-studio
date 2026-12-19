@@ -47,6 +47,9 @@ export interface MediaProvenanceSummary {
   locationHint?: string;
   dimensionsLabel?: string;
   durationLabel?: string;
+  virin?: string;
+  nonEndorsementDisclaimer?: string;
+  stateOfficialSource?: boolean;
   mediaCategory?: MediaCategory;
   rightsClassification: MediaLicenseRightsClassification;
   missingFields: string[];
@@ -92,6 +95,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   wikimedia: "Wikimedia Commons",
   nasa: "NASA",
   pexels: "Pexels",
+  dvids: "DVIDS (U.S. DoD)",
   generated: "Génération IA",
 };
 
@@ -397,6 +401,21 @@ export function extractMediaProvenanceSummary(
     rightsClassification.reason = segRights.reason || rightsClassification.reason;
   }
 
+  const virin =
+    "virin" in media && typeof media.virin === "string" && media.virin.trim()
+      ? media.virin.trim()
+      : undefined;
+  const nonEndorsementDisclaimer =
+    "nonEndorsementDisclaimer" in media &&
+    typeof media.nonEndorsementDisclaimer === "string" &&
+    media.nonEndorsementDisclaimer.trim()
+      ? media.nonEndorsementDisclaimer.trim()
+      : undefined;
+  const stateOfficialSource =
+    "stateOfficialSource" in media && media.stateOfficialSource === true
+      ? true
+      : undefined;
+
   return {
     providerLabel,
     providerId,
@@ -412,6 +431,9 @@ export function extractMediaProvenanceSummary(
     locationHint,
     dimensionsLabel,
     durationLabel,
+    ...(virin ? { virin } : {}),
+    ...(nonEndorsementDisclaimer ? { nonEndorsementDisclaimer } : {}),
+    ...(stateOfficialSource ? { stateOfficialSource } : {}),
     mediaCategory,
     rightsClassification,
     missingFields,

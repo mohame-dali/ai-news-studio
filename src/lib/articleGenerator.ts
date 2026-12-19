@@ -778,8 +778,9 @@ RÈGLES STRICTES :
 - Zéro transition creuse ("en effet", "par ailleurs", "il est à noter que").
 - Évite toute répétition entre "hook", "quoi", "pourquoi" et "pourLaFrance".
 ${resolvedFormat === "DAILY_NEWS" ? '- Format BRÈVE JT : cadence 2 à 3 phrases courtes et denses (ancrage géo + fait/chiffre vérifié + conséquence ou statut net) ; laisse "pourquoi" vide ("") si aucune cause vérifiée ne figure dans les faits.' : ""}
-- Accroche ("hook") : 0-3s, maximum 15 mots, basée sur le chiffre le plus marquant, la tension ou la conséquence directe. ${teaseHint}
-- Propose aussi "hookVariants" : exactement 3 variantes distinctes d'accroche 0-3s (<= 15 mots chacune : angle chiffre/fait, angle impact direct, angle enjeu/tension).
+- Accroche ("hook") : ultra-courte (8 à 12 mots maximum, ~3s à l'oral), basée sur le chiffre le plus marquant, la tension ou la conséquence directe. ${teaseHint}
+- Propose aussi "hookVariants" : exactement 3 variantes distinctes d'accroche courte (<= 12 mots chacune : angle chiffre/fait, angle impact direct, angle enjeu/tension).
+- Dates historiques / antérieures : si tu cites une date antérieure de plus d'un mois à la date du sujet, encadre-la explicitement comme un rappel (ex. "rappel : le 12 mars 2024, ...").
 - Sujet sensible (${isSensitive ? "OUI — ton sobre, aucune question d'engagement" : "NON"}).
 
 Catégorie : ${broadcastCategory || "Actualité"}

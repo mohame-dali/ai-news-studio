@@ -151,6 +151,9 @@ export interface InitialVideoModalState {
   editorialUseAllowed?: boolean;
   rightsAudit?: VideoType["rightsAudit"];
   blurRegions?: VideoType["blurRegions"];
+  virin?: string;
+  nonEndorsementDisclaimer?: string;
+  stateOfficialSource?: boolean;
   videoAssetId?: string;
   videoAssetTitle?: string;
 }
@@ -196,10 +199,13 @@ export function resolveInitialVideoModalState(params: {
       ? Number(rawDuration.toFixed(2))
       : null;
 
+  const initialStartCandidate =
+    activeVideo?.startFrom ?? matchedSubBeat?.clipStartSec ?? 0;
+
   const clamped =
     validDuration !== null
       ? clampVideoTrimBounds({
-          startSec: activeVideo?.startFrom ?? 0,
+          startSec: initialStartCandidate,
           endSec: activeVideo?.endAt ?? Math.min(validDuration, 8),
           durationSec: validDuration,
         })
@@ -212,8 +218,8 @@ export function resolveInitialVideoModalState(params: {
       (isUsableUrl(matchedSubBeat?.posterUrl) ? matchedSubBeat.posterUrl.trim() : undefined),
     startFrom: clamped
       ? clamped.startSec
-      : typeof activeVideo?.startFrom === "number" && Number.isFinite(activeVideo.startFrom)
-        ? Math.max(0, activeVideo.startFrom)
+      : typeof initialStartCandidate === "number" && Number.isFinite(initialStartCandidate)
+        ? Math.max(0, initialStartCandidate)
         : 0,
     endAt: clamped
       ? clamped.endSec
@@ -238,6 +244,12 @@ export function resolveInitialVideoModalState(params: {
       activeVideo?.editorialUseAllowed ?? matchedSubBeat?.editorialUseAllowed,
     rightsAudit: activeVideo?.rightsAudit,
     blurRegions: activeVideo?.blurRegions,
+    virin: activeVideo?.virin || matchedSubBeat?.virin,
+    nonEndorsementDisclaimer:
+      activeVideo?.nonEndorsementDisclaimer ||
+      matchedSubBeat?.nonEndorsementDisclaimer,
+    stateOfficialSource:
+      activeVideo?.stateOfficialSource ?? matchedSubBeat?.stateOfficialSource,
     videoAssetId: activeVideo?.videoAsset?.id,
     videoAssetTitle: activeVideo?.videoAsset?.title,
   };

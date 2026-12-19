@@ -139,8 +139,27 @@ const GEO_LOOKUP: Array<GeoTargetMatch & { keys: string[] }> = [
   { keys: ["moscou", "kremlin"], placeName: "Moscou · Russie", countryCode: "RU", regionFocus: "europe", lat: 55.7558, lon: 37.6173, zoomStart: 4 },
   { keys: ["russie", "russe"], placeName: "Moscou · Russie", countryCode: "RU", regionFocus: "europe", lat: 55.7558, lon: 37.6173, zoomStart: 4, isCountryLevel: true },
 
-  // International hubs & countries
-  { keys: ["washington", "new york", "etats-unis", "americain", "americaine", "fed", "maison-blanche", "maison blanche", "pentagone"], placeName: "Washington · États-Unis", countryCode: "US", regionFocus: "world", lat: 38.9072, lon: -77.0369, zoomStart: 3.5 },
+  // International hubs & countries (specific US cities before country-level Washington fallback)
+  { keys: ["new york", "manhattan", "brooklyn"], placeName: "New York · États-Unis", countryCode: "US", regionFocus: "world", lat: 40.7128, lon: -74.006, zoomStart: 4.5 },
+  { keys: ["los angeles"], placeName: "Los Angeles · États-Unis", countryCode: "US", regionFocus: "world", lat: 34.0522, lon: -118.2437, zoomStart: 4.5 },
+  { keys: ["chicago"], placeName: "Chicago · États-Unis", countryCode: "US", regionFocus: "world", lat: 41.8781, lon: -87.6298, zoomStart: 4.5 },
+  { keys: ["miami", "floride"], placeName: "Miami · États-Unis", countryCode: "US", regionFocus: "world", lat: 25.7617, lon: -80.1918, zoomStart: 4.5 },
+  { keys: ["boston"], placeName: "Boston · États-Unis", countryCode: "US", regionFocus: "world", lat: 42.3601, lon: -71.0589, zoomStart: 4.5 },
+  { keys: ["san francisco", "silicon valley"], placeName: "San Francisco · États-Unis", countryCode: "US", regionFocus: "world", lat: 37.7749, lon: -122.4194, zoomStart: 4.5 },
+  { keys: ["houston"], placeName: "Houston · États-Unis", countryCode: "US", regionFocus: "world", lat: 29.7604, lon: -95.3698, zoomStart: 4.5 },
+  { keys: ["dallas"], placeName: "Dallas · États-Unis", countryCode: "US", regionFocus: "world", lat: 32.7767, lon: -96.797, zoomStart: 4.5 },
+  { keys: ["atlanta"], placeName: "Atlanta · États-Unis", countryCode: "US", regionFocus: "world", lat: 33.749, lon: -84.388, zoomStart: 4.5 },
+  { keys: ["seattle"], placeName: "Seattle · États-Unis", countryCode: "US", regionFocus: "world", lat: 47.6062, lon: -122.3321, zoomStart: 4.5 },
+  { keys: ["denver", "colorado"], placeName: "Denver · États-Unis", countryCode: "US", regionFocus: "world", lat: 39.7392, lon: -104.9903, zoomStart: 4.5 },
+  { keys: ["philadelphie", "philadelphia"], placeName: "Philadelphie · États-Unis", countryCode: "US", regionFocus: "world", lat: 39.9526, lon: -75.1652, zoomStart: 4.5 },
+  { keys: ["phoenix", "arizona"], placeName: "Phoenix · États-Unis", countryCode: "US", regionFocus: "world", lat: 33.4484, lon: -112.074, zoomStart: 4.5 },
+  { keys: ["detroit michigan", "ville de detroit", "michigan"], placeName: "Détroit · États-Unis", countryCode: "US", regionFocus: "world", lat: 42.3314, lon: -83.0458, zoomStart: 4.5 },
+  { keys: ["minneapolis", "minnesota"], placeName: "Minneapolis · États-Unis", countryCode: "US", regionFocus: "world", lat: 44.9778, lon: -93.265, zoomStart: 4.5 },
+  { keys: ["las vegas", "nevada"], placeName: "Las Vegas · États-Unis", countryCode: "US", regionFocus: "world", lat: 36.1699, lon: -115.1398, zoomStart: 4.5 },
+  { keys: ["new haven", "connecticut"], placeName: "New Haven · États-Unis", countryCode: "US", regionFocus: "world", lat: 41.3083, lon: -72.9279, zoomStart: 5 },
+  { keys: ["providence", "rhode island"], placeName: "Providence · États-Unis", countryCode: "US", regionFocus: "world", lat: 41.824, lon: -71.4128, zoomStart: 5 },
+  { keys: ["washington", "maison-blanche", "maison blanche", "pentagone", "fed", "capitol", "capitole"], placeName: "Washington · États-Unis", countryCode: "US", regionFocus: "world", lat: 38.9072, lon: -77.0369, zoomStart: 4 },
+  { keys: ["etats-unis", "americain", "americaine"], placeName: "Washington · États-Unis", countryCode: "US", regionFocus: "world", lat: 38.9072, lon: -77.0369, zoomStart: 3.5, isCountryLevel: true },
   { keys: ["pekin", "beijing", "shanghai", "chine", "chinois", "chinoise"], placeName: "Pékin · Chine", countryCode: "CN", regionFocus: "world", lat: 39.9042, lon: 116.4074, zoomStart: 3.5 },
   { keys: ["jerusalem", "tel-aviv", "tel aviv", "gaza", "israel", "israelien", "proche-orient"], placeName: "Proche-Orient", countryCode: "IL", regionFocus: "world", lat: 31.7683, lon: 35.2137, zoomStart: 5 },
   { keys: ["beyrouth", "liban", "libanais"], placeName: "Beyrouth · Liban", countryCode: "LB", regionFocus: "world", lat: 33.8938, lon: 35.5018, zoomStart: 5 },
@@ -671,6 +690,29 @@ function extractMetricsFromSourceText(
       continue;
     }
 
+    const normBefore = normalizeExtractorText(before);
+    const normAfter = normalizeExtractorText(after);
+    const isPersonAgeDuration =
+      unitInfo.unitFamily === "duration_years" &&
+      (
+        /\b(?:age[e]?|agee|homme|femme|jeune|suspect|accuse[e]?|prevenu[e]?|victime|condamne[e]?|detenu[e]?|auteur|individu|enfant|ado|adolescent[e]?|fille|garcon|mere|pere|epoux|epouse|migrant[e]?|conducteur|passager|habitant[e]?|citizen|citoyen[ne]?|patient[e]?|resident[e]?)\s+(?:de|d')\s*$/i.test(
+          normBefore
+        ) ||
+        /\b(?:age[e]?|agee)\s+de\s*$/i.test(normBefore) ||
+        /(?:^|[\s,(])[a-z]{3,}\s+de\s*$/i.test(normBefore) &&
+          !/\b(?:peine|condamne|condamnation|prison|reclusion|emprisonnement|mandat|contrat|duree|delai|hausse|baisse|plan|programme|accord|report|suspension|interdiction)\s+(?:a|de|d')\s*$/i.test(
+            normBefore
+          ) &&
+          !/^\s*(?:de\s+)?(?:prison|reclusion|ferme|sursis|emprisonnement|peine|d['’]emprisonnement|d['’]amende|d['’]interdiction|de\s+detention)/i.test(
+            normAfter
+          )
+      );
+
+    if (isPersonAgeDuration) {
+      // Skip bare person ages like "un homme de 28 ans", "âgé de 28 ans", "accusé de 28 ans"
+      continue;
+    }
+
     const label = deriveLocalMetricLabel(text, hit.index, hit.end, options.fallbackLabel);
     if (!label) continue;
 
@@ -758,7 +800,53 @@ export function extractBigNumberFromText(
   });
 
   if (candidates.length === 0) return null;
-  const top = candidates[0];
+
+  const scoreCandidate = (cand: { metric: ExtractedNumericMetric }): number => {
+    const m = cand.metric;
+    const normCtx = normalizeExtractorText(m.sourceText || "");
+    let score = 0;
+
+    // Prioritize high-impact monetary/percent/count metrics over bare durations
+    if (
+      m.unitFamily === "percent" ||
+      m.unitFamily.startsWith("eur") ||
+      m.unitFamily.startsWith("usd") ||
+      m.unitFamily.startsWith("count_") ||
+      m.unitFamily.startsWith("energy_") ||
+      m.unitFamily.startsWith("mass_") ||
+      m.unitFamily.startsWith("vol_")
+    ) {
+      score += 30;
+    }
+
+    // Prioritize legal sentences / fines / penalties when duration appears in sentencing context
+    if (m.unitFamily === "duration_years") {
+      if (
+        /\b(?:prison|reclusion|ferme|sursis|emprisonnement|peine|condamne|condamnation|ecope|risque|encourt|detention|amende)\b/i.test(
+          normCtx
+        )
+      ) {
+        score += 40;
+      } else {
+        score -= 5;
+      }
+    } else if (m.unitFamily.startsWith("duration_")) {
+      score -= 10;
+    }
+
+    return score;
+  };
+
+  let top = candidates[0];
+  let bestScore = scoreCandidate(top);
+  for (let i = 1; i < candidates.length; i += 1) {
+    const s = scoreCandidate(candidates[i]);
+    if (s > bestScore) {
+      bestScore = s;
+      top = candidates[i];
+    }
+  }
+
   const matchedIds = candidates
     .filter((c) => c.metric.value === top.metric.value && c.metric.unitFamily === top.metric.unitFamily)
     .map((c) => c.factId)

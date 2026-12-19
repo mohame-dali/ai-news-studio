@@ -66,6 +66,7 @@ import {
   planTabFormatModeChange,
   storyInvolvesFrance,
 } from "@/lib/articleGenerator";
+import { formatDynamicSlotLabel } from "@/lib/editorialRules";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import {
   evaluateScriptGenerationReadiness,
@@ -115,6 +116,7 @@ interface Props {
     targetMode: HybridEditorialFormatMode,
     action: "preference_only" | "restructure"
   ) => Promise<void> | void;
+  onAcknowledgeHistoricalDateWarning?: (warning: string) => void;
   isSplitView: boolean;
   onToggleSplitView: () => void;
 }
@@ -151,6 +153,7 @@ export const EditorialWorkspace: FC<Props> = ({
   combinedCancelNotice,
   onDismissCombinedCancelNotice,
   onChangeStoryFormatMode,
+  onAcknowledgeHistoricalDateWarning,
   isSplitView,
   onToggleSplitView,
 }) => {
@@ -182,6 +185,24 @@ export const EditorialWorkspace: FC<Props> = ({
         eventDate: tab.originalArticle?.eventDate || tab.eventDate,
       }),
     [tab]
+  );
+
+  const verifiedHistoricalDateMap = useMemo(() => {
+    const map = new Map<string, { acknowledgedAt: string; acknowledgedBy: string }>();
+    for (const entry of tab.verifiedHistoricalDateWarnings || []) {
+      if (entry?.warning) {
+        map.set(entry.warning, {
+          acknowledgedAt: entry.acknowledgedAt,
+          acknowledgedBy: entry.acknowledgedBy,
+        });
+      }
+    }
+    return map;
+  }, [tab.verifiedHistoricalDateWarnings]);
+
+  const unverifiedDateWarningsCount = useMemo(
+    () => dateConsistencyWarnings.filter((w) => !verifiedHistoricalDateMap.has(w)).length,
+    [dateConsistencyWarnings, verifiedHistoricalDateMap]
   );
 
   useEffect(() => {
@@ -639,14 +660,25 @@ export const EditorialWorkspace: FC<Props> = ({
             {(onGenerateCombinedScript || onEnrichWithFreeNews) && (
               <Space size={6} wrap>
                 {onEnrichWithFreeNews && (
-                  <Tooltip title="Corroborer ce sujet via FreeNewsApi (in_title ≤ 5 mots, max 3 sources, sans miniatures éditeur)">
+                  <Tooltip
+                    title={
+                      isGeneratingCombined
+                        ? "Disponible une fois la génération en cours terminée"
+                        : "Corroborer ce sujet via FreeNewsApi (in_title ≤ 5 mots, max 3 sources, sans miniatures éditeur)"
+                    }
+                  >
                     <Button
                       size="small"
                       type="default"
                       icon={<GlobalOutlined />}
                       loading={freeNewsEnriching}
-                      disabled={freeNewsEnriching || currentStatus === "approved"}
+                      disabled={
+                        freeNewsEnriching ||
+                        isGeneratingCombined ||
+                        currentStatus === "approved"
+                      }
                       onClick={() => {
+                        if (isGeneratingCombined) return;
                         setFreeNewsEnriching(true);
                         void Promise.resolve(onEnrichWithFreeNews()).finally(() =>
                           setFreeNewsEnriching(false)
@@ -723,15 +755,44 @@ export const EditorialWorkspace: FC<Props> = ({
           )}
           {dateConsistencyWarnings.length > 0 && (
             <Alert
-              type="warning"
+              type={unverifiedDateWarningsCount > 0 ? "warning" : "info"}
               showIcon
               className="text-xs"
-              title="Incohérence de date détectée dans le script"
+              title={
+                unverifiedDateWarningsCount > 0
+                  ? `Incohérence de date détectée dans le script (${unverifiedDateWarningsCount} à vérifier)`
+                  : "Dates historiques vérifiées manuellement"
+              }
               description={
-                <ul className="list-disc list-inside mb-0">
-                  {dateConsistencyWarnings.map((warn, idx) => (
-                    <li key={`dc-w-${idx}`}>{warn}</li>
-                  ))}
+                <ul className="space-y-1.5 mb-0 pl-0 list-none">
+                  {dateConsistencyWarnings.map((warn, idx) => {
+                    const verified = verifiedHistoricalDateMap.get(warn);
+                    return (
+                      <li
+                        key={`dc-w-${idx}`}
+                        className="flex items-start justify-between gap-2 flex-wrap"
+                      >
+                        <span className="flex-1 min-w-[200px]">
+                          • {warn}
+                          {verified && (
+                            <Tag color="success" icon={<CheckCircleOutlined />} className="!ml-2 !mr-0 text-[10px]">
+                              Vérifiée ({verified.acknowledgedBy})
+                            </Tag>
+                          )}
+                        </span>
+                        {!verified && onAcknowledgeHistoricalDateWarning && (
+                          <Button
+                            size="small"
+                            type="default"
+                            icon={<CheckCircleOutlined />}
+                            onClick={() => onAcknowledgeHistoricalDateWarning(warn)}
+                          >
+                            Date historique vérifiée
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               }
             />
@@ -1103,12 +1164,14 @@ export const EditorialWorkspace: FC<Props> = ({
             {segments.map((seg, idx) => {
               const fallbackCat = (tab.broadcastCategory || catMeta?.label || "ACTU").toUpperCase();
               const numLabel = String(seg.storyNumber || storyOrder || 1).padStart(2, "0");
-              const badgeLabel =
+              const rawBadgeLabel =
                 seg.slotLabel || `${numLabel} • ${fallbackCat} • SÉQUENCE ${idx + 1}`;
-              const dur =
+              const durSec =
                 typeof seg.start === "number" && typeof seg.end === "number"
-                  ? `${Math.max(0.1, seg.end - seg.start).toFixed(1)}s`
-                  : null;
+                  ? Math.max(0.1, seg.end - seg.start)
+                  : undefined;
+              const badgeLabel = formatDynamicSlotLabel(rawBadgeLabel, durSec);
+              const dur = durSec !== undefined ? `${durSec.toFixed(1)}s` : null;
               const segDate =
                 seg.sourceDate ||
                 (source?.pubdate && !Number.isNaN(Date.parse(source.pubdate))

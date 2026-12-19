@@ -554,12 +554,15 @@ function inferMediaSource(media: MediaAssetType): string {
         return "NASA";
       case "pexels":
         return "Pexels";
+      case "dvids":
+        return "DVIDS (U.S. DoD)";
       case "generated":
         return "ComfyUI (IA locale)";
     }
   }
   if (url.includes("nasa.gov")) return "NASA";
   if (url.includes("pexels.com")) return "Pexels";
+  if (url.includes("dvidshub.net")) return "DVIDS (U.S. DoD)";
   if (url.includes("wikimedia")) return "Wikimedia Commons";
   if (url.includes("openverse")) return "Openverse";
   if (url.includes("pixabay.com")) return "Pixabay";
@@ -616,7 +619,9 @@ export function formatMediaAttributionText(
                   ? "Europeana"
                   : media.provider === "pexels"
                     ? "Pexels"
-                    : "ComfyUI (IA locale)"
+                    : media.provider === "dvids"
+                      ? "DVIDS (U.S. DoD)"
+                      : "ComfyUI (IA locale)"
       : "";
   const source =
     media.source?.trim() ||
@@ -625,6 +630,8 @@ export function formatMediaAttributionText(
       ? "NASA"
       : url.includes("pexels.com")
       ? "Pexels"
+      : url.includes("dvidshub.net")
+      ? "DVIDS (U.S. DoD)"
       : url.includes("wikimedia")
       ? "Wikimedia Commons"
       : url.includes("openverse")
@@ -656,6 +663,63 @@ export function formatMediaAttributionText(
     return `${prefix} : ${source}`;
   }
   return "";
+}
+
+export const DVIDS_NON_ENDORSEMENT_DISCLAIMER_DEFAULT =
+  "The appearance of U.S. Department of Defense (DoD) visual information does not imply or constitute DoD endorsement.";
+
+/**
+ * Collect unique non-endorsement disclaimers (e.g. U.S. DoD / DVIDS) from
+ * active segment media, legacy images, and sub-beat B-Roll assets across an edition.
+ */
+export function collectEditionNonEndorsementDisclaimers(
+  tabs: Tab[] | undefined | null
+): string[] {
+  const safeTabs = Array.isArray(tabs) ? tabs : [];
+  const seen = new Set<string>();
+  const disclaimers: string[] = [];
+
+  const pushDisclaimer = (raw?: string | null) => {
+    const clean = (raw || "").trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    disclaimers.push(clean);
+  };
+
+  for (const tab of safeTabs) {
+    for (const seg of tab?.manuscript?.segments || []) {
+      const candidates: Array<MediaAssetType | undefined | null> = [
+        seg.mainMedia,
+        ...(seg.images || []),
+      ];
+      for (const media of candidates) {
+        if (!media || media.type === "map") continue;
+        const provider = "provider" in media ? media.provider : undefined;
+        const explicit =
+          "nonEndorsementDisclaimer" in media &&
+          typeof media.nonEndorsementDisclaimer === "string"
+            ? media.nonEndorsementDisclaimer
+            : undefined;
+        if (explicit) {
+          pushDisclaimer(explicit);
+        } else if (
+          provider === "dvids" ||
+          /dvids|dvidshub\.net/i.test(media.source || "")
+        ) {
+          pushDisclaimer(DVIDS_NON_ENDORSEMENT_DISCLAIMER_DEFAULT);
+        }
+      }
+      for (const asset of seg.subBeatAssets || []) {
+        if (asset.nonEndorsementDisclaimer) {
+          pushDisclaimer(asset.nonEndorsementDisclaimer);
+        } else if (asset.provider === "dvids") {
+          pushDisclaimer(DVIDS_NON_ENDORSEMENT_DISCLAIMER_DEFAULT);
+        }
+      }
+    }
+  }
+
+  return disclaimers;
 }
 
 function collectUnusedSegmentMedia(

@@ -760,6 +760,15 @@ export const Segment: FC<SegmentProps> = ({
                           {rightsEvaluation.license || "Licence inconnue / à renseigner"}
                         </div>
                       )}
+                      {watchedSegment?.mainMedia &&
+                        "stateOfficialSource" in watchedSegment.mainMedia &&
+                        watchedSegment.mainMedia.stateOfficialSource && (
+                          <div className="mt-1">
+                            <Tag color="default" className="text-[10px] m-0">
+                              Source officielle étatique
+                            </Tag>
+                          </div>
+                        )}
                     </>
                   )}
                   <div className="mt-2 pt-1.5 border-t border-blue-200/70 dark:border-blue-800/70">

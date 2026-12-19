@@ -34,6 +34,7 @@ const PROVIDER_SOURCE_LABELS: Record<MediaAsset["provider"], string> = {
   unsplash: "Unsplash",
   europeana: "Europeana",
   openverse: "Openverse",
+  dvids: "DVIDS (U.S. DoD)",
   generated: "Reconstitution visuelle (IA)",
 };
 
@@ -173,6 +174,11 @@ export function mediaAssetToSegmentMedia(asset: MediaAsset): MediaAssetType {
       typeof asset.durationSec === "number" && Number.isFinite(asset.durationSec) && asset.durationSec > 0
         ? asset.durationSec
         : 8;
+    const rawClipStart =
+      typeof asset.clipStartSec === "number" && Number.isFinite(asset.clipStartSec) && asset.clipStartSec > 0
+        ? asset.clipStartSec
+        : 0;
+    const startFrom = rawClipStart < duration ? rawClipStart : 0;
     const baseVideo: VideoType = {
       type: "video",
       url: asset.url,
@@ -182,13 +188,19 @@ export function mediaAssetToSegmentMedia(asset: MediaAsset): MediaAssetType {
       ...(asset.localPath ? { localPath: asset.localPath } : {}),
       ...(asset.posterUrl ? { posterUrl: asset.posterUrl } : {}),
       durationSec: duration,
-      startFrom: 0,
-      endAt: Math.min(8, duration),
+      ...(rawClipStart > 0 ? { clipStartSec: rawClipStart } : {}),
+      startFrom,
+      endAt: Math.min(duration, startFrom + 8),
       source: sourceLabel,
       license,
       byline: asset.attribution,
       description: asset.attribution,
       editorialUseAllowed: asset.editorialUseAllowed ?? true,
+      ...(asset.virin ? { virin: asset.virin } : {}),
+      ...(asset.nonEndorsementDisclaimer
+        ? { nonEndorsementDisclaimer: asset.nonEndorsementDisclaimer }
+        : {}),
+      ...(asset.stateOfficialSource ? { stateOfficialSource: true } : {}),
       licenseValidated: shouldCertify,
       videoAsset: {
         id: asset.mediaId || `video-${Date.now()}`,
@@ -222,6 +234,11 @@ export function mediaAssetToSegmentMedia(asset: MediaAsset): MediaAssetType {
     byline: asset.attribution,
     description: asset.attribution,
     editorialUseAllowed: asset.editorialUseAllowed ?? true,
+    ...(asset.virin ? { virin: asset.virin } : {}),
+    ...(asset.nonEndorsementDisclaimer
+      ? { nonEndorsementDisclaimer: asset.nonEndorsementDisclaimer }
+      : {}),
+    ...(asset.stateOfficialSource ? { stateOfficialSource: true } : {}),
     ...(isAi
       ? {
           provenance: "AI_RECONSTRUCTION" as const,

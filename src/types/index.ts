@@ -601,6 +601,7 @@ export const mediaProviderIdEnum = z.enum([
   "wikimedia",
   "nasa",
   "pexels",
+  "dvids",
   "generated",
 ]);
 
@@ -619,8 +620,12 @@ export type MediaAsset = {
   sourceUrl: string;
   mediaType?: "image" | "video";
   durationSec?: number;
+  clipStartSec?: number;
   posterUrl?: string;
   editorialUseAllowed: boolean;
+  virin?: string;
+  nonEndorsementDisclaimer?: string;
+  stateOfficialSource?: boolean;
   provenance?: "VERIFIED_PRESS" | "PUBLIC_DATA" | "ORIGINAL_GRAPHIC" | "AI_RECONSTRUCTION";
   generatedByAi?: boolean;
   visualStatus?: AiVisualStatus;
@@ -657,8 +662,12 @@ export const mediaAssetDescriptorSchema = z.object({
   sourceUrl: z.string(),
   mediaType: z.enum(["image", "video"]).optional(),
   durationSec: z.number().nonnegative().optional(),
+  clipStartSec: z.number().nonnegative().optional(),
   posterUrl: z.string().optional(),
   editorialUseAllowed: z.boolean(),
+  virin: z.string().optional(),
+  nonEndorsementDisclaimer: z.string().optional(),
+  stateOfficialSource: z.boolean().optional(),
   provenance: z
     .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
     .optional(),
@@ -706,6 +715,9 @@ export const imageSchema = z.object({
   sourceUrl: z.string().optional(),
   localPath: z.string().optional(),
   editorialUseAllowed: z.boolean().optional(),
+  virin: z.string().optional(),
+  nonEndorsementDisclaimer: z.string().optional(),
+  stateOfficialSource: z.boolean().optional(),
   provenance: z
     .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
     .optional(),
@@ -761,6 +773,10 @@ export const videoSchema = z.object({
   sourceUrl: z.string().optional(),
   localPath: z.string().optional(),
   editorialUseAllowed: z.boolean().optional(),
+  clipStartSec: z.number().nonnegative().optional(),
+  virin: z.string().optional(),
+  nonEndorsementDisclaimer: z.string().optional(),
+  stateOfficialSource: z.boolean().optional(),
   provenance: z
     .enum(["VERIFIED_PRESS", "PUBLIC_DATA", "ORIGINAL_GRAPHIC", "AI_RECONSTRUCTION"])
     .optional(),
@@ -894,6 +910,7 @@ export const bigNumberSceneSchema = z.object({
   unit: z.string().optional(),
   badgeLabel: z.string().optional(),
   contextText: z.string().optional(),
+  asOfDate: z.string().optional(),
 });
 
 export const quoteSceneSchema = z.object({
@@ -962,6 +979,7 @@ export const d3ChartSceneSchema = z.object({
   data: z.array(d3ChartDatumSchema),
   note: z.string().optional(),
   callout: sceneCalloutSchema.optional(),
+  asOfDate: z.string().optional(),
 });
 
 export const whiteboardElementSchema = z.object({
@@ -1913,6 +1931,11 @@ export type Tab = {
   researchState?: StoryResearchState;
   scriptProvenance?: ScriptProvenance;
   externalSources?: ExternalResearchSource[];
+  verifiedHistoricalDateWarnings?: Array<{
+    warning: string;
+    acknowledgedAt: string;
+    acknowledgedBy: string;
+  }>;
 };
 
 export interface GdeltContextPoint {

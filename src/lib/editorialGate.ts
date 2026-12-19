@@ -342,6 +342,40 @@ export function hasValidStoryScript(tab: Tab | undefined | null): boolean {
   });
 }
 
+/**
+ * Derives the display/editorial NewsCategory for a story queue row, prioritizing the
+ * story's resolved `broadcastCategory` (e.g. "International") over a potentially stale
+ * source feed `tab.category` (e.g. "france").
+ */
+export function deriveStoryRowCategoryDisplay(
+  tab: Pick<Tab, "broadcastCategory" | "category" | "originalArticle"> | undefined | null
+): NewsCategory | undefined {
+  if (!tab) return undefined;
+  const rawBroadcast = String(tab.broadcastCategory || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+  if (rawBroadcast) {
+    if (rawBroadcast.includes("international") || rawBroadcast.includes("monde")) {
+      return "international";
+    }
+    if (rawBroadcast.includes("europe")) return "europe";
+    if (rawBroadcast.includes("econom")) return "economie";
+    if (rawBroadcast.includes("tech") || rawBroadcast.includes("science")) return "technologie";
+    if (rawBroadcast.includes("societ")) return "societe";
+    if (rawBroadcast.includes("france") || rawBroadcast.includes("politique")) return "france";
+    return normalizeNewsCategory(tab.broadcastCategory);
+  }
+  if (tab.category) {
+    return normalizeNewsCategory(tab.category);
+  }
+  if (tab.originalArticle?.category) {
+    return normalizeNewsCategory(tab.originalArticle.category);
+  }
+  return undefined;
+}
+
 export function evaluateStoryReadiness(
   tab: Tab,
   index: number,
@@ -349,11 +383,7 @@ export function evaluateStoryReadiness(
 ): StoryGateEvaluation {
   const storyId = getTabStoryId(tab, index);
   const title = tab.manuscript?.meta?.title?.trim() || `Sujet #${index + 1}`;
-  const category = tab.category
-    ? normalizeNewsCategory(tab.category)
-    : tab.originalArticle?.category
-    ? normalizeNewsCategory(tab.originalArticle.category)
-    : undefined;
+  const category = deriveStoryRowCategoryDisplay(tab);
   const editorialStatus: EditorialStatus = tab.editorialStatus || "under_review";
   const validScript = hasValidStoryScript(tab);
   const isApprovedStatus = editorialStatus === "approved";

@@ -33,3 +33,29 @@ export function validateHookCandidate(
   if (unsupportedTokens.length) return "L'accroche contient des éléments qui ne figurent pas dans le fait cité.";
   return null;
 }
+
+/**
+ * Keeps sequence pill labels consistent with actual audio-locked durations.
+ * When a hook beat runs longer than 3.5s, drops the hardcoded "0-3s" range so the
+ * badge displays e.g. "01 • INTERNATIONAL • ACCROCHE" followed by "(9.5s)".
+ */
+export function formatDynamicSlotLabel(
+  slotLabel: string,
+  durationSec?: number | null
+): string {
+  const clean = (slotLabel || "").trim();
+  if (!clean) return "";
+  if (
+    typeof durationSec === "number" &&
+    Number.isFinite(durationSec) &&
+    durationSec > 3.5
+  ) {
+    return clean
+      .replace(/\s*0\s*[-–—]\s*3\s*s\b/gi, "")
+      .replace(/\s{2,}/g, " ")
+      .replace(/•\s*$/g, "")
+      .trim();
+  }
+  return clean;
+}
+

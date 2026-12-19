@@ -1097,17 +1097,26 @@ export function renderFrameAtTime(
     }
 
     if (!drewSplitPrimary && resolvedScene && resolvedScene.type !== "offline-map") {
-      const stage = socialGrid.primaryStage;
-      const scaleFit = Math.min(lv.width / Math.max(1, width), lv.height / Math.max(1, stage.height));
-      const stageCx = stage.left + stage.width / 2;
-      const stageCy = stage.top + stage.height / 2;
-      const lvCx = lv.left + lv.width / 2;
-      const lvCy = lv.top + lv.height / 2;
       ctx.save();
-      ctx.translate(lvCx, lvCy);
-      ctx.scale(scaleFit, scaleFit);
-      ctx.translate(-stageCx, -stageCy);
-      renderVisualSceneFrame(ctx, resolvedScene, sceneContext, { skipBroadcastChrome: true });
+      ctx.translate(lv.left, lv.top);
+      const padX = Math.max(16, Math.round(lv.width * 0.028));
+      const padY = Math.max(12, Math.round(lv.height * 0.03));
+      const splitSceneContext: SceneRenderContext = {
+        ...sceneContext,
+        segmentId: `${sceneContext.segmentId}:split-lv`,
+        width: lv.width,
+        height: lv.height,
+        isVertical: false,
+        safeZone: {
+          left: padX,
+          top: padY,
+          right: lv.width - padX,
+          bottom: lv.height - padY,
+          width: lv.width - padX * 2,
+          height: lv.height - padY * 2,
+        },
+      };
+      renderVisualSceneFrame(ctx, resolvedScene, splitSceneContext, { skipBroadcastChrome: true });
       ctx.restore();
       if ("sourceLabel" in resolvedScene && resolvedScene.sourceLabel) {
         activeAttrText = resolvedScene.sourceLabel;

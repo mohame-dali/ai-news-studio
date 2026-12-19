@@ -28,6 +28,7 @@ import {
   parseExplicitFrenchDatesFromText,
   resolveGeoPairFromText,
 } from "@/lib/visualExtractors";
+import { expandTargetedDocumentaryQueries } from "@/lib/visualRanker";
 
 export type WhiteboardSceneSpec = Extract<NewsSceneSpec, { type: "whiteboard" }>;
 export type LayeredIllustrationSceneSpec = Extract<
@@ -594,8 +595,18 @@ function buildDocumentarySearchQueries(params: {
   periodOrDate?: string;
   title?: string;
   caption: string;
+  category?: string;
 }): string[] {
-  const queries: string[] = [];
+  const targetedQueries = expandTargetedDocumentaryQueries({
+    title: params.title,
+    caption: params.caption,
+    entities: params.entities,
+    location: params.location,
+    periodOrDate: params.periodOrDate,
+    category: params.category,
+  });
+
+  const queries: string[] = [...targetedQueries];
   const entityChunk = params.entities.slice(0, 2).join(" ").trim();
   const baseTopic = trimAtWordBoundary(params.title || params.caption, 42);
 
@@ -615,7 +626,10 @@ function buildDocumentarySearchQueries(params: {
     queries.push(trimAtWordBoundary(params.caption, 40));
   }
 
-  return Array.from(new Set(queries.filter((q) => q.length >= 3))).slice(0, 3);
+  return Array.from(new Set(queries.filter((q) => q.length >= 3))).slice(
+    0,
+    targetedQueries.length > 0 ? 5 : 3
+  );
 }
 
 function detectAdvisoryConflict(params: {
@@ -772,6 +786,7 @@ export function buildSegmentVisualRequirement(
     periodOrDate: relevantPeriodOrDate,
     title,
     caption,
+    category,
   });
 
   const role = segment.narrativeRole;

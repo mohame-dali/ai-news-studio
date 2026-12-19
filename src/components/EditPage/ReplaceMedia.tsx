@@ -97,6 +97,7 @@ const PROVIDER_LABELS: Record<MediaProviderId, { label: string; color: string }>
   wikimedia: { label: "Wikimedia", color: "blue" },
   nasa: { label: "NASA", color: "volcano" },
   pexels: { label: "Pexels", color: "cyan" },
+  dvids: { label: "DVIDS (U.S. DoD)", color: "geekblue" },
   generated: { label: "Génération IA", color: "gold" },
 };
 
@@ -149,6 +150,7 @@ export const ReplaceMedia: React.FC<Props> = ({
     pixabay: false,
     unsplash: false,
     europeana: false,
+    dvids: false,
   });
   const [isSearching, setIsSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<MediaResult[]>([]);
@@ -560,9 +562,25 @@ export const ReplaceMedia: React.FC<Props> = ({
       Boolean(item.licenseUrl?.trim());
 
     if (item.type === "video") {
+      const clipStartSec =
+        typeof item.clipStartSec === "number" &&
+        Number.isFinite(item.clipStartSec) &&
+        item.clipStartSec >= 0
+          ? item.clipStartSec
+          : undefined;
+      const vidDuration = item.duration || 10;
       const vidAsset: MediaAssetType = {
         type: "video",
         url: item.url,
+        ...(item.posterUrl || item.thumbnail
+          ? { posterUrl: item.posterUrl || item.thumbnail }
+          : {}),
+        ...(typeof clipStartSec === "number"
+          ? {
+              startFrom: clipStartSec,
+              endAt: Math.min(vidDuration, clipStartSec + 8),
+            }
+          : {}),
         byline: item.author,
         author: item.author,
         description: item.title || item.description,
@@ -589,12 +607,17 @@ export const ReplaceMedia: React.FC<Props> = ({
         ...(item.retrievedAt ? { retrievedAt: item.retrievedAt } : {}),
         ...(Array.isArray(item.tags) && item.tags.length > 0 ? { tags: item.tags } : {}),
         ...(item.locationHint ? { locationHint: item.locationHint } : {}),
+        ...(item.virin ? { virin: item.virin } : {}),
+        ...(item.nonEndorsementDisclaimer
+          ? { nonEndorsementDisclaimer: item.nonEndorsementDisclaimer }
+          : {}),
+        ...(item.stateOfficialSource ? { stateOfficialSource: true } : {}),
         ...(item.mediaCategory ? { mediaCategory: item.mediaCategory } : {}),
         ...(item.mediaEvaluation ? { mediaEvaluation: item.mediaEvaluation } : {}),
         videoAsset: {
           id: `vid-${provider}-${Date.now()}`,
           title: item.title || `Vidéo ${providerDisplay}`,
-          duration: item.duration || 10,
+          duration: vidDuration,
           streamUrls: { mp4: item.url },
         },
       };
@@ -645,6 +668,11 @@ export const ReplaceMedia: React.FC<Props> = ({
       ...(item.retrievedAt ? { retrievedAt: item.retrievedAt } : {}),
       ...(Array.isArray(item.tags) && item.tags.length > 0 ? { tags: item.tags } : {}),
       ...(item.locationHint ? { locationHint: item.locationHint } : {}),
+      ...(item.virin ? { virin: item.virin } : {}),
+      ...(item.nonEndorsementDisclaimer
+        ? { nonEndorsementDisclaimer: item.nonEndorsementDisclaimer }
+        : {}),
+      ...(item.stateOfficialSource ? { stateOfficialSource: true } : {}),
       ...(item.mediaCategory ? { mediaCategory: item.mediaCategory } : {}),
       ...(item.mediaEvaluation ? { mediaEvaluation: item.mediaEvaluation } : {}),
       imageAsset: {
@@ -1203,7 +1231,7 @@ export const ReplaceMedia: React.FC<Props> = ({
               </Typography.Text>
               <Flex gap={4} wrap="wrap">
                 {(
-                  ["pixabay", "unsplash", "europeana", "openverse", "wikimedia"] as Exclude<
+                  ["pixabay", "unsplash", "europeana", "openverse", "wikimedia", "dvids"] as Exclude<
                     MediaProviderId,
                     "generated"
                   >[]
@@ -1232,6 +1260,7 @@ export const ReplaceMedia: React.FC<Props> = ({
                   { label: "Europeana", value: "europeana" },
                   { label: "Openverse", value: "openverse" },
                   { label: "Wikimedia", value: "wikimedia" },
+                  { label: "DVIDS", value: "dvids" },
                 ]}
               />
               <Segmented
@@ -1378,6 +1407,11 @@ export const ReplaceMedia: React.FC<Props> = ({
                           <Tag color={rightsMeta.color} className="text-[9px] px-1 py-0 leading-tight m-0">
                             {item.license || rightsMeta.label}
                           </Tag>
+                          {item.stateOfficialSource && (
+                            <Tag color="default" className="text-[9px] px-1 py-0 leading-tight m-0">
+                              Source officielle étatique
+                            </Tag>
+                          )}
                           {review.isThematicBlockedForDocumentaryProof && (
                             <Tag color="error" className="text-[9px] px-1 py-0 leading-tight m-0">
                               Illustration ≠ preuve documentaire
@@ -1459,6 +1493,16 @@ export const ReplaceMedia: React.FC<Props> = ({
                               {review.evaluation.scores.resolutionUsability} · Droits {review.evaluation.scores.rightsProvenanceScore} · Malus doublon{" "}
                               {review.evaluation.scores.deduplicationPenalty}
                             </div>
+                            {item.virin && (
+                              <div>
+                                <strong>VIRIN :</strong> {item.virin}
+                              </div>
+                            )}
+                            {item.nonEndorsementDisclaimer && (
+                              <div className="text-slate-500 dark:text-slate-400">
+                                {item.nonEndorsementDisclaimer}
+                              </div>
+                            )}
                             {review.evaluation.warnings.length > 0 && (
                               <div className="text-amber-700 dark:text-amber-300">
                                 <strong>Alertes :</strong> {review.evaluation.warnings.join(" · ")}

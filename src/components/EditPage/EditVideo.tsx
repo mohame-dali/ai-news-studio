@@ -103,6 +103,9 @@ export const EditVideo: FC<Props> = ({
     locationHint?: string;
     mediaCategory?: VideoType["mediaCategory"];
     mediaEvaluation?: VideoType["mediaEvaluation"];
+    virin?: string;
+    nonEndorsementDisclaimer?: string;
+    stateOfficialSource?: boolean;
     originalUrl?: string;
     originalSource?: string;
     originalLicense?: string;
@@ -129,6 +132,9 @@ export const EditVideo: FC<Props> = ({
     locationHint: video?.locationHint,
     mediaCategory: video?.mediaCategory,
     mediaEvaluation: video?.mediaEvaluation,
+    virin: initialModalState.virin,
+    nonEndorsementDisclaimer: initialModalState.nonEndorsementDisclaimer,
+    stateOfficialSource: initialModalState.stateOfficialSource,
     originalUrl: initialModalState.url,
     originalSource: initialModalState.source || undefined,
     originalLicense: initialModalState.license || undefined,
@@ -256,12 +262,21 @@ export const EditVideo: FC<Props> = ({
             ? "Pexels"
             : asset.provider === "pixabay"
               ? "Pixabay"
-              : "Archive ouverte";
+              : asset.provider === "dvids"
+                ? "DVIDS (U.S. DoD)"
+                : "Archive ouverte";
+
+    const initialStartSec =
+      typeof asset.clipStartSec === "number" &&
+      Number.isFinite(asset.clipStartSec) &&
+      asset.clipStartSec >= 0
+        ? asset.clipStartSec
+        : 0;
 
     const clamped = dur
       ? clampVideoTrimBounds({
-          startSec: 0,
-          endSec: Math.min(dur, 8),
+          startSec: initialStartSec,
+          endSec: Math.min(dur, initialStartSec + 8),
           durationSec: dur,
         })
       : null;
@@ -283,6 +298,9 @@ export const EditVideo: FC<Props> = ({
       sourceUrl: asset.sourceUrl,
       localPath: asset.localPath,
       editorialUseAllowed: asset.editorialUseAllowed,
+      virin: asset.virin,
+      nonEndorsementDisclaimer: asset.nonEndorsementDisclaimer,
+      stateOfficialSource: asset.stateOfficialSource,
       rightsAudit: undefined,
       originalUrl: asset.url,
       originalSource: providerLabel,
@@ -297,8 +315,8 @@ export const EditVideo: FC<Props> = ({
       license: asset.license || "",
       licenseUrl: "",
       description: asset.attribution || "",
-      startFrom: clamped ? clamped.startSec : 0,
-      endAt: clamped ? clamped.endSec : 8,
+      startFrom: clamped ? clamped.startSec : initialStartSec,
+      endAt: clamped ? clamped.endSec : initialStartSec + 8,
     });
   };
 
@@ -400,6 +418,15 @@ export const EditVideo: FC<Props> = ({
         : {}),
       ...(assetMeta.mediaEvaluation && !identityOrRightsChanged
         ? { mediaEvaluation: assetMeta.mediaEvaluation }
+        : {}),
+      ...(assetMeta.virin && !identityOrRightsChanged
+        ? { virin: assetMeta.virin }
+        : {}),
+      ...(assetMeta.nonEndorsementDisclaimer && !identityOrRightsChanged
+        ? { nonEndorsementDisclaimer: assetMeta.nonEndorsementDisclaimer }
+        : {}),
+      ...(assetMeta.stateOfficialSource && !identityOrRightsChanged
+        ? { stateOfficialSource: true }
         : {}),
       rightsAudit: identityOrRightsChanged ? undefined : assetMeta.rightsAudit,
       blurRegions: assetMeta.blurRegions,
@@ -750,6 +777,9 @@ export const EditVideo: FC<Props> = ({
             locationHint: assetMeta.locationHint,
             mediaCategory: assetMeta.mediaCategory,
             mediaEvaluation: assetMeta.mediaEvaluation,
+            virin: assetMeta.virin,
+            nonEndorsementDisclaimer: assetMeta.nonEndorsementDisclaimer,
+            stateOfficialSource: assetMeta.stateOfficialSource,
             rightsAudit: assetMeta.rightsAudit,
             videoAsset: {
               id: assetMeta.id || "video-current",
@@ -796,6 +826,9 @@ export const EditVideo: FC<Props> = ({
                 locationHint: selected.locationHint,
                 mediaCategory: selected.mediaCategory,
                 mediaEvaluation: selected.mediaEvaluation,
+                virin: selected.virin,
+                nonEndorsementDisclaimer: selected.nonEndorsementDisclaimer,
+                stateOfficialSource: selected.stateOfficialSource,
                 rightsAudit: selected.rightsAudit,
                 blurRegions: selected.blurRegions,
                 originalUrl: selected.url,

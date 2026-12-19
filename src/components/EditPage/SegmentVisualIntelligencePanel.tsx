@@ -682,7 +682,23 @@ export const SegmentVisualIntelligencePanel: FC<
                       ? "Interdites sans accord (ND)"
                       : "Autorisées selon licence"}
                   </Tag>
+                  {provenance.stateOfficialSource && (
+                    <Tag color="default" className="!mr-0 text-[10px]">
+                      Source officielle étatique
+                    </Tag>
+                  )}
+                  {provenance.virin && (
+                    <Tag color="geekblue" className="!mr-0 text-[10px]">
+                      VIRIN : {provenance.virin}
+                    </Tag>
+                  )}
                 </Flex>
+
+                {provenance.nonEndorsementDisclaimer && (
+                  <Text type="secondary" className="text-[10px] block">
+                    {provenance.nonEndorsementDisclaimer}
+                  </Text>
+                )}
 
                 <Text type="secondary" className="text-[11px] block">
                   {provenance.rightsClassification.reason}
