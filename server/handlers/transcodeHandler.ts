@@ -252,6 +252,130 @@ export function formatFfmpegConcatLine(filePath: string): string {
   return `file '${normalized}'`;
 }
 
+const FFMPEG_ERROR_LINE_RE =
+  /(?:error|invalid|conversion failed|no such|option\b|could not|failed|unable to|einval|permission denied|not found|corrupt|\bnan\b)/i;
+
+/**
+ * Formats FFmpeg stderr for thrown errors while preserving diagnostic error lines
+ * that would otherwise be truncated away by trailing libx264/aac summary stats.
+ */
+export function formatFfmpegFailureStderr(stderr: string, maxChars = 1200): string {
+  const safeStderr = String(stderr || '');
+  const lines = safeStderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) {
+    return safeStderr.slice(-maxChars).trim();
+  }
+
+  const matchedErrorLines = lines.filter((line) => FFMPEG_ERROR_LINE_RE.test(line));
+  const tailLines = lines.slice(-6);
+
+  const selected: string[] = [];
+  const seen = new Set<string>();
+  for (const line of [...matchedErrorLines, ...tailLines]) {
+    if (seen.has(line)) continue;
+    seen.add(line);
+    selected.push(line);
+  }
+
+  const combined = selected.join('\n');
+  if (combined.length <= maxChars) {
+    return combined;
+  }
+
+  // Prioritize error lines first, then keep as much trailing context as fits
+  const errorOnly = matchedErrorLines.join('\n');
+  if (errorOnly.length >= maxChars) {
+    return errorOnly.slice(0, maxChars);
+  }
+  const remaining = Math.max(0, maxChars - errorOnly.length - 1);
+  const tailText = tailLines.join('\n');
+  return errorOnly
+    ? `${errorOnly}\n${tailText.slice(-remaining)}`
+    : tailText.slice(-maxChars);
+}
+
+/**
+ * Returns true ONLY for standard uncompressed 16-bit PCM RIFF/WAVE files whose
+ * `data` chunk contains exclusively 0x0000 samples (pure digital silence).
+ * Returns false for any non-WAV, compressed, malformed, or non-silent audio.
+ */
+export function isDigitalSilenceWav(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (stat.size <= 44 || stat.size > MAX_AUDIO_BYTES) return false;
+
+    const headerBuf = Buffer.alloc(12);
+    if (fs.readSync(fd, headerBuf, 0, 12, 0) !== 12) return false;
+    if (
+      headerBuf.toString('ascii', 0, 4) !== 'RIFF' ||
+      headerBuf.toString('ascii', 8, 12) !== 'WAVE'
+    ) {
+      return false;
+    }
+
+    let audioFormat = 0;
+    let bitsPerSample = 0;
+    let dataOffset = -1;
+    let dataLength = 0;
+    let cursor = 12;
+    const chunkHdr = Buffer.alloc(8);
+
+    while (cursor + 8 <= stat.size) {
+      if (fs.readSync(fd, chunkHdr, 0, 8, cursor) !== 8) break;
+      const chunkId = chunkHdr.toString('ascii', 0, 4);
+      const chunkSize = chunkHdr.readUInt32LE(4);
+      const bodyStart = cursor + 8;
+
+      if (chunkId === 'fmt ' && chunkSize >= 16 && bodyStart + 16 <= stat.size) {
+        const fmtBuf = Buffer.alloc(16);
+        if (fs.readSync(fd, fmtBuf, 0, 16, bodyStart) !== 16) return false;
+        audioFormat = fmtBuf.readUInt16LE(0);
+        bitsPerSample = fmtBuf.readUInt16LE(14);
+      } else if (chunkId === 'data') {
+        dataOffset = bodyStart;
+        dataLength = Math.min(chunkSize, stat.size - bodyStart);
+        break;
+      }
+      cursor = bodyStart + chunkSize + (chunkSize % 2);
+    }
+
+    if (audioFormat !== 1 || bitsPerSample !== 16 || dataOffset < 0 || dataLength < 2) {
+      return false;
+    }
+
+    const sampleBuf = Buffer.alloc(Math.min(64 * 1024, dataLength));
+    let remaining = dataLength;
+    let pos = dataOffset;
+    while (remaining > 0) {
+      const toRead = Math.min(sampleBuf.length, remaining);
+      const bytesRead = fs.readSync(fd, sampleBuf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      for (let i = 0; i < bytesRead; i++) {
+        if (sampleBuf[i] !== 0) return false;
+      }
+      pos += bytesRead;
+      remaining -= bytesRead;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
 export async function probeMedia(
   filePath: string,
   options: { timeoutMs?: number; abortSignal?: AbortSignal } = {}
@@ -478,6 +602,8 @@ export function buildMuxFfmpegArgs(params: {
 
   const args: string[] = [
     '-y',
+    '-f',
+    'image2',
     '-start_number',
     '0',
     '-framerate',
@@ -515,7 +641,11 @@ export function buildMuxFfmpegArgs(params: {
     '-c:a',
     'aac',
     '-b:a',
-    '192k'
+    '192k',
+    '-ar',
+    '48000',
+    '-ac',
+    '2'
   );
 
   if (audioGraph.audioFilter) {
@@ -879,13 +1009,28 @@ export async function muxFrameSequenceToMp4(params: {
     params.timeoutMs ?? getPositiveEnvInt('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS);
   const sigkillDelayMs =
     params.sigkillDelayMs ?? getPositiveEnvInt('FFMPEG_SIGKILL_DELAY_MS', DEFAULT_SIGKILL_DELAY_MS);
+  const hasMusic = Boolean(
+    params.backgroundMusicPath &&
+      typeof params.musicVolume === 'number' &&
+      params.musicVolume > 0
+  );
+  const hasCues = Boolean(
+    params.transitionCueTimestampsSec &&
+      params.transitionCueTimestampsSec.some((t) => Number.isFinite(t) && t > 0.05)
+  );
+  // Skip loudnorm on pure all-zero digital silence (no music/cues): normalizing 0 is a no-op
+  // and newer Windows FFmpeg builds (7.x/8.x) fail with EINVAL (-22) / Qavg: nan on -inf LUFS.
+  const effectiveSkipAudioLoudnorm =
+    Boolean(params.skipAudioLoudnorm) ||
+    (!hasMusic && !hasCues && isDigitalSilenceWav(params.audioPath));
+
   const ffmpegArgs = buildMuxFfmpegArgs({
     framePattern: params.framePattern,
     audioPath: params.audioPath,
     outputPath: params.outputPath,
     fps: params.fps,
     expectedDuration: params.expectedDuration,
-    skipAudioLoudnorm: params.skipAudioLoudnorm,
+    skipAudioLoudnorm: effectiveSkipAudioLoudnorm,
     backgroundMusicPath: params.backgroundMusicPath,
     musicVolume: params.musicVolume,
     musicStartOffsetSec: params.musicStartOffsetSec,
@@ -908,7 +1053,7 @@ export async function muxFrameSequenceToMp4(params: {
   }
   if (ffmpegResult.code !== 0 || !fs.existsSync(params.outputPath)) {
     throw new Error(
-      `Erreur FFmpeg (code ${ffmpegResult.code}): ${ffmpegResult.stderr.slice(-800)}`
+      `Erreur FFmpeg (code ${ffmpegResult.code}): ${formatFfmpegFailureStderr(ffmpegResult.stderr)}`
     );
   }
 
@@ -979,6 +1124,10 @@ export async function concatMp4SegmentsWithLoudnorm(params: {
     'aac',
     '-b:a',
     '192k',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
     '-af',
     EXPORT_LOUDNORM_FILTER,
     '-movflags',
@@ -1004,7 +1153,7 @@ export async function concatMp4SegmentsWithLoudnorm(params: {
   }
   if (ffmpegResult.code !== 0 || !fs.existsSync(params.outputPath)) {
     throw new Error(
-      `Erreur d’assemblage FFmpeg (code ${ffmpegResult.code}): ${ffmpegResult.stderr.slice(-800)}`
+      `Erreur d’assemblage FFmpeg (code ${ffmpegResult.code}): ${formatFfmpegFailureStderr(ffmpegResult.stderr)}`
     );
   }
 

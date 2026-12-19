@@ -8,6 +8,9 @@ let envLoaded = false;
  * overwriting variables already present in `process.env`.
  */
 export function loadEnvFiles(cwd = process.cwd(), force = false): Record<string, string> {
+  if (!force && process.env.STUDIO_SKIP_DOTENV === '1') {
+    return {};
+  }
   if (envLoaded && !force) {
     return {};
   }

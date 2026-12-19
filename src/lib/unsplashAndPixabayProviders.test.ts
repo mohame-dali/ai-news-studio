@@ -36,9 +36,11 @@ describe("Unsplash (Landscape Images), Pixabay (Video/Image B-Roll) & Determinis
   const prevUnsplash = process.env.UNSPLASH_ACCESS_KEY;
   const prevPixabay = process.env.PIXABAY_API_KEY;
   const prevPixHosts = process.env.PIXABAY_MEDIA_HOST_ALLOWLIST;
+  const prevSkipDotenv = process.env.STUDIO_SKIP_DOTENV;
 
   beforeEach(() => {
     resetMediaProviderCachesForTesting();
+    process.env.STUDIO_SKIP_DOTENV = "1";
     delete process.env.UNSPLASH_ACCESS_KEY;
     delete process.env.PIXABAY_API_KEY;
     delete process.env.PIXABAY_MEDIA_HOST_ALLOWLIST;
@@ -52,18 +54,36 @@ describe("Unsplash (Landscape Images), Pixabay (Video/Image B-Roll) & Determinis
     else delete process.env.PIXABAY_API_KEY;
     if (prevPixHosts !== undefined) process.env.PIXABAY_MEDIA_HOST_ALLOWLIST = prevPixHosts;
     else delete process.env.PIXABAY_MEDIA_HOST_ALLOWLIST;
+    if (prevSkipDotenv !== undefined) process.env.STUDIO_SKIP_DOTENV = prevSkipDotenv;
+    else delete process.env.STUDIO_SKIP_DOTENV;
   });
 
   it("1. Skips cleanly without throwing when UNSPLASH_ACCESS_KEY / PIXABAY_API_KEY are unset", async () => {
-    const usRes = await searchUnsplashServer("paris skyline", 6);
-    assert.equal(usRes.ok, false);
-    assert.equal(usRes.configured, false);
-    assert.deepEqual(usRes.items, []);
+    const savedUnsplash = process.env.UNSPLASH_ACCESS_KEY;
+    const savedPixabay = process.env.PIXABAY_API_KEY;
+    const savedSkipDotenv = process.env.STUDIO_SKIP_DOTENV;
+    try {
+      process.env.STUDIO_SKIP_DOTENV = "1";
+      delete process.env.UNSPLASH_ACCESS_KEY;
+      delete process.env.PIXABAY_API_KEY;
 
-    const pixRes = await searchPixabayServer("paris skyline", { type: "all", limit: 6 });
-    assert.equal(pixRes.ok, false);
-    assert.equal(pixRes.configured, false);
-    assert.deepEqual(pixRes.items, []);
+      const usRes = await searchUnsplashServer("paris skyline", 6);
+      assert.equal(usRes.ok, false);
+      assert.equal(usRes.configured, false);
+      assert.deepEqual(usRes.items, []);
+
+      const pixRes = await searchPixabayServer("paris skyline", { type: "all", limit: 6 });
+      assert.equal(pixRes.ok, false);
+      assert.equal(pixRes.configured, false);
+      assert.deepEqual(pixRes.items, []);
+    } finally {
+      if (savedUnsplash !== undefined) process.env.UNSPLASH_ACCESS_KEY = savedUnsplash;
+      else delete process.env.UNSPLASH_ACCESS_KEY;
+      if (savedPixabay !== undefined) process.env.PIXABAY_API_KEY = savedPixabay;
+      else delete process.env.PIXABAY_API_KEY;
+      if (savedSkipDotenv !== undefined) process.env.STUDIO_SKIP_DOTENV = savedSkipDotenv;
+      else delete process.env.STUDIO_SKIP_DOTENV;
+    }
   });
 
   it("2. Allowlists api.unsplash.com, images.unsplash.com, and pixabay.com while honoring optional PIXABAY_MEDIA_HOST_ALLOWLIST", () => {
