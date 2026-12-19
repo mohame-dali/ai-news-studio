@@ -680,18 +680,24 @@ function updateQuotaFromHeaders(headers: Headers, status?: number) {
   }
 }
 
+async function waitUntilWorldNewsDispatchAllowed(): Promise<void> {
+  if (worldNewsLastCallAt <= 0) return;
+  const nextAllowedAt = worldNewsLastCallAt + WORLD_NEWS_MIN_INTERVAL_MS;
+  while (true) {
+    const remaining = nextAllowedAt - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, remaining));
+  }
+}
+
 async function fetchWorldNewsRateLimited(
   url: string,
   apiKey: string,
   timeoutMs = 12000
 ): Promise<SafeFetchResponse> {
   const run = worldNewsRateLimitQueue.then(async () => {
-    const now = Date.now();
-    const waitMs = Math.max(0, worldNewsLastCallAt + WORLD_NEWS_MIN_INTERVAL_MS - now);
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-    worldNewsLastCallAt = Date.now();
+    await waitUntilWorldNewsDispatchAllowed();
+    let dispatched = false;
     const response = await fetchWithValidatedRedirects(url, {
       method: 'GET',
       headers: {
@@ -704,6 +710,12 @@ async function fetchWorldNewsRateLimited(
       maxBytes: 4 * 1024 * 1024,
       timeoutMs,
       perHopTimeoutMs: timeoutMs,
+      onBeforeDispatch: async () => {
+        if (dispatched) return;
+        await waitUntilWorldNewsDispatchAllowed();
+        dispatched = true;
+        worldNewsLastCallAt = Date.now();
+      },
     });
     updateQuotaFromHeaders(response.headers, response.status);
     return response;

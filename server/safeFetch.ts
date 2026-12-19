@@ -37,6 +37,7 @@ export interface SafeFetchOptions {
   lookupImpl?: DnsLookupFn;
   fetchImpl?: typeof fetch;
   forcePinnedTransport?: boolean;
+  onBeforeDispatch?: () => Promise<void> | void;
 }
 
 export interface SafeFetchResponse {
@@ -659,6 +660,10 @@ export async function safeFetchUrl(
       throw new SafeFetchError('Boucle de redirection HTTP détectée.', 403, 'REDIRECT_LOOP');
     }
     visitedHopKeys.add(hopKey);
+
+    if (options.onBeforeDispatch) {
+      await options.onBeforeDispatch();
+    }
 
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs <= 0) {
