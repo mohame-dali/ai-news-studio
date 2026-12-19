@@ -375,6 +375,12 @@ export async function fetchEdgeTts(
             }
           );
         }
+        if (response.status === 502 && errorPayload?.error) {
+          throw new TtsUnavailableError(errorPayload.error, {
+            degraded: true,
+            code: errorPayload.code || "TTS_INVALID_AUDIO",
+          });
+        }
         throw new Error(`HTTP ${response.status}`);
       }
 
@@ -383,7 +389,11 @@ export async function fetchEdgeTts(
         throw new Error(data.error || "Réponse TTS invalide");
       }
 
-      if (typeof data.audioBase64 !== "string" || !data.audioBase64.trim()) {
+      const rawAudioField = typeof data.audioBase64 === "string" ? data.audioBase64.trim() : "";
+      const rawBase64Body = rawAudioField.includes(",")
+        ? rawAudioField.slice(rawAudioField.indexOf(",") + 1).trim()
+        : rawAudioField;
+      if (!rawBase64Body) {
         throw new Error("La réponse TTS ne contient pas d’audio.");
       }
 
@@ -492,9 +502,11 @@ export async function decodeAudioBase64(
   if (!dataUri || !dataUri.includes(",")) return null;
 
   try {
-    const base64Content = dataUri.split(",")[1];
+    const base64Content = dataUri.slice(dataUri.indexOf(",") + 1).trim();
+    if (!base64Content) return null;
     const binaryStr = atob(base64Content);
     const len = binaryStr.length;
+    if (len === 0) return null;
     const bytes = new Uint8Array(len);
     for (let i = 0; i < len; i++) {
       bytes[i] = binaryStr.charCodeAt(i);

@@ -53,6 +53,12 @@ const DOCUMENTARY_PRESS_CUE_PATTERN =
 const GENERIC_STOCK_REJECT_PATTERN =
   /\b(abstract|abstract\s*art|fond\s*abstrait|handshake|shaking\s*hands|poignee\s*de\s*main|office\s*meeting|business\s*meeting|corporate\s*office|reunion\s+de\s+bureau|teamwork|business\s*people|corporate\s*team|happy\s*employees|desk\s+laptop\s+coffee|stock\s*photo)\b/i;
 
+const OFF_TOPIC_SEASONAL_NATURE_PATTERN =
+  /\b(autumn\s+leaves|fall\s+leaves|maple\s+leaf|maple\s+leaves|autumn\s+foliage|feuilles\s+mortes|feuilles\s+d[\s'’]+automne|falling\s+leaves|autumn\s+forest|winter\s+forest|snowy\s+forest)\b/i;
+
+const STORY_NATURE_SEASON_CUE_PATTERN =
+  /\b(automne|autumn|foret|forest|arbre|arbres|feuille|feuilles|climat|meteo|weather|agriculture|recolte|parc|nature|ecologie|environnement|incendie|secheresse|neige|hiver|printemps|saison)\b/i;
+
 const PORTRAIT_CUE_PATTERN =
   /\b(portrait|headshot|official\s*portrait|portrait\s*officiel|face|visage|president|presidente|ministre|premier\s*ministre|prime\s*minister|chancelier|chanceliere|chancellor|maire|mayor|senateur|depute|dirigeant|leader|diplomate|gouverneur|pdg|ceo)\b/i;
 
@@ -613,6 +619,19 @@ export function evaluateMediaCandidateEvidence(
       "Visuel générique ou abstrait rejeté (poignée de main, réunion de bureau ou fond abstrait)."
     );
   }
+  const storyContextCorpus = normalizeTermText(
+    [context.articleTitle || "", context.segmentText || "", ...(context.queryTokens || [])].join(" ")
+  );
+  const seasonalNatureOffTopic =
+    isGenericStockProvider &&
+    OFF_TOPIC_SEASONAL_NATURE_PATTERN.test(candidateNormCorpus) &&
+    !STORY_NATURE_SEASON_CUE_PATTERN.test(storyContextCorpus);
+  if (seasonalNatureOffTopic) {
+    eventSubjectRelevance = Math.max(0, eventSubjectRelevance - 50);
+    reasons.push(
+      "B-roll naturel/saisonnier hors sujet rejeté (aucun lien avec la météo, l'environnement ou la saison du sujet)."
+    );
+  }
   const genericStockZeroOverlap =
     isGenericStockProvider &&
     candidateTokens.length > 0 &&
@@ -945,6 +964,7 @@ export function evaluateMediaCandidateEvidence(
     !extremeBanner &&
     !zeroSubjectMismatch &&
     !genericStockRejected &&
+    !seasonalNatureOffTopic &&
     !genericStockZeroOverlap &&
     !severeGeoConflict &&
     !severeTemporalConflict &&

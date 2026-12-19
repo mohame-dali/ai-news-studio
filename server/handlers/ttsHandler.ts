@@ -99,6 +99,105 @@ export class TtsUnavailableError extends Error {
   }
 }
 
+export class TtsInvalidAudioError extends Error {
+  readonly code = 'TTS_INVALID_AUDIO';
+  readonly statusCode = 502;
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`La réponse TTS ne contient pas d'audio valide (${reason}).`);
+    this.name = 'TtsInvalidAudioError';
+    this.reason = reason;
+  }
+}
+
+export type ValidatedAudioMimeType = 'audio/wav' | 'audio/mp3' | 'audio/ogg' | 'audio/flac';
+
+export interface AudioMagicValidationResult {
+  ok: boolean;
+  mimeType: ValidatedAudioMimeType | null;
+  reason?: string;
+}
+
+/**
+ * Verifies decoded TTS audio bytes against known container/frame magic headers:
+ * - WAV: `RIFF....WAVE` (>= 44 bytes)
+ * - MP3: `ID3` tag header (>= 3 bytes) or valid MPEG audio frame sync (`0xFF` + `0xE0` mask, >= 4 bytes)
+ * - OGG: `OggS` (>= 27 bytes)
+ * - FLAC: `fLaC` (>= 42 bytes)
+ * Rejects empty buffers, HTML/JSON error pages, and plain-text stdout warnings.
+ */
+export function validateAndDetectAudioPayload(buf: Buffer | Uint8Array | null | undefined): AudioMagicValidationResult {
+  if (!buf || buf.byteLength === 0) {
+    return { ok: false, mimeType: null, reason: 'flux audio vide' };
+  }
+  const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+
+  // WAV (RIFF....WAVE)
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WAVE') {
+    if (bytes.length < 44) {
+      return { ok: false, mimeType: null, reason: 'en-tête WAV tronqué (< 44 octets)' };
+    }
+    return { ok: true, mimeType: 'audio/wav' };
+  }
+
+  // MP3 with ID3v2 header
+  if (bytes.length >= 3 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    return { ok: true, mimeType: 'audio/mp3' };
+  }
+
+  // MP3 raw MPEG audio frame sync (avoid matching random 0xFF 0xFF non-audio garbage)
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0xff &&
+    (bytes[1] & 0xe0) === 0xe0 &&
+    (bytes[1] & 0x18) !== 0x08 && // MPEG version != reserved
+    (bytes[1] & 0x06) !== 0x00 && // Layer != reserved
+    (bytes[2] & 0xf0) !== 0xf0 && // Bitrate index != invalid
+    (bytes[2] & 0x0c) !== 0x0c    // Sample rate index != reserved
+  ) {
+    return { ok: true, mimeType: 'audio/mp3' };
+  }
+
+  // OGG container
+  if (bytes.length >= 27 && bytes.subarray(0, 4).toString('ascii') === 'OggS') {
+    return { ok: true, mimeType: 'audio/ogg' };
+  }
+
+  // FLAC container
+  if (bytes.length >= 42 && bytes.subarray(0, 4).toString('ascii') === 'fLaC') {
+    return { ok: true, mimeType: 'audio/flac' };
+  }
+
+  const head = bytes.subarray(0, 32).toString('utf8').trimStart();
+  if (head.startsWith('<')) {
+    return { ok: false, mimeType: null, reason: 'réponse HTML inattendue' };
+  }
+  if (head.startsWith('{') || head.startsWith('[')) {
+    return { ok: false, mimeType: null, reason: 'réponse JSON inattendue' };
+  }
+  return { ok: false, mimeType: null, reason: 'signature audio non reconnue' };
+}
+
+function validateAudioDataUri(audioBase64: string): AudioMagicValidationResult {
+  if (typeof audioBase64 !== 'string' || !audioBase64.trim()) {
+    return { ok: false, mimeType: null, reason: 'audioBase64 manquant' };
+  }
+  const stripped = audioBase64.includes(',')
+    ? audioBase64.slice(audioBase64.indexOf(',') + 1).trim()
+    : audioBase64.trim();
+  if (!stripped) {
+    return { ok: false, mimeType: null, reason: 'données base64 vides' };
+  }
+  let decoded: Buffer;
+  try {
+    decoded = Buffer.from(stripped, 'base64');
+  } catch {
+    return { ok: false, mimeType: null, reason: 'base64 invalide' };
+  }
+  return validateAndDetectAudioPayload(decoded);
+}
+
 export interface KokoroAvailability {
   available: boolean;
   mode: 'http' | 'python' | 'none';
@@ -1272,27 +1371,29 @@ async function synthesizeWithKokoro(
         wavBuffer = Buffer.from(ab);
       }
 
-      if (wavBuffer.length < 44) {
-        throw new Error('Flux WAV Kokoro invalide ou vide.');
+      const audioCheck = validateAndDetectAudioPayload(wavBuffer);
+      if (!audioCheck.ok || !audioCheck.mimeType) {
+        throw new TtsInvalidAudioError(audioCheck.reason || 'flux Kokoro HTTP invalide');
       }
+      const detectedMime = audioCheck.mimeType;
 
-      const parsedDuration = parseWavDurationSeconds(wavBuffer);
+      const parsedDuration = detectedMime === 'audio/wav' ? parseWavDurationSeconds(wavBuffer) : 0;
       const durationSec =
         explicitDuration > 0
           ? explicitDuration
           : parsedDuration > 0
             ? parsedDuration
-            : Math.max(1, Math.round((wavBuffer.length / 48000) * 100) / 100);
+            : Math.max(1, Math.round((wavBuffer.length / (detectedMime === 'audio/wav' ? 48000 : 6000)) * 100) / 100);
       const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
 
       recordKokoroSuccess();
       return {
-        audioBase64: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
+        audioBase64: `data:${detectedMime};base64,${wavBuffer.toString('base64')}`,
         durationSec: estimated.alignment.audioDuration,
         words: estimated.words,
         wordTimings: estimated.wordTimings,
         alignment: estimated.alignment,
-        mimeType: 'audio/wav',
+        mimeType: detectedMime,
         voice,
         providerUsed: 'kokoro',
         engineUsed: 'kokoro',
@@ -1313,21 +1414,26 @@ async function synthesizeWithKokoro(
         : await runKokoroPythonSubprocess(pythonPath, cleanText, voice, {
             timeoutMs: options.pythonTimeoutMs,
           });
-      const parsedDuration = parseWavDurationSeconds(wavBuffer);
+      const audioCheck = validateAndDetectAudioPayload(wavBuffer);
+      if (!audioCheck.ok || !audioCheck.mimeType) {
+        throw new TtsInvalidAudioError(audioCheck.reason || 'flux Kokoro Python invalide');
+      }
+      const detectedMime = audioCheck.mimeType;
+      const parsedDuration = detectedMime === 'audio/wav' ? parseWavDurationSeconds(wavBuffer) : 0;
       const durationSec =
         parsedDuration > 0
           ? parsedDuration
-          : Math.max(1, Math.round((wavBuffer.length / 48000) * 100) / 100);
+          : Math.max(1, Math.round((wavBuffer.length / (detectedMime === 'audio/wav' ? 48000 : 6000)) * 100) / 100);
       const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
 
       recordKokoroSuccess();
       return {
-        audioBase64: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
+        audioBase64: `data:${detectedMime};base64,${wavBuffer.toString('base64')}`,
         durationSec: estimated.alignment.audioDuration,
         words: estimated.words,
         wordTimings: estimated.wordTimings,
         alignment: estimated.alignment,
-        mimeType: 'audio/wav',
+        mimeType: detectedMime,
         voice,
         providerUsed: 'kokoro',
         engineUsed: 'kokoro',
@@ -1411,7 +1517,12 @@ async function synthesizeWithEdgeTts(
 
   // Associate WordBoundary events with the synthesized audio buffer only after the stream completes
   const totalBuffer = Buffer.concat(audioChunks);
-  const audioBase64 = `data:audio/mp3;base64,${totalBuffer.toString('base64')}`;
+  const edgeAudioCheck = validateAndDetectAudioPayload(totalBuffer);
+  if (!edgeAudioCheck.ok || !edgeAudioCheck.mimeType) {
+    throw new TtsInvalidAudioError(edgeAudioCheck.reason || 'flux Edge TTS vide ou invalide');
+  }
+  const mimeType = edgeAudioCheck.mimeType;
+  const audioBase64 = `data:${mimeType};base64,${totalBuffer.toString('base64')}`;
 
   let durationSec = maxTimeSec;
   if (durationSec <= 0) {
@@ -1430,7 +1541,7 @@ async function synthesizeWithEdgeTts(
     words,
     wordTimings,
     alignment,
-    mimeType: 'audio/mp3',
+    mimeType,
     voice: effectiveEdgeVoice,
     providerUsed: 'msedge-tts',
     engineUsed: 'edge',
@@ -1617,6 +1728,11 @@ export async function synthesizeSpeechServer(options: {
     }
   }
 
+  const finalAudioCheck = validateAudioDataUri(resultPayload.audioBase64);
+  if (!finalAudioCheck.ok) {
+    throw new TtsInvalidAudioError(finalAudioCheck.reason || 'payload audio TTS invalide');
+  }
+
   if (shouldCache) {
     if (ttsCache.size > 150) {
       const firstKey = ttsCache.keys().next().value;
@@ -1733,12 +1849,31 @@ export async function handleTtsRequest(
         voice: typeof parsedBody.voice === 'string' ? parsedBody.voice : undefined,
       });
 
+      if (resultPayload.audioBase64) {
+        const wireCheck = validateAudioDataUri(resultPayload.audioBase64);
+        if (!wireCheck.ok) {
+          throw new TtsInvalidAudioError(wireCheck.reason || 'flux audio invalide');
+        }
+      }
+
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ success: true, ...resultPayload }));
     } catch (err: unknown) {
       if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
         sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      if (err instanceof TtsInvalidAudioError) {
+        res.statusCode = err.statusCode;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: err.code,
+            error: err.message,
+          })
+        );
         return true;
       }
       if (err instanceof TtsUnavailableError) {

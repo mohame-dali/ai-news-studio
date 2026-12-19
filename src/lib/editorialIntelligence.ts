@@ -92,6 +92,9 @@ const OFFICIAL_INSTITUTION_REGEX =
 const FILLER_REGEX =
   /\b(?:en\s+effet|par\s+ailleurs|il\s+est\s+a\s+noter\s+que|il\s+convient\s+de\s+noter\s+que|a\s+cet\s+egard|de\s+surcroit|force\s+est\s+de\s+constater\s+que)\b/gi;
 
+const GENERIC_EDITORIAL_FILLER_REGEX =
+  /\b(?:un\s+exemple\s+concret\s+de|illustre\s+(?:parfaitement|bien)\s+(?:l['’]importance|les\s+enjeux)|montre\s+(?:a\s+quel\s+point|combien)\s+[\w\s'-]{0,30}\s+important|s['’]inscrit\s+dans\s+une\s+dynamique\s+plus\s+large)\b/i;
+
 const ROBOTIC_INTRO_REGEX =
   /^(?:bonjour(?:\s+a\s+tous)?|bienvenue|dans\s+cette\s+video|voici\s+(?:les\s+\d+\s+informations?|l['’]actualite|notre\s+sujet)|aujourd['’]hui,?\s+nous\s+allons)\b/i;
 
@@ -2876,6 +2879,11 @@ export function evaluateEditorialValue(params: {
     if (FILLER_REGEX.test(clean)) {
       unnecessaryInformation.push(`Séquence ${idx + 1} : transition creuse ou administrative.`);
     }
+    if (GENERIC_EDITORIAL_FILLER_REGEX.test(clean)) {
+      unnecessaryInformation.push(
+        `Séquence ${idx + 1} : formule de remplissage générique sans fait nouveau.`
+      );
+    }
     if (CLICKBAIT_REGEX.test(clean)) {
       unnecessaryInformation.push(`Séquence ${idx + 1} : formule sensationnaliste.`);
     }
@@ -3323,7 +3331,26 @@ const FRENCH_MONTH_INDEX: Record<string, number> = {
 const HISTORICAL_CONTEXT_CUE_RE =
   /\b(?:en\s+(?:janvier|f[ée]vrier|mars|avril|mai|juin|juillet|ao[ûu]t|septembre|octobre|novembre|d[ée]cembre)|l['’]an\s+dernier|l['’]ann[ée]e\s+derni[èe]re|rappel|pr[ée]c[ée]demment|d[ée]j[àa]\s+le|depuis\s+le|remontant\s+[àa]|anniversaire|il\s+y\s+a|mois\s+dernier|en\s+20[0-2]\d)\b/i;
 
-function parseAnchorOrMentionDate(raw: string, fallbackYear?: number): Date | null {
+function resolveNearestYearDate(
+  day: number,
+  monthIdx: number,
+  anchorDate: Date
+): Date {
+  const anchorYear = anchorDate.getUTCFullYear();
+  let best = new Date(Date.UTC(anchorYear, monthIdx, day));
+  let bestDelta = Math.abs(best.getTime() - anchorDate.getTime());
+  for (const offset of [-1, 1]) {
+    const candidate = new Date(Date.UTC(anchorYear + offset, monthIdx, day));
+    const delta = Math.abs(candidate.getTime() - anchorDate.getTime());
+    if (delta < bestDelta) {
+      best = candidate;
+      bestDelta = delta;
+    }
+  }
+  return best;
+}
+
+function parseAnchorOrMentionDate(raw: string, fallbackYear?: number, anchorDate?: Date): Date | null {
   if (!raw) return null;
   const isoMatch = raw.match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
   if (isoMatch) {
@@ -3345,24 +3372,34 @@ function parseAnchorOrMentionDate(raw: string, fallbackYear?: number): Date | nu
   if (!frMatch) return null;
   const day = Number(frMatch[1]);
   const monthIdx = FRENCH_MONTH_INDEX[frMatch[2]];
-  const year = frMatch[3] ? Number(frMatch[3]) : fallbackYear;
-  if (!year || monthIdx === undefined || day < 1 || day > 31) return null;
-  return new Date(Date.UTC(year, monthIdx, day));
+  if (monthIdx === undefined || day < 1 || day > 31) return null;
+  if (frMatch[3]) {
+    return new Date(Date.UTC(Number(frMatch[3]), monthIdx, day));
+  }
+  if (anchorDate) {
+    return resolveNearestYearDate(day, monthIdx, anchorDate);
+  }
+  if (!fallbackYear) return null;
+  return new Date(Date.UTC(fallbackYear, monthIdx, day));
 }
 
-function extractMentionedDatesFromText(text: string, fallbackYear: number): Array<{ label: string; date: Date; index: number }> {
+function extractMentionedDatesFromText(
+  text: string,
+  fallbackYear: number,
+  anchorDate?: Date
+): Array<{ label: string; date: Date; index: number }> {
   const results: Array<{ label: string; date: Date; index: number }> = [];
   const frDateRe =
     /\b(\d{1,2}(?:er)?\s+(?:janvier|f[ée]vrier|mars|avril|mai|juin|juillet|ao[ûu]t|septembre|octobre|novembre|d[ée]cembre)(?:\s+20\d{2})?)\b/gi;
   for (const m of text.matchAll(frDateRe)) {
     const label = m[1];
-    const dt = parseAnchorOrMentionDate(label, fallbackYear);
+    const dt = parseAnchorOrMentionDate(label, fallbackYear, anchorDate);
     if (dt) results.push({ label, date: dt, index: m.index ?? 0 });
   }
   const isoRe = /\b(20\d{2}-\d{2}-\d{2})\b/g;
   for (const m of text.matchAll(isoRe)) {
     const label = m[1];
-    const dt = parseAnchorOrMentionDate(label, fallbackYear);
+    const dt = parseAnchorOrMentionDate(label, fallbackYear, anchorDate);
     if (dt) results.push({ label, date: dt, index: m.index ?? 0 });
   }
   return results;
@@ -3401,7 +3438,7 @@ export function detectScriptDateConsistencyWarnings(params: {
     const text = String(seg.text || seg.displayText || "").replace(/<[^>]+>/g, " ").trim();
     if (!text) continue;
 
-    const mentioned = extractMentionedDatesFromText(text, anchorDate.getUTCFullYear());
+    const mentioned = extractMentionedDatesFromText(text, anchorDate.getUTCFullYear(), anchorDate);
     for (const item of mentioned) {
       const deltaDays = Math.round(
         Math.abs(item.date.getTime() - anchorDate.getTime()) / (1000 * 60 * 60 * 24)

@@ -751,8 +751,53 @@ export function evaluateScriptQuality(
       fillerCount += 1;
       readabilityScore -= 15;
     }
+    if (
+      /\b(?:un\s+exemple\s+concret\s+de|illustre\s+(?:parfaitement|bien)\s+(?:l['’]importance|les\s+enjeux)|montre\s+(?:a\s+quel\s+point|combien)\s+[\w\s'-]{0,30}\s+important|s['’]inscrit\s+dans\s+une\s+dynamique\s+plus\s+large)\b/i.test(
+        segClean
+      )
+    ) {
+      fillerCount += 1;
+      readabilityScore -= 18;
+    }
     if (ROBOTIC_INTRO_REGEX.test(segClean)) {
       readabilityScore -= 20;
+    }
+  }
+
+  // Penalize verbatim repetition across segments (high token overlap or shared 5-word phrase)
+  let verbatimRepetitionPairs = 0;
+  for (let i = 0; i < segmentTexts.length; i += 1) {
+    const tokensA = new Set(extractSignificantTokens(segmentTexts[i]));
+    const wordsA = cleanText(segmentTexts[i]).split(/\s+/).filter(Boolean);
+    const ngramsA = new Set<string>();
+    for (let k = 0; k + 5 <= wordsA.length; k += 1) {
+      ngramsA.add(wordsA.slice(k, k + 5).join(" "));
+    }
+    if (tokensA.size < 4 && ngramsA.size === 0) continue;
+    for (let j = i + 1; j < segmentTexts.length; j += 1) {
+      const tokensBSet = new Set(extractSignificantTokens(segmentTexts[j]));
+      const wordsB = cleanText(segmentTexts[j]).split(/\s+/).filter(Boolean);
+      let hasSharedPhrase = false;
+      if (ngramsA.size > 0 && wordsB.length >= 5) {
+        for (let k = 0; k + 5 <= wordsB.length; k += 1) {
+          if (ngramsA.has(wordsB.slice(k, k + 5).join(" "))) {
+            hasSharedPhrase = true;
+            break;
+          }
+        }
+      }
+      let ratio = 0;
+      if (tokensA.size >= 4 && tokensBSet.size >= 4) {
+        let shared = 0;
+        for (const t of tokensBSet) {
+          if (tokensA.has(t)) shared += 1;
+        }
+        ratio = shared / Math.min(tokensA.size, tokensBSet.size);
+      }
+      if (hasSharedPhrase || ratio >= 0.68) {
+        verbatimRepetitionPairs += 1;
+        readabilityScore -= 15;
+      }
     }
   }
   const readability = clampScore(readabilityScore);
@@ -811,6 +856,11 @@ export function evaluateScriptQuality(
   if (vagueLanguage > 0) {
     warnings.push(
       `Langage vague ou évaluatif non sourcé (${vagueLanguage} occurrence(s) : ${matchedVagueLabels.slice(0, 3).join(", ")}).`
+    );
+  }
+  if (verbatimRepetitionPairs > 0) {
+    warnings.push(
+      `Répétition détectée entre séquences (${verbatimRepetitionPairs} paire(s) quasi identique(s)).`
     );
   }
   if (hookStrength < 60) {
