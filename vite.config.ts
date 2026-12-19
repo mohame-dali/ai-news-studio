@@ -11,14 +11,22 @@ function viteSharedApiPlugin(): Plugin {
     configureServer(server) {
       loadEnvFiles(process.cwd());
       server.middlewares.use(createApiMiddleware());
-      server.httpServer?.on('error', (err: NodeJS.ErrnoException) => {
-        if (err.code === 'EADDRINUSE') {
-          console.error(
-            `[AI News Studio] Erreur : le port 3000 est déjà utilisé (EADDRINUSE). ` +
-              `Arrêtez l'autre serveur en cours d'exécution (ex. \`npm start\` ou une autre instance \`npm run dev\`) puis réessayez.`
-          );
+      if (server.httpServer) {
+        if ('requestTimeout' in server.httpServer) {
+          server.httpServer.requestTimeout = 300_000;
+          server.httpServer.headersTimeout = 65_000;
+          server.httpServer.keepAliveTimeout = 60_000;
+          server.httpServer.timeout = 0;
         }
-      });
+        server.httpServer.on('error', (err: NodeJS.ErrnoException) => {
+          if (err.code === 'EADDRINUSE') {
+            console.error(
+              `[AI News Studio] Erreur : le port 3000 est déjà utilisé (EADDRINUSE). ` +
+                `Arrêtez l'autre serveur en cours d'exécution (ex. \`npm start\` ou une autre instance \`npm run dev\`) puis réessayez.`
+            );
+          }
+        });
+      }
     },
   };
 }

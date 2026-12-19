@@ -266,14 +266,47 @@ export function cleanSpokenText(text: string): string {
     .trim();
 }
 
+function createTtsAbortError(): Error {
+  const err = new Error("Synthèse vocale annulée.");
+  err.name = "AbortError";
+  return err;
+}
+
+function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createTtsAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createTtsAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Requests synthesized speech with word-level timestamps from the server proxy.
  */
 export async function fetchEdgeTts(
   text: string,
   voice = DEFAULT_FRENCH_TTS_VOICE,
-  timeoutMs = 30000
+  timeoutMs = 30000,
+  signal?: AbortSignal
 ): Promise<TtsSpeechData> {
+  if (signal?.aborted) {
+    throw createTtsAbortError();
+  }
   const effectiveVoice = resolveEffectiveVoice({ fallbackVoice: voice });
   const parsed = parsePronunciationStructured(text);
   const hasHints = parsed.displayToSpokenMap.some((m) => m.hasPronunciationHint);
@@ -296,12 +329,16 @@ export async function fetchEdgeTts(
 
   // Prevent duplicate in-flight requests for the exact same text
   if (pendingRequests.has(cacheKey)) {
-    return pendingRequests.get(cacheKey)!;
+    return awaitWithAbortSignal(pendingRequests.get(cacheKey)!, signal);
   }
 
   const requestPromise = (async () => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     try {
       const response = await fetch("/api/tts", {
         method: "POST",
@@ -424,6 +461,9 @@ export async function fetchEdgeTts(
       clientTtsCache.set(cacheKey, speechData);
       return speechData;
     } catch (err) {
+      if (signal?.aborted) {
+        throw createTtsAbortError();
+      }
       if (err instanceof TtsUnavailableError) {
         throw err;
       }
@@ -431,12 +471,15 @@ export async function fetchEdgeTts(
       throw new Error("Échec de la génération audio (TTS)");
     } finally {
       clearTimeout(timeoutId);
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
       pendingRequests.delete(cacheKey);
     }
   })();
 
   pendingRequests.set(cacheKey, requestPromise);
-  return requestPromise;
+  return awaitWithAbortSignal(requestPromise, signal);
 }
 
 /**

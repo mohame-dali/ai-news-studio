@@ -567,12 +567,42 @@ export function buildBroadcastAudioFilterGraph(params: {
   };
 }
 
+const ALLOWED_FFMPEG_PRESETS = new Set([
+  'ultrafast',
+  'superfast',
+  'veryfast',
+  'faster',
+  'fast',
+  'medium',
+]);
+
+function getConfiguredProductionPreset(): string {
+  const raw = String(process.env.FFMPEG_PRESET || '').trim().toLowerCase();
+  return ALLOWED_FFMPEG_PRESETS.has(raw) ? raw : 'veryfast';
+}
+
+function getConfiguredProductionCrf(): string {
+  const raw = Number(process.env.FFMPEG_CRF);
+  if (!Number.isFinite(raw)) return '20';
+  return String(Math.max(16, Math.min(30, Math.round(raw))));
+}
+
+function getConfiguredFfmpegThreads(): string {
+  const raw = process.env.FFMPEG_THREADS;
+  if (raw === undefined || raw.trim() === '') return '0';
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return '0';
+  return String(Math.min(16, Math.floor(parsed)));
+}
+
 export function buildMuxFfmpegArgs(params: {
   framePattern: string;
   audioPath: string;
   outputPath: string;
   fps: number;
   expectedDuration: number;
+  width?: number;
+  height?: number;
   skipAudioLoudnorm?: boolean;
   backgroundMusicPath?: string | null;
   musicVolume?: number;
@@ -630,15 +660,31 @@ export function buildMuxFfmpegArgs(params: {
   }
 
   args.push('-map', '0:v:0', '-map', audioGraph.audioMapLabel);
+
+  // Skip unnecessary software scale filter when both dimensions are explicitly known and even
+  const hasKnownDimensions =
+    typeof params.width === 'number' &&
+    Number.isFinite(params.width) &&
+    params.width > 0 &&
+    typeof params.height === 'number' &&
+    Number.isFinite(params.height) &&
+    params.height > 0;
+  const needsEvenScale =
+    !hasKnownDimensions || params.width! % 2 !== 0 || params.height! % 2 !== 0;
+
+  if (needsEvenScale) {
+    args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+  }
+
   args.push(
-    '-vf',
-    'scale=trunc(iw/2)*2:trunc(ih/2)*2',
     '-c:v',
     'libx264',
+    '-threads',
+    getConfiguredFfmpegThreads(),
     '-crf',
-    params.draftMode ? '26' : '18',
+    params.draftMode ? '26' : getConfiguredProductionCrf(),
     '-preset',
-    params.draftMode ? 'superfast' : 'fast',
+    params.draftMode ? 'superfast' : getConfiguredProductionPreset(),
     '-pix_fmt',
     'yuv420p',
     '-c:a',
@@ -763,6 +809,7 @@ export function validateFrameSequenceHeader(
       ? { aiReviewFingerprint: raw.aiReviewFingerprint }
       : {}),
     ...(typeof raw.nonce === 'string' ? { nonce: raw.nonce } : {}),
+    ...(raw.isDraft === true ? { isDraft: true } : {}),
   };
 }
 
@@ -777,10 +824,94 @@ function decodeBase64Payload(raw: string): Buffer {
   return Buffer.from(clean, 'base64');
 }
 
+class ByteChunkQueue {
+  private chunks: Buffer[] = [];
+  private headIndex = 0;
+  private headOffset = 0;
+  private totalBytes = 0;
+
+  get length(): number {
+    return this.totalBytes;
+  }
+
+  push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.totalBytes += chunk.length;
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.headIndex = 0;
+    this.headOffset = 0;
+    this.totalBytes = 0;
+  }
+
+  private compactIfNeeded(): void {
+    if (this.headIndex > 64 && this.headIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIndex);
+      this.headIndex = 0;
+    }
+  }
+
+  readExact(byteCount: number): Buffer | null {
+    if (this.totalBytes < byteCount) return null;
+    if (byteCount === 0) return Buffer.alloc(0);
+
+    const head = this.chunks[this.headIndex];
+    const availInHead = head.length - this.headOffset;
+    if (availInHead >= byteCount) {
+      const slice = head.subarray(this.headOffset, this.headOffset + byteCount);
+      this.headOffset += byteCount;
+      this.totalBytes -= byteCount;
+      if (this.headOffset === head.length) {
+        this.headIndex += 1;
+        this.headOffset = 0;
+        this.compactIfNeeded();
+      }
+      return slice;
+    }
+
+    const out = Buffer.allocUnsafe(byteCount);
+    let written = 0;
+    while (written < byteCount) {
+      const cur = this.chunks[this.headIndex];
+      const avail = cur.length - this.headOffset;
+      const take = Math.min(avail, byteCount - written);
+      cur.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.headOffset += take;
+      this.totalBytes -= take;
+      if (this.headOffset === cur.length) {
+        this.headIndex += 1;
+        this.headOffset = 0;
+      }
+    }
+    this.compactIfNeeded();
+    return out;
+  }
+
+  takeUpTo(maxBytes: number): Buffer {
+    if (this.totalBytes === 0 || maxBytes <= 0) return Buffer.alloc(0);
+    const head = this.chunks[this.headIndex];
+    const availInHead = head.length - this.headOffset;
+    const take = Math.min(maxBytes, availInHead);
+    const slice = head.subarray(this.headOffset, this.headOffset + take);
+    this.headOffset += take;
+    this.totalBytes -= take;
+    if (this.headOffset === head.length) {
+      this.headIndex += 1;
+      this.headOffset = 0;
+      this.compactIfNeeded();
+    }
+    return slice;
+  }
+}
+
 export async function parseFrameSequenceStreamToWorkDir(
   req: AsyncIterable<Buffer | string>,
   workDir: string,
-  options: { maxBodyBytes?: number } = {}
+  options: { maxBodyBytes?: number; abortSignal?: AbortSignal } = {}
 ): Promise<{
   header: FrameSequenceHeader;
   framePattern: string;
@@ -789,7 +920,7 @@ export async function parseFrameSequenceStreamToWorkDir(
   const maxBodyBytes = options.maxBodyBytes ?? MAX_TRANSCODE_BODY_BYTES;
   let totalBytesReceived = 0;
   let stage: 'magic' | 'header' | 'audio' | 'frame_len' | 'frame_data' | 'done' = 'magic';
-  let stash: Buffer = Buffer.alloc(0);
+  const queue = new ByteChunkQueue();
   let headerLen = 0;
   let header: FrameSequenceHeader | null = null;
   let audioRemaining = 0;
@@ -826,6 +957,9 @@ export async function parseFrameSequenceStreamToWorkDir(
 
   try {
     for await (const rawChunk of req) {
+      if (options.abortSignal?.aborted) {
+        throw new Error('Téléversement vidéo annulé suite à la déconnexion du client.');
+      }
       const chunk = typeof rawChunk === 'string' ? Buffer.from(rawChunk) : rawChunk;
       if (chunk.length === 0) continue;
       totalBytesReceived += chunk.length;
@@ -833,29 +967,29 @@ export async function parseFrameSequenceStreamToWorkDir(
         throw new PayloadTooLargeError('Flux vidéo trop volumineux.');
       }
 
-      stash = stash.length > 0 ? Buffer.concat([stash, chunk]) : chunk;
+      queue.push(chunk);
 
       let keepLooping = true;
       while (keepLooping) {
         keepLooping = false;
 
         if (stage === 'magic') {
-          if (stash.length < 8) break;
-          const magic = stash.subarray(0, 4).toString('ascii');
+          const magicBuf = queue.readExact(8);
+          if (!magicBuf) break;
+          const magic = magicBuf.subarray(0, 4).toString('ascii');
           if (magic !== ANFS_MAGIC) {
             throw new Error('En-tête binaire de séquence d’images invalide.');
           }
-          headerLen = stash.readUInt32LE(4);
+          headerLen = magicBuf.readUInt32LE(4);
           if (headerLen < 10 || headerLen > MAX_HEADER_BYTES) {
             throw new Error('Taille d’en-tête JSON invalide.');
           }
-          stash = stash.subarray(8);
           stage = 'header';
           keepLooping = true;
         } else if (stage === 'header') {
-          if (stash.length < headerLen) break;
-          const headerJson = stash.subarray(0, headerLen).toString('utf8');
-          stash = stash.subarray(headerLen);
+          const headerBuf = queue.readExact(headerLen);
+          if (!headerBuf) break;
+          const headerJson = headerBuf.toString('utf8');
           header = validateFrameSequenceHeader(JSON.parse(headerJson));
           ext = getFrameExtension(header.frameFormat);
           audioPath = assertConfinedPath(workDir, path.join(workDir, 'audio.wav'));
@@ -864,24 +998,26 @@ export async function parseFrameSequenceStreamToWorkDir(
           stage = 'audio';
           keepLooping = true;
         } else if (stage === 'audio') {
-          if (!audioStream || stash.length === 0) break;
-          const take = Math.min(audioRemaining, stash.length);
-          await writeBufferToStream(audioStream, stash.subarray(0, take));
-          stash = stash.subarray(take);
-          audioRemaining -= take;
+          if (!audioStream || queue.length === 0) break;
+          const piece = queue.takeUpTo(audioRemaining);
+          await writeBufferToStream(audioStream, piece);
+          audioRemaining -= piece.length;
           if (audioRemaining === 0) {
             await closeWriteStream(audioStream);
             audioStream = null;
             stage = header && header.frameCount > 0 ? 'frame_len' : 'done';
             keepLooping = true;
+          } else if (queue.length > 0) {
+            keepLooping = true;
           }
         } else if (stage === 'frame_len') {
-          if (!header || stash.length < 4) break;
-          const nextFrameLen = stash.readUInt32LE(0);
+          if (!header) break;
+          const lenBuf = queue.readExact(4);
+          if (!lenBuf) break;
+          const nextFrameLen = lenBuf.readUInt32LE(0);
           if (nextFrameLen <= 0 || nextFrameLen > MAX_SINGLE_FRAME_BYTES) {
             throw new Error(`Taille d’image invalide à l’index ${frameIndex}.`);
           }
-          stash = stash.subarray(4);
           frameRemaining = nextFrameLen;
           const frameFile = assertConfinedPath(
             workDir,
@@ -891,20 +1027,21 @@ export async function parseFrameSequenceStreamToWorkDir(
           stage = 'frame_data';
           keepLooping = true;
         } else if (stage === 'frame_data') {
-          if (!header || !frameStream || stash.length === 0) break;
-          const take = Math.min(frameRemaining, stash.length);
-          await writeBufferToStream(frameStream, stash.subarray(0, take));
-          stash = stash.subarray(take);
-          frameRemaining -= take;
+          if (!header || !frameStream || queue.length === 0) break;
+          const piece = queue.takeUpTo(frameRemaining);
+          await writeBufferToStream(frameStream, piece);
+          frameRemaining -= piece.length;
           if (frameRemaining === 0) {
             await closeWriteStream(frameStream);
             frameStream = null;
             frameIndex += 1;
             stage = frameIndex >= header.frameCount ? 'done' : 'frame_len';
             keepLooping = true;
+          } else if (queue.length > 0) {
+            keepLooping = true;
           }
         } else if (stage === 'done') {
-          stash = Buffer.alloc(0);
+          queue.clear();
         }
       }
     }
@@ -921,6 +1058,7 @@ export async function parseFrameSequenceStreamToWorkDir(
       audioPath,
     };
   } catch (err) {
+    queue.clear();
     await closeWriteStream(audioStream).catch(() => undefined);
     await closeWriteStream(frameStream).catch(() => undefined);
     throw err;
@@ -964,6 +1102,7 @@ export async function writeJsonFrameSequenceToWorkDir(
     mediaRightsFingerprint: payload.mediaRightsFingerprint,
     aiReviewFingerprint: payload.aiReviewFingerprint,
     nonce: payload.nonce,
+    isDraft: payload.isDraft === true,
   });
 
   const audioPath = assertConfinedPath(workDir, path.join(workDir, 'audio.wav'));
@@ -995,6 +1134,8 @@ export async function muxFrameSequenceToMp4(params: {
   outputPath: string;
   fps: number;
   expectedDuration: number;
+  width?: number;
+  height?: number;
   skipAudioLoudnorm?: boolean;
   backgroundMusicPath?: string | null;
   musicVolume?: number;
@@ -1034,6 +1175,8 @@ export async function muxFrameSequenceToMp4(params: {
     outputPath: params.outputPath,
     fps: params.fps,
     expectedDuration: params.expectedDuration,
+    width: params.width,
+    height: params.height,
     skipAudioLoudnorm: effectiveSkipAudioLoudnorm,
     backgroundMusicPath: params.backgroundMusicPath,
     musicVolume: params.musicVolume,
@@ -1537,8 +1680,13 @@ export async function handleTranscodeRequest(
     );
 
     const abortController = new AbortController();
-    const onReqClose = () => abortController.abort();
-    req.on('close', onReqClose);
+    const onClientDisconnect = () => {
+      if (!res.writableEnded && !res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    req.on('aborted', onClientDisconnect);
+    res.on?.('close', onClientDisconnect);
 
     const cleanupSegmentWorkDir = async () => {
       await fs.promises.rm(segSubDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1551,7 +1699,10 @@ export async function handleTranscodeRequest(
       let audioPath: string;
 
       if (isAnfs) {
-        const parsed = await parseFrameSequenceStreamToWorkDir(req, segSubDir, { maxBodyBytes });
+        const parsed = await parseFrameSequenceStreamToWorkDir(req, segSubDir, {
+          maxBodyBytes,
+          abortSignal: abortController.signal,
+        });
         header = parsed.header;
         framePattern = parsed.framePattern;
         audioPath = parsed.audioPath;
@@ -1588,6 +1739,8 @@ export async function handleTranscodeRequest(
         outputPath: segmentMp4Path,
         fps: header.fps,
         expectedDuration,
+        width: header.width,
+        height: header.height,
         skipAudioLoudnorm: true,
         backgroundMusicPath,
         musicVolume: header.musicVolume,
@@ -1625,14 +1778,19 @@ export async function handleTranscodeRequest(
         sendJsonError(res, err.statusCode, err.message);
         return true;
       }
-      sendJsonError(
-        res,
-        500,
-        'Échec de la conversion du lot vidéo sur le serveur.'
-      );
+      if (!res.headersSent) {
+        sendJsonError(
+          res,
+          500,
+          'Échec de la conversion du lot vidéo sur le serveur.'
+        );
+      } else {
+        res.destroy();
+      }
       return true;
     } finally {
-      req.off('close', onReqClose);
+      req.off?.('aborted', onClientDisconnect);
+      res.off?.('close', onClientDisconnect);
       releaseTranscodeSlot();
       await cleanupSegmentWorkDir();
     }
@@ -1705,8 +1863,13 @@ export async function handleTranscodeRequest(
       path.join(session.workDir, 'final-edition.mp4')
     );
     const abortController = new AbortController();
-    const onReqClose = () => abortController.abort();
-    req.on('close', onReqClose);
+    const onClientDisconnect = () => {
+      if (!res.writableEnded && !res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    req.on('aborted', onClientDisconnect);
+    res.on?.('close', onClientDisconnect);
 
     try {
       const { probe } = await concatMp4SegmentsWithLoudnorm({
@@ -1773,7 +1936,8 @@ export async function handleTranscodeRequest(
       }
       return true;
     } finally {
-      req.off('close', onReqClose);
+      req.off?.('aborted', onClientDisconnect);
+      res.off?.('close', onClientDisconnect);
       releaseTranscodeSlot();
       await destroyBatchSession(session.batchId);
     }
@@ -1840,10 +2004,13 @@ export async function handleTranscodeRequest(
   const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ainews-transcode-'));
   const outputPath = assertConfinedPath(workDir, path.join(workDir, 'output.mp4'));
   const abortController = new AbortController();
-  const onReqClose = () => {
-    abortController.abort();
+  const onClientDisconnect = () => {
+    if (!res.writableEnded && !res.writableFinished) {
+      abortController.abort();
+    }
   };
-  req.on('close', onReqClose);
+  req.on('aborted', onClientDisconnect);
+  res.on?.('close', onClientDisconnect);
 
   let workDirCleaned = false;
   const cleanupWorkDir = async () => {
@@ -1861,6 +2028,7 @@ export async function handleTranscodeRequest(
     if (isAnfs) {
       const parsed = await parseFrameSequenceStreamToWorkDir(req, workDir, {
         maxBodyBytes,
+        abortSignal: abortController.signal,
       });
       header = parsed.header;
       framePattern = parsed.framePattern;
@@ -1917,6 +2085,8 @@ export async function handleTranscodeRequest(
       outputPath,
       fps: header.fps,
       expectedDuration,
+      width: header.width,
+      height: header.height,
       backgroundMusicPath,
       musicVolume: header.musicVolume,
       musicStartOffsetSec: header.musicStartOffsetSec,
@@ -1972,7 +2142,8 @@ export async function handleTranscodeRequest(
     }
     return true;
   } finally {
-    req.off('close', onReqClose);
+    req.off?.('aborted', onClientDisconnect);
+    res.off?.('close', onClientDisconnect);
     releaseTranscodeSlot();
     await cleanupWorkDir();
   }

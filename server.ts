@@ -78,7 +78,7 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
 
   const resolvedDistDir = path.resolve(options.distDir || path.resolve(cwd, 'dist'));
 
-  return http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       res.setHeader('X-Content-Type-Options', 'nosniff');
 
@@ -215,6 +215,14 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
       }
     }
   });
+
+  // Allow long-running 60s video uploads and FFmpeg muxing without premature socket cutoff
+  server.requestTimeout = 300_000;
+  server.headersTimeout = 65_000;
+  server.keepAliveTimeout = 60_000;
+  server.timeout = 0;
+
+  return server;
 }
 
 const isEntrypoint =

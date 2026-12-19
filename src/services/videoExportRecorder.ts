@@ -57,6 +57,8 @@ export const ANFS_MIME_TYPE = "application/x-ainews-frame-sequence";
 export const MULTI_PASS_DURATION_THRESHOLD_SEC = 55;
 export const MULTI_PASS_FRAME_THRESHOLD = 1650;
 export const MAX_BATCH_SEGMENT_FRAMES = 1650;
+export const MAX_MEDIA_PRELOAD_CONCURRENCY = 4;
+export const MAX_TTS_EXPORT_CONCURRENCY = 2;
 
 export const DRAFT_WATERMARK_TEXT = "BROUILLON NON CERTIFIÉ";
 
@@ -69,11 +71,96 @@ export interface ExportOptions {
   music: boolean;
   defaultVoice?: string;
   isDraft?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface ExportProgress {
   percent: number;
   message: string;
+  phase?: "preload" | "tts" | "audio" | "auth" | "render" | "upload" | "mux" | "done";
+}
+
+export interface PrepareExportSessionRuntime {
+  signal?: AbortSignal;
+  fetchTts?: (
+    text: string,
+    voice?: string,
+    timeoutMs?: number,
+    signal?: AbortSignal
+  ) => ReturnType<typeof fetchEdgeTts>;
+  decodeAudio?: (
+    audioCtx: AudioContext | null,
+    dataUri: string
+  ) => Promise<AudioBufferLike | null>;
+  preloadImageImpl?: (url: string, signal?: AbortSignal) => Promise<HTMLImageElement | null>;
+  preloadVideoImpl?: (url: string, signal?: AbortSignal) => Promise<HTMLVideoElement | null>;
+}
+
+export function createExportAbortError(message = "Export annulé par l’utilisateur."): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+export function isExportAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { name?: string }).name === "AbortError";
+}
+
+export function throwIfExportAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createExportAbortError();
+  }
+}
+
+/**
+ * Executes async work over `items` with a strict upper bound on simultaneous in-flight tasks
+ * and immediate cancellation propagation via `AbortSignal`.
+ */
+export async function runWithConcurrencyLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal
+): Promise<R[]> {
+  throwIfExportAborted(signal);
+  if (items.length === 0) return [];
+  const safeLimit = Math.max(1, Math.floor(limit));
+  const workerCount = Math.min(safeLimit, items.length);
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let failed = false;
+  let firstError: unknown = null;
+
+  const runWorker = async () => {
+    while (!failed) {
+      if (signal?.aborted) {
+        if (!failed) {
+          failed = true;
+          firstError = createExportAbortError();
+        }
+        return;
+      }
+      const currentIdx = nextIndex++;
+      if (currentIdx >= items.length) return;
+      try {
+        results[currentIdx] = await worker(items[currentIdx], currentIdx);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (failed) {
+    throw firstError;
+  }
+  throwIfExportAborted(signal);
+  return results;
 }
 
 export interface ScheduledExportCue {
@@ -143,28 +230,50 @@ export interface PreparedExportSession {
   preloadedChannelLogo: HTMLImageElement | null;
 }
 
-function preloadImage(url: string): Promise<HTMLImageElement | null> {
+function preloadImage(
+  url: string,
+  signal?: AbortSignal
+): Promise<HTMLImageElement | null> {
+  if (signal?.aborted) {
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (img: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(img);
+    };
+    const onAbort = () => finish(null);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     const img = new Image();
     if (!url.startsWith("data:")) {
       img.crossOrigin = "anonymous";
     }
-    img.onload = () => resolve(img);
+    img.onload = () => finish(img);
     img.onerror = () => {
-      if (url.startsWith("data:")) {
-        resolve(null);
+      if (url.startsWith("data:") || signal?.aborted) {
+        finish(null);
         return;
       }
       const fallbackImg = new Image();
-      fallbackImg.onload = () => resolve(fallbackImg);
-      fallbackImg.onerror = () => resolve(null);
+      fallbackImg.onload = () => finish(fallbackImg);
+      fallbackImg.onerror = () => finish(null);
       fallbackImg.src = url;
     };
     img.src = url;
   });
 }
 
-function preloadVideo(url: string): Promise<HTMLVideoElement | null> {
+function preloadVideo(
+  url: string,
+  signal?: AbortSignal
+): Promise<HTMLVideoElement | null> {
+  if (signal?.aborted) {
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
     const video = document.createElement("video");
     video.crossOrigin = "anonymous";
@@ -175,42 +284,66 @@ function preloadVideo(url: string): Promise<HTMLVideoElement | null> {
     video.src = url;
 
     let done = false;
-    const finish = (ok: boolean) => {
-      if (!done) {
-        done = true;
-        resolve(ok ? video : null);
+    let fallbackVideo: HTMLVideoElement | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (result: HTMLVideoElement | null) => {
+      if (done) return;
+      done = true;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
       }
+      signal?.removeEventListener("abort", onAbort);
+      video.onloadeddata = null;
+      video.oncanplay = null;
+      video.onerror = null;
+      if (fallbackVideo) {
+        fallbackVideo.onloadeddata = null;
+        fallbackVideo.onerror = null;
+      }
+      resolve(result);
     };
 
-    video.onloadeddata = () => finish(true);
-    video.oncanplay = () => finish(true);
+    const onAbort = () => finish(null);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    video.onloadeddata = () => finish(video);
+    video.oncanplay = () => finish(video);
     video.onerror = () => {
+      if (signal?.aborted) {
+        finish(null);
+        return;
+      }
       const fallback = document.createElement("video");
+      fallbackVideo = fallback;
       fallback.muted = true;
       fallback.playsInline = true;
       fallback.loop = true;
       fallback.preload = "auto";
       fallback.src = url;
-      fallback.onloadeddata = () => finish(true);
-      fallback.onerror = () => finish(false);
+      fallback.onloadeddata = () => finish(fallback);
+      fallback.onerror = () => finish(null);
       fallback.load();
     };
 
     video.load();
 
-    setTimeout(() => {
-      if (!done) {
-        done = true;
-        resolve(video.readyState >= 1 ? video : null);
-      }
+    timeoutId = setTimeout(() => {
+      finish(video.readyState >= 1 ? video : null);
     }, 6000);
   });
 }
 
 async function seekVideoToTime(
   video: HTMLVideoElement,
-  targetTime: number
+  targetTime: number,
+  signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted) return;
+  if (video.error || (typeof video.readyState === "number" && video.readyState < 1)) {
+    return;
+  }
   if (!video.duration || !Number.isFinite(video.duration) || video.duration <= 0) {
     return;
   }
@@ -220,16 +353,33 @@ async function seekVideoToTime(
   }
   await new Promise<void>((resolve) => {
     let finished = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => done();
     const done = () => {
       if (!finished) {
         finished = true;
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
         video.removeEventListener("seeked", done);
+        signal?.removeEventListener("abort", onAbort);
         resolve();
       }
     };
+    signal?.addEventListener("abort", onAbort, { once: true });
     video.addEventListener("seeked", done, { once: true });
-    video.currentTime = wrapped;
-    setTimeout(done, 120);
+    try {
+      video.currentTime = wrapped;
+    } catch {
+      done();
+      return;
+    }
+    if (Math.abs(video.currentTime - wrapped) <= 0.015 && !video.seeking) {
+      done();
+      return;
+    }
+    timeoutId = setTimeout(done, 120);
   });
 }
 
@@ -638,6 +788,7 @@ async function buildDeterministicExportAudioWav(params: {
   backgroundMusicUrl?: string;
   backgroundMusicVolume?: number;
   ttsWordsMap: Map<string, TtsWord[]>;
+  signal?: AbortSignal;
 }): Promise<Blob> {
   const {
     cues,
@@ -648,7 +799,10 @@ async function buildDeterministicExportAudioWav(params: {
     backgroundMusicUrl,
     backgroundMusicVolume = 0.35,
     ttsWordsMap,
+    signal,
   } = params;
+
+  throwIfExportAborted(signal);
 
   if (!includeAudio || (!includeVoice && !includeMusic)) {
     return encodeSilentWavBlob(totalDuration);
@@ -669,9 +823,10 @@ async function buildDeterministicExportAudioWav(params: {
       const totalSamples = Math.max(1, Math.round(totalDuration * sampleRate));
       const offlineCtx = new OfflineAudioContext(2, totalSamples, sampleRate);
 
-      const res = await fetch(backgroundMusicUrl);
+      const res = await fetch(backgroundMusicUrl, { signal });
       if (res.ok) {
         const musicBytes = await res.arrayBuffer();
+        throwIfExportAborted(signal);
         const musicBuffer = await offlineCtx.decodeAudioData(musicBytes);
 
         const musicSource = offlineCtx.createBufferSource();
@@ -790,18 +945,37 @@ export async function prepareExportSession(
   manuscripts: ProcessedManuscript[],
   playerConfig: PlayerConfig | undefined,
   options: ExportOptions,
-  onProgress?: (progress: ExportProgress) => void
+  onProgress?: (progress: ExportProgress) => void,
+  runtime?: PrepareExportSessionRuntime
 ): Promise<PreparedExportSession> {
+  const signal = runtime?.signal ?? options.signal;
+  throwIfExportAborted(signal);
+
   const isVertical = options.exportType === "Vertical";
   const isDraft = Boolean(options.isDraft);
   const width = isDraft ? (isVertical ? 540 : 960) : isVertical ? 1080 : 1920;
   const height = isDraft ? (isVertical ? 960 : 540) : isVertical ? 1920 : 1080;
   const fps = DEFAULT_RENDER_FPS;
 
-  onProgress?.({ percent: 5, message: "Préparation des visuels et médias..." });
+  const preloadImg = runtime?.preloadImageImpl ?? preloadImage;
+  const preloadVid = runtime?.preloadVideoImpl ?? preloadVideo;
+  const ttsFetcher = runtime?.fetchTts ?? fetchEdgeTts;
+  const ttsDecoder =
+    runtime?.decodeAudio ??
+    ((ctx: AudioContext | null, dataUri: string) =>
+      ctx ? decodeAudioBase64(ctx, dataUri) : Promise.resolve(null));
+
+  onProgress?.({
+    percent: 5,
+    phase: "preload",
+    message: "Préchargement parallèle des visuels et médias...",
+  });
 
   const preloadedImages = new Map<string, HTMLImageElement | null>();
   const preloadedVideos = new Map<string, HTMLVideoElement | null>();
+
+  const imageUrlsToLoad = new Set<string>();
+  const videoUrlsToLoad = new Set<string>();
 
   for (const m of manuscripts) {
     for (const seg of m.segments || []) {
@@ -814,12 +988,10 @@ export async function prepareExportSession(
         Boolean(mediaUrl && (mediaUrl.includes(".mp4") || mediaUrl.includes(".webm")));
 
       if (mediaUrl) {
-        if (isVideoMedia && !preloadedVideos.has(mediaUrl)) {
-          const loadedVideo = await preloadVideo(mediaUrl);
-          preloadedVideos.set(mediaUrl, loadedVideo);
-        } else if (!isVideoMedia && !preloadedImages.has(mediaUrl)) {
-          const loaded = await preloadImage(mediaUrl);
-          preloadedImages.set(mediaUrl, loaded);
+        if (isVideoMedia) {
+          videoUrlsToLoad.add(mediaUrl);
+        } else {
+          imageUrlsToLoad.add(mediaUrl);
         }
       }
 
@@ -832,10 +1004,7 @@ export async function prepareExportSession(
             !u.startsWith("data:image/svg+xml")
         );
         for (const sUrl of sceneUrls) {
-          if (!preloadedImages.has(sUrl)) {
-            const loaded = await preloadImage(sUrl);
-            preloadedImages.set(sUrl, loaded);
-          }
+          imageUrlsToLoad.add(sUrl);
         }
       }
 
@@ -846,57 +1015,109 @@ export async function prepareExportSession(
             sub.mediaType === "video" ||
             subUrl.includes(".mp4") ||
             subUrl.includes(".webm");
-          if (isSubVideo && !preloadedVideos.has(subUrl)) {
-            const loadedVideo = await preloadVideo(subUrl);
-            preloadedVideos.set(subUrl, loadedVideo);
-          } else if (!isSubVideo && !preloadedImages.has(subUrl)) {
-            const loaded = await preloadImage(subUrl);
-            preloadedImages.set(subUrl, loaded);
+          if (isSubVideo) {
+            videoUrlsToLoad.add(subUrl);
+          } else {
+            imageUrlsToLoad.add(subUrl);
           }
         }
         const posterUrl = sub.posterUrl?.trim();
-        if (
-          posterUrl &&
-          !posterUrl.startsWith("data:image/svg+xml") &&
-          !preloadedImages.has(posterUrl)
-        ) {
-          const loadedPoster = await preloadImage(posterUrl);
-          preloadedImages.set(posterUrl, loadedPoster);
+        if (posterUrl && !posterUrl.startsWith("data:image/svg+xml")) {
+          imageUrlsToLoad.add(posterUrl);
         }
       }
     }
   }
 
-  let preloadedLogo: HTMLImageElement | null = null;
-  if (options.logo && playerConfig?.logo) {
-    preloadedLogo = await preloadImage(playerConfig.logo);
-  }
+  const brandLogoUrl = options.logo && playerConfig?.logo ? playerConfig.logo : null;
   const channelLogoUrl =
-    playerConfig?.channelLogoUrl?.trim() ||
-    motionConfig.editorialTheme.channelBranding.logoUrl;
-  const preloadedChannelLogo =
-    options.logo && channelLogoUrl ? await preloadImage(channelLogoUrl) : null;
+    options.logo
+      ? playerConfig?.channelLogoUrl?.trim() ||
+        motionConfig.editorialTheme.channelBranding.logoUrl ||
+        null
+      : null;
+  if (brandLogoUrl) imageUrlsToLoad.add(brandLogoUrl);
+  if (channelLogoUrl) imageUrlsToLoad.add(channelLogoUrl);
+
+  const preloadTasks: Array<{ kind: "image" | "video"; url: string }> = [
+    ...Array.from(imageUrlsToLoad).map((url) => ({ kind: "image" as const, url })),
+    ...Array.from(videoUrlsToLoad).map((url) => ({ kind: "video" as const, url })),
+  ];
+
+  let completedPreloads = 0;
+  await runWithConcurrencyLimit(
+    preloadTasks,
+    MAX_MEDIA_PRELOAD_CONCURRENCY,
+    async (task) => {
+      throwIfExportAborted(signal);
+      if (task.kind === "video") {
+        const loadedVideo = await preloadVid(task.url, signal);
+        preloadedVideos.set(task.url, loadedVideo);
+      } else {
+        const loadedImage = await preloadImg(task.url, signal);
+        preloadedImages.set(task.url, loadedImage);
+      }
+      completedPreloads += 1;
+      const pct =
+        preloadTasks.length > 0
+          ? 5 + Math.round((completedPreloads / preloadTasks.length) * 6)
+          : 11;
+      onProgress?.({
+        percent: Math.min(11, pct),
+        phase: "preload",
+        message: `Préchargement des médias (${completedPreloads}/${preloadTasks.length})...`,
+      });
+    },
+    signal
+  );
+
+  const preloadedLogo = brandLogoUrl ? preloadedImages.get(brandLogoUrl) ?? null : null;
+  const preloadedChannelLogo = channelLogoUrl
+    ? preloadedImages.get(channelLogoUrl) ?? null
+    : null;
 
   const audioBuffersBySegmentId: Record<string, AudioBufferLike> = {};
   const ttsWordsMap = new Map<string, TtsWord[]>();
 
   if (options.audio && options.voice) {
+    throwIfExportAborted(signal);
     onProgress?.({
       percent: 12,
+      phase: "tts",
       message: "Préparation et mesure des voix off (Enregistrement / Edge-TTS)...",
     });
 
     const AudioContextClass =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext })
-        .webkitAudioContext;
-    const decodeCtx = AudioContextClass ? new AudioContextClass() : null;
-    if (!decodeCtx) {
+      typeof window !== "undefined"
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext
+        : undefined;
+    const decodeCtx = runtime?.decodeAudio
+      ? null
+      : AudioContextClass
+        ? new AudioContextClass()
+        : null;
+    if (!decodeCtx && !runtime?.decodeAudio) {
       throw new Error("Impossible d'initialiser le décodeur audio Web Audio.");
     }
 
+    type TtsTask = {
+      mIdx: number;
+      sIdx: number;
+      segId: string;
+      scopedKey: string;
+      tabVoice: string;
+      displayText: string;
+      spokenText: string;
+      displayToSpokenMap: ReturnType<typeof parsePronunciationStructured>["displayToSpokenMap"];
+      clean: string;
+    };
+    const ttsTasks: TtsTask[] = [];
+
     try {
       for (let mIdx = 0; mIdx < manuscripts.length; mIdx++) {
+        throwIfExportAborted(signal);
         const m = manuscripts[mIdx];
         const tabVoice = resolveEffectiveVoice({
           manuscriptVoice: m?.meta?.voice,
@@ -905,7 +1126,7 @@ export async function prepareExportSession(
         const tabCustom = m?.meta?.customAudio;
         const hasTabOverride = hasCustomAudioOverride(tabCustom);
 
-        if (hasTabOverride && tabCustom) {
+        if (hasTabOverride && tabCustom && decodeCtx) {
           const resolvedTab = await resolveCustomAudioToBlobAndBuffer(tabCustom, decodeCtx);
           if (!resolvedTab?.buffer) {
             throw new Error(
@@ -917,11 +1138,12 @@ export async function prepareExportSession(
 
         const segs = m?.segments || [];
         for (let sIdx = 0; sIdx < segs.length; sIdx++) {
+          throwIfExportAborted(signal);
           const seg = segs[sIdx];
           const segId = String(seg?.id ?? `tab-${mIdx}-seg-${sIdx}`);
           const scopedKey = `${mIdx}:${segId}`;
 
-          if (hasCustomAudioOverride(seg?.customAudio)) {
+          if (hasCustomAudioOverride(seg?.customAudio) && decodeCtx) {
             const resolvedSeg = await resolveCustomAudioToBlobAndBuffer(
               seg.customAudio,
               decodeCtx
@@ -947,46 +1169,87 @@ export async function prepareExportSession(
           const clean = cleanSpokenText(parsedSpeech.spokenText);
 
           if (clean) {
-            const ttsData = await fetchEdgeTts(clean, tabVoice);
-            let audioBuffer: AudioBuffer | null = null;
-            if (ttsData.audioBase64) {
-              audioBuffer = await decodeAudioBase64(decodeCtx, ttsData.audioBase64);
-            }
-            if (!audioBuffer) {
-              throw new Error("La réponse TTS ne contient pas d'audio décodable.");
-            }
-            setCachedTtsAudioBuffer(clean, tabVoice, audioBuffer);
-            audioBuffersBySegmentId[scopedKey] = audioBuffer;
-            if (!(segId in audioBuffersBySegmentId)) {
-              audioBuffersBySegmentId[segId] = audioBuffer;
-            }
-            const exportAlignment = ttsData.alignment?.words?.length
-              ? rescaleSegmentAudioAlignment(ttsData.alignment, audioBuffer.duration)
-              : ttsData.words?.length
-              ? undefined
-              : buildEstimatedAudioAlignment(parsedSpeech.displayText, audioBuffer.duration);
-            const rawWordsForDisplay = exportAlignment
-              ? exportAlignment.words
-              : ttsData.words || [];
-            ttsWordsMap.set(
+            ttsTasks.push({
+              mIdx,
+              sIdx,
+              segId,
               scopedKey,
-              alignTimedWordsToDisplay(
-                parsedSpeech.displayText,
-                rawWordsForDisplay,
-                audioBuffer.duration,
-                {
-                  displayToSpokenMap: parsedSpeech.displayToSpokenMap,
-                  spokenText: parsedSpeech.spokenText,
-                }
-              )
-            );
+              tabVoice,
+              displayText: parsedSpeech.displayText,
+              spokenText: parsedSpeech.spokenText,
+              displayToSpokenMap: parsedSpeech.displayToSpokenMap,
+              clean,
+            });
           }
         }
       }
+
+      // Strictly cap Edge-TTS concurrency at <= 2 simultaneous calls to avoid tripping the server circuit breaker
+      let completedTts = 0;
+      const ttsResults = await runWithConcurrencyLimit(
+        ttsTasks,
+        MAX_TTS_EXPORT_CONCURRENCY,
+        async (task) => {
+          throwIfExportAborted(signal);
+          const ttsData = await ttsFetcher(task.clean, task.tabVoice, 30000, signal);
+          throwIfExportAborted(signal);
+          let audioBuffer: AudioBufferLike | null = null;
+          if (ttsData.audioBase64) {
+            audioBuffer = await ttsDecoder(decodeCtx, ttsData.audioBase64);
+          }
+          throwIfExportAborted(signal);
+          if (!audioBuffer) {
+            throw new Error("La réponse TTS ne contient pas d'audio décodable.");
+          }
+          completedTts += 1;
+          const pct = 12 + Math.round((completedTts / ttsTasks.length) * 9);
+          onProgress?.({
+            percent: Math.min(21, pct),
+            phase: "tts",
+            message: `Synthèse et décodage des voix off (${completedTts}/${ttsTasks.length})...`,
+          });
+          return { task, ttsData, audioBuffer };
+        },
+        signal
+      );
+
+      for (const { task, ttsData, audioBuffer } of ttsResults) {
+        if (!runtime?.decodeAudio) {
+          setCachedTtsAudioBuffer(task.clean, task.tabVoice, audioBuffer as AudioBuffer);
+        }
+        audioBuffersBySegmentId[task.scopedKey] = audioBuffer;
+        if (!(task.segId in audioBuffersBySegmentId)) {
+          audioBuffersBySegmentId[task.segId] = audioBuffer;
+        }
+        const exportAlignment = ttsData.alignment?.words?.length
+          ? rescaleSegmentAudioAlignment(ttsData.alignment, audioBuffer.duration)
+          : ttsData.words?.length
+            ? undefined
+            : buildEstimatedAudioAlignment(task.displayText, audioBuffer.duration);
+        const rawWordsForDisplay = exportAlignment
+          ? exportAlignment.words
+          : ttsData.words || [];
+        ttsWordsMap.set(
+          task.scopedKey,
+          alignTimedWordsToDisplay(
+            task.displayText,
+            rawWordsForDisplay,
+            audioBuffer.duration,
+            {
+              displayToSpokenMap: task.displayToSpokenMap,
+              spokenText: task.spokenText,
+            }
+          )
+        );
+      }
     } finally {
-      await decodeCtx.close().catch(() => {});
+      if (decodeCtx) {
+        await decodeCtx.close().catch(() => {});
+      }
     }
   }
+
+  throwIfExportAborted(signal);
 
   const audioSchedule = prepareExportAudioSchedule(
     manuscripts,
@@ -1020,6 +1283,7 @@ export async function prepareExportSession(
 
   onProgress?.({
     percent: 22,
+    phase: "audio",
     message: "Mixage déterministe de la piste audio WAV...",
   });
 
@@ -1032,6 +1296,7 @@ export async function prepareExportSession(
     backgroundMusicUrl: playerConfig?.backgroundMusic,
     backgroundMusicVolume: playerConfig?.backgroundMusicVolume,
     ttsWordsMap,
+    signal,
   });
 
   const resolvedMusicAsset =
@@ -1087,7 +1352,8 @@ async function renderFrameRangeFromPrepared(
   outgoingCtx: CanvasRenderingContext2D | null,
   sceneCache: ReturnType<typeof createSceneGeometryCache>,
   stateRef: { lastRenderedSegIdx: number },
-  onFrameProgress?: (globalFrameIndex: number) => void
+  onFrameProgress?: (globalFrameIndex: number) => void,
+  signal?: AbortSignal
 ): Promise<Blob[]> {
   const { width, height, fps, audioSchedule, timelineSpec } = session;
   const slotBounds = audioSchedule.cues.map((c) => ({
@@ -1095,8 +1361,14 @@ async function renderFrameRangeFromPrepared(
     globalEnd: c.end,
   }));
   const frameBlobs: Blob[] = [];
+  let lastYieldMs = Date.now();
 
   for (let frameIndex = startFrame; frameIndex < endFrame; frameIndex++) {
+    if (signal?.aborted) {
+      frameBlobs.length = 0;
+      throw createExportAbortError();
+    }
+
     const timeSec = frameIndex / fps;
     const activeCueIdx = findActiveSlotIndex(slotBounds, timeSec);
 
@@ -1123,7 +1395,7 @@ async function renderFrameRangeFromPrepared(
           ? session.preloadedVideos.get(mediaUrl) ?? null
           : null;
       if (videoElem) {
-        await seekVideoToTime(videoElem, localSegTime);
+        await seekVideoToTime(videoElem, localSegTime, signal);
       }
 
       const subBeat = resolveSubBeatState(seg, localSegTime, {
@@ -1134,6 +1406,7 @@ async function renderFrameRangeFromPrepared(
         if (pVid) {
           await waitAndSeekVideoForExport(pVid, subBeat.localTimeSec, {
             durationSec: subBeat.primaryAsset.durationSec,
+            abortSignal: signal,
           });
         }
       }
@@ -1145,9 +1418,15 @@ async function renderFrameRangeFromPrepared(
         if (sVid) {
           await waitAndSeekVideoForExport(sVid, subBeat.localTimeSec, {
             durationSec: subBeat.secondaryAsset.durationSec,
+            abortSignal: signal,
           });
         }
       }
+    }
+
+    if (signal?.aborted) {
+      frameBlobs.length = 0;
+      throw createExportAbortError();
     }
 
     renderFrameAtTime(ctx, {
@@ -1178,11 +1457,21 @@ async function renderFrameRangeFromPrepared(
       "image/jpeg",
       session.options.isDraft ? 0.78 : 0.92
     );
+    if (signal?.aborted) {
+      frameBlobs.length = 0;
+      throw createExportAbortError();
+    }
     frameBlobs.push(frameBlob);
 
-    if ((frameIndex - startFrame) % 4 === 0 || frameIndex === endFrame - 1) {
+    const nowMs = Date.now();
+    if (
+      (frameIndex - startFrame) % 4 === 0 ||
+      frameIndex === endFrame - 1 ||
+      nowMs - lastYieldMs >= 16
+    ) {
       onFrameProgress?.(frameIndex);
       await new Promise((resolve) => setTimeout(resolve, 0));
+      lastYieldMs = Date.now();
     }
   }
 
@@ -1232,8 +1521,12 @@ export function drawDraftWatermark(
 export async function renderPreparedSinglePass(
   session: PreparedExportSession,
   authMetadata?: ExportFrameBundleMetadata,
-  onProgress?: (progress: ExportProgress) => void
+  onProgress?: (progress: ExportProgress) => void,
+  signal?: AbortSignal
 ): Promise<Blob> {
+  const effectiveSignal = signal ?? session.options.signal;
+  throwIfExportAborted(effectiveSignal);
+
   const { width, height, fps, totalFrames, totalMixedDuration } = session;
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -1263,13 +1556,18 @@ export async function renderPreparedSinglePass(
       const percent = Math.min(94, 24 + Math.round(((frameIndex + 1) / totalFrames) * 70));
       onProgress?.({
         percent,
+        phase: "render",
         message: `Rendu image par image déterministe (${frameIndex + 1}/${totalFrames} @ ${fps} FPS)...`,
       });
-    }
+    },
+    effectiveSignal
   );
+
+  throwIfExportAborted(effectiveSignal);
 
   onProgress?.({
     percent: 95,
+    phase: "upload",
     message: "Empaquetage de la séquence d'images pour muxage FFmpeg...",
   });
 
@@ -1298,8 +1596,12 @@ export async function renderPreparedBatchesSequentially(
   session: PreparedExportSession,
   authMetadata: ExportFrameBundleMetadata,
   onBatchBundleReady: (bundleBlob: Blob, batch: EditionExportBatch) => Promise<void>,
-  onProgress?: (progress: ExportProgress) => void
+  onProgress?: (progress: ExportProgress) => void,
+  signal?: AbortSignal
 ): Promise<void> {
+  const effectiveSignal = signal ?? session.options.signal;
+  throwIfExportAborted(effectiveSignal);
+
   const { width, height, fps, totalFrames, plan } = session;
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -1316,6 +1618,7 @@ export async function renderPreparedBatchesSequentially(
   const stateRef = { lastRenderedSegIdx: -1 };
 
   for (let bIdx = 0; bIdx < plan.batches.length; bIdx++) {
+    throwIfExportAborted(effectiveSignal);
     const batch = plan.batches[bIdx];
     const batchLabel = `lot ${bIdx + 1}/${plan.batches.length}`;
 
@@ -1336,16 +1639,22 @@ export async function renderPreparedBatchesSequentially(
         );
         onProgress?.({
           percent,
+          phase: "render",
           message: `Rendu ${batchLabel} (${frameIndex + 1}/${totalFrames} @ ${fps} FPS)...`,
         });
-      }
+      },
+      effectiveSignal
     );
+
+    throwIfExportAborted(effectiveSignal);
 
     const slicedWavBlob = await sliceWavBlobByTimeRange(
       session.fullAudioWavBlob,
       batch.startSec,
       batch.endSec
     );
+
+    throwIfExportAborted(effectiveSignal);
 
     const batchTransitionCues = session.audioMixMetadata?.transitionCueTimestampsSec
       ?.filter((ts) => ts > batch.startSec + 0.05 && ts < batch.endSec - 0.15)
@@ -1379,6 +1688,7 @@ export async function renderPreparedBatchesSequentially(
 
     onProgress?.({
       percent: Math.min(95, 24 + Math.round(((batch.endFrame) / totalFrames) * 71)),
+      phase: "upload",
       message: `Envoi & encodage serveur du ${batchLabel}...`,
     });
 
@@ -1449,13 +1759,16 @@ export async function recordPlayerVideo(
       );
       onProgress?.({
         percent,
+        phase: "render",
         message: `Rendu image par image déterministe (${frameIndex + 1}/${session.totalFrames} @ ${session.fps} FPS)...`,
       });
-    }
+    },
+    options.signal
   );
 
   onProgress?.({
     percent: 95,
+    phase: "upload",
     message: "Empaquetage de la séquence d'images pour muxage FFmpeg...",
   });
 

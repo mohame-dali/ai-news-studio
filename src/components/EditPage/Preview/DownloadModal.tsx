@@ -4,6 +4,7 @@ import { DownloadOutlined, ExperimentOutlined, FileProtectOutlined, FileTextOutl
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
 import {
+  isExportAbortError,
   prepareExportSession,
   renderPreparedBatchesSequentially,
   renderPreparedSinglePass,
@@ -126,6 +127,17 @@ function isDraftExportType(exportType?: string): boolean {
   return exportType === "draft-vertical" || exportType === "draft-horizontal" || exportType === "draft-audio";
 }
 
+const EXPORT_PHASE_LABELS: Record<NonNullable<ExportProgress["phase"]>, string> = {
+  preload: "Préchargement médias",
+  tts: "Voix off TTS",
+  audio: "Mixage audio WAV",
+  auth: "Contrôle d'autorisation",
+  render: "Capture des images",
+  upload: "Envoi vers le serveur",
+  mux: "Encodage / muxage FFmpeg",
+  done: "Terminé",
+};
+
 interface Props {
   open: boolean;
   setOpen: (open: boolean) => void;
@@ -153,8 +165,12 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
   const [isProcessing, setIsProcessing] = useState(false);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const activeDownloadUrlRef = useRef<string | null>(null);
+  const exportAbortControllerRef = useRef<AbortController | null>(null);
+  const activeBatchSessionRef = useRef<{ batchId: string; authHeaderStr: string } | null>(null);
+  const cancelNotifiedRef = useRef(false);
   const [tiktokMetadata, setTiktokMetadata] = useState<TikTokMetadata | null>(null);
   const [isMetadataLoading, setIsMetadataLoading] = useState(false);
+  const [muxElapsedSec, setMuxElapsedSec] = useState(0);
   const [exportProgress, setExportProgress] = useState<ExportProgress>({
     percent: 0,
     message: "",
@@ -168,6 +184,57 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
     activeDownloadUrlRef.current = nextUrl;
     setDownloadUrl(nextUrl);
   }, []);
+
+  const abortActiveServerBatch = useCallback((batchSession: { batchId: string; authHeaderStr: string } | null) => {
+    if (!batchSession) return;
+    void fetch("/api/transcode/batch/abort", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Transcode-Batch-Id": batchSession.batchId,
+        [EXPORT_AUTH_HEADER]: batchSession.authHeaderStr,
+      },
+      body: JSON.stringify({ batchId: batchSession.batchId }),
+      keepalive: true,
+    }).catch(() => undefined);
+  }, []);
+
+  const handleCancelExport = useCallback(() => {
+    const controller = exportAbortControllerRef.current;
+    if (controller && !controller.signal.aborted) {
+      cancelNotifiedRef.current = true;
+      controller.abort();
+      message.info("Export annulé.");
+    }
+    const batchSession = activeBatchSessionRef.current;
+    if (batchSession) {
+      activeBatchSessionRef.current = null;
+      abortActiveServerBatch(batchSession);
+    }
+    updateDownloadUrl(null);
+    setIsProcessing(false);
+    setMuxElapsedSec(0);
+    setExportProgress({ percent: 0, message: "" });
+  }, [abortActiveServerBatch, updateDownloadUrl]);
+
+  const handleCloseModal = useCallback(() => {
+    if (exportAbortControllerRef.current && !exportAbortControllerRef.current.signal.aborted) {
+      handleCancelExport();
+    }
+    setOpen(false);
+  }, [handleCancelExport, setOpen]);
+
+  useEffect(() => {
+    if (!isProcessing || (exportProgress.phase !== "upload" && exportProgress.phase !== "mux")) {
+      setMuxElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setMuxElapsedSec(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isProcessing, exportProgress.phase]);
 
   const defaultExportFilename = useMemo(
     () =>
@@ -186,19 +253,35 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
     if (open) {
       downloadForm.setFieldValue("title", defaultExportFilename);
     } else {
+      if (exportAbortControllerRef.current && !exportAbortControllerRef.current.signal.aborted) {
+        exportAbortControllerRef.current.abort();
+        const batchSession = activeBatchSessionRef.current;
+        if (batchSession) {
+          activeBatchSessionRef.current = null;
+          abortActiveServerBatch(batchSession);
+        }
+      }
       updateDownloadUrl(null);
     }
-  }, [open, defaultExportFilename, downloadForm, updateDownloadUrl]);
+  }, [open, defaultExportFilename, downloadForm, updateDownloadUrl, abortActiveServerBatch]);
 
   useEffect(() => {
     return () => {
+      if (exportAbortControllerRef.current && !exportAbortControllerRef.current.signal.aborted) {
+        exportAbortControllerRef.current.abort();
+        const batchSession = activeBatchSessionRef.current;
+        if (batchSession) {
+          activeBatchSessionRef.current = null;
+          abortActiveServerBatch(batchSession);
+        }
+      }
       const prevUrl = activeDownloadUrlRef.current;
       if (prevUrl && prevUrl.startsWith("blob:")) {
         URL.revokeObjectURL(prevUrl);
         activeDownloadUrlRef.current = null;
       }
     };
-  }, []);
+  }, [abortActiveServerBatch]);
 
   // Single shared source of truth for real export blockers vs informative notes
   const blockerSummary = useMemo(
@@ -437,10 +520,24 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
   };
 
   const handleDownload = async (values: FormType) => {
+    if (exportAbortControllerRef.current && !exportAbortControllerRef.current.signal.aborted) {
+      exportAbortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    exportAbortControllerRef.current = controller;
+    cancelNotifiedRef.current = false;
+    activeBatchSessionRef.current = null;
+    setMuxElapsedSec(0);
     setIsProcessing(true);
     updateDownloadUrl(null);
 
     try {
+      const storeState = useGlobalState.getState();
+      const latestTabs = storeState.tabs?.length ? storeState.tabs : tabs;
+      const latestManuscripts = storeState.processedManuscripts?.length
+        ? storeState.processedManuscripts
+        : processedManuscripts;
+
       if (values.exportType === "Projet AI News Studio") {
         // JSON export is always allowed (backup/export, not publication)
         downloadAsJsonProject(values.title);
@@ -452,22 +549,20 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
         if (values.exportType === "draft-audio") {
           if (!values.audio || !values.voice) {
             message.error("Activez l'audio principal et la voix off pour exporter la piste audio brouillon.");
-            setIsProcessing(false);
             return;
           }
           await downloadAudio(values.title, { isDraft: true });
           return;
         }
 
-        if (!processedManuscripts || processedManuscripts.length === 0) {
+        if (!latestManuscripts || latestManuscripts.length === 0) {
           message.error("Aucune prévisualisation prête pour l'export brouillon.");
-          setIsProcessing(false);
           return;
         }
 
         const draftOrientation = values.exportType === "draft-vertical" ? "Vertical" : "Horizontal";
         const session = await prepareExportSession(
-          processedManuscripts,
+          latestManuscripts,
           config?.config?.player,
           {
             title: values.title || "video-actualite",
@@ -478,6 +573,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
             music: Boolean(values.music),
             defaultVoice: config?.config?.people?.default?.voice,
             isDraft: true,
+            signal: controller.signal,
           },
           (prog) => setExportProgress(prog)
         );
@@ -485,11 +581,13 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
         const draftBundleBlob = await renderPreparedSinglePass(
           session,
           undefined,
-          (prog) => setExportProgress(prog)
+          (prog) => setExportProgress(prog),
+          controller.signal
         );
 
         setExportProgress({
           percent: 96,
+          phase: "mux",
           message: "Encodage brouillon rapide FFmpeg (-preset superfast, filigrane incrusté)...",
         });
 
@@ -500,15 +598,25 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
             "X-Expected-Duration": String(session.totalMixedDuration > 0 ? session.totalMixedDuration : 10),
           },
           body: draftBundleBlob,
+          signal: controller.signal,
         });
         if (!draftRes.ok) {
           const errorBody = await draftRes.json().catch(() => null);
           throw new Error(errorBody?.error || `HTTP ${draftRes.status}`);
         }
         const draftMp4Blob = await draftRes.blob();
+        if (controller.signal.aborted) {
+          return;
+        }
         if (draftMp4Blob.type !== "video/mp4" || draftMp4Blob.size === 0) {
           throw new Error("La réponse du serveur brouillon n’est pas un MP4 valide.");
         }
+
+        setExportProgress({
+          percent: 100,
+          phase: "done",
+          message: "Export brouillon prêt.",
+        });
 
         const draftFilename = buildDraftFilename(
           `${values.title || "video-actualite"}-${draftOrientation.toLowerCase()}`,
@@ -528,13 +636,12 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
 
       if (values.exportType === "Piste audio seule" && (!values.audio || !values.voice)) {
         message.error("Activez l'audio principal et la voix off pour exporter la piste audio.");
-        setIsProcessing(false);
         return;
       }
 
       // All publication exports enforce strict edition gate (UI + execution path)
       const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(
-        tabs,
+        latestTabs,
         config?.config
       );
       if (invalidatedStories.length > 0) {
@@ -548,7 +655,6 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
             revalidatedTabs.length > 1 ? `Sujet #${first.index + 1} : ` : ""
           }${fr.editorial.approvalInvalidatedOnEdit}`
         );
-        setIsProcessing(false);
         return;
       }
 
@@ -562,13 +668,11 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
       });
       if (!executionCheck.allowed) {
         message.error(executionCheck.errorMessage || fr.editorial.approvalRequiredForDownload);
-        setIsProcessing(false);
         return;
       }
 
-      if (!processedManuscripts || processedManuscripts.length === 0) {
+      if (!latestManuscripts || latestManuscripts.length === 0) {
         message.error("Aucune prévisualisation prête pour l'exportation.");
-        setIsProcessing(false);
         return;
       }
 
@@ -577,9 +681,9 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
         return;
       }
 
-      // 1. Prepare export session (preload media, decode/measure TTS, build shared timeline + WAV)
+      // 1. Prepare export session (bounded media preload, <=2 TTS concurrency, shared timeline + WAV)
       const session = await prepareExportSession(
-        processedManuscripts,
+        latestManuscripts,
         config?.config?.player,
         {
           title: values.title || "video-actualite",
@@ -589,6 +693,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
           voice: Boolean(values.voice),
           music: Boolean(values.music),
           defaultVoice: config?.config?.people?.default?.voice,
+          signal: controller.signal,
         },
         (prog) => {
           setExportProgress(prog);
@@ -616,7 +721,6 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
           }
           if (postSyncRevalidation.invalidatedStories.length > 0) {
             message.error(fr.editorial.approvalInvalidatedOnEdit);
-            setIsProcessing(false);
             return;
           }
           finalApprovedTabs = postSyncRevalidation.tabs;
@@ -634,6 +738,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
 
       setExportProgress({
         percent: 23,
+        phase: "auth",
         message: "Vérification serveur de l'approbation et des droits médias...",
       });
 
@@ -646,6 +751,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
           productionContext,
           expectedFingerprints,
         }),
+        signal: controller.signal,
       });
       const authJson = (await authRes.json().catch(() => null)) as {
         success?: boolean;
@@ -657,7 +763,6 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
         message.error(
           authJson?.error || "Autorisation serveur d'export vidéo refusée."
         );
-        setIsProcessing(false);
         return;
       }
 
@@ -680,12 +785,14 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
         const authorizedBundleBlob = await renderPreparedSinglePass(
           session,
           authMetadata,
-          (prog) => setExportProgress(prog)
+          (prog) => setExportProgress(prog),
+          controller.signal
         );
         try {
           setExportProgress({
             percent: 96,
-            message: "Muxage serveur FFmpeg (séquence d'images + audio WAV -> MP4 H.264/AAC)...",
+            phase: "mux",
+            message: "Encodage H.264/AAC et normalisation EBU R128 sur le serveur (peut prendre quelques dizaines de secondes)...",
           });
 
           const transcodeRes = await fetch("/api/transcode", {
@@ -696,6 +803,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
               [EXPORT_AUTH_HEADER]: authHeaderStr,
             },
             body: authorizedBundleBlob,
+            signal: controller.signal,
           });
 
           if (!transcodeRes.ok) {
@@ -703,10 +811,20 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
             throw new Error(errorBody?.error || `HTTP ${transcodeRes.status}`);
           }
           finalBlob = await transcodeRes.blob();
+          if (controller.signal.aborted) {
+            return;
+          }
           if (finalBlob.type !== "video/mp4" || finalBlob.size === 0) {
             throw new Error("La réponse du serveur n’est pas un MP4 valide.");
           }
         } catch (transcodeErr) {
+          if (isExportAbortError(transcodeErr) || controller.signal.aborted) {
+            if (!cancelNotifiedRef.current) {
+              cancelNotifiedRef.current = true;
+              message.info("Export annulé.");
+            }
+            return;
+          }
           console.error("[FFmpeg Transcode Request Error]:", transcodeErr);
           message.error(
             transcodeErr instanceof Error
@@ -721,6 +839,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
         try {
           setExportProgress({
             percent: 24,
+            phase: "upload",
             message: `Initialisation de l'export multi-sujets (${session.plan.batches.length} lots)...`,
           });
 
@@ -735,6 +854,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
               expectedTotalDuration: expectedDuration,
               ...authMetadata,
             }),
+            signal: controller.signal,
           });
           const startJson = (await startRes.json().catch(() => null)) as {
             success?: boolean;
@@ -746,6 +866,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
             throw new Error(startJson?.error || `HTTP ${startRes.status}`);
           }
           activeBatchId = startJson.batchId;
+          activeBatchSessionRef.current = { batchId: activeBatchId, authHeaderStr };
 
           await renderPreparedBatchesSequentially(
             session,
@@ -761,18 +882,21 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
                   [EXPORT_AUTH_HEADER]: authHeaderStr,
                 },
                 body: bundleBlob,
+                signal: controller.signal,
               });
               if (!segRes.ok) {
                 const segErr = await segRes.json().catch(() => null);
                 throw new Error(segErr?.error || `HTTP ${segRes.status}`);
               }
             },
-            (prog) => setExportProgress(prog)
+            (prog) => setExportProgress(prog),
+            controller.signal
           );
 
           setExportProgress({
             percent: 96,
-            message: "Assemblage FFmpeg des séquences & normalisation audio EBU R128...",
+            phase: "mux",
+            message: "Assemblage FFmpeg des séquences & normalisation audio EBU R128 sur le serveur...",
           });
 
           const finalizeRes = await fetch("/api/transcode/batch/finalize", {
@@ -783,28 +907,36 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
               [EXPORT_AUTH_HEADER]: authHeaderStr,
             },
             body: JSON.stringify({ batchId: activeBatchId }),
+            signal: controller.signal,
           });
           if (!finalizeRes.ok) {
             const finErr = await finalizeRes.json().catch(() => null);
             throw new Error(finErr?.error || `HTTP ${finalizeRes.status}`);
           }
           finalBlob = await finalizeRes.blob();
+          if (controller.signal.aborted) {
+            return;
+          }
           if (finalBlob.type !== "video/mp4" || finalBlob.size === 0) {
             throw new Error("La réponse du serveur n’est pas un MP4 valide.");
           }
           activeBatchId = null;
+          activeBatchSessionRef.current = null;
         } catch (batchErr) {
-          if (activeBatchId) {
-            void fetch("/api/transcode/batch/abort", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-Transcode-Batch-Id": activeBatchId,
-                [EXPORT_AUTH_HEADER]: authHeaderStr,
-              },
-              body: JSON.stringify({ batchId: activeBatchId }),
-              keepalive: true,
-            }).catch(() => undefined);
+          const pendingBatch = activeBatchId
+            ? { batchId: activeBatchId, authHeaderStr }
+            : activeBatchSessionRef.current;
+          activeBatchId = null;
+          activeBatchSessionRef.current = null;
+          if (pendingBatch) {
+            abortActiveServerBatch(pendingBatch);
+          }
+          if (isExportAbortError(batchErr) || controller.signal.aborted) {
+            if (!cancelNotifiedRef.current) {
+              cancelNotifiedRef.current = true;
+              message.info("Export annulé.");
+            }
+            return;
           }
           console.error("[FFmpeg Batch Transcode Request Error]:", batchErr);
           message.error(
@@ -815,6 +947,12 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
           return;
         }
       }
+
+      setExportProgress({
+        percent: 100,
+        phase: "done",
+        message: "Fichier MP4 prêt.",
+      });
 
       const finalUrl = URL.createObjectURL(finalBlob);
       updateDownloadUrl(finalUrl);
@@ -829,8 +967,18 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
 
       message.success(fr.download.renderSuccess);
     } catch (err) {
+      if (isExportAbortError(err) || controller.signal.aborted) {
+        if (!cancelNotifiedRef.current) {
+          cancelNotifiedRef.current = true;
+          message.info("Export annulé.");
+        }
+        return;
+      }
       message.error(err instanceof Error ? err.message : "Erreur lors du téléchargement");
     } finally {
+      if (exportAbortControllerRef.current === controller) {
+        exportAbortControllerRef.current = null;
+      }
       setIsProcessing(false);
     }
   };
@@ -838,7 +986,7 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
   return (
     <Modal
       open={open}
-      onCancel={() => setOpen(false)}
+      onCancel={handleCloseModal}
       footer={null}
       width={560}
       title={<Typography.Title level={3} style={{ margin: 0 }}>{fr.download.modalTitle}</Typography.Title>}
@@ -1051,13 +1199,34 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
 
         {isProcessing && (
           <div className="mb-4 p-4 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg">
-            <div className="flex justify-between items-center mb-1 text-xs font-semibold text-blue-900 dark:text-blue-200">
-              <span>{fr.download.renderingInProgress}</span>
-              <span>{exportProgress.percent}%</span>
+            <div className="flex justify-between items-center gap-2 mb-1 text-xs font-semibold text-blue-900 dark:text-blue-200">
+              <span>
+                {exportProgress.phase
+                  ? EXPORT_PHASE_LABELS[exportProgress.phase]
+                  : fr.download.renderingInProgress}
+              </span>
+              <div className="flex items-center gap-2">
+                {(exportProgress.phase === "upload" || exportProgress.phase === "mux") && muxElapsedSec > 0 && (
+                  <span className="font-mono text-[11px] text-blue-700 dark:text-blue-300">
+                    {muxElapsedSec} s
+                  </span>
+                )}
+                <span>{exportProgress.percent}%</span>
+              </div>
             </div>
             <Progress percent={exportProgress.percent} showInfo={false} status="active" strokeColor="#2563eb" />
-            <div className="text-[11px] text-gray-500 dark:text-gray-400 mt-2 text-center font-mono">
+            <div className="text-[11px] text-gray-600 dark:text-gray-300 mt-2 text-center font-mono">
               {exportProgress.message}
+            </div>
+            {(exportProgress.phase === "upload" || exportProgress.phase === "mux") && (
+              <div className="text-[11px] text-blue-800/80 dark:text-blue-300/80 mt-1 text-center">
+                Encodage serveur en cours : l&apos;opération se poursuit sans figer l&apos;interface.
+              </div>
+            )}
+            <div className="flex justify-center mt-2">
+              <Button size="small" danger onClick={handleCancelExport}>
+                Annuler l&apos;export
+              </Button>
             </div>
           </div>
         )}
@@ -1129,7 +1298,12 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
           </Button>
 
           <div className="flex gap-2">
-            <Button onClick={() => setOpen(false)}>{fr.editor.cancel}</Button>
+            <Button
+              danger={isProcessing}
+              onClick={isProcessing ? handleCancelExport : handleCloseModal}
+            >
+              {fr.editor.cancel}
+            </Button>
             <Button
               type="primary"
               htmlType="submit"

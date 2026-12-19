@@ -58,14 +58,15 @@ export const PreviewOutput: React.FC<Props> = ({ tabs, onJumpToBlocker }) => {
   const isApproved = blockerSummary.canExportCertified;
 
   const fetchData = useCallback(
-    async (isUpdate = false) => {
-      if (!tabs || tabs.length === 0 || !config) return;
+    async (isUpdate = false, overrideTabs?: Tab[]) => {
+      const targetTabs = overrideTabs ?? tabs;
+      if (!targetTabs || targetTabs.length === 0 || !config) return;
 
       try {
         if (isUpdate) setUpdating(true);
         else if (!hasManuscriptsRef.current) setLoading(true);
 
-        const validTabs = (tabs || []).filter((tab) => Boolean(tab && tab.manuscript));
+        const validTabs = (targetTabs || []).filter((tab) => Boolean(tab && tab.manuscript));
         const results: ProcessedManuscript[] = await Promise.all(
           validTabs.map((tab) =>
             processManuscriptLocally(
@@ -115,17 +116,33 @@ export const PreviewOutput: React.FC<Props> = ({ tabs, onJumpToBlocker }) => {
     [generationId, setTabs]
   );
 
-  const updatePreview = async () => {
-    await fetchData(true);
+  const updatePreview = async (overrideTabs?: Tab[]) => {
+    const initialTabs =
+      overrideTabs ??
+      (useGlobalState.getState().tabs?.length ? useGlobalState.getState().tabs : tabsRef.current);
+    await fetchData(true, initialTabs);
     setPreviewRefreshKey((k) => k + 1);
     if (generationId) {
-      updateGenerationData(generationId, tabs);
+      // Read the latest tabs from the store after await so a concurrent revocation is never overwritten
+      const latestTabs = useGlobalState.getState().tabs;
+      const tabsToPersist =
+        overrideTabs && (!latestTabs || latestTabs.length === 0)
+          ? overrideTabs
+          : latestTabs?.length
+            ? latestTabs
+            : tabsRef.current;
+      updateGenerationData(generationId, tabsToPersist);
       message.success(fr.preview.updatedAndSaved);
     }
   };
 
-  const handleDownloadClick = async () => {
-    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(tabs, config);
+  const handleDownloadClick = () => {
+    const storeTabs = useGlobalState.getState().tabs;
+    const currentTabs = storeTabs && storeTabs.length > 0 ? storeTabs : tabsRef.current;
+    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(
+      currentTabs,
+      config
+    );
 
     if (invalidatedStories.length > 0) {
       setTabs(revalidatedTabs);
@@ -140,7 +157,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs, onJumpToBlocker }) => {
       );
     }
 
-    await updatePreview();
+    // Do not trigger a redundant full preview recomputation/refresh before prepareExportSession
     setHasOpenedDownload(true);
     setDownloadOpen(true);
   };
@@ -205,7 +222,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs, onJumpToBlocker }) => {
         </Tooltip>
 
         <Button
-          onClick={updatePreview}
+          onClick={() => void updatePreview()}
           disabled={loading || updating}
           type="default"
           icon={<SyncOutlined spin={updating} />}

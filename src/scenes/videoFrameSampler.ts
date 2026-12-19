@@ -66,11 +66,12 @@ export function seekVideoDeterministically(
 export async function waitAndSeekVideoForExport(
   video: HTMLVideoElement | null | undefined,
   localTimeSec: number,
-  options: { durationSec?: number } = {}
+  options: { durationSec?: number; abortSignal?: AbortSignal } = {}
 ): Promise<DeterministicVideoSampleResult> {
-  if (!video) {
+  if (!video || options.abortSignal?.aborted) {
     return { sought: false, targetTimeSec: 0, fallbackToPoster: true, ready: false };
   }
+  const hasError = Boolean(video.error);
   const rawDur =
     typeof video.duration === "number" &&
     Number.isFinite(video.duration) &&
@@ -85,10 +86,19 @@ export async function waitAndSeekVideoForExport(
     : safeLocalTime;
 
   const ready =
-    (typeof video.readyState === "number" && video.readyState >= 2) ||
-    (typeof video.videoWidth === "number" && video.videoWidth > 0);
+    !hasError &&
+    ((typeof video.readyState === "number" && video.readyState >= 2) ||
+      (typeof video.videoWidth === "number" && video.videoWidth > 0));
 
-  if (!hasDuration || Math.abs((video.currentTime || 0) - targetTimeSec) <= 0.015) {
+  const metadataLoaded =
+    !hasError &&
+    (typeof video.readyState !== "number" || video.readyState >= 1);
+
+  if (
+    !hasDuration ||
+    !metadataLoaded ||
+    Math.abs((video.currentTime || 0) - targetTimeSec) <= 0.015
+  ) {
     return {
       sought: false,
       targetTimeSec,
@@ -99,15 +109,25 @@ export async function waitAndSeekVideoForExport(
 
   await new Promise<void>((resolve) => {
     let finished = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => done();
     const done = () => {
       if (!finished) {
         finished = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         if (typeof video.removeEventListener === "function") {
           video.removeEventListener("seeked", done);
         }
+        options.abortSignal?.removeEventListener("abort", onAbort);
         resolve();
       }
     };
+    if (options.abortSignal) {
+      options.abortSignal.addEventListener("abort", onAbort, { once: true });
+    }
     if (typeof video.addEventListener === "function") {
       video.addEventListener("seeked", done, { once: true });
     }
@@ -117,12 +137,21 @@ export async function waitAndSeekVideoForExport(
       done();
       return;
     }
-    setTimeout(done, 120);
+    // If setting currentTime updated synchronously without starting an async seek, finish immediately
+    if (
+      Math.abs((video.currentTime || 0) - targetTimeSec) <= 0.015 &&
+      !video.seeking
+    ) {
+      done();
+      return;
+    }
+    timer = setTimeout(done, 120);
   });
 
   const postReady =
-    (typeof video.readyState === "number" && video.readyState >= 2) ||
-    (typeof video.videoWidth === "number" && video.videoWidth > 0);
+    !video.error &&
+    ((typeof video.readyState === "number" && video.readyState >= 2) ||
+      (typeof video.videoWidth === "number" && video.videoWidth > 0));
 
   return {
     sought: true,
