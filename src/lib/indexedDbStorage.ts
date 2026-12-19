@@ -53,8 +53,15 @@ const memoryFallbackStores = {
   rightsAudits: new Map<string, StoredRightsAuditRecord>(),
 };
 
+export interface IdbWriteResult {
+  ok: boolean;
+  reason?: "indexeddb_unavailable" | "write_failed";
+  error?: string;
+}
+
 let customIndexedDbFactory: IDBFactory | null = null;
 let dbPromise: Promise<IDBDatabase | null> | null = null;
+let lastIdbAvailable: boolean | null = null;
 
 function getIndexedDbFactory(): IDBFactory | null {
   if (customIndexedDbFactory) {
@@ -69,6 +76,16 @@ function getIndexedDbFactory(): IDBFactory | null {
 export function configureIndexedDbFactory(factory?: IDBFactory | null): void {
   customIndexedDbFactory = factory ?? null;
   dbPromise = null;
+  lastIdbAvailable = null;
+}
+
+export function getLastIndexedDbAvailability(): boolean | null {
+  return lastIdbAvailable;
+}
+
+export async function isIndexedDbAvailable(): Promise<boolean> {
+  const db = await openStudioDatabase();
+  return db !== null;
 }
 
 export function clearIndexedDbMemoryFallback(): void {
@@ -82,6 +99,7 @@ export function clearIndexedDbMemoryFallback(): void {
 export function openStudioDatabase(): Promise<IDBDatabase | null> {
   const factory = getIndexedDbFactory();
   if (!factory) {
+    lastIdbAvailable = false;
     return Promise.resolve(null);
   }
   if (dbPromise) {
@@ -115,17 +133,21 @@ export function openStudioDatabase(): Promise<IDBDatabase | null> {
           db.close();
           dbPromise = null;
         };
+        lastIdbAvailable = true;
         resolve(db);
       };
       request.onerror = () => {
         dbPromise = null;
+        lastIdbAvailable = false;
         resolve(null);
       };
       request.onblocked = () => {
+        lastIdbAvailable = false;
         resolve(null);
       };
     } catch {
       dbPromise = null;
+      lastIdbAvailable = false;
       resolve(null);
     }
   });
@@ -156,12 +178,17 @@ function normalizeStorageWriteError(rawErr: unknown): Error {
   );
 }
 
-function idbPut<T>(storeName: string, value: T): Promise<void> {
+function idbPutWithStatus<T>(storeName: string, value: T): Promise<IdbWriteResult> {
   return openStudioDatabase().then(
     (db) =>
       new Promise((resolve, reject) => {
         if (!db) {
-          resolve();
+          lastIdbAvailable = false;
+          resolve({
+            ok: false,
+            reason: "indexeddb_unavailable",
+            error: "IndexedDB indisponible dans ce navigateur.",
+          });
           return;
         }
         let settled = false;
@@ -176,7 +203,8 @@ function idbPut<T>(storeName: string, value: T): Promise<void> {
           tx.oncomplete = () => {
             if (!settled) {
               settled = true;
-              resolve();
+              lastIdbAvailable = true;
+              resolve({ ok: true });
             }
           };
           tx.onerror = () => fail(tx.error || req?.error);
@@ -190,6 +218,10 @@ function idbPut<T>(storeName: string, value: T): Promise<void> {
         }
       })
   );
+}
+
+function idbPut<T>(storeName: string, value: T): Promise<void> {
+  return idbPutWithStatus(storeName, value).then(() => undefined);
 }
 
 function idbGet<T>(storeName: string, key: IDBValidKey): Promise<T | null> {
@@ -253,10 +285,10 @@ function idbDelete(storeName: string, key: IDBValidKey): Promise<void> {
   );
 }
 
-export async function idbSaveGeneration(record: GenerationRecord): Promise<void> {
+export async function idbSaveGeneration(record: GenerationRecord): Promise<IdbWriteResult> {
   const cloned = JSON.parse(JSON.stringify(record)) as GenerationRecord;
   memoryFallbackStores.generations.set(cloned.id, cloned);
-  await idbPut(STORE_GENERATIONS, cloned);
+  return idbPutWithStatus(STORE_GENERATIONS, cloned);
 }
 
 export async function idbGetGeneration(id: string): Promise<GenerationRecord | null> {
@@ -283,10 +315,10 @@ export async function idbGetAllGenerations(): Promise<Record<string, GenerationR
   return result;
 }
 
-export async function idbSaveProject(project: ProjectOption): Promise<void> {
+export async function idbSaveProject(project: ProjectOption): Promise<IdbWriteResult> {
   const cloned = { ...project };
   memoryFallbackStores.projects.set(cloned.id, cloned);
-  await idbPut(STORE_PROJECTS, cloned);
+  return idbPutWithStatus(STORE_PROJECTS, cloned);
 }
 
 export async function idbGetAllProjects(): Promise<ProjectOption[]> {

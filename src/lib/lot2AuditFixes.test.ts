@@ -389,7 +389,19 @@ describe("Lot 2 — Fiabilisation E2, parallélisation bornée E1 et optimisatio
       await handleTranscodeRequest(req, res);
       assert.equal(res.statusCode, 200, "Valid draft request with isDraft=true and 540x960 must succeed");
       assert.equal(headersSentMap.get("x-export-mode"), "draft-non-certified");
-      assert.equal(capturedArgs.includes("-vf"), false);
+      const watermarkHeader = headersSentMap.get("x-draft-watermark");
+      assert.ok(
+        watermarkHeader === "drawtext" || watermarkHeader === "drawbox-fallback",
+        `Expected X-Draft-Watermark header, got ${String(watermarkHeader)}`
+      );
+      const vfCount = capturedArgs.filter((arg) => arg === "-vf").length;
+      assert.equal(vfCount, 1, "Draft route must emit a single -vf flag for the server-side watermark");
+      const vfExpr = capturedArgs[capturedArgs.indexOf("-vf") + 1] || "";
+      assert.equal(vfExpr.includes("scale=trunc("), false, "Even 540x960 draft must not add unnecessary scale filter");
+      assert.ok(
+        vfExpr.includes("drawtext=") || vfExpr.includes("drawbox="),
+        `Expected draft watermark filter in -vf, got: ${vfExpr}`
+      );
       assert.equal(capturedArgs[capturedArgs.indexOf("-preset") + 1], "superfast");
       assert.equal(Buffer.concat(outChunks).toString("utf8"), "fake-mp4-bytes");
 

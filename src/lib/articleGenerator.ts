@@ -46,6 +46,8 @@ import {
   OllamaCancelledError,
   sanitizeSpokenFrenchSentence,
   synthesizeExplanatoryNarrativeWithOllama,
+  UNTRUSTED_DATA_INSTRUCTION,
+  wrapUntrustedData,
 } from "@/services/ollamaClient";
 import {
   DURATION_PRESETS,
@@ -765,11 +767,12 @@ ${causalLines ? `- Liens causaux analysés :\n${causalLines}` : ""}
 - Limites / suite : ${effectiveReasoning.uncertaintyAndNextSteps.nextStepsSummary}`;
 
   const teaseHint = teaseStoryTitle
-    ? `Tu peux optionnellement évoquer en boucle ouverte ce sujet final : "${teaseStoryTitle}".`
+    ? `Tu peux optionnellement évoquer en boucle ouverte ce sujet final : ${wrapUntrustedData("tease_title", teaseStoryTitle)}.`
     : "";
 
   const prompt = `Tu es rédacteur en chef et réalisateur d'un JT TikTok quotidien français ("LE JOUR EN CLAIR").
 Rédige des phrases ORALES en français actif, direct, ${resolvedFormat === "EXPLAINER" ? "explicatif" : "concis et factuel"} et calibré pour la voix off.
+${UNTRUSTED_DATA_INSTRUCTION}
 RÈGLES STRICTES :
 - N'invente AUCUN fait, chiffre, date ou conséquence absent des faits ci-dessous.
 - Distingue clairement fait confirmé, explication officielle, corrélation et hypothèse : ne transforme pas une corrélation en causalité certaine.
@@ -785,9 +788,11 @@ ${resolvedFormat === "DAILY_NEWS" ? '- Format BRÈVE JT : cadence 2 à 3 phrases
 - Sujet sensible (${isSensitive ? "OUI — ton sobre, aucune question d'engagement" : "NON"}).
 
 Catégorie : ${broadcastCategory || "Actualité"}
-Titre : ${title}
+Titre :
+${wrapUntrustedData("title", title)}
 Faits vérifiés :
-${factsSummary}${reasoningContext}
+${wrapUntrustedData("facts_summary", factsSummary)}
+${wrapUntrustedData("reasoning_context", reasoningContext)}
 
 Réponds UNIQUEMENT en JSON strict :
 {

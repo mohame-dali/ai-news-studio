@@ -58,6 +58,7 @@ import {
 } from "@/lib/editorialIntelligence";
 import { useGlobalState } from "@/state/globalState";
 import {
+  type StoragePersistenceState,
   type StoragePersistenceStatus,
   clearAllUserSavedProjects,
   clearLastStoragePersistenceStatus,
@@ -65,11 +66,13 @@ import {
   formatSavedProjectTimestamp,
   getLastStoragePersistenceStatus,
   getProjectList,
+  getStoragePersistenceStatus,
   hydrateStorageFromIndexedDb,
   isUserSavedProject,
   onStoragePersistenceError,
   renameSavedProject,
   saveGeneration,
+  subscribeStoragePersistenceStatus,
   GenerationRecord,
 } from "@/lib/storage";
 import { fr } from "@/lib/i18n";
@@ -129,6 +132,9 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor, onNavigateToUiLab }) 
     const last = getLastStoragePersistenceStatus();
     return last && !last.ok ? last : null;
   });
+  const [persistenceState, setPersistenceState] = useState<StoragePersistenceState>(() =>
+    getStoragePersistenceStatus()
+  );
 
   const [sourceStatuses, setSourceStatuses] = useState<SourceStatus[]>([]);
   const [newsLoading, setNewsLoading] = useState(true);
@@ -161,13 +167,20 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor, onNavigateToUiLab }) 
   }, []);
 
   useEffect(() => {
-    return onStoragePersistenceError((status) => {
+    const unsubscribeErr = onStoragePersistenceError((status) => {
       setStorageFailure(status);
       message.error(
         `${status.message || "Erreur de sauvegarde locale."} ${status.recommendedAction || "Exportez une sauvegarde JSON."}`,
         8
       );
     });
+    const unsubscribeMode = subscribeStoragePersistenceStatus((state) => {
+      setPersistenceState(state);
+    });
+    return () => {
+      unsubscribeErr();
+      unsubscribeMode();
+    };
   }, [message]);
 
   const {
@@ -1091,6 +1104,21 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor, onNavigateToUiLab }) 
                 : "Erreur de sauvegarde locale (IndexedDB)"
             }
             description={`${storageFailure.message || ""} ${storageFailure.recommendedAction || ""}`.trim()}
+          />
+        </div>
+      )}
+
+      {persistenceState.mode !== "indexeddb" && !(storageFailure && !storageFailure.ok) && (
+        <div className="w-full max-w-6xl mb-6">
+          <Alert
+            type="warning"
+            showIcon
+            title={
+              persistenceState.mode === "memory_only"
+                ? "Mode mémoire uniquement — vos modifications ne survivront pas à la fermeture de l'onglet"
+                : "Mode de stockage réduit (localStorage uniquement)"
+            }
+            description="IndexedDB n'est pas disponible dans ce navigateur. Exportez une sauvegarde JSON avant de fermer cet onglet."
           />
         </div>
       )}

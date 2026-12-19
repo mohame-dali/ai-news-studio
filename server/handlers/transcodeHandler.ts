@@ -229,6 +229,7 @@ let activeCommandRunner: CommandRunner = defaultRunCommand;
 
 export function setTranscodeCommandRunnerForTesting(runner: CommandRunner | null): void {
   activeCommandRunner = runner || defaultRunCommand;
+  cachedDraftWatermarkCapabilities.clear();
 }
 
 function getFfprobePath(): string {
@@ -595,6 +596,145 @@ function getConfiguredFfmpegThreads(): string {
   return String(Math.min(16, Math.floor(parsed)));
 }
 
+export type DraftWatermarkMode = 'drawtext' | 'drawbox-fallback';
+
+export interface DraftWatermarkCapabilities {
+  drawtextSupported: boolean;
+  fontPath: string | null;
+}
+
+export interface DraftWatermarkFilterSpec {
+  mode: DraftWatermarkMode;
+  filter: string;
+  fontPath: string | null;
+}
+
+export const DRAFT_WATERMARK_TEXT = 'BROUILLON NON CERTIFIÉ';
+
+const DRAFT_WATERMARK_FONT_CANDIDATES = [
+  'C:\\Windows\\Fonts\\arialbd.ttf',
+  'C:\\Windows\\Fonts\\arial.ttf',
+  'C:\\Windows\\Fonts\\segoeuib.ttf',
+  'C:\\Windows\\Fonts\\segoeui.ttf',
+  'C:\\Windows\\Fonts\\calibrib.ttf',
+  'C:\\Windows\\Fonts\\calibri.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+  '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+  '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+];
+
+const cachedDraftWatermarkCapabilities = new Map<string, DraftWatermarkCapabilities>();
+let loggedDraftWatermarkFallback = false;
+
+export function resetDraftWatermarkCapabilitiesCacheForTesting(): void {
+  cachedDraftWatermarkCapabilities.clear();
+  loggedDraftWatermarkFallback = false;
+}
+
+/**
+ * Escapes file paths and text values for safe embedding inside FFmpeg filtergraph options
+ * (including Windows drive-letter colons such as `C:\Windows\Fonts\arial.ttf`).
+ */
+export function escapeFfmpegFilterValue(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\\/g, '/')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "\\'")
+    .replace(/,/g, '\\,')
+    .replace(/%/g, '\\%');
+}
+
+function findAvailableDraftWatermarkFont(
+  candidates: readonly string[] = DRAFT_WATERMARK_FONT_CANDIDATES,
+  existsFn: (p: string) => boolean = fs.existsSync
+): string | null {
+  for (const candidate of candidates) {
+    try {
+      if (existsFn(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // ignore inaccessible candidate path
+    }
+  }
+  return null;
+}
+
+export async function probeDraftWatermarkCapabilities(
+  ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg',
+  runner: CommandRunner = defaultRunCommand
+): Promise<DraftWatermarkCapabilities> {
+  if (runner === defaultRunCommand) {
+    const cached = cachedDraftWatermarkCapabilities.get(ffmpegPath);
+    if (cached) return cached;
+  }
+
+  let drawtextSupported = false;
+  try {
+    const result = await runner(ffmpegPath, ['-hide_banner', '-filters'], {
+      timeoutMs: 5_000,
+      sigkillDelayMs: 500,
+    });
+    if (result.code === 0) {
+      drawtextSupported = /(?:^|\s)drawtext(?:\s|$)/m.test(result.stdout || '');
+    }
+  } catch {
+    drawtextSupported = false;
+  }
+
+  const fontPath = findAvailableDraftWatermarkFont();
+  const resolved: DraftWatermarkCapabilities = {
+    drawtextSupported,
+    fontPath,
+  };
+  if (runner === defaultRunCommand) {
+    cachedDraftWatermarkCapabilities.set(ffmpegPath, resolved);
+  }
+  return resolved;
+}
+
+export function buildDraftWatermarkFilter(
+  width = 540,
+  height = 960,
+  capabilities?: DraftWatermarkCapabilities
+): DraftWatermarkFilterSpec {
+  const safeW = Number.isFinite(width) && width > 0 ? Math.round(width) : 540;
+  const safeH = Number.isFinite(height) && height > 0 ? Math.round(height) : 960;
+  const resolvedCaps: DraftWatermarkCapabilities = capabilities ?? {
+    drawtextSupported: false,
+    fontPath: findAvailableDraftWatermarkFont(),
+  };
+
+  if (resolvedCaps.drawtextSupported && resolvedCaps.fontPath) {
+    const fontSize = Math.max(18, Math.min(40, Math.round(Math.min(safeW, safeH) * 0.052)));
+    const boxBorder = Math.max(6, Math.round(fontSize * 0.35));
+    const yPos = Math.max(14, Math.round(safeH * 0.04));
+    const escapedFont = escapeFfmpegFilterValue(resolvedCaps.fontPath);
+    const escapedText = escapeFfmpegFilterValue(DRAFT_WATERMARK_TEXT);
+    return {
+      mode: 'drawtext',
+      fontPath: resolvedCaps.fontPath,
+      filter: `drawtext=fontfile='${escapedFont}':text='${escapedText}':fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=${boxBorder}:x=(w-text_w)/2:y=${yPos}`,
+    };
+  }
+
+  if (!capabilities && !loggedDraftWatermarkFallback) {
+    loggedDraftWatermarkFallback = true;
+    console.warn(
+      '[FFmpeg Draft Watermark] Filtre drawtext ou police système indisponible — repli sur bandeau drawbox.'
+    );
+  }
+
+  const bandH = Math.max(28, Math.round(safeH * 0.055));
+  const stripeH = Math.max(4, Math.round(bandH * 0.14));
+  return {
+    mode: 'drawbox-fallback',
+    fontPath: null,
+    filter: `drawbox=x=0:y=0:w=iw:h=${bandH}:color=red@0.55:t=fill,drawbox=x=0:y=${bandH - stripeH}:w=iw:h=${stripeH}:color=yellow@0.85:t=fill`,
+  };
+}
+
 export function buildMuxFfmpegArgs(params: {
   framePattern: string;
   audioPath: string;
@@ -609,6 +749,7 @@ export function buildMuxFfmpegArgs(params: {
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
   draftMode?: boolean;
+  draftWatermarkFilter?: string | null;
 }): string[] {
   const normalizedFramePattern = normalizeFfmpegPath(params.framePattern);
   const normalizedAudioPath = normalizeFfmpegPath(params.audioPath);
@@ -672,8 +813,15 @@ export function buildMuxFfmpegArgs(params: {
   const needsEvenScale =
     !hasKnownDimensions || params.width! % 2 !== 0 || params.height! % 2 !== 0;
 
+  const videoFilters: string[] = [];
   if (needsEvenScale) {
-    args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+    videoFilters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+  }
+  if (params.draftWatermarkFilter && params.draftWatermarkFilter.trim()) {
+    videoFilters.push(params.draftWatermarkFilter.trim());
+  }
+  if (videoFilters.length > 0) {
+    args.push('-vf', videoFilters.join(','));
   }
 
   args.push(
@@ -1148,6 +1296,7 @@ export async function muxFrameSequenceToMp4(params: {
 }): Promise<{
   outputPath: string;
   probe: Awaited<ReturnType<typeof probeMedia>>;
+  draftWatermarkMode?: DraftWatermarkMode;
 }> {
   const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
   const ffmpegTimeoutMs =
@@ -1169,6 +1318,22 @@ export async function muxFrameSequenceToMp4(params: {
     Boolean(params.skipAudioLoudnorm) ||
     (!hasMusic && !hasCues && isDigitalSilenceWav(params.audioPath));
 
+  let draftWatermark: DraftWatermarkFilterSpec | null = null;
+  if (params.draftMode === true) {
+    const capabilities = await probeDraftWatermarkCapabilities(ffmpegPath);
+    draftWatermark = buildDraftWatermarkFilter(
+      params.width ?? 540,
+      params.height ?? 960,
+      capabilities
+    );
+    if (draftWatermark.mode === 'drawbox-fallback' && !loggedDraftWatermarkFallback) {
+      loggedDraftWatermarkFallback = true;
+      console.warn(
+        '[FFmpeg Draft Watermark] Filtre drawtext ou police système indisponible — repli sur bandeau drawbox.'
+      );
+    }
+  }
+
   const ffmpegArgs = buildMuxFfmpegArgs({
     framePattern: params.framePattern,
     audioPath: params.audioPath,
@@ -1183,6 +1348,7 @@ export async function muxFrameSequenceToMp4(params: {
     musicStartOffsetSec: params.musicStartOffsetSec,
     transitionCueTimestampsSec: params.transitionCueTimestampsSec,
     draftMode: params.draftMode,
+    draftWatermarkFilter: draftWatermark?.filter ?? null,
   });
 
   console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} (${params.fps} FPS)`);
@@ -1223,7 +1389,11 @@ export async function muxFrameSequenceToMp4(params: {
     );
   }
 
-  return { outputPath: params.outputPath, probe };
+  return {
+    outputPath: params.outputPath,
+    probe,
+    ...(draftWatermark ? { draftWatermarkMode: draftWatermark.mode } : {}),
+  };
 }
 
 /**
@@ -2079,7 +2249,7 @@ export async function handleTranscodeRequest(
 
     const backgroundMusicPath = resolveBundledAudioAssetPath(header.backgroundMusicAsset);
 
-    const { probe } = await muxFrameSequenceToMp4({
+    const { probe, draftWatermarkMode } = await muxFrameSequenceToMp4({
       framePattern,
       audioPath,
       outputPath,
@@ -2109,6 +2279,9 @@ export async function handleTranscodeRequest(
         'X-Export-Mode',
         isDraftTranscode ? 'draft-non-certified' : 'certified'
       );
+      if (isDraftTranscode && draftWatermarkMode) {
+        res.setHeader('X-Draft-Watermark', draftWatermarkMode);
+      }
       res.setHeader(
         'Content-Disposition',
         isDraftTranscode

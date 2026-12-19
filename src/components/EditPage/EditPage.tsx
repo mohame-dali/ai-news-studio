@@ -29,6 +29,7 @@ import EditionStoryNav from "./EditionStoryNav";
 const LazyEditConfig = lazy(() => import("./EditConfig"));
 const LazyAddFetchedArticle = lazy(() => import("./AddFetchedArticle"));
 import {
+  type StoragePersistenceState,
   type StoragePersistenceStatus,
   applyTabEditorialStatus,
   clearLastStoragePersistenceStatus,
@@ -36,11 +37,13 @@ import {
   findTabIndexByTarget,
   getGeneration,
   getLastStoragePersistenceStatus,
+  getStoragePersistenceStatus,
   importGenerationBackupJson,
   loadGenerationAsync,
   onStoragePersistenceError,
   revalidateApprovedTabs,
   saveGeneration,
+  subscribeStoragePersistenceStatus,
   updateGenerationData,
   updateSavedProject,
 } from "@/lib/storage";
@@ -111,6 +114,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     const last = getLastStoragePersistenceStatus();
     return last && !last.ok ? last : null;
   });
+  const [persistenceState, setPersistenceState] = useState<StoragePersistenceState>(() =>
+    getStoragePersistenceStatus()
+  );
 
   const loadedTargetIdRef = useRef<string | null>(null);
   const saveDebounceTimerRef = useRef<number | null>(null);
@@ -144,14 +150,20 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   }, []);
 
   useEffect(() => {
-    const unsubscribe = onStoragePersistenceError((status) => {
+    const unsubscribeErr = onStoragePersistenceError((status) => {
       setStorageFailure(status);
       message.error(
         `${status.message || "Erreur de sauvegarde locale."} ${status.recommendedAction || "Exportez une sauvegarde JSON."}`,
         8
       );
     });
-    return unsubscribe;
+    const unsubscribeMode = subscribeStoragePersistenceStatus((state) => {
+      setPersistenceState(state);
+    });
+    return () => {
+      unsubscribeErr();
+      unsubscribeMode();
+    };
   }, []);
 
   useEffect(() => {
@@ -1256,6 +1268,25 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             description={`${storageFailure.message || ""} ${storageFailure.recommendedAction || ""}`.trim()}
             action={
               <Button size="small" type="primary" danger onClick={handleExportBackup}>
+                Sauvegarde JSON
+              </Button>
+            }
+            className="mb-4"
+          />
+        )}
+
+        {persistenceState.mode !== "indexeddb" && !(storageFailure && !storageFailure.ok) && (
+          <Alert
+            type="warning"
+            showIcon
+            title={
+              persistenceState.mode === "memory_only"
+                ? "Mode mémoire uniquement — vos modifications ne survivront pas à la fermeture de l'onglet"
+                : "Mode de stockage réduit (localStorage uniquement)"
+            }
+            description="IndexedDB n'est pas disponible dans ce navigateur. Exportez une sauvegarde JSON avant de fermer cet onglet."
+            action={
+              <Button size="small" onClick={handleExportBackup}>
                 Sauvegarde JSON
               </Button>
             }

@@ -16,7 +16,108 @@ import {
 } from '../lib/ollamaProcessManager.ts';
 
 export const MAX_OLLAMA_BODY_BYTES = 1_048_576; // 1 MB
-export const OLLAMA_UPSTREAM_TIMEOUT_MS = 60_000;
+export const MIN_OLLAMA_UPSTREAM_TIMEOUT_MS = 1_000;
+export const LIGHT_OLLAMA_TIMEOUT_MS = 60_000;
+export const DEFAULT_OLLAMA_UPSTREAM_TIMEOUT_MS = 180_000;
+export const MAX_OLLAMA_UPSTREAM_TIMEOUT_MS = 240_000;
+export const OLLAMA_UPSTREAM_TIMEOUT_MS = DEFAULT_OLLAMA_UPSTREAM_TIMEOUT_MS;
+export const DEFAULT_OLLAMA_TAGS_PROBE_TIMEOUT_MS = 2_500;
+export const MIN_OLLAMA_MAX_RESPONSE_BYTES = 64 * 1024; // 64 KB
+export const DEFAULT_OLLAMA_MAX_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MB
+export const MAX_OLLAMA_MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MB
+
+export class OllamaResponseTooLargeError extends Error {
+  statusCode = 502;
+  code = 'OLLAMA_RESPONSE_TOO_LARGE';
+  maxBytes: number;
+
+  constructor(maxBytes: number) {
+    const maxMb = (maxBytes / (1024 * 1024)).toFixed(maxBytes % (1024 * 1024) === 0 ? 0 : 2);
+    super(`Réponse Ollama trop volumineuse (maximum autorisé : ${maxMb} Mo).`);
+    this.name = 'OllamaResponseTooLargeError';
+    this.maxBytes = maxBytes;
+  }
+}
+
+export function resolveOllamaUpstreamTimeoutMs(
+  subPath: string,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.OLLAMA_UPSTREAM_TIMEOUT_MS;
+  const parsed = typeof raw === 'string' && raw.trim() ? Number.parseInt(raw.trim(), 10) : Number.NaN;
+  const configuredHeavy = Number.isFinite(parsed)
+    ? Math.min(MAX_OLLAMA_UPSTREAM_TIMEOUT_MS, Math.max(MIN_OLLAMA_UPSTREAM_TIMEOUT_MS, parsed))
+    : DEFAULT_OLLAMA_UPSTREAM_TIMEOUT_MS;
+
+  if (subPath === '/api/tags') {
+    return Math.min(DEFAULT_OLLAMA_TAGS_PROBE_TIMEOUT_MS, configuredHeavy, LIGHT_OLLAMA_TIMEOUT_MS);
+  }
+  if (subPath === '/api/version') {
+    return Math.min(configuredHeavy, LIGHT_OLLAMA_TIMEOUT_MS);
+  }
+  return configuredHeavy;
+}
+
+export function resolveOllamaMaxResponseBytes(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.OLLAMA_MAX_RESPONSE_BYTES;
+  const parsed = typeof raw === 'string' && raw.trim() ? Number.parseInt(raw.trim(), 10) : Number.NaN;
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_OLLAMA_MAX_RESPONSE_BYTES;
+  }
+  return Math.min(MAX_OLLAMA_MAX_RESPONSE_BYTES, Math.max(MIN_OLLAMA_MAX_RESPONSE_BYTES, parsed));
+}
+
+/**
+ * Reads an upstream Response body with a strict byte ceiling, cancelling the stream
+ * immediately on overflow so a runaway Ollama payload cannot exhaust server RAM.
+ */
+export async function readBoundedResponseBuffer(
+  upstreamRes: Response,
+  maxBytes: number
+): Promise<Buffer> {
+  const clHeader = upstreamRes.headers?.get?.('content-length');
+  if (typeof clHeader === 'string' && clHeader.trim()) {
+    const contentLength = Number.parseInt(clHeader, 10);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      if (upstreamRes.body && typeof upstreamRes.body.cancel === 'function') {
+        await upstreamRes.body.cancel().catch(() => undefined);
+      }
+      throw new OllamaResponseTooLargeError(maxBytes);
+    }
+  }
+
+  if (upstreamRes.body && typeof upstreamRes.body.getReader === 'function') {
+    const reader = upstreamRes.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel('Response exceeded maximum allowed size').catch(() => undefined);
+          throw new OllamaResponseTooLargeError(maxBytes);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)), totalBytes);
+  }
+
+  const fallbackBuffer = Buffer.from(await upstreamRes.arrayBuffer());
+  if (fallbackBuffer.byteLength > maxBytes) {
+    throw new OllamaResponseTooLargeError(maxBytes);
+  }
+  return fallbackBuffer;
+}
 
 const ALLOWED_OLLAMA_SUBPATHS: Record<string, Set<string>> = {
   '/api/tags': new Set(['GET']),
@@ -196,6 +297,8 @@ export function isAllowedOllamaProxyRequest(
 export interface OllamaProxyDependencies {
   ensureOllamaFn?: (options?: EnsureOllamaOptions) => Promise<EnsureOllamaResult>;
   fetchFn?: typeof fetch;
+  env?: NodeJS.ProcessEnv;
+  maxResponseBytes?: number;
 }
 
 function sendOllamaUnavailableJson(
@@ -265,6 +368,12 @@ export async function handleOllamaProxyRequest(
     sendJsonError(res, 400, 'Requête Ollama invalide.');
     return true;
   }
+
+  const env = deps.env ?? process.env;
+  const maxResponseBytes =
+    typeof deps.maxResponseBytes === 'number' && Number.isFinite(deps.maxResponseBytes) && deps.maxResponseBytes > 0
+      ? Math.floor(deps.maxResponseBytes)
+      : resolveOllamaMaxResponseBytes(env);
 
   const method = (req.method || 'GET').toUpperCase();
 
@@ -336,13 +445,35 @@ export async function handleOllamaProxyRequest(
     return true;
   }
 
-  if (method === 'POST') {
+  const resolveQuota = (envKey: string, defaultLimit: number): number => {
+    const raw = env[envKey];
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        return Math.floor(parsed);
+      }
+    }
+    return getConfiguredHourlyQuota(envKey, defaultLimit);
+  };
+
+  if (method === 'GET') {
+    if (
+      !enforcePerIpRateLimit(
+        req,
+        res,
+        'ollama-proxy-read',
+        resolveQuota('OLLAMA_READ_RATE_LIMIT_PER_HOUR', 600)
+      )
+    ) {
+      return true;
+    }
+  } else if (method === 'POST') {
     if (
       !enforcePerIpRateLimit(
         req,
         res,
         'ollama-proxy',
-        getConfiguredHourlyQuota('OLLAMA_RATE_LIMIT_PER_HOUR', 120)
+        resolveQuota('OLLAMA_RATE_LIMIT_PER_HOUR', 120)
       )
     ) {
       return true;
@@ -364,8 +495,7 @@ export async function handleOllamaProxyRequest(
 
   const subPath = check.subPath;
   const targetUrl = `${baseUrl}${subPath}`;
-  const isTagsProbe = subPath === '/api/tags';
-  const timeoutMs = isTagsProbe ? 2500 : OLLAMA_UPSTREAM_TIMEOUT_MS;
+  const timeoutMs = resolveOllamaUpstreamTimeoutMs(subPath, env);
 
   try {
     const hasBody = method !== 'GET' && method !== 'HEAD';
@@ -421,7 +551,7 @@ export async function handleOllamaProxyRequest(
     }
 
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
-    const responseBuffer = Buffer.from(await upstreamRes.arrayBuffer());
+    const responseBuffer = await readBoundedResponseBuffer(upstreamRes, maxResponseBytes);
 
     res.statusCode = upstreamRes.status;
     res.setHeader('Content-Type', contentType);
@@ -431,11 +561,19 @@ export async function handleOllamaProxyRequest(
       sendJsonError(res, err.statusCode, err.message);
       return true;
     }
+    if (err instanceof OllamaResponseTooLargeError) {
+      sendJsonError(res, 502, err.message);
+      return true;
+    }
     if (
       err instanceof Error &&
       (err.name === 'TimeoutError' || err.name === 'AbortError')
     ) {
-      sendJsonError(res, 504, 'Délai dépassé lors de la requête vers Ollama (60 s).');
+      sendJsonError(
+        res,
+        504,
+        `Délai dépassé lors de la requête vers Ollama (${Math.round(timeoutMs / 1000)} s).`
+      );
       return true;
     }
 

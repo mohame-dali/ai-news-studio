@@ -44,6 +44,7 @@ import {
   idbGetGeneration,
   idbSaveGeneration,
   idbSaveProject,
+  isIndexedDbAvailable,
   parseGenerationBackupJson,
   sanitizeGenerationForBackup,
   serializeGenerationBackup,
@@ -72,6 +73,18 @@ export type StorageFailureKind =
   | "serialization_error"
   | "unknown";
 
+export type StoragePersistenceMode = "indexeddb" | "localstorage_only" | "memory_only";
+
+export interface StoragePersistenceState {
+  mode: StoragePersistenceMode;
+  idbAvailable: boolean;
+  degraded: boolean;
+  lastError?: string;
+  updatedAt: string;
+}
+
+export type StoragePersistenceListener = (state: StoragePersistenceState) => void;
+
 export interface StoragePersistenceStatus {
   ok: boolean;
   kind?: StorageFailureKind;
@@ -82,6 +95,8 @@ export interface StoragePersistenceStatus {
   timestamp: string;
   localStoragePersisted: boolean;
   indexedDbFailed?: boolean;
+  persistenceMode?: StoragePersistenceMode;
+  degraded?: boolean;
 }
 
 export type StorageErrorListener = (status: StoragePersistenceStatus) => void;
@@ -227,6 +242,69 @@ let memoryProjectsCache: ProjectOption[] | null = null;
 let hydrationPromise: Promise<{ migratedCount: number; totalCount: number }> | null = null;
 let lastStoragePersistenceStatus: StoragePersistenceStatus | null = null;
 const storageErrorListeners = new Set<StorageErrorListener>();
+let storagePersistenceState: StoragePersistenceState = {
+  mode: "indexeddb",
+  idbAvailable: true,
+  degraded: false,
+  updatedAt: new Date(0).toISOString(),
+};
+const storagePersistenceListeners = new Set<StoragePersistenceListener>();
+
+function probeLocalStorageWritable(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    const probeKey = "__videofy_storage_probe__";
+    localStorage.setItem(probeKey, "1");
+    localStorage.removeItem(probeKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function updateStoragePersistenceState(next: {
+  mode: StoragePersistenceMode;
+  idbAvailable: boolean;
+  degraded: boolean;
+  lastError?: string;
+}): StoragePersistenceState {
+  const prev = storagePersistenceState;
+  const changed =
+    prev.mode !== next.mode ||
+    prev.idbAvailable !== next.idbAvailable ||
+    prev.degraded !== next.degraded ||
+    prev.lastError !== next.lastError;
+  storagePersistenceState = {
+    mode: next.mode,
+    idbAvailable: next.idbAvailable,
+    degraded: next.degraded,
+    ...(next.lastError ? { lastError: next.lastError } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  if (changed) {
+    for (const listener of storagePersistenceListeners) {
+      try {
+        listener(storagePersistenceState);
+      } catch (err) {
+        console.warn("[Storage] Error inside persistence status listener:", err);
+      }
+    }
+  }
+  return storagePersistenceState;
+}
+
+export function getStoragePersistenceStatus(): StoragePersistenceState {
+  return { ...storagePersistenceState };
+}
+
+export function subscribeStoragePersistenceStatus(
+  listener: StoragePersistenceListener
+): () => void {
+  storagePersistenceListeners.add(listener);
+  return () => {
+    storagePersistenceListeners.delete(listener);
+  };
+}
 
 export function isQuotaExceededError(err: unknown): boolean {
   if (!err || typeof err !== "object") {
@@ -330,6 +408,12 @@ export function resetInMemoryStorageCachesForTesting(): void {
   memoryProjectsCache = null;
   hydrationPromise = null;
   lastStoragePersistenceStatus = null;
+  storagePersistenceState = {
+    mode: "indexeddb",
+    idbAvailable: true,
+    degraded: false,
+    updatedAt: new Date(0).toISOString(),
+  };
 }
 
 export function findTabIndexByTarget(tabs: Tab[], target: string | number = 0): number {
@@ -502,6 +586,23 @@ export async function hydrateStorageFromIndexedDb(
     const legacyGenerations =
       readLocalStorageJson<Record<string, GenerationRecord>>(STORAGE_KEY_GENERATIONS) || {};
     const legacyProjects = readLocalStorageJson<ProjectOption[]>(STORAGE_KEY_PROJECTS) || [];
+
+    const idbOk = await isIndexedDbAvailable();
+    if (!idbOk) {
+      const lsOk = probeLocalStorageWritable();
+      updateStoragePersistenceState({
+        mode: lsOk ? "localstorage_only" : "memory_only",
+        idbAvailable: false,
+        degraded: true,
+        lastError: "IndexedDB indisponible dans ce navigateur.",
+      });
+    } else {
+      updateStoragePersistenceState({
+        mode: "indexeddb",
+        idbAvailable: true,
+        degraded: false,
+      });
+    }
 
     const dbGenerations = await idbGetAllGenerations();
     const dbProjects = await idbGetAllProjects();
@@ -737,24 +838,54 @@ export function saveGeneration(
     memoryProjectsCache = projects;
     const lsProjWrite = writeLocalStorageSafe(STORAGE_KEY_PROJECTS, projects);
 
+    const lsOk = lsGenWrite.ok && lsProjWrite.ok;
     const handleIdbError = (err: unknown) => {
+      const fallbackMode: StoragePersistenceMode = lsOk ? "localstorage_only" : "memory_only";
+      updateStoragePersistenceState({
+        mode: fallbackMode,
+        idbAvailable: false,
+        degraded: true,
+        lastError: err instanceof Error ? err.message : String(err || "Erreur IndexedDB."),
+      });
       const status = recordAndNotifyStorageFailure(err, {
         recordId: normalizedRecord.id,
         localStoragePersisted: lsGenWrite.ok,
         source: "indexeddb",
       });
-      options?.onPersistError?.(status);
+      options?.onPersistError?.({
+        ...status,
+        persistenceMode: fallbackMode,
+        degraded: true,
+      });
     };
 
-    void idbSaveGeneration(normalizedRecord).catch(handleIdbError);
-    void idbSaveProject(projectEntry).catch(handleIdbError);
+    void Promise.all([idbSaveGeneration(normalizedRecord), idbSaveProject(projectEntry)])
+      .then(([genRes, projRes]) => {
+        const idbOk = genRes.ok && projRes.ok;
+        const mode: StoragePersistenceMode = idbOk
+          ? "indexeddb"
+          : lsOk
+            ? "localstorage_only"
+            : "memory_only";
+        updateStoragePersistenceState({
+          mode,
+          idbAvailable: idbOk,
+          degraded: mode !== "indexeddb",
+          ...(mode !== "indexeddb"
+            ? { lastError: genRes.error || projRes.error || "IndexedDB indisponible." }
+            : {}),
+        });
+      })
+      .catch(handleIdbError);
 
     const syncStatus: StoragePersistenceStatus = {
       ok: true,
       isQuotaExceeded: false,
       recordId: normalizedRecord.id,
       timestamp: new Date().toISOString(),
-      localStoragePersisted: lsGenWrite.ok && lsProjWrite.ok,
+      localStoragePersisted: lsOk,
+      persistenceMode: storagePersistenceState.mode,
+      degraded: storagePersistenceState.degraded,
     };
     lastStoragePersistenceStatus = syncStatus;
     return syncStatus;
@@ -764,8 +895,22 @@ export function saveGeneration(
       localStoragePersisted: false,
       source: "sync",
     });
-    options?.onPersistError?.(status);
-    return status;
+    updateStoragePersistenceState({
+      mode: "memory_only",
+      idbAvailable: storagePersistenceState.idbAvailable,
+      degraded: true,
+      lastError: status.message,
+    });
+    options?.onPersistError?.({
+      ...status,
+      persistenceMode: "memory_only",
+      degraded: true,
+    });
+    return {
+      ...status,
+      persistenceMode: "memory_only",
+      degraded: true,
+    };
   }
 }
 
@@ -791,15 +936,45 @@ export async function saveGenerationAsync(
     memoryProjectsCache = projects;
     const lsProjWrite = writeLocalStorageSafe(STORAGE_KEY_PROJECTS, projects);
 
-    await idbSaveGeneration(normalizedRecord);
-    await idbSaveProject(projectEntry);
+    const genRes = await idbSaveGeneration(normalizedRecord);
+    const projRes = await idbSaveProject(projectEntry);
+    const idbOk = genRes.ok && projRes.ok;
+    const lsOk = lsGenWrite.ok && lsProjWrite.ok;
+    const mode: StoragePersistenceMode = idbOk
+      ? "indexeddb"
+      : lsOk
+        ? "localstorage_only"
+        : "memory_only";
+    const degraded = mode !== "indexeddb";
+
+    updateStoragePersistenceState({
+      mode,
+      idbAvailable: idbOk,
+      degraded,
+      ...(degraded
+        ? { lastError: genRes.error || projRes.error || "IndexedDB indisponible." }
+        : {}),
+    });
 
     const status: StoragePersistenceStatus = {
-      ok: true,
+      ok: mode !== "memory_only",
       isQuotaExceeded: false,
       recordId: normalizedRecord.id,
       timestamp: new Date().toISOString(),
-      localStoragePersisted: lsGenWrite.ok && lsProjWrite.ok,
+      localStoragePersisted: lsOk,
+      persistenceMode: mode,
+      degraded,
+      ...(degraded
+        ? {
+            indexedDbFailed: !idbOk,
+            message:
+              mode === "localstorage_only"
+                ? "IndexedDB indisponible : sauvegarde réduite au stockage local limité (localStorage)."
+                : "Aucun stockage persistant disponible : les modifications sont conservées uniquement en mémoire.",
+            recommendedAction:
+              "Exportez une sauvegarde JSON (« Sauvegarde JSON ») avant de fermer cet onglet.",
+          }
+        : {}),
     };
     lastStoragePersistenceStatus = status;
     return status;
@@ -809,8 +984,19 @@ export async function saveGenerationAsync(
       localStoragePersisted: false,
       source: "indexeddb",
     });
-    options?.onPersistError?.(status);
-    return status;
+    updateStoragePersistenceState({
+      mode: "memory_only",
+      idbAvailable: false,
+      degraded: true,
+      lastError: status.message,
+    });
+    const enriched: StoragePersistenceStatus = {
+      ...status,
+      persistenceMode: "memory_only",
+      degraded: true,
+    };
+    options?.onPersistError?.(enriched);
+    return enriched;
   }
 }
 
