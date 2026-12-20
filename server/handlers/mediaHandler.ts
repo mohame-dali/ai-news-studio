@@ -161,11 +161,38 @@ const providerSearchCache = new Map<
 
 export const OPENVERSE_TIMEOUT_MS = 8_000;
 export const OPENVERSE_COOLDOWN_MS = 60_000;
+export const OPENVERSE_MIN_INTERVAL_MS = 1_200;
+export const OPENVERSE_MAX_CONCURRENCY = 2;
+export const OPENVERSE_NEGATIVE_CACHE_TTL_MS = 30_000;
 
-let openverseQueue: Promise<void> = Promise.resolve();
+type OpenverseSearchResult = {
+  ok: boolean;
+  degraded?: boolean;
+  items: NormalizedMediaItem[];
+  results?: NormalizedMediaItem[];
+  status?: number;
+  error?: string;
+};
+
+let openversePacingChain: Promise<void> = Promise.resolve();
+let openverseActiveCount = 0;
+const openverseWaitQueue: Array<() => void> = [];
+const openverseInFlightRequests = new Map<string, Promise<OpenverseSearchResult>>();
 let lastOpenverseRequestAt = 0;
 let openverseCooldownUntil = 0;
 let openverseCooldownWarned = false;
+
+export function getOpenverseConcurrencyStats(): {
+  active: number;
+  queued: number;
+  inFlightKeys: number;
+} {
+  return {
+    active: openverseActiveCount,
+    queued: openverseWaitQueue.length,
+    inFlightKeys: openverseInFlightRequests.size,
+  };
+}
 
 export function isOpenverseCooldownActive(now = Date.now()): boolean {
   return now < openverseCooldownUntil;
@@ -239,6 +266,7 @@ export function getMediaProvidersStatus(): MediaProviderStatus {
 
 export function resetMediaProviderCachesForTesting(): void {
   providerSearchCache.clear();
+  openverseInFlightRequests.clear();
   lastOpenverseRequestAt = 0;
   resetOpenverseCooldownForTesting();
 }
@@ -286,6 +314,45 @@ function isOpenverseTimeoutOrAbortError(err: unknown): boolean {
   return false;
 }
 
+async function acquireOpenverseSlot(): Promise<void> {
+  if (openverseActiveCount >= OPENVERSE_MAX_CONCURRENCY) {
+    await new Promise<void>((resolve) => {
+      openverseWaitQueue.push(resolve);
+    });
+  }
+  openverseActiveCount += 1;
+}
+
+function releaseOpenverseSlot(): void {
+  openverseActiveCount = Math.max(0, openverseActiveCount - 1);
+  const next = openverseWaitQueue.shift();
+  if (next) next();
+}
+
+async function waitForOpenversePacing(): Promise<boolean> {
+  let allowed = true;
+  const step = openversePacingChain.then(async () => {
+    if (isOpenverseCooldownActive()) {
+      allowed = false;
+      return;
+    }
+    if (lastOpenverseRequestAt > 0) {
+      const delay = Math.max(0, OPENVERSE_MIN_INTERVAL_MS - (Date.now() - lastOpenverseRequestAt));
+      if (delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      if (isOpenverseCooldownActive()) {
+        allowed = false;
+        return;
+      }
+    }
+    lastOpenverseRequestAt = Date.now();
+  });
+  openversePacingChain = step.then(() => undefined, () => undefined);
+  await step;
+  return allowed;
+}
+
 async function fetchOpenverseQueued(
   url: string,
   options: OpenverseServerOptions = {}
@@ -301,63 +368,53 @@ async function fetchOpenverseQueued(
       ? Math.floor(options.timeoutMs)
       : OPENVERSE_TIMEOUT_MS;
 
-  const task = openverseQueue.then(
-    async (): Promise<
-      { degraded: true; reason: string } | { degraded: false; response: SafeFetchResponse }
-    > => {
-      if (isOpenverseCooldownActive()) {
-        return { degraded: true, reason: 'cooldown actif' };
-      }
-
-      if (lastOpenverseRequestAt > 0) {
-        const delay = Math.max(0, 1000 - (Date.now() - lastOpenverseRequestAt));
-        if (delay > 0) {
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
-        if (isOpenverseCooldownActive()) {
-          return { degraded: true, reason: 'cooldown actif' };
-        }
-      }
-      lastOpenverseRequestAt = Date.now();
-
-      try {
-        const response = await fetchWithValidatedRedirects(url, {
-          timeoutMs: effectiveTimeoutMs,
-          perHopTimeoutMs: effectiveTimeoutMs,
-          maxBytes: 2 * 1024 * 1024,
-          maxRedirects: 5,
-          allowedPorts: [443],
-          allowedHosts: ['api.openverse.org'],
-          headers: {
-            'User-Agent': 'AINewsStudio/1.0 (contact@example.com)',
-            Accept: 'application/json',
-          },
-          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-          ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
-        });
-
-        if (response.status === 429 || response.status >= 500) {
-          const reason = `HTTP ${response.status}`;
-          activateOpenverseCooldown(reason);
-          return { degraded: true, reason };
-        }
-
-        return { degraded: false, response };
-      } catch (err) {
-        if (isOpenverseTimeoutOrAbortError(err)) {
-          const reason =
-            err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')
-              ? err.name
-              : 'TimeoutError';
-          activateOpenverseCooldown(reason);
-          return { degraded: true, reason };
-        }
-        throw err;
-      }
+  await acquireOpenverseSlot();
+  try {
+    if (isOpenverseCooldownActive()) {
+      return { degraded: true, reason: 'cooldown actif' };
     }
-  );
-  openverseQueue = task.then(() => undefined, () => undefined);
-  return task;
+    const pacedOk = await waitForOpenversePacing();
+    if (!pacedOk || isOpenverseCooldownActive()) {
+      return { degraded: true, reason: 'cooldown actif' };
+    }
+
+    try {
+      const response = await fetchWithValidatedRedirects(url, {
+        timeoutMs: effectiveTimeoutMs,
+        perHopTimeoutMs: effectiveTimeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        maxRedirects: 5,
+        allowedPorts: [443],
+        allowedHosts: ['api.openverse.org'],
+        headers: {
+          'User-Agent': 'AINewsStudio/1.0 (contact@example.com)',
+          Accept: 'application/json',
+        },
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+      });
+
+      if (response.status === 429 || response.status >= 500) {
+        const reason = `HTTP ${response.status}`;
+        activateOpenverseCooldown(reason);
+        return { degraded: true, reason };
+      }
+
+      return { degraded: false, response };
+    } catch (err) {
+      if (isOpenverseTimeoutOrAbortError(err)) {
+        const reason =
+          err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')
+            ? err.name
+            : 'TimeoutError';
+        activateOpenverseCooldown(reason);
+        return { degraded: true, reason };
+      }
+      throw err;
+    }
+  } finally {
+    releaseOpenverseSlot();
+  }
 }
 
 export function cleanWikimediaHtml(htmlStr: string): string {
@@ -581,16 +638,10 @@ export async function searchOpenverseServer(
   query: string,
   limit = 5,
   options: OpenverseServerOptions = {}
-): Promise<{
-  ok: boolean;
-  degraded?: boolean;
-  items: NormalizedMediaItem[];
-  results?: NormalizedMediaItem[];
-  status?: number;
-  error?: string;
-}> {
+): Promise<OpenverseSearchResult> {
   const safeLimit = Math.min(20, Math.max(1, limit));
-  const cacheKey = `openverse::${safeLimit}::${query.toLowerCase()}`;
+  const normalizedQuery = query.trim().replace(/\s+/g, ' ').toLowerCase();
+  const cacheKey = `openverse::${safeLimit}::${normalizedQuery}`;
   const cached = getCachedProviderResults(cacheKey);
   if (cached) {
     return { ok: true, items: cached, results: cached };
@@ -607,7 +658,14 @@ export async function searchOpenverseServer(
     };
   }
 
+  // Deduplicate identical concurrent Openverse requests
+  const inFlight = openverseInFlightRequests.get(cacheKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
   const endpoint = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&license=cc0,pdm,by&license_type=commercial,modification&page_size=${safeLimit}&filter_dead=true`;
+  const runRequest = (async (): Promise<OpenverseSearchResult> => {
   let queuedResult: Awaited<ReturnType<typeof fetchOpenverseQueued>>;
   try {
     queuedResult = await fetchOpenverseQueued(endpoint, options);
@@ -725,8 +783,22 @@ export async function searchOpenverseServer(
     })
     .sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
 
-  setCachedProviderResults(cacheKey, items);
+  setCachedProviderResults(
+    cacheKey,
+    items,
+    items.length > 0 ? PROVIDER_CACHE_TTL_MS : OPENVERSE_NEGATIVE_CACHE_TTL_MS
+  );
   return { ok: true, items, results: items };
+  })();
+
+  openverseInFlightRequests.set(cacheKey, runRequest);
+  try {
+    return await runRequest;
+  } finally {
+    if (openverseInFlightRequests.get(cacheKey) === runRequest) {
+      openverseInFlightRequests.delete(cacheKey);
+    }
+  }
 }
 
 function mapWikimediaPageToMediaItem(

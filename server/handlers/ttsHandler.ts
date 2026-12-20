@@ -1,9 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { URL } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import type {
   SegmentAudioAlignment,
@@ -85,17 +87,39 @@ export class EdgeTtsCircuitOpenError extends Error {
   }
 }
 
+export type EdgeTtsFailureStage =
+  | 'dns'
+  | 'tcp'
+  | 'tls'
+  | 'ws_upgrade'
+  | 'timeout'
+  | 'protocol'
+  | 'unknown';
+
+export interface TtsEngineErrorDetail {
+  code: string;
+  summary: string;
+}
+
 export class TtsUnavailableError extends Error {
   readonly code = 'TTS_UNAVAILABLE';
   readonly statusCode = 503;
   readonly degraded = true;
   readonly edgeCircuitOpen: boolean;
   readonly kokoroAvailable = false;
+  readonly edgeError?: TtsEngineErrorDetail;
+  readonly kokoroError?: TtsEngineErrorDetail;
 
-  constructor(message: string, edgeCircuitOpen: boolean) {
+  constructor(
+    message: string,
+    edgeCircuitOpen: boolean,
+    details: { edgeError?: TtsEngineErrorDetail; kokoroError?: TtsEngineErrorDetail } = {}
+  ) {
     super(message);
     this.name = 'TtsUnavailableError';
     this.edgeCircuitOpen = edgeCircuitOpen;
+    this.edgeError = details.edgeError;
+    this.kokoroError = details.kokoroError;
   }
 }
 
@@ -349,7 +373,10 @@ const ttsCache = new Map<string, TtsCacheEntry>();
 export const EDGE_TTS_COOLDOWN_MS = 60_000;
 export const EDGE_TTS_MAX_CONCURRENCY = 2;
 export const EDGE_TTS_RETRY_DELAY_MS = 300;
-export const EDGE_TTS_TIMEOUT_MS = 10_000;
+export const EDGE_TTS_TIMEOUT_MIN_MS = 3_000;
+export const EDGE_TTS_TIMEOUT_DEFAULT_MS = 15_000;
+export const EDGE_TTS_TIMEOUT_MAX_MS = 60_000;
+export const EDGE_TTS_TIMEOUT_MS = EDGE_TTS_TIMEOUT_DEFAULT_MS;
 export const EDGE_TTS_FAILURE_THRESHOLD = 2;
 
 export const KOKORO_COOLDOWN_MS = 60_000;
@@ -357,6 +384,9 @@ export const KOKORO_FAILURE_THRESHOLD = 2;
 export const KOKORO_PYTHON_TIMEOUT_MIN_MS = 5_000;
 export const KOKORO_PYTHON_TIMEOUT_DEFAULT_MS = 90_000;
 export const KOKORO_PYTHON_TIMEOUT_MAX_MS = 180_000;
+export const KOKORO_WARM_TIMEOUT_MIN_MS = 5_000;
+export const KOKORO_WARM_TIMEOUT_DEFAULT_MS = 30_000;
+export const KOKORO_WARM_TIMEOUT_MAX_MS = 120_000;
 export const KOKORO_STDERR_TAIL_MAX_CHARS = 500;
 
 const edgeCircuitState: {
@@ -389,6 +419,45 @@ const kokoroCircuitState: {
 
 let edgeActiveConnections = 0;
 const edgeWaitQueue: Array<() => void> = [];
+
+let kokoroActiveCount = 0;
+let kokoroMaxObservedActive = 0;
+const kokoroWaitQueue: Array<() => void> = [];
+
+export function getKokoroConcurrencyStats(): {
+  active: number;
+  queued: number;
+  maxObservedActive: number;
+} {
+  return {
+    active: kokoroActiveCount,
+    queued: kokoroWaitQueue.length,
+    maxObservedActive: kokoroMaxObservedActive,
+  };
+}
+
+export function resetKokoroConcurrencyStatsForTesting(): void {
+  kokoroMaxObservedActive = 0;
+}
+
+async function runWithKokoroMutex<T>(fn: () => Promise<T>): Promise<T> {
+  if (kokoroActiveCount >= 1) {
+    await new Promise<void>((resolve) => {
+      kokoroWaitQueue.push(resolve);
+    });
+  }
+  kokoroActiveCount += 1;
+  if (kokoroActiveCount > kokoroMaxObservedActive) {
+    kokoroMaxObservedActive = kokoroActiveCount;
+  }
+  try {
+    return await fn();
+  } finally {
+    kokoroActiveCount -= 1;
+    const next = kokoroWaitQueue.shift();
+    if (next) next();
+  }
+}
 
 export function resetTtsCacheForTesting(): void {
   ttsCache.clear();
@@ -587,6 +656,117 @@ function extractErrorDetails(err: unknown): string {
   return parts.join(' ');
 }
 
+function clampEdgeTimeoutMs(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return EDGE_TTS_TIMEOUT_DEFAULT_MS;
+  }
+  return Math.min(
+    EDGE_TTS_TIMEOUT_MAX_MS,
+    Math.max(EDGE_TTS_TIMEOUT_MIN_MS, Math.round(value))
+  );
+}
+
+export function resolveEdgeTtsTimeoutMs(
+  rawValue = process.env.EDGE_TTS_TIMEOUT_MS
+): number {
+  if (!rawValue || !rawValue.trim()) {
+    return EDGE_TTS_TIMEOUT_DEFAULT_MS;
+  }
+  const parsed = Number(rawValue.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return EDGE_TTS_TIMEOUT_DEFAULT_MS;
+  }
+  return clampEdgeTimeoutMs(parsed);
+}
+
+function clampKokoroWarmTimeoutMs(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return KOKORO_WARM_TIMEOUT_DEFAULT_MS;
+  }
+  return Math.min(
+    KOKORO_WARM_TIMEOUT_MAX_MS,
+    Math.max(KOKORO_WARM_TIMEOUT_MIN_MS, Math.round(value))
+  );
+}
+
+export function resolveKokoroWarmTimeoutMs(
+  rawValue = process.env.KOKORO_WARM_TIMEOUT_MS
+): number {
+  if (!rawValue || !rawValue.trim()) {
+    return KOKORO_WARM_TIMEOUT_DEFAULT_MS;
+  }
+  const parsed = Number(rawValue.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return KOKORO_WARM_TIMEOUT_DEFAULT_MS;
+  }
+  return clampKokoroWarmTimeoutMs(parsed);
+}
+
+export function buildKokoroWorkerEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    HF_HUB_OFFLINE: baseEnv.HF_HUB_OFFLINE?.trim() || '1',
+    TRANSFORMERS_OFFLINE: baseEnv.TRANSFORMERS_OFFLINE?.trim() || '1',
+    HF_HUB_DISABLE_TELEMETRY: baseEnv.HF_HUB_DISABLE_TELEMETRY?.trim() || '1',
+    PYTHONUTF8: baseEnv.PYTHONUTF8?.trim() || '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUNBUFFERED: '1',
+  };
+}
+
+export function createEdgeTtsIpv4Agent(
+  options: { timeoutMs?: number } = {}
+): https.Agent {
+  const timeoutMs = options.timeoutMs ?? resolveEdgeTtsTimeoutMs();
+  const ipv4Lookup: typeof dns.lookup = ((
+    hostname: string,
+    lookupOptions: dns.LookupOptions | ((err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void),
+    callback?: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void
+  ) => {
+    if (typeof lookupOptions === 'function') {
+      return dns.lookup(hostname, { family: 4 }, lookupOptions);
+    }
+    const cb = callback!;
+    const merged: dns.LookupOptions = {
+      ...(lookupOptions || {}),
+      family: 4,
+    };
+    return dns.lookup(hostname, merged, cb);
+  }) as typeof dns.lookup;
+
+  return new https.Agent({
+    family: 4,
+    keepAlive: false,
+    timeout: timeoutMs,
+    lookup: ipv4Lookup,
+  });
+}
+
+export function classifyEdgeTtsFailureStage(err: unknown): EdgeTtsFailureStage {
+  const detail = extractErrorDetails(err);
+  if (/\b(?:ENOTFOUND|EAI_AGAIN|EAI_NONAME)\b|getaddrinfo/i.test(detail)) {
+    return 'dns';
+  }
+  if (/Unexpected server response:\s*\d{3}|statusCode/i.test(detail)) {
+    return 'ws_upgrade';
+  }
+  if (/\b(?:CERT_|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED|ERR_TLS|SSL)/i.test(detail)) {
+    return 'tls';
+  }
+  if (/\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE)\b|socket hang up/i.test(detail)) {
+    return 'tcp';
+  }
+  if (/\bETIMEDOUT\b|TimeoutError|connection timed out|timed out|timeout|AbortError/i.test(detail)) {
+    return 'timeout';
+  }
+  if (/closed before initialization|No audio data received|turn\.end|WebSocket error|protocol/i.test(detail)) {
+    return 'protocol';
+  }
+  return 'unknown';
+}
+
 export function classifyEdgeTtsError(err: unknown): EdgeTtsErrorKind {
   const detail = extractErrorDetails(err);
   if (/\b(?:ENOTFOUND|EAI_AGAIN)\b/i.test(detail)) {
@@ -659,12 +839,21 @@ async function runWithEdgeConcurrencyLimit<T>(
   }
 }
 
-function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function runWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout?: () => void
+): Promise<T> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     return promise;
   }
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
+      try {
+        onTimeout?.();
+      } catch {
+        // ignore cleanup errors on timeout
+      }
       const timeoutErr = new Error(`Edge TTS connection timed out (${timeoutMs} ms)`) as Error & {
         code?: string;
       };
@@ -701,7 +890,11 @@ function sleep(ms: number): Promise<void> {
 export async function executeEdgeTtsWithCircuitBreaker(
   cleanText: string,
   voice: string,
-  edgeFn: (cleanText: string, voice: string) => Promise<TtsCacheEntry>,
+  edgeFn: (
+    cleanText: string,
+    voice: string,
+    context?: { timeoutMs: number; onCleanupReady: (fn: () => void) => void }
+  ) => Promise<TtsCacheEntry>,
   options: {
     nowFn?: () => number;
     timeoutMs?: number;
@@ -711,7 +904,10 @@ export async function executeEdgeTtsWithCircuitBreaker(
   } = {}
 ): Promise<TtsCacheEntry> {
   const nowFn = options.nowFn || Date.now;
-  const timeoutMs = options.timeoutMs ?? EDGE_TTS_TIMEOUT_MS;
+  const timeoutMs =
+    options.timeoutMs !== undefined
+      ? clampEdgeTimeoutMs(options.timeoutMs)
+      : resolveEdgeTtsTimeoutMs();
   const retryDelayMs = options.retryDelayMs ?? EDGE_TTS_RETRY_DELAY_MS;
   const sleepFn = options.sleepImpl || sleep;
   const maxConcurrency = options.maxConcurrency ?? EDGE_TTS_MAX_CONCURRENCY;
@@ -729,14 +925,39 @@ export async function executeEdgeTtsWithCircuitBreaker(
 
     let attempt = 0;
     while (true) {
+      let cleanupFn: (() => void) | null = null;
+      const runCleanup = () => {
+        if (!cleanupFn) return;
+        const fn = cleanupFn;
+        cleanupFn = null;
+        try {
+          fn();
+        } catch {
+          // ignore socket cleanup error
+        }
+      };
       try {
-        const res = await runWithTimeout(edgeFn(cleanText, voice), timeoutMs);
+        const res = await runWithTimeout(
+          edgeFn(cleanText, voice, {
+            timeoutMs,
+            onCleanupReady: (fn) => {
+              cleanupFn = fn;
+            },
+          }),
+          timeoutMs,
+          runCleanup
+        );
         recordEdgeTtsSuccess();
         return res;
       } catch (err) {
+        runCleanup();
         const kind = classifyEdgeTtsError(err);
+        const stage = classifyEdgeTtsFailureStage(err);
         const reason = sanitizeLocalServiceError(err, []);
-        const { openedCircuit } = recordEdgeTtsFailure(kind, reason, nowFn());
+        const { openedCircuit } = recordEdgeTtsFailure(kind, `[${stage}] ${reason}`, nowFn());
+        console.warn(
+          `[TTS Handler] Edge TTS échec (stage=${stage}, kind=${kind}, timeoutMs=${timeoutMs}): ${reason}`
+        );
 
         if (kind === 'reset' && attempt === 0 && !openedCircuit) {
           attempt += 1;
@@ -1188,6 +1409,7 @@ export function runKokoroPythonSubprocess(
         shell: false,
         timeout: timeoutMs,
         maxBuffer: 25 * 1024 * 1024,
+        env: buildKokoroWorkerEnv(),
       },
       (error, stdout, stderr) => {
         const secretsToRedact = [pythonPath, tempPyScriptPath ?? undefined];
@@ -1301,6 +1523,386 @@ export function runKokoroPythonSubprocess(
   });
 }
 
+function resolveKokoroWorkerScriptPath(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const siblingScript = path.resolve(currentDir, '..', 'scripts', 'kokoro_worker.py');
+  if (fs.existsSync(siblingScript)) {
+    return siblingScript;
+  }
+  return path.resolve(process.cwd(), 'server', 'scripts', 'kokoro_worker.py');
+}
+
+function killProcessTreeBestEffort(pid: number | undefined, child?: ChildProcess | null): void {
+  if (child && !child.killed) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+  if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      const killer = execFile(
+        'taskkill',
+        ['/PID', String(pid), '/T', '/F'],
+        { shell: false, timeout: 5000 },
+        () => {
+          // ignore taskkill errors if process already exited
+        }
+      );
+      if (typeof killer.unref === 'function') {
+        killer.unref();
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+interface KokoroWorkerResponse {
+  id?: string | number | null;
+  ok?: boolean;
+  path?: string;
+  duration?: number;
+  sampleRate?: number;
+  error?: string;
+  kind?: string;
+}
+
+interface ActiveKokoroWorker {
+  pythonPath: string;
+  scriptPath: string;
+  child: ChildProcess;
+  warm: boolean;
+  stdoutBuffer: string;
+  stderrTail: string;
+  pending: {
+    id: string;
+    timer: NodeJS.Timeout;
+    resolve: (res: KokoroWorkerResponse) => void;
+    reject: (err: Error) => void;
+  } | null;
+  reqSeq: number;
+  closed: boolean;
+}
+
+let activeKokoroWorker: ActiveKokoroWorker | null = null;
+let kokoroExitHookRegistered = false;
+
+export function getKokoroWorkerStatus(): {
+  running: boolean;
+  warm: boolean;
+  pid: number | null;
+  active: number;
+  queued: number;
+  maxObservedActive: number;
+} {
+  return {
+    running: Boolean(activeKokoroWorker && !activeKokoroWorker.closed),
+    warm: Boolean(activeKokoroWorker && !activeKokoroWorker.closed && activeKokoroWorker.warm),
+    pid: activeKokoroWorker?.child.pid ?? null,
+    active: kokoroActiveCount,
+    queued: kokoroWaitQueue.length,
+    maxObservedActive: kokoroMaxObservedActive,
+  };
+}
+
+function rejectPendingWorkerRequest(worker: ActiveKokoroWorker, err: Error): void {
+  const pending = worker.pending;
+  if (!pending) return;
+  worker.pending = null;
+  clearTimeout(pending.timer);
+  pending.reject(err);
+}
+
+function destroyKokoroWorker(worker: ActiveKokoroWorker | null, reason = 'worker terminated'): void {
+  if (!worker || worker.closed) return;
+  worker.closed = true;
+  if (activeKokoroWorker === worker) {
+    activeKokoroWorker = null;
+  }
+  const pid = worker.child.pid;
+  try {
+    if (worker.child.stdin && !worker.child.stdin.destroyed) {
+      worker.child.stdin.write(JSON.stringify({ cmd: 'shutdown' }) + '\n');
+      worker.child.stdin.end();
+    }
+  } catch {
+    // ignore broken pipe on shutdown
+  }
+  rejectPendingWorkerRequest(
+    worker,
+    new KokoroSubprocessError(`Sous-processus Kokoro interrompu : ${reason}`, {
+      code: null,
+      exitCode: worker.child.exitCode,
+      signal: worker.child.signalCode,
+      killed: true,
+      stderrTail: worker.stderrTail,
+      kind: 'timeout',
+    })
+  );
+  killProcessTreeBestEffort(pid, worker.child);
+}
+
+function ensureKokoroExitHook(): void {
+  if (kokoroExitHookRegistered) return;
+  kokoroExitHookRegistered = true;
+  process.once('exit', () => {
+    destroyKokoroWorker(activeKokoroWorker, 'process exit');
+  });
+}
+
+export async function shutdownKokoroWorkerForTesting(): Promise<void> {
+  const worker = activeKokoroWorker;
+  if (!worker) return;
+  await new Promise<void>((resolve) => {
+    const done = () => resolve();
+    worker.child.once('exit', done);
+    worker.child.once('close', done);
+    destroyKokoroWorker(worker, 'test shutdown');
+    const guard = setTimeout(done, 800);
+    if (typeof guard.unref === 'function') guard.unref();
+  });
+}
+
+function spawnPersistentKokoroWorker(pythonPath: string, scriptPath: string): ActiveKokoroWorker {
+  ensureKokoroExitHook();
+  const isWindowsBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(pythonPath);
+  const command = isWindowsBatch ? process.env.ComSpec || 'cmd.exe' : pythonPath;
+  const args = isWindowsBatch ? ['/d', '/c', pythonPath, scriptPath] : [scriptPath];
+
+  const child = spawn(command, args, {
+    shell: false,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: buildKokoroWorkerEnv(),
+  });
+  if (typeof child.unref === 'function') {
+    child.unref();
+  }
+
+  const worker: ActiveKokoroWorker = {
+    pythonPath,
+    scriptPath,
+    child,
+    warm: false,
+    stdoutBuffer: '',
+    stderrTail: '',
+    pending: null,
+    reqSeq: 0,
+    closed: false,
+  };
+
+  child.stdin?.on('error', () => {
+    // ignore EPIPE if Python exits immediately
+  });
+
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    const sanitized = sanitizeLocalServiceError(text, [pythonPath, scriptPath]);
+    const combined = (worker.stderrTail + sanitized).trim();
+    worker.stderrTail =
+      combined.length > KOKORO_STDERR_TAIL_MAX_CHARS
+        ? combined.slice(-KOKORO_STDERR_TAIL_MAX_CHARS)
+        : combined;
+  });
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    worker.stdoutBuffer += chunk.toString('utf8');
+    let newlineIdx = worker.stdoutBuffer.indexOf('\n');
+    while (newlineIdx !== -1) {
+      const line = worker.stdoutBuffer.slice(0, newlineIdx).trim();
+      worker.stdoutBuffer = worker.stdoutBuffer.slice(newlineIdx + 1);
+      newlineIdx = worker.stdoutBuffer.indexOf('\n');
+      if (!line) continue;
+      let parsed: KokoroWorkerResponse;
+      try {
+        parsed = JSON.parse(line) as KokoroWorkerResponse;
+      } catch {
+        continue;
+      }
+      const pending = worker.pending;
+      if (pending && (parsed.id === undefined || parsed.id === null || String(parsed.id) === pending.id)) {
+        worker.pending = null;
+        clearTimeout(pending.timer);
+        pending.resolve(parsed);
+      }
+    }
+  });
+
+  child.on('error', (err: NodeJS.ErrnoException) => {
+    worker.closed = true;
+    if (activeKokoroWorker === worker) activeKokoroWorker = null;
+    const isEnoent = err.code === 'ENOENT';
+    const detail = isEnoent
+      ? 'exécutable Python introuvable (ENOENT)'
+      : sanitizeLocalServiceError(err, [pythonPath, scriptPath]);
+    rejectPendingWorkerRequest(
+      worker,
+      new KokoroSubprocessError(`Sous-processus Kokoro échoué (${detail})`, {
+        code: err.code || null,
+        exitCode: null,
+        signal: null,
+        killed: false,
+        stderrTail: worker.stderrTail,
+        kind: isEnoent ? 'enoent' : 'crash',
+      })
+    );
+  });
+
+  child.on('exit', (exitCode, signal) => {
+    const wasClosed = worker.closed;
+    worker.closed = true;
+    if (activeKokoroWorker === worker) activeKokoroWorker = null;
+    if (worker.pending) {
+      const stderr = worker.stderrTail;
+      const missingModule =
+        /ModuleNotFoundError[^\n]*\bkokoro\b|No module named ['"]?kokoro['"]?|ImportError:[^\n]*\bkokoro\b/i.test(
+          stderr
+        );
+      const missingEspeak = /espeak(?:-ng)?/i.test(stderr);
+      const kind: KokoroErrorKind = missingModule
+        ? 'missing_module'
+        : wasClosed || signal === 'SIGTERM' || signal === 'SIGKILL'
+          ? 'timeout'
+          : 'crash';
+      const detail = missingEspeak
+        ? 'espeak-ng introuvable ou indisponible'
+        : missingModule
+          ? 'ModuleNotFoundError: module kokoro introuvable'
+          : stderr || `exitCode=${exitCode ?? 'null'}, signal=${signal ?? 'null'}`;
+      rejectPendingWorkerRequest(
+        worker,
+        new KokoroSubprocessError(`Sous-processus Kokoro arrêté : ${detail}`, {
+          code: null,
+          exitCode: exitCode ?? null,
+          signal: signal ?? null,
+          killed: wasClosed,
+          stderrTail: stderr,
+          kind,
+        })
+      );
+    }
+  });
+
+  activeKokoroWorker = worker;
+  return worker;
+}
+
+export async function runKokoroWorkerRequest(
+  pythonPath: string,
+  text: string,
+  voice: string,
+  options: { timeoutMs?: number; warmTimeoutMs?: number } = {}
+): Promise<Buffer> {
+  const scriptPath = resolveKokoroWorkerScriptPath();
+  if (!fs.existsSync(scriptPath)) {
+    return runKokoroPythonSubprocess(pythonPath, text, voice, {
+      timeoutMs: options.timeoutMs,
+    });
+  }
+
+  let worker = activeKokoroWorker;
+  if (!worker || worker.closed || worker.pythonPath !== pythonPath || worker.scriptPath !== scriptPath) {
+    if (worker) {
+      destroyKokoroWorker(worker, 'worker config changed');
+    }
+    worker = spawnPersistentKokoroWorker(pythonPath, scriptPath);
+  }
+
+  const isWarm = worker.warm;
+  const timeoutMs = isWarm
+    ? options.warmTimeoutMs !== undefined
+      ? clampKokoroWarmTimeoutMs(options.warmTimeoutMs)
+      : resolveKokoroWarmTimeoutMs()
+    : options.timeoutMs !== undefined
+      ? clampKokoroTimeoutMs(options.timeoutMs)
+      : resolveKokoroPythonTimeoutMs();
+
+  worker.reqSeq += 1;
+  const reqId = String(worker.reqSeq);
+  const normalizedVoice = normalizeKokoroVoiceId(voice);
+
+  const response = await new Promise<KokoroWorkerResponse>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      destroyKokoroWorker(worker, `délai dépassé (${timeoutMs} ms, warm=${isWarm})`);
+      reject(
+        new KokoroSubprocessError(
+          `Sous-processus Kokoro échoué (killed=true, timeoutMs=${timeoutMs}, warm=${isWarm}) : délai dépassé (${timeoutMs} ms)`,
+          {
+            code: 'ETIMEDOUT',
+            exitCode: null,
+            signal: 'SIGTERM',
+            killed: true,
+            stderrTail: worker!.stderrTail,
+            kind: 'timeout',
+          }
+        )
+      );
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    worker!.pending = { id: reqId, timer, resolve, reject };
+    try {
+      worker!.child.stdin?.write(
+        JSON.stringify({ id: reqId, text, voice: normalizedVoice, lang_code: 'f', speed: 1.0 }) + '\n'
+      );
+    } catch (writeErr) {
+      worker!.pending = null;
+      clearTimeout(timer);
+      reject(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+    }
+  });
+
+  if (!response.ok) {
+    const rawKind = String(response.kind || 'crash');
+    const kind: KokoroErrorKind =
+      rawKind === 'missing_module'
+        ? 'missing_module'
+        : rawKind === 'timeout'
+          ? 'timeout'
+          : 'crash';
+    const detail = sanitizeLocalServiceError(
+      response.error || 'échec du worker Kokoro',
+      [pythonPath, scriptPath]
+    );
+    throw new KokoroSubprocessError(`Sous-processus Kokoro échoué (${detail})`, {
+      code: null,
+      exitCode: null,
+      signal: null,
+      killed: false,
+      stderrTail: worker.stderrTail,
+      kind,
+    });
+  }
+
+  worker.warm = true;
+  if (!response.path || typeof response.path !== 'string') {
+    throw new TtsInvalidAudioError('chemin WAV Kokoro manquant');
+  }
+
+  // Confine worker temp WAV path strictly inside os.tmpdir()
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const resolvedWav = path.resolve(response.path);
+  const tmpPrefix = resolvedTmp.endsWith(path.sep) ? resolvedTmp : `${resolvedTmp}${path.sep}`;
+  const isInsideTmp =
+    process.platform === 'win32'
+      ? resolvedWav.toLowerCase().startsWith(tmpPrefix.toLowerCase())
+      : resolvedWav.startsWith(tmpPrefix);
+  if (!isInsideTmp) {
+    throw new TtsInvalidAudioError('chemin WAV Kokoro hors dossier temporaire');
+  }
+
+  try {
+    return await fs.promises.readFile(resolvedWav);
+  } finally {
+    fs.promises.rm(resolvedWav, { force: true }).catch(() => {
+      // ignore temp WAV cleanup error
+    });
+  }
+}
+
 async function synthesizeWithKokoro(
   cleanText: string,
   requestedVoice: string,
@@ -1408,43 +2010,50 @@ async function synthesizeWithKokoro(
   }
 
   if (pythonPath) {
-    try {
-      const wavBuffer = options.pythonRunner
-        ? await options.pythonRunner(pythonPath, cleanText, voice)
-        : await runKokoroPythonSubprocess(pythonPath, cleanText, voice, {
-            timeoutMs: options.pythonTimeoutMs,
-          });
-      const audioCheck = validateAndDetectAudioPayload(wavBuffer);
-      if (!audioCheck.ok || !audioCheck.mimeType) {
-        throw new TtsInvalidAudioError(audioCheck.reason || 'flux Kokoro Python invalide');
+    return runWithKokoroMutex(async () => {
+      // Re-check circuit breaker AFTER acquiring the mutex so queued callers fail fast
+      const slotNow = nowFn();
+      if (slotNow < kokoroCircuitState.openUntil) {
+        throw new KokoroCircuitOpenError(kokoroCircuitState.openUntil - slotNow);
       }
-      const detectedMime = audioCheck.mimeType;
-      const parsedDuration = detectedMime === 'audio/wav' ? parseWavDurationSeconds(wavBuffer) : 0;
-      const durationSec =
-        parsedDuration > 0
-          ? parsedDuration
-          : Math.max(1, Math.round((wavBuffer.length / (detectedMime === 'audio/wav' ? 48000 : 6000)) * 100) / 100);
-      const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
+      try {
+        const wavBuffer = options.pythonRunner
+          ? await options.pythonRunner(pythonPath, cleanText, voice)
+          : await runKokoroWorkerRequest(pythonPath, cleanText, voice, {
+              timeoutMs: options.pythonTimeoutMs,
+            });
+        const audioCheck = validateAndDetectAudioPayload(wavBuffer);
+        if (!audioCheck.ok || !audioCheck.mimeType) {
+          throw new TtsInvalidAudioError(audioCheck.reason || 'flux Kokoro Python invalide');
+        }
+        const detectedMime = audioCheck.mimeType;
+        const parsedDuration = detectedMime === 'audio/wav' ? parseWavDurationSeconds(wavBuffer) : 0;
+        const durationSec =
+          parsedDuration > 0
+            ? parsedDuration
+            : Math.max(1, Math.round((wavBuffer.length / (detectedMime === 'audio/wav' ? 48000 : 6000)) * 100) / 100);
+        const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
 
-      recordKokoroSuccess();
-      return {
-        audioBase64: `data:${detectedMime};base64,${wavBuffer.toString('base64')}`,
-        durationSec: estimated.alignment.audioDuration,
-        words: estimated.words,
-        wordTimings: estimated.wordTimings,
-        alignment: estimated.alignment,
-        mimeType: detectedMime,
-        voice,
-        providerUsed: 'kokoro',
-        engineUsed: 'kokoro',
-        fallbackUsed: false,
-      };
-    } catch (err) {
-      const kind = classifyKokoroError(err);
-      const reason = sanitizeLocalServiceError(err, [ttsUrl, pythonPath]);
-      recordKokoroFailure(kind, reason, nowFn());
-      throw err;
-    }
+        recordKokoroSuccess();
+        return {
+          audioBase64: `data:${detectedMime};base64,${wavBuffer.toString('base64')}`,
+          durationSec: estimated.alignment.audioDuration,
+          words: estimated.words,
+          wordTimings: estimated.wordTimings,
+          alignment: estimated.alignment,
+          mimeType: detectedMime,
+          voice,
+          providerUsed: 'kokoro',
+          engineUsed: 'kokoro',
+          fallbackUsed: false,
+        };
+      } catch (err) {
+        const kind = classifyKokoroError(err);
+        const reason = sanitizeLocalServiceError(err, [ttsUrl, pythonPath]);
+        recordKokoroFailure(kind, reason, nowFn());
+        throw err;
+      }
+    });
   }
 
   throw new Error('Aucun moteur local Kokoro-82M configuré.');
@@ -1452,16 +2061,55 @@ async function synthesizeWithKokoro(
 
 async function synthesizeWithEdgeTts(
   cleanText: string,
-  voice: string
+  voice: string,
+  context?: { timeoutMs: number; onCleanupReady: (fn: () => void) => void }
 ): Promise<TtsCacheEntry> {
   const effectiveEdgeVoice = normalizeEdgeVoiceId(voice);
-  const tts = new MsEdgeTTS();
-  await tts.setMetadata(effectiveEdgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3, {
-    wordBoundaryEnabled: true,
-    sentenceBoundaryEnabled: true,
+  const timeoutMs = context?.timeoutMs ?? resolveEdgeTtsTimeoutMs();
+  const ipv4Agent = createEdgeTtsIpv4Agent({ timeoutMs });
+  const tts = new MsEdgeTTS({
+    agent: ipv4Agent,
+    connectionTimeoutMs: timeoutMs,
+    synthesisTimeoutMs: Math.max(timeoutMs, 30_000),
   });
+  let audioStreamRef: NodeJS.ReadableStream | null = null;
+  let metadataStreamRef: NodeJS.ReadableStream | null = null;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      (audioStreamRef as { destroy?: () => void } | null)?.destroy?.();
+    } catch {
+      // ignore
+    }
+    try {
+      (metadataStreamRef as { destroy?: () => void } | null)?.destroy?.();
+    } catch {
+      // ignore
+    }
+    try {
+      tts.close();
+    } catch {
+      // ignore
+    }
+    try {
+      ipv4Agent.destroy();
+    } catch {
+      // ignore
+    }
+  };
+  context?.onCleanupReady(cleanup);
 
-  const resStream = await tts.toStream(cleanText);
+  try {
+    await tts.setMetadata(effectiveEdgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3, {
+      wordBoundaryEnabled: true,
+      sentenceBoundaryEnabled: true,
+    });
+
+    const resStream = await tts.toStream(cleanText);
+    audioStreamRef = resStream.audioStream;
+    metadataStreamRef = resStream.metadataStream || null;
   const audioChunks: Buffer[] = [];
   const rawBoundaries: RawEdgeWordBoundary[] = [];
   let maxTimeSec = 0;
@@ -1535,18 +2183,21 @@ async function synthesizeWithEdgeTts(
     audioDuration: resolvedDuration,
   });
 
-  return {
-    audioBase64,
-    durationSec: alignment.audioDuration,
-    words,
-    wordTimings,
-    alignment,
-    mimeType,
-    voice: effectiveEdgeVoice,
-    providerUsed: 'msedge-tts',
-    engineUsed: 'edge',
-    fallbackUsed: false,
-  };
+    return {
+      audioBase64,
+      durationSec: alignment.audioDuration,
+      words,
+      wordTimings,
+      alignment,
+      mimeType,
+      voice: effectiveEdgeVoice,
+      providerUsed: 'msedge-tts',
+      engineUsed: 'edge',
+      fallbackUsed: false,
+    };
+  } finally {
+    cleanup();
+  }
 }
 
 export async function synthesizeSpeechServer(options: {
@@ -1665,9 +2316,23 @@ export async function synthesizeSpeechServer(options: {
       } catch (edgeErr) {
         const edgeOpen =
           edgeErr instanceof EdgeTtsCircuitOpenError || isEdgeTtsCircuitOpen(nowFn());
+        const edgeCode =
+          edgeErr instanceof EdgeTtsCircuitOpenError
+            ? edgeErr.code
+            : classifyEdgeTtsFailureStage(edgeErr).toUpperCase();
+        const edgeSummary = sanitizeLocalServiceError(edgeErr, [ttsUrl, pythonPath]);
+        const kokoroCode =
+          kokoroErr instanceof KokoroCircuitOpenError
+            ? kokoroErr.code
+            : classifyKokoroError(kokoroErr).toUpperCase();
+        const kokoroSummary = sanitizeLocalServiceError(kokoroErr, [ttsUrl, pythonPath]);
         throw new TtsUnavailableError(
-          'Synthèse vocale indisponible : Kokoro-82M local et Edge TTS sont tous deux inaccessibles.',
-          edgeOpen
+          `Synthèse vocale indisponible : Kokoro-82M (${kokoroCode}) et Edge TTS (${edgeCode}) sont tous deux inaccessibles.`,
+          edgeOpen,
+          {
+            edgeError: { code: edgeCode, summary: edgeSummary },
+            kokoroError: { code: kokoroCode, summary: kokoroSummary },
+          }
         );
       }
     }
@@ -1710,6 +2375,14 @@ export async function synthesizeSpeechServer(options: {
           edgeErr instanceof EdgeTtsCircuitOpenError
             ? edgeErr.message
             : sanitizeLocalServiceError(edgeErr, [ttsUrl, pythonPath]);
+        const edgeCode =
+          edgeErr instanceof EdgeTtsCircuitOpenError
+            ? edgeErr.code
+            : classifyEdgeTtsFailureStage(edgeErr).toUpperCase();
+        const kokoroCode =
+          kokoroErr instanceof KokoroCircuitOpenError
+            ? kokoroErr.code
+            : classifyKokoroError(kokoroErr).toUpperCase();
         if (
           !(edgeErr instanceof EdgeTtsCircuitOpenError) &&
           !(kokoroErr instanceof KokoroCircuitOpenError)
@@ -1720,9 +2393,13 @@ export async function synthesizeSpeechServer(options: {
         }
         throw new TtsUnavailableError(
           circuitOpen
-            ? 'Synthèse vocale indisponible (circuit Edge TTS ouvert 60 s et Kokoro-82M local indisponible).'
-            : 'Synthèse vocale indisponible : Edge TTS inaccessible et moteur local Kokoro-82M non configuré.',
-          circuitOpen
+            ? `Synthèse vocale indisponible : circuit Edge TTS ouvert (${edgeCode}) et Kokoro-82M local indisponible (${kokoroCode}).`
+            : `Synthèse vocale indisponible : Edge TTS inaccessible (${edgeCode}) et Kokoro-82M local indisponible (${kokoroCode}).`,
+          circuitOpen,
+          {
+            edgeError: { code: edgeCode, summary: safeEdge },
+            kokoroError: { code: kokoroCode, summary: safeKokoro },
+          }
         );
       }
     }
@@ -1780,6 +2457,7 @@ export async function handleTtsRequest(
           consecutiveFailures: kokoroCircuit.consecutiveFailures,
           lastErrorKind: kokoroCircuit.lastErrorKind,
         },
+        kokoroWorker: getKokoroWorkerStatus(),
       })
     );
     return true;
@@ -1887,6 +2565,8 @@ export async function handleTtsRequest(
             error: err.message,
             edgeCircuitOpen: err.edgeCircuitOpen,
             kokoroAvailable: false,
+            ...(err.edgeError ? { edgeError: err.edgeError } : {}),
+            ...(err.kokoroError ? { kokoroError: err.kokoroError } : {}),
           })
         );
         return true;

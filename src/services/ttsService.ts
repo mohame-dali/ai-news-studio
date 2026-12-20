@@ -67,20 +67,35 @@ export interface TtsSpeechData {
   edgeCircuitOpen?: boolean;
 }
 
+export interface TtsEngineErrorDetail {
+  code: string;
+  summary: string;
+}
+
 export class TtsUnavailableError extends Error {
   readonly degraded: boolean;
   readonly edgeCircuitOpen: boolean;
   readonly code?: string;
+  readonly edgeError?: TtsEngineErrorDetail;
+  readonly kokoroError?: TtsEngineErrorDetail;
 
   constructor(
     message: string,
-    options: { degraded?: boolean; edgeCircuitOpen?: boolean; code?: string } = {}
+    options: {
+      degraded?: boolean;
+      edgeCircuitOpen?: boolean;
+      code?: string;
+      edgeError?: TtsEngineErrorDetail;
+      kokoroError?: TtsEngineErrorDetail;
+    } = {}
   ) {
     super(message);
     this.name = "TtsUnavailableError";
     this.degraded = options.degraded ?? true;
     this.edgeCircuitOpen = options.edgeCircuitOpen ?? false;
     this.code = options.code;
+    this.edgeError = options.edgeError;
+    this.kokoroError = options.kokoroError;
   }
 }
 
@@ -198,6 +213,63 @@ const pendingRequests = new Map<string, Promise<TtsSpeechData>>();
 const clientAudioBufferCache = new Map<string, AudioBuffer>();
 let sharedDecodeAudioCtx: AudioContext | null = null;
 
+// Client-side degraded-mode gate: when Edge TTS circuit is open (local Kokoro fallback),
+// cap concurrent outbound /api/tts requests to 1 to avoid stampeding local synthesis.
+const CLIENT_DEGRADED_COOLDOWN_MS = 60_000;
+let clientEdgeCircuitOpenUntil = 0;
+let clientDegradedActive = 0;
+let clientDegradedMaxObserved = 0;
+const clientDegradedQueue: Array<() => void> = [];
+
+export function isClientTtsDegraded(now = Date.now()): boolean {
+  return now < clientEdgeCircuitOpenUntil;
+}
+
+export function getClientTtsDegradedStats(): {
+  degraded: boolean;
+  openUntil: number;
+  active: number;
+  queued: number;
+  maxObserved: number;
+} {
+  return {
+    degraded: isClientTtsDegraded(),
+    openUntil: clientEdgeCircuitOpenUntil,
+    active: clientDegradedActive,
+    queued: clientDegradedQueue.length,
+    maxObserved: clientDegradedMaxObserved,
+  };
+}
+
+export function resetClientTtsDegradedStateForTesting(): void {
+  clientEdgeCircuitOpenUntil = 0;
+  clientDegradedActive = 0;
+  clientDegradedMaxObserved = 0;
+  clientDegradedQueue.length = 0;
+}
+
+async function runWithClientDegradedLimit<T>(fn: () => Promise<T>): Promise<T> {
+  if (!isClientTtsDegraded()) {
+    return fn();
+  }
+  if (clientDegradedActive >= 1) {
+    await new Promise<void>((resolve) => {
+      clientDegradedQueue.push(resolve);
+    });
+  }
+  clientDegradedActive += 1;
+  if (clientDegradedActive > clientDegradedMaxObserved) {
+    clientDegradedMaxObserved = clientDegradedActive;
+  }
+  try {
+    return await fn();
+  } finally {
+    clientDegradedActive -= 1;
+    const next = clientDegradedQueue.shift();
+    if (next) next();
+  }
+}
+
 function getSharedDecodeAudioContext(): AudioContext | null {
   if (typeof window === "undefined") return null;
   if (sharedDecodeAudioCtx && sharedDecodeAudioCtx.state !== "closed") {
@@ -220,6 +292,7 @@ export function clearClientTtsCaches(): void {
   clientTtsCache.clear();
   pendingRequests.clear();
   clientAudioBufferCache.clear();
+  resetClientTtsDegradedStateForTesting();
 }
 
 export function getTtsCacheKey(text: string, voice = DEFAULT_FRENCH_TTS_VOICE): string {
@@ -332,7 +405,7 @@ export async function fetchEdgeTts(
     return awaitWithAbortSignal(pendingRequests.get(cacheKey)!, signal);
   }
 
-  const requestPromise = (async () => {
+  const requestPromise = runWithClientDegradedLimit(async () => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     const onExternalAbort = () => controller.abort();
@@ -358,11 +431,16 @@ export async function fetchEdgeTts(
           degraded?: boolean;
           edgeCircuitOpen?: boolean;
           code?: string;
+          edgeError?: TtsEngineErrorDetail;
+          kokoroError?: TtsEngineErrorDetail;
         } | null = null;
         try {
           errorPayload = await response.json();
         } catch {
           errorPayload = null;
+        }
+        if (errorPayload?.edgeCircuitOpen) {
+          clientEdgeCircuitOpenUntil = Date.now() + CLIENT_DEGRADED_COOLDOWN_MS;
         }
         if (response.status === 503 || errorPayload?.degraded) {
           throw new TtsUnavailableError(
@@ -372,21 +450,32 @@ export async function fetchEdgeTts(
               degraded: true,
               edgeCircuitOpen: Boolean(errorPayload?.edgeCircuitOpen),
               code: errorPayload?.code,
+              edgeError: errorPayload?.edgeError,
+              kokoroError: errorPayload?.kokoroError,
             }
           );
         }
-        if (response.status === 502 && errorPayload?.error) {
+        if (errorPayload?.error) {
           throw new TtsUnavailableError(errorPayload.error, {
-            degraded: true,
-            code: errorPayload.code || "TTS_INVALID_AUDIO",
+            degraded: response.status >= 500,
+            code: errorPayload.code || (response.status === 502 ? "TTS_INVALID_AUDIO" : `HTTP_${response.status}`),
+            edgeError: errorPayload.edgeError,
+            kokoroError: errorPayload.kokoroError,
           });
         }
-        throw new Error(`HTTP ${response.status}`);
+        throw new Error(`Erreur serveur TTS (HTTP ${response.status}).`);
       }
 
       const data = await response.json();
       if (!data.success) {
-        throw new Error(data.error || "Réponse TTS invalide");
+        throw new TtsUnavailableError(data.error || "Réponse TTS invalide.", {
+          degraded: Boolean(data.degraded),
+          edgeCircuitOpen: Boolean(data.edgeCircuitOpen),
+          code: data.code,
+        });
+      }
+      if (data.edgeCircuitOpen) {
+        clientEdgeCircuitOpenUntil = Date.now() + CLIENT_DEGRADED_COOLDOWN_MS;
       }
 
       const rawAudioField = typeof data.audioBase64 === "string" ? data.audioBase64.trim() : "";
@@ -394,7 +483,14 @@ export async function fetchEdgeTts(
         ? rawAudioField.slice(rawAudioField.indexOf(",") + 1).trim()
         : rawAudioField;
       if (!rawBase64Body) {
-        throw new Error("La réponse TTS ne contient pas d’audio.");
+        throw new TtsUnavailableError(
+          data.error || data.fallbackReason || "La réponse TTS ne contient pas d’audio.",
+          {
+            degraded: true,
+            edgeCircuitOpen: Boolean(data.edgeCircuitOpen),
+            code: "TTS_EMPTY_AUDIO",
+          }
+        );
       }
 
       const durationSec = typeof data.durationSec === "number" ? data.durationSec : 0;
@@ -486,7 +582,7 @@ export async function fetchEdgeTts(
       }
       pendingRequests.delete(cacheKey);
     }
-  })();
+  });
 
   pendingRequests.set(cacheKey, requestPromise);
   return awaitWithAbortSignal(requestPromise, signal);

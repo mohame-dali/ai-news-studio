@@ -1199,7 +1199,14 @@ export async function prepareExportSession(
           }
           throwIfExportAborted(signal);
           if (!audioBuffer) {
-            throw new Error("La réponse TTS ne contient pas d'audio décodable.");
+            const detail = ttsData.fallbackReason
+              ? ` (${ttsData.fallbackReason})`
+              : ttsData.providerUsed
+                ? ` (moteur : ${ttsData.providerUsed})`
+                : "";
+            throw new Error(
+              `Audio TTS invalide ou non décodable${detail}. Vérifiez les logs serveur /api/tts.`
+            );
           }
           completedTts += 1;
           const pct = 12 + Math.round((completedTts / ttsTasks.length) * 9);
