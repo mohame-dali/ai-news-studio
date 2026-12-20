@@ -587,9 +587,180 @@ function cleanSpokenLine(raw: string, maxWords = 14): string {
   return trimFrenchSentenceSafely(cleaned, maxWords, { softSlack: 6, minWords: 7 });
 }
 
+/**
+ * Hardcoded boilerplate/filler phrases that add zero sourced factual substance
+ * and must be blocked during generation and penalized in quality scoring.
+ */
+export const GENERIC_BOILERPLATE_FILLER_REGEX =
+  /\b(?:un\s+exemple\s+concret\s+de(?:\s+politique\s+economique)?|politique\s+economique\s+au\s+service\s+des\s+metiers\s+traditionnels|illustre\s+(?:parfaitement|bien)\s+(?:l['’]importance|les\s+enjeux)|montre\s+(?:a\s+quel\s+point|combien)\s+[\w\s'-]{0,30}\s+important|s['’]inscrit\s+dans\s+une\s+dynamique\s+plus\s+large)\b/i;
+
+const ANTI_REP_FRENCH_STOPWORDS = new Set([
+  "les", "des", "une", "pour", "par", "dans", "sur", "avec", "sans", "sous", "entre",
+  "vers", "chez", "plus", "moins", "tres", "bien", "tout", "tous", "toute", "toutes",
+  "est", "sont", "etait", "etaient", "sera", "seront", "etre", "avoir", "ont", "aux",
+  "que", "qui", "quoi", "dont", "ou", "mais", "donc", "car", "ni", "or", "ce", "cet",
+  "cette", "ces", "son", "sa", "ses", "leur", "leurs", "nos", "vos", "notre", "votre",
+  "ici", "comme", "aussi", "encore", "deja", "meme", "autre", "autres", "peut", "doit",
+  "fait", "faits", "apres", "avant", "depuis", "pendant", "contre", "alors", "ainsi",
+]);
+
+function normalizeAntiRepTokens(text: string, stripStopWords = true): string[] {
+  const cleaned = cleanText(text || "");
+  if (!cleaned) return [];
+  const raw = cleaned.split(/\s+/).filter(Boolean);
+  if (!stripStopWords) return raw;
+  return raw.filter((tok) => tok.length >= 3 && !ANTI_REP_FRENCH_STOPWORDS.has(tok));
+}
+
+export function computeContentWordOverlap(a: string, b: string): number {
+  const setA = new Set(normalizeAntiRepTokens(a, true));
+  const setB = new Set(normalizeAntiRepTokens(b, true));
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let shared = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) shared += 1;
+  }
+  return shared / Math.min(setA.size, setB.size);
+}
+
+export function computeContentWordJaccard(a: string, b: string): number {
+  const setA = new Set(normalizeAntiRepTokens(a, true));
+  const setB = new Set(normalizeAntiRepTokens(b, true));
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let shared = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) shared += 1;
+  }
+  const unionSize = setA.size + setB.size - shared;
+  return unionSize === 0 ? 0 : shared / unionSize;
+}
+
+export function hasRepeatedNgram(a: string, b: string, n = 4): boolean {
+  const wordsA = normalizeAntiRepTokens(a, false);
+  const wordsB = normalizeAntiRepTokens(b, false);
+  if (wordsA.length < n || wordsB.length < n) return false;
+  const ngramsA = new Set<string>();
+  for (let i = 0; i + n <= wordsA.length; i += 1) {
+    ngramsA.add(wordsA.slice(i, i + n).join(" "));
+  }
+  for (let j = 0; j + n <= wordsB.length; j += 1) {
+    if (ngramsA.has(wordsB.slice(j, j + n).join(" "))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if `candidate` duplicates `reference` via >= `overlapThreshold`
+ * normalized content-word overlap or a repeated `ngramSize`+-word phrase.
+ *
+ * Uses Jaccard (`shared / |A ∪ B|`) by default so distinct story beats sharing
+ * a few topical entity words are not falsely dropped, and `"min"` (`shared / min(|A|, |B|)`)
+ * when checking whether a short subtitle is echoed verbatim inside a longer card.
+ */
+export function isRedundantEditorialText(
+  candidate: string,
+  reference: string,
+  options: { overlapThreshold?: number; ngramSize?: number; overlapMetric?: "jaccard" | "min" } = {}
+): boolean {
+  const a = (candidate || "").trim();
+  const b = (reference || "").trim();
+  if (!a || !b) return false;
+  const overlapThreshold = options.overlapThreshold ?? 0.5;
+  const ngramSize = options.ngramSize ?? 4;
+  const overlapMetric = options.overlapMetric ?? "jaccard";
+  if (cleanText(a) === cleanText(b)) return true;
+  if (hasRepeatedNgram(a, b, ngramSize)) return true;
+  const toksA = normalizeAntiRepTokens(a, true);
+  const toksB = normalizeAntiRepTokens(b, true);
+  if (toksA.length >= 3 && toksB.length >= 3) {
+    const score =
+      overlapMetric === "min"
+        ? computeContentWordOverlap(a, b)
+        : computeContentWordJaccard(a, b);
+    if (score >= overlapThreshold) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves a lower-viewport editorial card headline that never echoes the active
+ * spoken caption/subtitle verbatim (>= 50% content-word overlap or 4+-gram).
+ */
+export function resolveNonRedundantLowerCardText(params: {
+  activeCaption: string;
+  distinctCandidates?: Array<string | undefined | null>;
+  fallbackLabel?: string;
+}): string | null {
+  const caption = (params.activeCaption || "").trim();
+  const candidates = (params.distinctCandidates || [])
+    .map((c) => (c || "").trim())
+    .filter((c) => c.length > 0 && !GENERIC_BOILERPLATE_FILLER_REGEX.test(cleanText(c)));
+
+  for (const cand of candidates) {
+    if (
+      !caption ||
+      !isRedundantEditorialText(cand, caption, {
+        overlapThreshold: 0.5,
+        ngramSize: 4,
+        overlapMetric: "min",
+      })
+    ) {
+      return cand;
+    }
+  }
+
+  const label = (params.fallbackLabel || "").trim();
+  if (
+    label &&
+    (!caption ||
+      !isRedundantEditorialText(label, caption, {
+        overlapThreshold: 0.5,
+        ngramSize: 4,
+        overlapMetric: "min",
+      }))
+  ) {
+    return label;
+  }
+  return null;
+}
+
+/**
+ * Drops generated beats that contain generic boilerplate filler or repeat an earlier
+ * beat in the same story (>= 50% content-word overlap or repeated 4+-gram).
+ */
+export function deduplicateEditorialBeats(
+  segments: SegmentType[],
+  options: { overlapThreshold?: number; ngramSize?: number } = {}
+): SegmentType[] {
+  const kept: SegmentType[] = [];
+  const keptTexts: string[] = [];
+  for (const seg of segments || []) {
+    const txt = (seg.text || seg.texts?.[0]?.displayText || seg.texts?.[0]?.text || "").trim();
+    if (!txt) continue;
+    if (GENERIC_BOILERPLATE_FILLER_REGEX.test(cleanText(txt))) {
+      continue;
+    }
+    const isDup = keptTexts.some((prev) =>
+      isRedundantEditorialText(txt, prev, {
+        overlapThreshold: options.overlapThreshold ?? 0.5,
+        ngramSize: options.ngramSize ?? 4,
+      })
+    );
+    if (isDup) continue;
+    kept.push(seg);
+    keptTexts.push(txt);
+  }
+  return kept;
+}
+
 export interface EvaluateScriptQualityOptions {
   isSensitive?: boolean;
   maxWordsPerSentence?: number;
+  targetDurationSec?: number;
+  broadcastStyle?: string;
+  sourceCount?: number;
 }
 
 export function evaluateScriptQuality(
@@ -731,6 +902,7 @@ export function evaluateScriptQuality(
   let readabilityScore = 100;
   let longSentenceCount = 0;
   let fillerCount = 0;
+  let boilerplateCount = 0;
   for (const segText of segmentTexts) {
     const segClean = cleanText(segText);
     const subSentences = segText
@@ -751,52 +923,23 @@ export function evaluateScriptQuality(
       fillerCount += 1;
       readabilityScore -= 15;
     }
-    if (
-      /\b(?:un\s+exemple\s+concret\s+de|illustre\s+(?:parfaitement|bien)\s+(?:l['’]importance|les\s+enjeux)|montre\s+(?:a\s+quel\s+point|combien)\s+[\w\s'-]{0,30}\s+important|s['’]inscrit\s+dans\s+une\s+dynamique\s+plus\s+large)\b/i.test(
-        segClean
-      )
-    ) {
+    if (GENERIC_BOILERPLATE_FILLER_REGEX.test(segClean)) {
       fillerCount += 1;
-      readabilityScore -= 18;
+      boilerplateCount += 1;
+      readabilityScore -= 24;
     }
     if (ROBOTIC_INTRO_REGEX.test(segClean)) {
       readabilityScore -= 20;
     }
   }
 
-  // Penalize verbatim repetition across segments (high token overlap or shared 5-word phrase)
+  // Penalize verbatim repetition across segments (>= 50% content-word overlap or shared 4-word phrase)
   let verbatimRepetitionPairs = 0;
   for (let i = 0; i < segmentTexts.length; i += 1) {
-    const tokensA = new Set(extractSignificantTokens(segmentTexts[i]));
-    const wordsA = cleanText(segmentTexts[i]).split(/\s+/).filter(Boolean);
-    const ngramsA = new Set<string>();
-    for (let k = 0; k + 5 <= wordsA.length; k += 1) {
-      ngramsA.add(wordsA.slice(k, k + 5).join(" "));
-    }
-    if (tokensA.size < 4 && ngramsA.size === 0) continue;
     for (let j = i + 1; j < segmentTexts.length; j += 1) {
-      const tokensBSet = new Set(extractSignificantTokens(segmentTexts[j]));
-      const wordsB = cleanText(segmentTexts[j]).split(/\s+/).filter(Boolean);
-      let hasSharedPhrase = false;
-      if (ngramsA.size > 0 && wordsB.length >= 5) {
-        for (let k = 0; k + 5 <= wordsB.length; k += 1) {
-          if (ngramsA.has(wordsB.slice(k, k + 5).join(" "))) {
-            hasSharedPhrase = true;
-            break;
-          }
-        }
-      }
-      let ratio = 0;
-      if (tokensA.size >= 4 && tokensBSet.size >= 4) {
-        let shared = 0;
-        for (const t of tokensBSet) {
-          if (tokensA.has(t)) shared += 1;
-        }
-        ratio = shared / Math.min(tokensA.size, tokensBSet.size);
-      }
-      if (hasSharedPhrase || ratio >= 0.68) {
+      if (isRedundantEditorialText(segmentTexts[i], segmentTexts[j], { overlapThreshold: 0.5, ngramSize: 4 })) {
         verbatimRepetitionPairs += 1;
-        readabilityScore -= 15;
+        readabilityScore -= 18;
       }
     }
   }
@@ -846,8 +989,53 @@ export function evaluateScriptQuality(
   const endingPts = hasConcreteEnding ? 50 : 20;
   const contextCoverage = clampScore(earlyPts + endingPts);
 
+  const totalSpokenWords = segmentTexts
+    .join(" ")
+    .split(/\s+/)
+    .filter(Boolean).length;
+  const resolvedTargetSec =
+    typeof options.targetDurationSec === "number" && options.targetDurationSec > 0
+      ? options.targetDurationSec
+      : options.broadcastStyle === "ONE_MINUTE_BRIEF"
+        ? 60
+        : undefined;
+  const estimatedDurationSec = totalSpokenWords / 2.4;
+  let durationShortfallPenalty = 0;
+  if (resolvedTargetSec && estimatedDurationSec < resolvedTargetSec - 8) {
+    const shortfallRatio = Math.max(
+      0,
+      Math.min(1, (resolvedTargetSec - estimatedDurationSec) / resolvedTargetSec)
+    );
+    durationShortfallPenalty = Math.round(shortfallRatio * 55);
+  }
+  const isSingleSourceOneMinBrief =
+    (options.broadcastStyle === "ONE_MINUTE_BRIEF" || resolvedTargetSec === 60) &&
+    typeof options.sourceCount === "number" &&
+    options.sourceCount <= 1;
+  const singleSourcePenalty = isSingleSourceOneMinBrief ? 12 : 0;
+
+  const adjustedFactualDensity = clampScore(
+    factualDensity - Math.round(durationShortfallPenalty * 0.6) - singleSourcePenalty
+  );
+  const adjustedContextCoverage = clampScore(
+    contextCoverage - durationShortfallPenalty - singleSourcePenalty
+  );
+  const adjustedHookStrength = clampScore(
+    hookStrength - Math.round(durationShortfallPenalty * 0.25)
+  );
+
   // 7. Actionable French editorial warnings
   const warnings: string[] = [];
+  if (durationShortfallPenalty > 0 && resolvedTargetSec) {
+    warnings.push(
+      `Durée nettement inférieure à la cible (~${Math.round(estimatedDurationSec)} s / ${totalSpokenWords} mots pour ${resolvedTargetSec} s) : enrichissez avec des faits ou réactions sourcés.`
+    );
+  }
+  if (isSingleSourceOneMinBrief) {
+    warnings.push(
+      "Source unique sur un brief 60 s : ajoutez au moins une source secondaire corroborante (avis, réaction ou contexte)."
+    );
+  }
   if (unsupportedClaims > 0) {
     warnings.push(
       `${unsupportedClaims} affirmation(s), chiffre(s) ou entité(s) non corroboré(s) par les faits sources.`
@@ -858,17 +1046,22 @@ export function evaluateScriptQuality(
       `Langage vague ou évaluatif non sourcé (${vagueLanguage} occurrence(s) : ${matchedVagueLabels.slice(0, 3).join(", ")}).`
     );
   }
+  if (boilerplateCount > 0) {
+    warnings.push(
+      `Formule de remplissage générique détectée (${boilerplateCount} occurrence(s)) : remplacez par un fait ou une réaction sourcée.`
+    );
+  }
   if (verbatimRepetitionPairs > 0) {
     warnings.push(
       `Répétition détectée entre séquences (${verbatimRepetitionPairs} paire(s) quasi identique(s)).`
     );
   }
-  if (hookStrength < 60) {
+  if (adjustedHookStrength < 60) {
     warnings.push(
       "Accroche d'ouverture à renforcer : formulez un fait concret en 15 mots max, sans formule générique ni sensationnalisme."
     );
   }
-  if (factualDensity < 50) {
+  if (adjustedFactualDensity < 50) {
     warnings.push(
       "Densité factuelle faible : ancrez chaque séquence sur un chiffre, un acteur ou un lieu tiré des faits vérifiés."
     );
@@ -878,19 +1071,19 @@ export function evaluateScriptQuality(
       `Lisibilité orale perfectible (${longSentenceCount} phrase(s) longue(s), ${fillerCount} transition(s) creuse(s)) : visez 1 idée et 14 mots max par phrase.`
     );
   }
-  if (contextCoverage < 60) {
+  if (adjustedContextCoverage < 60) {
     warnings.push(
       "Couverture de contexte insuffisante : précisez la source ou la période dès l'ouverture et la portée concrète en clôture."
     );
   }
 
   return {
-    hookStrength,
-    factualDensity,
+    hookStrength: adjustedHookStrength,
+    factualDensity: adjustedFactualDensity,
     unsupportedClaims,
     vagueLanguage,
     readability,
-    contextCoverage,
+    contextCoverage: adjustedContextCoverage,
     warnings,
   };
 }

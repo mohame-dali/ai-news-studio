@@ -63,6 +63,8 @@ import {
 import {
   buildFactGroundedFallbackScript,
   evaluateScriptQuality,
+  GENERIC_BOILERPLATE_FILLER_REGEX,
+  isRedundantEditorialText,
 } from "@/lib/editorialVerifier";
 import {
   analyzeEditorialResearch,
@@ -490,6 +492,11 @@ function normalizeHookKey(text: string): string {
 function isHollowDiagnosticFallbackText(text?: string): boolean {
   const clean = (text || "").trim();
   if (!clean) return true;
+  const normalized = clean
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  if (GENERIC_BOILERPLATE_FILLER_REGEX.test(normalized)) return true;
   return /^(?:Contexte limité aux éléments immédiatement confirmés|Les sources décrivent les faits établis|Les sources disponibles ne précisent pas|Impact direct non encore chiffré|Aucune prochaine échéance chiffrée|Aucun angle secondaire supplémentaire|Plusieurs points restent contestés ou en attente|Information vérifiée par la rédaction|Les autorités (?:poursuivent|maintiennent))/i.test(
     clean
   );
@@ -853,9 +860,13 @@ Réponds UNIQUEMENT en JSON strict :
               closing && !isHollowDiagnosticFallbackText(closing) ? closing : "";
             const candidateEntries: Array<{ role: EditorialNarrativeBeatRole; text: string }> = [
               { role: "HOOK", text: hook },
-              ...(quoi && normalizeHookKey(quoi) !== normalizeHookKey(hook) && jaccardBeatOverlap(quoi, hook) < 0.72
+              ...(quoi &&
+              normalizeHookKey(quoi) !== normalizeHookKey(hook) &&
+              jaccardBeatOverlap(quoi, hook) < 0.72
                 ? [{ role: "WHAT_HAPPENED" as const, text: quoi }]
-                : flash1 && normalizeHookKey(flash1) !== normalizeHookKey(hook) && jaccardBeatOverlap(flash1, hook) < 0.72
+                : flash1 &&
+                    normalizeHookKey(flash1) !== normalizeHookKey(hook) &&
+                    jaccardBeatOverlap(flash1, hook) < 0.72
                   ? [{ role: "WHAT_HAPPENED" as const, text: flash1 }]
                   : []),
               ...(pourquoi ? [{ role: "WHY_HOW" as const, text: pourquoi }] : []),
@@ -991,7 +1002,12 @@ Réponds UNIQUEMENT en JSON strict :
   const canUseWhatHappened = (cand?: string): boolean => {
     if (!cand || isHollowDiagnosticFallbackText(cand)) return false;
     if (normalizeHookKey(cand) === normalizeHookKey(primaryHook)) return false;
-    if (jaccardBeatOverlap(cand, primaryHook) >= 0.72) return false;
+    if (
+      jaccardBeatOverlap(cand, primaryHook) >= 0.72 ||
+      isRedundantEditorialText(cand, primaryHook, { overlapThreshold: 0.5, ngramSize: 6 })
+    ) {
+      return false;
+    }
     return true;
   };
 
@@ -1006,6 +1022,13 @@ Réponds UNIQUEMENT en JSON strict :
   const canUseFollowupBeat = (cand?: string): boolean => {
     if (!cand || isHollowDiagnosticFallbackText(cand)) return false;
     if (isNearDuplicateBeatText(cand, chosenNonHookTexts)) return false;
+    if (
+      chosenNonHookTexts.some((prev) =>
+        isRedundantEditorialText(cand, prev, { overlapThreshold: 0.5, ngramSize: 4 })
+      )
+    ) {
+      return false;
+    }
     if (normalizeHookKey(cand) === normalizeHookKey(primaryHook)) return false;
     if (jaccardBeatOverlap(cand, primaryHook) >= 0.72) return false;
     return true;
@@ -2768,9 +2791,21 @@ export async function generateManuscriptFromInput(
         const cand = (rawCand || "").trim();
         if (!cand || isHollowDiagnosticFallbackText(cand)) continue;
         if (isNearDuplicateBeatText(cand, chosenNonHookStandardTexts)) continue;
+        if (
+          chosenNonHookStandardTexts.some((prev) =>
+            isRedundantEditorialText(cand, prev, { overlapThreshold: 0.5, ngramSize: 4 })
+          )
+        ) {
+          continue;
+        }
         if (hookStandardText) {
           if (normalizeHookKey(cand) === normalizeHookKey(hookStandardText)) continue;
-          if (jaccardBeatOverlap(cand, hookStandardText) >= 0.72) continue;
+          if (
+            jaccardBeatOverlap(cand, hookStandardText) >= 0.72 ||
+            isRedundantEditorialText(cand, hookStandardText, { overlapThreshold: 0.5, ngramSize: 6 })
+          ) {
+            continue;
+          }
           if (!allowHookTeaserExpansion && isNearDuplicateBeatText(cand, [hookStandardText])) {
             continue;
           }
@@ -2780,9 +2815,21 @@ export async function generateManuscriptFromInput(
         });
         if (!composed || isHollowDiagnosticFallbackText(composed)) continue;
         if (isNearDuplicateBeatText(composed, chosenNonHookStandardTexts)) continue;
+        if (
+          chosenNonHookStandardTexts.some((prev) =>
+            isRedundantEditorialText(composed, prev, { overlapThreshold: 0.5, ngramSize: 4 })
+          )
+        ) {
+          continue;
+        }
         if (hookStandardText) {
           if (normalizeHookKey(composed) === normalizeHookKey(hookStandardText)) continue;
-          if (jaccardBeatOverlap(composed, hookStandardText) >= 0.72) continue;
+          if (
+            jaccardBeatOverlap(composed, hookStandardText) >= 0.72 ||
+            isRedundantEditorialText(composed, hookStandardText, { overlapThreshold: 0.5, ngramSize: 6 })
+          ) {
+            continue;
+          }
           if (!allowHookTeaserExpansion && isNearDuplicateBeatText(composed, [hookStandardText])) {
             continue;
           }
@@ -2814,6 +2861,14 @@ export async function generateManuscriptFromInput(
           grounded.hook;
         if (text) hookStandardText = text;
       } else if (planBeat.role === "WHAT_HAPPENED") {
+        const laterBeatFactIds = new Set(
+          planBeats
+            .filter((b) => b.role !== "HOOK" && b.role !== "WHAT_HAPPENED")
+            .flatMap((b) => b.factIds || [])
+        );
+        const whatFallbackFacts = normalizedFacts
+          .filter((f) => !laterBeatFactIds.has(f.id || ""))
+          .map((f) => f.fact);
         text = pickDistinctBeatText(
           [
             planBeat.summary,
@@ -2822,6 +2877,7 @@ export async function generateManuscriptFromInput(
               ? reasoning.centralStory.keyChangeVsPriorSituation
               : undefined,
             grounded.quoi,
+            ...whatFallbackFacts,
           ],
           planBeat.targetWords || (resolvedStoryFormat === "DAILY_NEWS" ? 20 : 28),
           resolvedStoryFormat === "DAILY_NEWS" ? 16 : 18,
@@ -3389,10 +3445,21 @@ export async function generateScriptFromCombinedResearch(
       const cand = (rawCand || "").trim();
       if (!cand || isHollowDiagnosticFallbackText(cand)) continue;
       if (isNearDuplicateBeatText(cand, chosenCombinedTexts)) continue;
+      if (
+        chosenCombinedTexts.some((prev) =>
+          isRedundantEditorialText(cand, prev, { overlapThreshold: 0.5, ngramSize: 4 })
+        )
+      ) {
+        continue;
+      }
       if (hookText) {
         if (normalizeHookKey(cand) === normalizeHookKey(hookText)) continue;
         if (jaccardBeatOverlap(cand, hookText) >= 0.72) continue;
-        if (!allowHookTeaserExpansion && isNearDuplicateBeatText(cand, [hookText])) {
+        if (
+          !allowHookTeaserExpansion &&
+          (isNearDuplicateBeatText(cand, [hookText]) ||
+            isRedundantEditorialText(cand, hookText, { overlapThreshold: 0.5, ngramSize: 6 }))
+        ) {
           continue;
         }
       }
@@ -3401,10 +3468,21 @@ export async function generateScriptFromCombinedResearch(
       });
       if (!composed || isHollowDiagnosticFallbackText(composed)) continue;
       if (isNearDuplicateBeatText(composed, chosenCombinedTexts)) continue;
+      if (
+        chosenCombinedTexts.some((prev) =>
+          isRedundantEditorialText(composed, prev, { overlapThreshold: 0.5, ngramSize: 4 })
+        )
+      ) {
+        continue;
+      }
       if (hookText) {
         if (normalizeHookKey(composed) === normalizeHookKey(hookText)) continue;
         if (jaccardBeatOverlap(composed, hookText) >= 0.72) continue;
-        if (!allowHookTeaserExpansion && isNearDuplicateBeatText(composed, [hookText])) {
+        if (
+          !allowHookTeaserExpansion &&
+          (isNearDuplicateBeatText(composed, [hookText]) ||
+            isRedundantEditorialText(composed, hookText, { overlapThreshold: 0.5, ngramSize: 6 }))
+        ) {
           continue;
         }
       }
@@ -3415,9 +3493,14 @@ export async function generateScriptFromCombinedResearch(
       fallbackLine &&
       !isHollowDiagnosticFallbackText(fallbackLine) &&
       !isNearDuplicateBeatText(fallbackLine, chosenCombinedTexts) &&
+      !chosenCombinedTexts.some((prev) =>
+        isRedundantEditorialText(fallbackLine, prev, { overlapThreshold: 0.5, ngramSize: 4 })
+      ) &&
       normalizeHookKey(fallbackLine) !== normalizeHookKey(hookText) &&
       jaccardBeatOverlap(fallbackLine, hookText) < 0.72 &&
-      (allowHookTeaserExpansion || !isNearDuplicateBeatText(fallbackLine, [hookText]))
+      (allowHookTeaserExpansion ||
+        (!isNearDuplicateBeatText(fallbackLine, [hookText]) &&
+          !isRedundantEditorialText(fallbackLine, hookText, { overlapThreshold: 0.5, ngramSize: 6 })))
     ) {
       chosenCombinedTexts.push(fallbackLine);
       return fallbackLine;
@@ -3430,10 +3513,11 @@ export async function generateScriptFromCombinedResearch(
       verifiedClaims[0]?.claimText,
       plannedWhat?.summary,
       combinedFacts[0]?.fact,
+      ...combinedFacts.slice(1).map((f) => f.fact),
     ],
     24,
     fallback.quoi,
-    true
+    false
   );
 
   const hasReviewedDossierSynthesis = Boolean(dossier) && effectiveFormatMode !== "DAILY_NEWS";
@@ -3446,6 +3530,7 @@ export async function generateScriptFromCombinedResearch(
             reasoning.causalAnalysis.plainMechanismSummary,
             reasoning.background.contextRequiredForComprehension,
             reasoning.centralStory.keyChangeVsPriorSituation,
+            ...combinedFacts.slice(1).map((f) => f.fact),
           ],
           28,
           resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis
@@ -3461,6 +3546,7 @@ export async function generateScriptFromCombinedResearch(
             plannedImpact?.summary,
             reasoning.consequencesAndImpact.mechanismToPublicImpact,
             reasoning.overlookedDimension.grounded ? reasoning.overlookedDimension.explanation : undefined,
+            ...combinedFacts.slice(2).map((f) => f.fact),
           ],
           26,
           resolvedStoryFormat === "EXPLAINER" || hasReviewedDossierSynthesis

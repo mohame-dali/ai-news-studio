@@ -16,6 +16,7 @@ import {
   isAiReconstructionMedia,
   isVectorOrDataScene,
 } from "@/lib/renderedMedia";
+import { resolveNonRedundantLowerCardText } from "@/lib/editorialVerifier";
 import { resolveGeoPairFromText } from "@/lib/visualExtractors";
 import { classifyStoryVisualArchetype } from "@/lib/visualDirector";
 import {
@@ -1508,9 +1509,21 @@ export function renderFrameAtTime(
       }
     } else if (!drewSplitPrimary && tier1RenderedSceneType && tier1RenderedSceneType === resolvedScene?.type) {
       const firstFactSource = parentManuscript?.meta?.sources?.[0]?.name;
+      const resolvedCardHeadline =
+        resolveNonRedundantLowerCardText({
+          activeCaption: cleanCaption,
+          distinctCandidates: [
+            parentManuscript?.meta?.title,
+            enrichedSegment.directorCue?.pressCard?.headline,
+            enrichedSegment.directorCue?.keyStatCard?.label,
+            slot.sourceDate ? `Date clé : ${slot.sourceDate}` : undefined,
+            firstFactSource ? `Source : ${firstFactSource}` : undefined,
+          ],
+          fallbackLabel: enrichedSegment.slotLabel || enrichedSegment.category || "Repère éditorial",
+        }) || (enrichedSegment.category || "Repère éditorial");
       drawDeterministicSplitEditorialCard(ctx, lv, {
         category: enrichedSegment.category || "SYNTHÈSE",
-        headline: cleanCaption || parentManuscript?.meta?.title || "Repère éditorial",
+        headline: resolvedCardHeadline,
         sourceLabel:
           (resolvedScene && "sourceLabel" in resolvedScene && resolvedScene.sourceLabel) ||
           firstFactSource ||
@@ -1521,10 +1534,23 @@ export function renderFrameAtTime(
         activeAttrText = resolvedScene.sourceLabel;
       }
     } else if (!drewSplitPrimary) {
+      const firstFactSource = parentManuscript?.meta?.sources?.[0]?.name;
+      const resolvedCardHeadline =
+        resolveNonRedundantLowerCardText({
+          activeCaption: cleanCaption,
+          distinctCandidates: [
+            parentManuscript?.meta?.title,
+            enrichedSegment.directorCue?.pressCard?.headline,
+            enrichedSegment.directorCue?.keyStatCard?.label,
+            slot.sourceDate ? `Date clé : ${slot.sourceDate}` : undefined,
+            firstFactSource ? `Source : ${firstFactSource}` : undefined,
+          ],
+          fallbackLabel: enrichedSegment.slotLabel || enrichedSegment.category || "Point d'actualité",
+        }) || (enrichedSegment.category || "Point d'actualité");
       drawDeterministicSplitEditorialCard(ctx, lv, {
         category: enrichedSegment.category,
-        headline: cleanCaption || parentManuscript?.meta?.title || "Point d'actualité",
-        sourceLabel: slot.sourceDate || undefined,
+        headline: resolvedCardHeadline,
+        sourceLabel: slot.sourceDate || firstFactSource || undefined,
       });
     }
 

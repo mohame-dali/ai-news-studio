@@ -27,9 +27,14 @@ interface Props {
     segmentId?: string;
     actionTarget: ExportBlockerActionTarget;
   }) => void;
+  onEnrichWithMultiSources?: (storyId?: string) => Promise<void> | void;
 }
 
-export const PreviewOutput: React.FC<Props> = ({ tabs, onJumpToBlocker }) => {
+export const PreviewOutput: React.FC<Props> = ({
+  tabs,
+  onJumpToBlocker,
+  onEnrichWithMultiSources,
+}) => {
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -295,6 +300,7 @@ export const PreviewOutput: React.FC<Props> = ({ tabs, onJumpToBlocker }) => {
             open={downloadOpen}
             setOpen={setDownloadOpen}
             onJumpToBlocker={onJumpToBlocker}
+            onEnrichWithMultiSources={onEnrichWithMultiSources}
           />
         </Suspense>
       )}

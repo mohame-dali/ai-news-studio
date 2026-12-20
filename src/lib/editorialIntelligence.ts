@@ -35,7 +35,12 @@ import {
   ONE_MINUTE_BRIEF_MAX_WORDS,
   getSpeechWordsPerSecond,
 } from "./constants";
-import { verifyScriptAgainstSource } from "./editorialVerifier";
+import {
+  computeContentWordOverlap,
+  GENERIC_BOILERPLATE_FILLER_REGEX,
+  isRedundantEditorialText,
+  verifyScriptAgainstSource,
+} from "./editorialVerifier";
 import {
   extractSafeTopicTitle,
   isCompleteFrenchSentence,
@@ -92,8 +97,7 @@ const OFFICIAL_INSTITUTION_REGEX =
 const FILLER_REGEX =
   /\b(?:en\s+effet|par\s+ailleurs|il\s+est\s+a\s+noter\s+que|il\s+convient\s+de\s+noter\s+que|a\s+cet\s+egard|de\s+surcroit|force\s+est\s+de\s+constater\s+que)\b/gi;
 
-const GENERIC_EDITORIAL_FILLER_REGEX =
-  /\b(?:un\s+exemple\s+concret\s+de|illustre\s+(?:parfaitement|bien)\s+(?:l['’]importance|les\s+enjeux)|montre\s+(?:a\s+quel\s+point|combien)\s+[\w\s'-]{0,30}\s+important|s['’]inscrit\s+dans\s+une\s+dynamique\s+plus\s+large)\b/i;
+const GENERIC_EDITORIAL_FILLER_REGEX = GENERIC_BOILERPLATE_FILLER_REGEX;
 
 const ROBOTIC_INTRO_REGEX =
   /^(?:bonjour(?:\s+a\s+tous)?|bienvenue|dans\s+cette\s+video|voici\s+(?:les\s+\d+\s+informations?|l['’]actualite|notre\s+sujet)|aujourd['’]hui,?\s+nous\s+allons)\b/i;
@@ -2800,8 +2804,16 @@ export function detectCrossBeatRepetition(segments: SegmentType[]): Array<{
     if (!texts[i] || texts[i].split(/\s+/).length < 4) continue;
     for (let j = i + 1; j < texts.length; j++) {
       if (!texts[j] || texts[j].split(/\s+/).length < 4) continue;
-      const sim = computeJaccardOverlap(texts[i], texts[j]);
-      if (sim >= 0.72) {
+      const jaccardSim = computeJaccardOverlap(texts[i], texts[j]);
+      const contentOverlap = computeContentWordOverlap(texts[i], texts[j]);
+      const redundant =
+        jaccardSim >= 0.5 ||
+        isRedundantEditorialText(texts[i], texts[j], {
+          overlapThreshold: 0.5,
+          ngramSize: 6,
+        });
+      if (redundant) {
+        const sim = Math.max(jaccardSim, contentOverlap);
         duplicates.push({
           segmentIndexA: i,
           segmentIndexB: j,
@@ -2824,6 +2836,9 @@ export function evaluateEditorialValue(params: {
   scriptQuality?: ScriptQualityCheck;
   rejectedClaims?: DossierClaimEntry[];
   directQuotes?: Array<{ quote: string; speaker?: string; channelTitle?: string }>;
+  targetDurationSec?: number;
+  broadcastStyle?: string;
+  sourceCount?: number;
 }): EditorialValueAssessment {
   const {
     segments,
@@ -2832,6 +2847,9 @@ export function evaluateEditorialValue(params: {
     scriptQuality,
     rejectedClaims = [],
     directQuotes = [],
+    targetDurationSec,
+    broadcastStyle,
+    sourceCount,
   } = params;
   const segTexts = segments.map((s) => (s.text || s.texts?.[0]?.text || "").trim()).filter(Boolean);
   const fullScript = segTexts.join(" ");
@@ -3022,6 +3040,32 @@ export function evaluateEditorialValue(params: {
       (sourceArticle?.isPaywalled ? 10 : 0)
   );
 
+  // LOT-D: duration shortfall & single-source ONE_MINUTE_BRIEF penalties
+  const totalWords = fullScript.split(/\s+/).filter(Boolean).length;
+  const isOneMinuteBrief = broadcastStyle === "ONE_MINUTE_BRIEF";
+  const resolvedTargetSec =
+    typeof targetDurationSec === "number" && targetDurationSec > 0
+      ? targetDurationSec
+      : isOneMinuteBrief
+        ? 60
+        : undefined;
+  const estimatedDurationSec = totalWords / 2.4;
+  const durationShortfallPenalty =
+    resolvedTargetSec && estimatedDurationSec < resolvedTargetSec - 8
+      ? Math.round(
+          Math.max(0, Math.min(1, (resolvedTargetSec - estimatedDurationSec) / resolvedTargetSec)) *
+            45
+        )
+      : 0;
+  const hasSingleSourceBrief =
+    typeof sourceCount === "number" &&
+    sourceCount <= 1 &&
+    (isOneMinuteBrief || (resolvedTargetSec !== undefined && resolvedTargetSec >= 50));
+  const singleSourcePenalty = hasSingleSourceBrief ? 10 : 0;
+  const boilerplatePenalty = unnecessaryInformation.filter((u) =>
+    u.includes("remplissage générique")
+  ).length * 10;
+
   const overallScore = clampScore(
     (informationValue +
       contextualValue +
@@ -3030,7 +3074,10 @@ export function evaluateEditorialValue(params: {
       analyticalValue +
       clarity +
       evidenceQuality) /
-      7
+      7 -
+      durationShortfallPenalty -
+      singleSourcePenalty -
+      boilerplatePenalty
   );
 
   const depthClassification: EditorialValueAssessment["depthClassification"] =
@@ -3041,6 +3088,16 @@ export function evaluateEditorialValue(params: {
         : "standard_brief";
 
   const warnings: string[] = [];
+  if (durationShortfallPenalty > 0 && resolvedTargetSec) {
+    warnings.push(
+      `Durée estimée nettement inférieure à la cible (~${Math.round(estimatedDurationSec)} s pour ${totalWords} mots, cible ${resolvedTargetSec} s). Enrichissez avec des sources secondaires vérifiées.`
+    );
+  }
+  if (singleSourcePenalty > 0) {
+    warnings.push(
+      "Source unique détectée pour un format 60 s : ajoutez des sources indépendantes (avis & réactions sourcés)."
+    );
+  }
   if (reasoning.narrativePlan.isBreakingLimitedUpdate) {
     warnings.push(
       "Brève d'actualité courte : les sources disponibles ne permettent pas encore une analyse causale approfondie."
@@ -3200,6 +3257,9 @@ export function buildEditorialIntelligenceBundle(params: {
   sourceArticle?: ArticleSourceData;
   scriptQuality?: ScriptQualityCheck;
   durationOption?: DurationOption;
+  targetDurationSec?: number;
+  broadcastStyle?: string;
+  sourceCount?: number;
 }): EditorialIntelligenceBundle {
   const reasoning =
     params.reasoning ||
@@ -3220,6 +3280,9 @@ export function buildEditorialIntelligenceBundle(params: {
     scriptQuality: params.scriptQuality,
     rejectedClaims: params.dossier.rejectedClaims,
     directQuotes: params.dossier.directQuotes,
+    targetDurationSec: params.targetDurationSec,
+    broadcastStyle: params.broadcastStyle,
+    sourceCount: params.sourceCount ?? params.dossier.sources.length,
   });
 
   return {
@@ -3280,6 +3343,24 @@ export function recomputeTabEditorialIntelligence(
     storyFormatMode: selectedFormatMode,
   });
 
+  const inferredBroadcastStyle =
+    tab.broadcastStyle ||
+    tab.manuscript?.meta?.broadcastStyle ||
+    (tab.manuscript?.meta?.editorialFormat === "ACTU_60S"
+      ? "ONE_MINUTE_BRIEF"
+      : undefined);
+  const inferredTargetDurationSec =
+    inferredBroadcastStyle === "ONE_MINUTE_BRIEF"
+      ? 60
+      : tab.durationOption === "court" || tab.manuscript?.meta?.durationOption === "court"
+        ? 45
+        : undefined;
+  const inferredSourceCount = Math.max(
+    dossier.sources.length,
+    (tab.sources?.length || 0),
+    (tab.externalSources?.length || 0) + (tab.originalArticle ? 1 : 0)
+  );
+
   return buildEditorialIntelligenceBundle({
     dossier,
     segments,
@@ -3297,6 +3378,9 @@ export function recomputeTabEditorialIntelligence(
     sourceArticle: tab.originalArticle,
     scriptQuality: scriptQuality || tab.scriptQuality,
     durationOption: tab.durationOption || tab.manuscript?.meta?.durationOption || "standard",
+    broadcastStyle: inferredBroadcastStyle,
+    targetDurationSec: inferredTargetDurationSec,
+    sourceCount: inferredSourceCount,
   });
 }
 

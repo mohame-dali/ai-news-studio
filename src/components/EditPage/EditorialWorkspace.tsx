@@ -254,10 +254,37 @@ export const EditorialWorkspace: FC<Props> = ({
   }, [segments, source, tab.sourceMetadata?.facts]);
 
   const scriptQuality = useMemo(() => {
+    const resolvedStyle =
+      broadcastStyle ||
+      tab.broadcastStyle ||
+      tab.manuscript?.meta?.broadcastStyle ||
+      (tab.manuscript?.meta?.editorialFormat === "ACTU_60S"
+        ? "ONE_MINUTE_BRIEF"
+        : undefined);
+    const resolvedSourceCount = Math.max(
+      tab.sources?.length || 0,
+      (tab.externalSources?.length || 0) + (tab.originalArticle ? 1 : 0)
+    );
     return evaluateScriptQuality(segments, source, tab.sourceMetadata?.facts, {
       isSensitive: Boolean(tab.isSensitive || tab.manuscript?.meta?.isSensitive),
+      broadcastStyle: resolvedStyle,
+      targetDurationSec: resolvedStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+      sourceCount: resolvedSourceCount,
     });
-  }, [segments, source, tab.sourceMetadata?.facts, tab.isSensitive, tab.manuscript?.meta?.isSensitive]);
+  }, [
+    segments,
+    source,
+    tab.sourceMetadata?.facts,
+    tab.isSensitive,
+    tab.manuscript?.meta?.isSensitive,
+    tab.broadcastStyle,
+    tab.manuscript?.meta?.broadcastStyle,
+    tab.manuscript?.meta?.editorialFormat,
+    tab.sources?.length,
+    tab.externalSources?.length,
+    tab.originalArticle,
+    broadcastStyle,
+  ]);
 
   const scriptQualityOverall = Math.round(
     (scriptQuality.hookStrength +
@@ -651,6 +678,27 @@ export const EditorialWorkspace: FC<Props> = ({
                 showIcon
                 className="text-xs py-1.5"
                 title={durSummary.shortfallWarning}
+                action={
+                  onEnrichWithFreeNews ? (
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      icon={<GlobalOutlined />}
+                      loading={freeNewsEnriching}
+                      disabled={freeNewsEnriching || isGeneratingCombined}
+                      onClick={() => {
+                        if (isGeneratingCombined) return;
+                        setFreeNewsEnriching(true);
+                        void Promise.resolve(onEnrichWithFreeNews()).finally(() =>
+                          setFreeNewsEnriching(false)
+                        );
+                      }}
+                    >
+                      Enrichir avec d&apos;autres sources (avis &amp; contexte)
+                    </Button>
+                  ) : undefined
+                }
               />
             )}
           </div>

@@ -413,11 +413,26 @@ function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
       ];
     }
     const facts = tab.sourceMetadata?.facts || [];
+    const tabBroadcastStyle =
+      tab.broadcastStyle ||
+      tab.manuscript?.meta?.broadcastStyle ||
+      (tab.manuscript?.meta?.editorialFormat === "ACTU_60S"
+        ? "ONE_MINUTE_BRIEF"
+        : undefined);
+    const tabSourceCount = Math.max(
+      tab.sources?.length || 0,
+      (tab.externalSources?.length || 0) + (tab.originalArticle ? 1 : 0)
+    );
     const quality = evaluateScriptQuality(
       tab.manuscript.segments,
       tab.originalArticle,
       facts,
-      { isSensitive: Boolean(tab.isSensitive) }
+      {
+        isSensitive: Boolean(tab.isSensitive),
+        broadcastStyle: tabBroadcastStyle,
+        targetDurationSec: tabBroadcastStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+        sourceCount: tabSourceCount,
+      }
     );
     tab.manuscript.meta = {
       ...tab.manuscript.meta,

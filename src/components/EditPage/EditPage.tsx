@@ -62,9 +62,18 @@ import {
   generateScriptFromCombinedResearch,
   regenerateTabScriptForFormat,
 } from "@/lib/articleGenerator";
-import { isOllamaCancelledError } from "@/services/ollamaClient";
+import {
+  isOllamaCancelledError,
+  requestOllamaJsonGenerate,
+  wrapUntrustedData,
+} from "@/services/ollamaClient";
 import { enrichRssStoryWithFreeNews } from "@/services/newsService";
-import { buildExternalSourceRefsFromFreeNews } from "@/lib/freeNewsQueryBuilder";
+import {
+  enrichBriefTabWithMultiSourceViewpoints,
+  type MultiSourceViewpointItem,
+} from "@/lib/freeNewsQueryBuilder";
+import { evaluateScriptQuality } from "@/lib/editorialVerifier";
+import { recomputeTabEditorialIntelligence } from "@/lib/editorialIntelligence";
 import {
   editorialStylePresets,
   resolveEditorialStylePresetId,
@@ -804,13 +813,16 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     );
   };
 
-  const handleEnrichTabWithFreeNews = async (targetStoryId: string) => {
+  const handleEnrichTabWithFreeNews = async (targetStoryId?: string) => {
     if (combinedGenAbortRef.current) {
       message.info("Veuillez attendre la fin de la génération en cours avant d'enrichir.");
       return;
     }
     const currentTabs = getLatestTabsSnapshot();
-    const targetIdx = findTabIndexByTarget(currentTabs, targetStoryId);
+    const fallbackStoryId =
+      targetStoryId || currentTabs[0]?.storyId || currentTabs[0]?.manuscript?.uniqueId;
+    if (!fallbackStoryId) return;
+    const targetIdx = findTabIndexByTarget(currentTabs, fallbackStoryId);
     if (targetIdx < 0) return;
 
     const targetTab = currentTabs[targetIdx];
@@ -822,7 +834,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
 
     try {
       const fakeRanked = {
-        id: targetStoryId,
+        id: fallbackStoryId,
         title: headline,
         link: targetTab.originalArticle?.url || "",
         source: targetTab.originalArticle?.publisher || "RSS",
@@ -836,28 +848,86 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         reason: "",
         isAiRanked: false,
       };
-      const res = await enrichRssStoryWithFreeNews(fakeRanked, { maxCorroborating: 3 });
-      if (!res.success) {
-        message.info(res.notice || "Enrichissement FreeNewsApi indisponible.");
-        return;
-      }
-      if (res.dossiers.length === 0) {
-        message.info(res.notice || "Aucun article corroborant trouvé.");
+
+      const enrichment = await enrichBriefTabWithMultiSourceViewpoints({
+        tab: targetTab,
+        wrapSecondaryText: wrapUntrustedData,
+        fetchSecondaryDossiers: async () => {
+          const res = await enrichRssStoryWithFreeNews(fakeRanked, { maxCorroborating: 3 });
+          if (!res.success && res.notice) {
+            message.info(res.notice);
+          }
+          return {
+            dossiers: res.success ? res.dossiers : [],
+            excludedThumbnailsCount: res.excludedThumbnailsCount,
+          };
+        },
+        extractViewpoints: async ({ prompt }) => {
+          const llmRes = await requestOllamaJsonGenerate<{
+            viewpoints?: Array<Partial<MultiSourceViewpointItem>>;
+          }>({
+            prompt,
+            options: { temperature: 0.15, num_predict: 680 },
+          });
+          if (!llmRes.ok || !llmRes.data || !Array.isArray(llmRes.data.viewpoints)) {
+            return null;
+          }
+          return llmRes.data.viewpoints;
+        },
+      });
+
+      if (!enrichment.changed) {
+        if (enrichment.emptyQueries.length > 0) {
+          message.info(
+            `Aucune source secondaire exploitable trouvée (requêtes in_title : ${enrichment.emptyQueries.map((q) => `« ${q} »`).join(", ")}).`
+          );
+        } else {
+          message.info(enrichment.notice);
+        }
         return;
       }
 
-      const nextExternalSources = buildExternalSourceRefsFromFreeNews(
-        res.dossiers,
-        targetTab.externalSources || []
-      );
       const latestTabs = getLatestTabsSnapshot();
-      const latestIdx = findTabIndexByTarget(latestTabs, targetStoryId);
+      const latestIdx = findTabIndexByTarget(latestTabs, fallbackStoryId);
       const applyIdx = latestIdx >= 0 ? latestIdx : targetIdx;
+      const resolvedStyle =
+        enrichment.tab.broadcastStyle ||
+        edition?.broadcastStyle ||
+        enrichment.tab.manuscript?.meta?.broadcastStyle;
+      const updatedSourceCount = Math.max(
+        enrichment.tab.sources?.length || 0,
+        (enrichment.tab.externalSources?.length || 0) + (enrichment.tab.originalArticle ? 1 : 0)
+      );
+      const refreshedQuality = evaluateScriptQuality(
+        enrichment.tab.manuscript.segments,
+        enrichment.tab.originalArticle,
+        enrichment.tab.sourceMetadata?.facts,
+        {
+          isSensitive: Boolean(enrichment.tab.isSensitive),
+          broadcastStyle: resolvedStyle,
+          targetDurationSec: resolvedStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+          sourceCount: updatedSourceCount,
+        }
+      );
+      const refreshedIntelligence = recomputeTabEditorialIntelligence(
+        { ...enrichment.tab, scriptQuality: refreshedQuality },
+        refreshedQuality
+      );
+
       const updatedTab: Tab = {
-        ...latestTabs[applyIdx],
-        externalSources: nextExternalSources,
-        clusterArticles: res.enrichedStory.clusterArticles || latestTabs[applyIdx].clusterArticles,
+        ...enrichment.tab,
+        scriptQuality: refreshedQuality,
+        ...(refreshedIntelligence ? { editorialIntelligence: refreshedIntelligence } : {}),
+        manuscript: {
+          ...enrichment.tab.manuscript,
+          meta: {
+            ...enrichment.tab.manuscript.meta,
+            scriptQuality: refreshedQuality,
+            ...(refreshedIntelligence ? { editorialIntelligence: refreshedIntelligence } : {}),
+          },
+        },
       };
+
       const nextTabs = latestTabs.map((t, idx) => (idx === applyIdx ? updatedTab : t));
       if (generationId) {
         pendingSaveRef.current = { id: generationId, tabs: nextTabs };
@@ -866,7 +936,9 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       form.setFieldValue("tabs", nextTabs);
       setTabs(nextTabs);
       message.success(
-        `${res.mergedSourcesCount} source(s) FreeNewsApi ajoutée(s) au dossier (miniatures éditeur exclues).`
+        enrichment.approvalReset
+          ? `${enrichment.notice} Validation précédente réinitialisée.`
+          : enrichment.notice
       );
     } catch (err) {
       message.error(
@@ -1317,6 +1389,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                   <PreviewOutput
                     tabs={currentTabs}
                     onJumpToBlocker={handleJumpToBlocker}
+                    onEnrichWithMultiSources={handleEnrichTabWithFreeNews}
                   />
                 );
               }}

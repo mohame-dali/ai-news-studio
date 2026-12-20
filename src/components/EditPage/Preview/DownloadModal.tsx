@@ -109,6 +109,7 @@ interface Props {
     segmentId?: string;
     actionTarget: ExportBlockerActionTarget;
   }) => void;
+  onEnrichWithMultiSources?: (storyId?: string) => Promise<void> | void;
 }
 
 type FormType = {
@@ -120,8 +121,14 @@ type FormType = {
   title: string;
 };
 
-export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => {
+export const DownloadModal: FC<Props> = ({
+  open,
+  setOpen,
+  onJumpToBlocker,
+  onEnrichWithMultiSources,
+}) => {
   const { tabs, processedManuscripts, config, edition, generationId, setTabs } = useGlobalState();
+  const [isEnrichingSources, setIsEnrichingSources] = useState(false);
   const [downloadForm] = Form.useForm<FormType>();
   const selectedExportType = Form.useWatch("exportType", downloadForm);
   const selectedTitle = Form.useWatch("title", downloadForm);
@@ -1000,6 +1007,26 @@ export const DownloadModal: FC<Props> = ({ open, setOpen, onJumpToBlocker }) => 
           showIcon
           className="mb-3 text-xs"
           title={durationSummary.shortfallWarning}
+          action={
+            onEnrichWithMultiSources ? (
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                loading={isEnrichingSources}
+                disabled={isEnrichingSources || isProcessing}
+                onClick={() => {
+                  setIsEnrichingSources(true);
+                  const firstStoryId = tabs[0]?.storyId || tabs[0]?.manuscript?.uniqueId;
+                  void Promise.resolve(onEnrichWithMultiSources(firstStoryId)).finally(() =>
+                    setIsEnrichingSources(false)
+                  );
+                }}
+              >
+                Enrichir avec d&apos;autres sources (avis &amp; contexte)
+              </Button>
+            ) : undefined
+          }
         />
       )}
 
