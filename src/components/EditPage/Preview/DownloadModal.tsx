@@ -136,7 +136,11 @@ export const DownloadModal: FC<Props> = ({
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const activeDownloadUrlRef = useRef<string | null>(null);
   const exportAbortControllerRef = useRef<AbortController | null>(null);
-  const activeBatchSessionRef = useRef<{ batchId: string; authHeaderStr: string } | null>(null);
+  const activeBatchSessionRef = useRef<{
+    batchId: string;
+    authHeaderStr?: string;
+    isDraft?: boolean;
+  } | null>(null);
   const cancelNotifiedRef = useRef(false);
   const [tiktokMetadata, setTiktokMetadata] = useState<TikTokMetadata | null>(null);
   const [isMetadataLoading, setIsMetadataLoading] = useState(false);
@@ -158,19 +162,30 @@ export const DownloadModal: FC<Props> = ({
     setDownloadUrl(nextUrl);
   }, []);
 
-  const abortActiveServerBatch = useCallback((batchSession: { batchId: string; authHeaderStr: string } | null) => {
-    if (!batchSession) return;
-    void fetch("/api/transcode/batch/abort", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Transcode-Batch-Id": batchSession.batchId,
-        [EXPORT_AUTH_HEADER]: batchSession.authHeaderStr,
-      },
-      body: JSON.stringify({ batchId: batchSession.batchId }),
-      keepalive: true,
-    }).catch(() => undefined);
-  }, []);
+  const abortActiveServerBatch = useCallback(
+    (batchSession: { batchId: string; authHeaderStr?: string; isDraft?: boolean } | null) => {
+      if (!batchSession) return;
+      const abortEndpoint = batchSession.isDraft
+        ? "/api/transcode/draft/batch/abort"
+        : "/api/transcode/batch/abort";
+      void fetch(abortEndpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Transcode-Batch-Id": batchSession.batchId,
+          ...(batchSession.authHeaderStr
+            ? { [EXPORT_AUTH_HEADER]: batchSession.authHeaderStr }
+            : {}),
+        },
+        body: JSON.stringify({
+          batchId: batchSession.batchId,
+          ...(batchSession.isDraft ? { isDraft: true } : {}),
+        }),
+        keepalive: true,
+      }).catch(() => undefined);
+    },
+    []
+  );
 
   const handleCancelExport = useCallback(() => {
     const controller = exportAbortControllerRef.current;
@@ -578,38 +593,147 @@ export const DownloadModal: FC<Props> = ({
           (prog) => setExportProgress(prog)
         );
 
-        const draftBundleBlob = await renderPreparedSinglePass(
-          session,
-          undefined,
-          (prog) => setExportProgress(prog),
-          controller.signal
-        );
-
-        setExportProgress({
-          percent: 96,
-          phase: "mux",
-          message: "Encodage brouillon rapide FFmpeg (-preset superfast, filigrane incrusté)...",
-        });
-
-        const draftRes = await fetch("/api/transcode/draft", {
-          method: "POST",
-          headers: {
-            "Content-Type": draftBundleBlob.type || "application/x-ainews-frame-sequence",
-            "X-Expected-Duration": String(session.totalMixedDuration > 0 ? session.totalMixedDuration : 10),
-          },
-          body: draftBundleBlob,
-          signal: controller.signal,
-        });
-        if (!draftRes.ok) {
-          const errorBody = await draftRes.json().catch(() => null);
-          throw new Error(errorBody?.error || `HTTP ${draftRes.status}`);
+        const draftExpectedDuration =
+          session.totalMixedDuration > 0 ? session.totalMixedDuration : 10;
+        if (draftExpectedDuration > 600) {
+          throw new Error(
+            `Durée totale de l'export brouillon (${Math.round(draftExpectedDuration)} s) supérieure au maximum autorisé de 600 s (10 minutes). Réduisez le nombre de sujets ou la durée.`
+          );
         }
-        const draftMp4Blob = await draftRes.blob();
-        if (controller.signal.aborted) {
-          return;
-        }
-        if (draftMp4Blob.type !== "video/mp4" || draftMp4Blob.size === 0) {
-          throw new Error("La réponse du serveur brouillon n’est pas un MP4 valide.");
+
+        let draftMp4Blob: Blob;
+        if (session.plan.strategy === "single_pass") {
+          const draftBundleBlob = await renderPreparedSinglePass(
+            session,
+            undefined,
+            (prog) => setExportProgress(prog),
+            controller.signal
+          );
+
+          setExportProgress({
+            percent: 96,
+            phase: "mux",
+            message: "Encodage brouillon rapide FFmpeg (-preset superfast, filigrane incrusté)...",
+          });
+
+          const draftRes = await fetch("/api/transcode/draft", {
+            method: "POST",
+            headers: {
+              "Content-Type": draftBundleBlob.type || "application/x-ainews-frame-sequence",
+              "X-Expected-Duration": String(draftExpectedDuration),
+            },
+            body: draftBundleBlob,
+            signal: controller.signal,
+          });
+          if (!draftRes.ok) {
+            const errorBody = await draftRes.json().catch(() => null);
+            throw new Error(errorBody?.error || `HTTP ${draftRes.status}`);
+          }
+          draftMp4Blob = await draftRes.blob();
+          if (controller.signal.aborted) {
+            return;
+          }
+          if (draftMp4Blob.type !== "video/mp4" || draftMp4Blob.size === 0) {
+            throw new Error("La réponse du serveur brouillon n’est pas un MP4 valide.");
+          }
+        } else {
+          let activeDraftBatchId: string | null = null;
+          try {
+            setExportProgress({
+              percent: 24,
+              phase: "upload",
+              message: `Initialisation de l'export brouillon multi-lots (${session.plan.batches.length} lots)...`,
+            });
+
+            const startRes = await fetch("/api/transcode/draft/batch/start", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                totalBatches: session.plan.batches.length,
+                expectedTotalDuration: draftExpectedDuration,
+                width: session.width,
+                height: session.height,
+                isDraft: true,
+              }),
+              signal: controller.signal,
+            });
+            const startJson = (await startRes.json().catch(() => null)) as {
+              success?: boolean;
+              batchId?: string;
+              error?: string;
+            } | null;
+
+            if (!startRes.ok || !startJson?.success || !startJson.batchId) {
+              throw new Error(startJson?.error || `HTTP ${startRes.status}`);
+            }
+            activeDraftBatchId = startJson.batchId;
+            activeBatchSessionRef.current = { batchId: activeDraftBatchId, isDraft: true };
+
+            await renderPreparedBatchesSequentially(
+              session,
+              undefined,
+              async (bundleBlob, batch) => {
+                const segRes = await fetch("/api/transcode/draft/batch/segment", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": bundleBlob.type || "application/x-ainews-frame-sequence",
+                    "X-Expected-Duration": String(batch.durationSec),
+                    "X-Transcode-Batch-Id": activeDraftBatchId!,
+                    "X-Transcode-Batch-Index": String(batch.batchIndex),
+                  },
+                  body: bundleBlob,
+                  signal: controller.signal,
+                });
+                if (!segRes.ok) {
+                  const segErr = await segRes.json().catch(() => null);
+                  throw new Error(segErr?.error || `HTTP ${segRes.status}`);
+                }
+              },
+              (prog) => setExportProgress(prog),
+              controller.signal
+            );
+
+            setExportProgress({
+              percent: 96,
+              phase: "mux",
+              message: "Assemblage FFmpeg du brouillon & normalisation audio EBU R128...",
+            });
+
+            const finalizeRes = await fetch("/api/transcode/draft/batch/finalize", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Transcode-Batch-Id": activeDraftBatchId,
+              },
+              body: JSON.stringify({ batchId: activeDraftBatchId, isDraft: true }),
+              signal: controller.signal,
+            });
+            if (!finalizeRes.ok) {
+              const finErr = await finalizeRes.json().catch(() => null);
+              throw new Error(finErr?.error || `HTTP ${finalizeRes.status}`);
+            }
+            draftMp4Blob = await finalizeRes.blob();
+            if (controller.signal.aborted) {
+              return;
+            }
+            if (draftMp4Blob.type !== "video/mp4" || draftMp4Blob.size === 0) {
+              throw new Error("La réponse du serveur brouillon n’est pas un MP4 valide.");
+            }
+            activeDraftBatchId = null;
+            activeBatchSessionRef.current = null;
+          } catch (draftBatchErr) {
+            const pendingDraftBatch = activeDraftBatchId
+              ? { batchId: activeDraftBatchId, isDraft: true }
+              : activeBatchSessionRef.current;
+            activeDraftBatchId = null;
+            activeBatchSessionRef.current = null;
+            if (pendingDraftBatch) {
+              abortActiveServerBatch(pendingDraftBatch);
+            }
+            throw draftBatchErr;
+          }
         }
 
         setExportProgress({
@@ -779,6 +903,11 @@ export const DownloadModal: FC<Props> = ({
       let finalBlob: Blob;
       const finalFilename = `${values.title || "video-actualite"}-${values.exportType.toLowerCase()}.mp4`;
       const expectedDuration = session.totalMixedDuration > 0 ? session.totalMixedDuration : 10;
+      if (expectedDuration > 600) {
+        throw new Error(
+          `Durée totale de l'export (${Math.round(expectedDuration)} s) supérieure au maximum autorisé de 600 s (10 minutes). Réduisez le nombre de sujets ou la durée.`
+        );
+      }
 
       if (session.plan.strategy === "single_pass") {
         // Fast single-pass render & transcode for exports <= 55s / single-story

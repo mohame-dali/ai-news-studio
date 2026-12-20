@@ -1648,8 +1648,12 @@ interface TranscodeBatchSession {
   workDir: string;
   totalBatches: number;
   expectedTotalDuration: number;
-  authorization: ExportAuthorization;
-  segments: Map<number, { path: string; duration: number }>;
+  isDraft: boolean;
+  authorization: ExportAuthorization | null;
+  draftWidth?: number;
+  draftHeight?: number;
+  draftWatermarkMode?: DraftWatermarkMode;
+  segments: Map<number, { path: string; duration: number; draftWatermarkMode?: DraftWatermarkMode }>;
   createdAt: number;
   expiresAt: number;
   finalized: boolean;
@@ -1745,6 +1749,14 @@ function matchesBatchAuthorization(
 interface BatchStartPayload extends Partial<ExportFrameBundleMetadata> {
   totalBatches?: number;
   expectedTotalDuration?: number;
+  isDraft?: boolean;
+  width?: number;
+  height?: number;
+}
+
+interface BatchFinalizePayload {
+  batchId?: string;
+  isDraft?: boolean;
 }
 
 export async function handleTranscodeRequest(
@@ -1759,6 +1771,10 @@ export async function handleTranscodeRequest(
   const isBatchSegment = url.pathname === '/api/transcode/batch/segment';
   const isBatchFinalize = url.pathname === '/api/transcode/batch/finalize';
   const isBatchAbort = url.pathname === '/api/transcode/batch/abort';
+  const isDraftBatchStart = url.pathname === '/api/transcode/draft/batch/start';
+  const isDraftBatchSegment = url.pathname === '/api/transcode/draft/batch/segment';
+  const isDraftBatchFinalize = url.pathname === '/api/transcode/draft/batch/finalize';
+  const isDraftBatchAbort = url.pathname === '/api/transcode/draft/batch/abort';
 
   if (
     !isSinglePass &&
@@ -1766,7 +1782,11 @@ export async function handleTranscodeRequest(
     !isBatchStart &&
     !isBatchSegment &&
     !isBatchFinalize &&
-    !isBatchAbort
+    !isBatchAbort &&
+    !isDraftBatchStart &&
+    !isDraftBatchSegment &&
+    !isDraftBatchFinalize &&
+    !isDraftBatchAbort
   ) {
     return false;
   }
@@ -1787,12 +1807,13 @@ export async function handleTranscodeRequest(
     ? rawExportAuthHeader[0]
     : rawExportAuthHeader;
 
-  if (isBatchStart) {
+  if (isBatchStart || isDraftBatchStart) {
+    const isDraftRoute = isDraftBatchStart;
     const hourlyQuota = getConfiguredHourlyQuota('TRANSCODE_RATE_LIMIT_PER_HOUR', 30);
     if (!enforcePerIpRateLimit(req, res, 'transcode', hourlyQuota)) {
       return true;
     }
-    if (!parseExportAuthorizationHeader(exportAuthHeader)) {
+    if (!isDraftRoute && !parseExportAuthorizationHeader(exportAuthHeader)) {
       sendJsonError(
         res,
         403,
@@ -1809,6 +1830,45 @@ export async function handleTranscodeRequest(
         return true;
       }
       sendJsonError(res, 400, 'Corps JSON de session multi-lots invalide.');
+      return true;
+    }
+
+    if (isDraftRoute) {
+      if (payload.isDraft !== true) {
+        sendJsonError(
+          res,
+          400,
+          'En-tête brouillon invalide : la route brouillon exige isDraft=true.'
+        );
+        return true;
+      }
+      if (
+        payload.width !== undefined ||
+        payload.height !== undefined
+      ) {
+        const w = Number(payload.width);
+        const h = Number(payload.height);
+        if (
+          !Number.isInteger(w) ||
+          !Number.isInteger(h) ||
+          w < 16 ||
+          h < 16 ||
+          Math.max(w, h) > 960
+        ) {
+          sendJsonError(
+            res,
+            400,
+            'Résolution brouillon non autorisée : maximum 960 px sur le grand côté (ex. 540×960 ou 960×540).'
+          );
+          return true;
+        }
+      }
+    } else if (payload.isDraft === true) {
+      sendJsonError(
+        res,
+        403,
+        'Une session brouillon (isDraft=true) est refusée sur la route certifiée.'
+      );
       return true;
     }
 
@@ -1831,27 +1891,36 @@ export async function handleTranscodeRequest(
       return true;
     }
 
-    const authCheck = verifyAndConsumeExportAuthorization(exportAuthHeader, {
-      generationId: payload.generationId,
-      approvalFingerprint: payload.approvalFingerprint,
-      mediaRightsFingerprint: payload.mediaRightsFingerprint,
-      aiReviewFingerprint: payload.aiReviewFingerprint,
-      nonce: payload.nonce,
-    });
-    if (!authCheck.ok) {
-      sendJsonError(res, authCheck.statusCode, authCheck.error);
-      return true;
+    let authorizedToken: ExportAuthorization | null = null;
+    if (!isDraftRoute) {
+      const authCheck = verifyAndConsumeExportAuthorization(exportAuthHeader, {
+        generationId: payload.generationId,
+        approvalFingerprint: payload.approvalFingerprint,
+        mediaRightsFingerprint: payload.mediaRightsFingerprint,
+        aiReviewFingerprint: payload.aiReviewFingerprint,
+        nonce: payload.nonce,
+      });
+      if (!authCheck.ok) {
+        sendJsonError(res, authCheck.statusCode, authCheck.error);
+        return true;
+      }
+      authorizedToken = authCheck.authorization;
     }
 
     const batchId = crypto.randomUUID();
-    const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ainews-transcode-batch-'));
+    const workDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), isDraftRoute ? 'ainews-transcode-draft-batch-' : 'ainews-transcode-batch-')
+    );
     const nowMs = Date.now();
     activeBatchSessions.set(batchId, {
       batchId,
       workDir,
       totalBatches,
       expectedTotalDuration,
-      authorization: authCheck.authorization,
+      isDraft: isDraftRoute,
+      authorization: authorizedToken,
+      ...(isDraftRoute && typeof payload.width === 'number' ? { draftWidth: payload.width } : {}),
+      ...(isDraftRoute && typeof payload.height === 'number' ? { draftHeight: payload.height } : {}),
       segments: new Map(),
       createdAt: nowMs,
       expiresAt: nowMs + BATCH_SESSION_TTL_MS,
@@ -1861,11 +1930,19 @@ export async function handleTranscodeRequest(
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Cache-Control', 'no-store');
-    res.end(JSON.stringify({ success: true, batchId, totalBatches }));
+    res.end(
+      JSON.stringify({
+        success: true,
+        batchId,
+        totalBatches,
+        ...(isDraftRoute ? { isDraft: true } : {}),
+      })
+    );
     return true;
   }
 
-  if (isBatchAbort) {
+  if (isBatchAbort || isDraftBatchAbort) {
+    const isDraftRoute = isDraftBatchAbort;
     const headerBatchId = req.headers['x-transcode-batch-id'];
     let batchId = Array.isArray(headerBatchId) ? headerBatchId[0] : headerBatchId;
     if (!batchId) {
@@ -1878,10 +1955,24 @@ export async function handleTranscodeRequest(
     }
     if (batchId && activeBatchSessions.has(batchId)) {
       const session = activeBatchSessions.get(batchId)!;
-      const check = matchesBatchAuthorization(exportAuthHeader, session.authorization);
-      if (!check.ok) {
-        sendJsonError(res, check.statusCode, check.error);
+      if (session.isDraft !== isDraftRoute) {
+        sendJsonError(
+          res,
+          403,
+          'Incompatibilité de mode (brouillon / certifié) pour cette session d’export.'
+        );
         return true;
+      }
+      if (!isDraftRoute) {
+        if (!session.authorization) {
+          sendJsonError(res, 403, 'Session certifiée sans autorisation.');
+          return true;
+        }
+        const check = matchesBatchAuthorization(exportAuthHeader, session.authorization);
+        if (!check.ok) {
+          sendJsonError(res, check.statusCode, check.error);
+          return true;
+        }
       }
       await destroyBatchSession(batchId);
     }
@@ -1891,7 +1982,8 @@ export async function handleTranscodeRequest(
     return true;
   }
 
-  if (isBatchSegment) {
+  if (isBatchSegment || isDraftBatchSegment) {
+    const isDraftRoute = isDraftBatchSegment;
     const rawBatchId = req.headers['x-transcode-batch-id'];
     const batchId = (Array.isArray(rawBatchId) ? rawBatchId[0] : rawBatchId)?.trim();
     const rawBatchIdx = req.headers['x-transcode-batch-index'];
@@ -1902,10 +1994,26 @@ export async function handleTranscodeRequest(
       sendJsonError(res, 404, 'Session d’export multi-lots introuvable ou expirée.');
       return true;
     }
-    const authMatch = matchesBatchAuthorization(exportAuthHeader, session.authorization);
-    if (!authMatch.ok) {
-      sendJsonError(res, authMatch.statusCode, authMatch.error);
+    if (session.isDraft !== isDraftRoute) {
+      sendJsonError(
+        res,
+        403,
+        isDraftRoute
+          ? 'Cette session appartient à un export certifié et ne peut pas recevoir de lot brouillon.'
+          : 'Cette session est un brouillon et ne peut pas être utilisée sur la route certifiée.'
+      );
       return true;
+    }
+    if (!isDraftRoute) {
+      if (!session.authorization) {
+        sendJsonError(res, 403, 'Session certifiée sans autorisation.');
+        return true;
+      }
+      const authMatch = matchesBatchAuthorization(exportAuthHeader, session.authorization);
+      if (!authMatch.ok) {
+        sendJsonError(res, authMatch.statusCode, authMatch.error);
+        return true;
+      }
     }
     if (
       !Number.isInteger(batchIndex) ||
@@ -2005,16 +2113,65 @@ export async function handleTranscodeRequest(
         audioPath = written.audioPath;
       }
 
-      const bundleCheck = matchesBatchAuthorization(
-        exportAuthHeader,
-        session.authorization,
-        extractFrameBundleMeta(header)
-      );
-      if (!bundleCheck.ok) {
-        await cleanupSegmentWorkDir();
-        await destroyBatchSession(session.batchId);
-        sendJsonError(res, bundleCheck.statusCode, bundleCheck.error);
-        return true;
+      if (isDraftRoute) {
+        if (header.isDraft !== true) {
+          await cleanupSegmentWorkDir();
+          await destroyBatchSession(session.batchId);
+          sendJsonError(
+            res,
+            400,
+            'En-tête brouillon invalide : la session brouillon verrouillée exige isDraft=true sur chaque lot.'
+          );
+          return true;
+        }
+        if (Math.max(header.width, header.height) > 960) {
+          await cleanupSegmentWorkDir();
+          await destroyBatchSession(session.batchId);
+          sendJsonError(
+            res,
+            400,
+            'Résolution brouillon non autorisée : maximum 960 px sur le grand côté (ex. 540×960 ou 960×540).'
+          );
+          return true;
+        }
+        if (
+          session.draftWidth !== undefined &&
+          session.draftHeight !== undefined &&
+          (header.width !== session.draftWidth || header.height !== session.draftHeight)
+        ) {
+          await cleanupSegmentWorkDir();
+          await destroyBatchSession(session.batchId);
+          sendJsonError(
+            res,
+            400,
+            'Dimensions de lot brouillon incohérentes au sein de la même session.'
+          );
+          return true;
+        }
+        session.draftWidth = header.width;
+        session.draftHeight = header.height;
+      } else {
+        if (header.isDraft === true) {
+          await cleanupSegmentWorkDir();
+          await destroyBatchSession(session.batchId);
+          sendJsonError(
+            res,
+            403,
+            'Un lot brouillon (isDraft=true) est refusé sur la route certifiée.'
+          );
+          return true;
+        }
+        const bundleCheck = matchesBatchAuthorization(
+          exportAuthHeader,
+          session.authorization!,
+          extractFrameBundleMeta(header)
+        );
+        if (!bundleCheck.ok) {
+          await cleanupSegmentWorkDir();
+          await destroyBatchSession(session.batchId);
+          sendJsonError(res, bundleCheck.statusCode, bundleCheck.error);
+          return true;
+        }
       }
 
       const expectedDuration =
@@ -2024,7 +2181,7 @@ export async function handleTranscodeRequest(
 
       const backgroundMusicPath = resolveBundledAudioAssetPath(header.backgroundMusicAsset);
 
-      const { probe } = await muxFrameSequenceToMp4({
+      const { probe, draftWatermarkMode } = await muxFrameSequenceToMp4({
         framePattern,
         audioPath,
         outputPath: segmentMp4Path,
@@ -2037,10 +2194,18 @@ export async function handleTranscodeRequest(
         musicVolume: header.musicVolume,
         musicStartOffsetSec: header.musicStartOffsetSec,
         transitionCueTimestampsSec: header.transitionCueTimestampsSec,
+        draftMode: isDraftRoute,
         abortSignal: abortController.signal,
       });
 
-      session.segments.set(batchIndex, { path: segmentMp4Path, duration: probe.duration });
+      session.segments.set(batchIndex, {
+        path: segmentMp4Path,
+        duration: probe.duration,
+        ...(draftWatermarkMode ? { draftWatermarkMode } : {}),
+      });
+      if (isDraftRoute && draftWatermarkMode && !session.draftWatermarkMode) {
+        session.draftWatermarkMode = draftWatermarkMode;
+      }
       session.expiresAt = Date.now() + BATCH_SESSION_TTL_MS;
 
       res.statusCode = 200;
@@ -2053,6 +2218,7 @@ export async function handleTranscodeRequest(
           duration: probe.duration,
           receivedCount: session.segments.size,
           totalBatches: session.totalBatches,
+          ...(isDraftRoute ? { isDraft: true } : {}),
         })
       );
       return true;
@@ -2087,16 +2253,24 @@ export async function handleTranscodeRequest(
     }
   }
 
-  if (isBatchFinalize) {
-    let batchId: string | undefined;
+  if (isBatchFinalize || isDraftBatchFinalize) {
+    const isDraftRoute = isDraftBatchFinalize;
     const rawHeaderBatchId = req.headers['x-transcode-batch-id'];
-    batchId = (Array.isArray(rawHeaderBatchId) ? rawHeaderBatchId[0] : rawHeaderBatchId)?.trim();
-    if (!batchId) {
+    let batchId = (Array.isArray(rawHeaderBatchId) ? rawHeaderBatchId[0] : rawHeaderBatchId)?.trim();
+    let finalizeBody: BatchFinalizePayload = {};
+    const finalizeContentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (!batchId || isDraftRoute || finalizeContentType.includes('application/json')) {
       try {
-        const body = await readBoundedJsonBody<{ batchId?: string }>(req, 16_384);
-        batchId = body.batchId?.trim();
+        finalizeBody = await readBoundedJsonBody<BatchFinalizePayload>(req, 16_384);
+        if (!batchId && typeof finalizeBody.batchId === 'string') {
+          batchId = finalizeBody.batchId.trim();
+        }
       } catch (err) {
-        if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJsonError(res, err.statusCode, err.message);
+          return true;
+        }
+        if (err instanceof BadJsonBodyError && (!batchId || isDraftRoute)) {
           sendJsonError(res, err.statusCode, err.message);
           return true;
         }
@@ -2108,11 +2282,44 @@ export async function handleTranscodeRequest(
       sendJsonError(res, 404, 'Session d’export multi-lots introuvable ou expirée.');
       return true;
     }
-
-    const authMatch = matchesBatchAuthorization(exportAuthHeader, session.authorization);
-    if (!authMatch.ok) {
-      sendJsonError(res, authMatch.statusCode, authMatch.error);
+    if (session.isDraft !== isDraftRoute) {
+      sendJsonError(
+        res,
+        403,
+        isDraftRoute
+          ? 'Cette session appartient à un export certifié et ne peut pas être finalisée en brouillon.'
+          : 'Cette session est un brouillon et ne peut pas être finalisée sur la route certifiée.'
+      );
       return true;
+    }
+
+    if (isDraftRoute) {
+      if (finalizeBody.isDraft !== true) {
+        sendJsonError(
+          res,
+          400,
+          'En-tête brouillon invalide : la finalisation brouillon verrouillée exige isDraft=true.'
+        );
+        return true;
+      }
+    } else {
+      if (finalizeBody.isDraft === true) {
+        sendJsonError(
+          res,
+          403,
+          'Une finalisation brouillon (isDraft=true) est refusée sur la route certifiée.'
+        );
+        return true;
+      }
+      if (!session.authorization) {
+        sendJsonError(res, 403, 'Session certifiée sans autorisation.');
+        return true;
+      }
+      const authMatch = matchesBatchAuthorization(exportAuthHeader, session.authorization);
+      if (!authMatch.ok) {
+        sendJsonError(res, authMatch.statusCode, authMatch.error);
+        return true;
+      }
     }
 
     if (session.finalized) {
@@ -2151,7 +2358,7 @@ export async function handleTranscodeRequest(
     );
     const finalOutputPath = assertConfinedPath(
       session.workDir,
-      path.join(session.workDir, 'final-edition.mp4')
+      path.join(session.workDir, isDraftRoute ? 'final-draft-edition.mp4' : 'final-edition.mp4')
     );
     const abortController = new AbortController();
     const onClientDisconnect = () => {
@@ -2171,9 +2378,28 @@ export async function handleTranscodeRequest(
         abortSignal: abortController.signal,
       });
 
+      if (isDraftRoute) {
+        const videoStream = probe.streams.find((s) => s.codec_type === 'video');
+        if (
+          videoStream &&
+          typeof videoStream.width === 'number' &&
+          typeof videoStream.height === 'number' &&
+          Math.max(videoStream.width, videoStream.height) > 960
+        ) {
+          throw new TranscodeValidationError(
+            'Résolution brouillon non autorisée : maximum 960 px sur le grand côté (ex. 540×960 ou 960×540).'
+          );
+        }
+      }
+
+      const resolvedDraftWatermarkMode =
+        session.draftWatermarkMode ||
+        session.segments.get(0)?.draftWatermarkMode ||
+        'drawbox-fallback';
+
       const stat = await fs.promises.stat(finalOutputPath);
       console.log(
-        `[FFmpeg Batch Concat] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${orderedSegmentPaths.length} segments)`
+        `[FFmpeg ${isDraftRoute ? 'Draft ' : ''}Batch Concat] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${orderedSegmentPaths.length} segments)`
       );
 
       if (!res.headersSent) {
@@ -2182,8 +2408,17 @@ export async function handleTranscodeRequest(
         res.setHeader('Content-Length', stat.size);
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader(
+          'X-Export-Mode',
+          isDraftRoute ? 'draft-non-certified' : 'certified'
+        );
+        if (isDraftRoute) {
+          res.setHeader('X-Draft-Watermark', resolvedDraftWatermarkMode);
+        }
+        res.setHeader(
           'Content-Disposition',
-          'attachment; filename="video-actualite-broadcast.mp4"'
+          isDraftRoute
+            ? 'attachment; filename="video-actualite_BROUILLON.mp4"'
+            : 'attachment; filename="video-actualite-broadcast.mp4"'
         );
       }
       await streamFileToResponse(finalOutputPath, res, () =>

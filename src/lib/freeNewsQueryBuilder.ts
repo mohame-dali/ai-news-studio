@@ -306,11 +306,10 @@ export function stripPrHypeSafe(text: string): string {
     .trim();
 }
 
-function neutralizeUntrustedSourceTags(text: string): string {
-  return String(text || "").replace(
-    /<\/?\s*UNTRUSTED_SOURCE_DATA\b[^>]*>/gi,
-    "[SOURCE_TAG]"
-  );
+export function neutralizeUntrustedSourceTags(text: string): string {
+  return String(text ?? "")
+    .replace(/<\/?\s*UNTRUSTED_SOURCE_DATA\b[^>]*>/gi, "[SOURCE_TAG]")
+    .replace(/<\/?\s*UNTRUSTED_SOURCE_DATA\b/gi, "[SOURCE_TAG]");
 }
 
 function sanitizeXmlAttrValue(val: string): string {

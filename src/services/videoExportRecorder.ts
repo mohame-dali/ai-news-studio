@@ -1265,28 +1265,9 @@ export async function prepareExportSession(
   );
   const timelineSpec = buildTimelineSpecFromCues(audioSchedule.cues);
   const totalDuration = audioSchedule.totalMixedDuration;
-  const basePlan = planEditionExportBatches(audioSchedule.cues, fps, {
+  const plan = planEditionExportBatches(audioSchedule.cues, fps, {
     storyCount: manuscripts.length,
   });
-  const plan =
-    isDraft && basePlan.totalFrames <= 1800
-      ? {
-          ...basePlan,
-          strategy: "single_pass" as const,
-          batches: [
-            {
-              batchIndex: 0,
-              tabIndices: Array.from(new Set(audioSchedule.cues.map((c) => c.tabIndex))),
-              startFrame: 0,
-              endFrame: basePlan.totalFrames,
-              frameCount: basePlan.totalFrames,
-              startSec: 0,
-              endSec: totalDuration,
-              durationSec: totalDuration,
-            },
-          ],
-        }
-      : basePlan;
 
   onProgress?.({
     percent: 22,
@@ -1601,7 +1582,7 @@ export async function renderPreparedSinglePass(
  */
 export async function renderPreparedBatchesSequentially(
   session: PreparedExportSession,
-  authMetadata: ExportFrameBundleMetadata,
+  authMetadata: ExportFrameBundleMetadata | undefined,
   onBatchBundleReady: (bundleBlob: Blob, batch: EditionExportBatch) => Promise<void>,
   onProgress?: (progress: ExportProgress) => void,
   signal?: AbortSignal
@@ -1688,6 +1669,7 @@ export async function renderPreparedBatchesSequentially(
       frameBlobs,
       authMetadata,
       audioMixMetadata: batchAudioMixMetadata,
+      isDraft: Boolean(session.options.isDraft),
     });
 
     // Release frame JPEG buffers immediately before awaiting next upload/story
