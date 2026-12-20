@@ -15,9 +15,14 @@ import { ensureUniqueTabStoryIds, revalidateApprovedTabs } from '../src/lib/scri
 export const NONCE_REPLAY_TTL_MS = 10 * 60 * 1000; // >= 10 minutes
 export const MAX_CONCURRENT_TRANSCODES = 2;
 
+export const RATE_LIMIT_PRUNE_THRESHOLD = 256;
+export const RATE_LIMIT_PRUNE_INTERVAL_MS = 60 * 1000;
+
 let ephemeralExportAuthSecret: string | null = null;
 const defaultUsedNonces = new Map<string, number>();
 const rateLimitBuckets = new Map<string, number[]>();
+const rateLimitBucketWindows = new Map<string, number>();
+let lastRateLimitPruneMs = 0;
 let activeTranscodeJobs = 0;
 
 export class PayloadTooLargeError extends Error {
@@ -39,7 +44,13 @@ export class BadJsonBodyError extends Error {
 export function resetSecurityStateForTesting(): void {
   defaultUsedNonces.clear();
   rateLimitBuckets.clear();
+  rateLimitBucketWindows.clear();
+  lastRateLimitPruneMs = 0;
   activeTranscodeJobs = 0;
+}
+
+export function getRateLimitBucketCountForTesting(): number {
+  return rateLimitBuckets.size;
 }
 
 export function getExportAuthSecret(overrideSecret?: string): string {
@@ -131,6 +142,27 @@ export function getConfiguredHourlyQuota(envVarName: string, defaultLimit: numbe
   return defaultLimit;
 }
 
+export function pruneExpiredRateLimitBuckets(
+  nowMs = Date.now(),
+  fallbackWindowMs = 60 * 60 * 1000
+): number {
+  let prunedCount = 0;
+  for (const [key, timestamps] of rateLimitBuckets.entries()) {
+    const windowMs = rateLimitBucketWindows.get(key) ?? fallbackWindowMs;
+    const cutoff = nowMs - windowMs;
+    const fresh = timestamps.filter((ts) => ts > cutoff);
+    if (fresh.length === 0) {
+      rateLimitBuckets.delete(key);
+      rateLimitBucketWindows.delete(key);
+      prunedCount += 1;
+    } else if (fresh.length !== timestamps.length) {
+      rateLimitBuckets.set(key, fresh);
+    }
+  }
+  lastRateLimitPruneMs = nowMs;
+  return prunedCount;
+}
+
 export function checkPerIpRateLimit(
   req: IncomingMessage,
   bucket: string,
@@ -138,13 +170,26 @@ export function checkPerIpRateLimit(
   windowMs = 60 * 60 * 1000,
   nowMs = Date.now()
 ): { allowed: boolean; remaining: number; retryAfterSec: number } {
+  if (
+    rateLimitBuckets.size >= RATE_LIMIT_PRUNE_THRESHOLD ||
+    nowMs - lastRateLimitPruneMs >= RATE_LIMIT_PRUNE_INTERVAL_MS
+  ) {
+    pruneExpiredRateLimitBuckets(nowMs, windowMs);
+  }
+
   const ip = getClientIp(req);
   const key = `${bucket}::${ip}`;
   const cutoff = nowMs - windowMs;
   const existing = (rateLimitBuckets.get(key) || []).filter((ts) => ts > cutoff);
 
   if (existing.length >= limit) {
-    rateLimitBuckets.set(key, existing);
+    if (existing.length > 0) {
+      rateLimitBuckets.set(key, existing);
+      rateLimitBucketWindows.set(key, windowMs);
+    } else {
+      rateLimitBuckets.delete(key);
+      rateLimitBucketWindows.delete(key);
+    }
     const oldest = existing[0] || nowMs;
     const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - nowMs) / 1000));
     return { allowed: false, remaining: 0, retryAfterSec };
@@ -152,6 +197,7 @@ export function checkPerIpRateLimit(
 
   existing.push(nowMs);
   rateLimitBuckets.set(key, existing);
+  rateLimitBucketWindows.set(key, windowMs);
   return {
     allowed: true,
     remaining: Math.max(0, limit - existing.length),

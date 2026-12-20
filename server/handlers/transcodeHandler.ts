@@ -1512,13 +1512,134 @@ function extractFrameBundleMeta(
   };
 }
 
-function streamFileToResponse(filePath: string, res: ServerResponse): Promise<void> {
+export function streamFileToResponse(
+  filePath: string,
+  res: ServerResponse,
+  onCleanup?: () => Promise<void> | void
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const readStream = fs.createReadStream(filePath);
-    readStream.on('error', (err) => reject(err));
-    res.on('close', () => resolve());
-    readStream.on('end', () => resolve());
-    readStream.pipe(res);
+    let settled = false;
+    let finishing = false;
+    let pendingChunk: Buffer | null = null;
+    let cleanupPromise: Promise<void> | null = null;
+
+    const runCleanup = (): Promise<void> => {
+      if (!onCleanup) return Promise.resolve();
+      if (!cleanupPromise) {
+        cleanupPromise = Promise.resolve()
+          .then(() => onCleanup())
+          .catch(() => undefined);
+      }
+      return cleanupPromise;
+    };
+
+    const detachListeners = () => {
+      res.off?.('finish', onFinish);
+      res.off?.('close', onClose);
+      res.off?.('error', onResError);
+      res.off?.('drain', onDrain);
+      readStream.off?.('data', onData);
+      readStream.off?.('end', onReadEnd);
+      readStream.off?.('close', onReadClose);
+      readStream.off?.('error', onReadError);
+    };
+
+    const settle = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      pendingChunk = null;
+      detachListeners();
+      if (!readStream.destroyed) {
+        readStream.destroy();
+      }
+      void runCleanup().then(() => {
+        if (err !== undefined) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
+    };
+
+    const completeAfterEof = () => {
+      if (settled) return;
+      const finalChunk = pendingChunk;
+      pendingChunk = null;
+      void runCleanup().then(() => {
+        if (settled) return;
+        settled = true;
+        detachListeners();
+        if (!res.writableEnded) {
+          if (finalChunk && finalChunk.length > 0) {
+            res.end(finalChunk);
+          } else {
+            res.end();
+          }
+        }
+        resolve();
+      });
+    };
+
+    const onDrain = () => {
+      if (!settled && !finishing && readStream.isPaused?.()) {
+        readStream.resume();
+      }
+    };
+
+    const onData = (chunk: string | Buffer) => {
+      if (settled || finishing) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+
+      if (pendingChunk === null) {
+        // Hold only the most recent chunk (<= 64 KiB) so the final byte is flushed
+        // only after the fd is closed and idempotent cleanup completes.
+        pendingChunk = buf;
+        return;
+      }
+
+      const toWrite = pendingChunk;
+      pendingChunk = buf;
+      const ok = res.write(toWrite);
+      if (ok === false) {
+        readStream.pause();
+      }
+    };
+
+    const onReadEnd = () => {
+      if (settled || finishing) return;
+      finishing = true;
+      if (readStream.destroyed) {
+        completeAfterEof();
+      } else {
+        readStream.destroy();
+      }
+    };
+
+    const onReadClose = () => {
+      if (finishing && !settled) {
+        completeAfterEof();
+      }
+    };
+
+    const onFinish = () => {
+      if (!finishing) settle();
+    };
+    const onClose = () => {
+      if (!finishing) settle();
+    };
+    const onResError = (err: unknown) => settle(err);
+    const onReadError = (err: unknown) => settle(err);
+
+    readStream.on('error', onReadError);
+    readStream.on('data', onData);
+    readStream.on('end', onReadEnd);
+    readStream.on('close', onReadClose);
+    res.on('drain', onDrain);
+    res.on('finish', onFinish);
+    res.on('close', onClose);
+    res.on('error', onResError);
   });
 }
 
@@ -2055,33 +2176,19 @@ export async function handleTranscodeRequest(
         `[FFmpeg Batch Concat] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${orderedSegmentPaths.length} segments)`
       );
 
-      if (stat.size <= MAX_TRANSCODE_BODY_BYTES) {
-        const mp4Payload = await fs.promises.readFile(finalOutputPath);
-        await destroyBatchSession(session.batchId);
-        if (!res.headersSent) {
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'video/mp4');
-          res.setHeader('Content-Length', mp4Payload.length);
-          res.setHeader('Cache-Control', 'no-store');
-          res.setHeader(
-            'Content-Disposition',
-            'attachment; filename="video-actualite-broadcast.mp4"'
-          );
-        }
-        res.end(mp4Payload);
-      } else {
-        if (!res.headersSent) {
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'video/mp4');
-          res.setHeader('Content-Length', stat.size);
-          res.setHeader('Cache-Control', 'no-store');
-          res.setHeader(
-            'Content-Disposition',
-            'attachment; filename="video-actualite-broadcast.mp4"'
-          );
-        }
-        await streamFileToResponse(finalOutputPath, res);
+      if (!res.headersSent) {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Content-Length', stat.size);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader(
+          'Content-Disposition',
+          'attachment; filename="video-actualite-broadcast.mp4"'
+        );
       }
+      await streamFileToResponse(finalOutputPath, res, () =>
+        destroyBatchSession(session.batchId)
+      );
       return true;
     } catch (err) {
       console.error('[FFmpeg Batch Finalize Error]:', err);

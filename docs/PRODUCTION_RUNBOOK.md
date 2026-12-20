@@ -34,7 +34,7 @@ This runbook covers baseline repository hygiene, startup/update/rollback procedu
 
 1. **First-time configuration:**
    ```powershell
-   Copy-Item .env.production.example .env
+   Copy-Item .env.example .env
    # Edit .env with your secret keys and set STUDIO_ACCESS_TOKEN / EXPORT_AUTH_SECRET
    # if HOST is exposed beyond 127.0.0.1.
    ```
@@ -64,7 +64,7 @@ This runbook covers baseline repository hygiene, startup/update/rollback procedu
 
 1. **Linux native launch:**
    ```bash
-   cp .env.production.example .env   # Populate keys safely
+   cp .env.example .env   # Populate keys safely
    npm run build
    npm run smoke                     # Optional live check: npm run smoke:live
    NODE_ENV=production node server.ts
@@ -114,6 +114,6 @@ This runbook covers baseline repository hygiene, startup/update/rollback procedu
 
 The following items are intentionally deferred past initial production launch and require dedicated verification before enabling in live editions:
 1. **`DVIDS` media provider integration:** Add signed/allowlisted `api.dvidshub.net` client + SSRF host allowlisting and license verification gates (`P0-2`, `P0-A`).
-2. **`ECB Data Portal` macro series integration:** Add bounded SDMX/CSV data fetcher and deterministic E24 chart mapping (`P0-2`, `P0-C`).
+2. **`ECB Data Portal` macro series integration:** Active backend route already exists (`server/handlers/financeHandler.ts`), while the client helper (`src/services/financeService.ts`) is currently unwired from the UI. Wiring requires deterministic E24 chart mapping (`P0-C`) and explicit HTTP status/error parsing alignment.
 3. **Expand `public/assets/entities/manifest.json` beyond 8 entities:** Grow the offline-first institutional vault beyond the initial `8` entries (`elysee`, `assemblee-nationale`, `parlement-europeen`, `bce`, `tour-eiffel`, `onu`, `maison-blanche`, `nasa`) with verified CC0/Public Domain/CC BY provenance.
 4. **Opt `animejs` motion presets into live broadcast templates:** After validating frame-accurate seek parity in `/ui-lab`, map deterministic `animejs` timeline wrappers into `renderFrameAtTime` (`P0-C`) without wall-clock `requestAnimationFrame` drift.

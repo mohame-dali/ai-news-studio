@@ -537,8 +537,7 @@ export function serializeGenerationBackup(record: GenerationRecord): string {
 export function parseGenerationBackupJson(rawJson: string): GenerationRecord {
   const parsed = JSON.parse(rawJson) as
     | Partial<ProjectBackupEnvelope>
-    | Partial<GenerationRecord>
-    | { manuscripts?: any[]; config?: any; articleUrls?: string[] };
+    | Partial<GenerationRecord>;
 
   let candidate: Partial<GenerationRecord> | null = null;
   if (parsed && typeof parsed === "object" && "generation" in parsed && parsed.generation) {
@@ -548,7 +547,19 @@ export function parseGenerationBackupJson(rawJson: string): GenerationRecord {
   }
 
   if (!candidate || !candidate.id || !Array.isArray(candidate.data) || !candidate.config) {
-    throw new Error("Fichier de sauvegarde JSON invalide ou incomplet.");
+    const isLegacyManuscriptsBackup =
+      parsed &&
+      typeof parsed === "object" &&
+      "manuscripts" in parsed &&
+      Array.isArray((parsed as { manuscripts?: unknown }).manuscripts);
+    if (isLegacyManuscriptsBackup) {
+      throw new Error(
+        "Format de sauvegarde legacy ({ manuscripts, config, articleUrls }) non pris en charge : il manque les champs requis (id, data). Exportez une sauvegarde récente au format { generation } ou { id, data, config }."
+      );
+    }
+    throw new Error(
+      "Fichier de sauvegarde JSON invalide ou incomplet (formats supportés : { generation: GenerationRecord } ou { id, data, config })."
+    );
   }
 
   return sanitizeGenerationForBackup(candidate as GenerationRecord);

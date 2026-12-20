@@ -1173,7 +1173,7 @@ Réponds uniquement en JSON sous le format : {"lines": ["Phrase orale factuelle 
     }
     console.warn(
       linked?.didTimeout()
-        ? `[Section Script] Section "${sectionKey}" timeout (300 s).`
+        ? `[Section Script] Section "${sectionKey}" timeout (${Math.round(OLLAMA_HEAVY_CLIENT_TIMEOUT_MS / 1000)} s).`
         : `[Section Script] Section "${sectionKey}" attempt ${attempt} error:`,
       err
     );
@@ -1250,6 +1250,112 @@ export interface ExplanatorySynthesisResult {
  * Transforms structured EditorialReasoningAnalysis (with fact IDs & epistemic labels) into natural spoken French
  * tailored to the resolved editorial format (DAILY_NEWS vs EXPLAINER).
  */
+export const OLLAMA_NARRATIVE_CLIENT_TIMEOUT_MS = 90_000;
+
+export interface OllamaJsonGenerateResult<T> {
+  ok: boolean;
+  data?: T;
+  reachable: boolean;
+  cancelled?: boolean;
+  timedOut?: boolean;
+  httpStatus?: number;
+  error?: string;
+}
+
+/**
+ * Shared client transport for structured JSON generation via `/api/ollama/generate`.
+ * Checks reachability, enforces linked timeout/abort handling, strips `<think>` blocks,
+ * and parses the JSON object payload without mutating caller fallback rules.
+ */
+export async function requestOllamaJsonGenerate<T = Record<string, unknown>>(params: {
+  prompt: string;
+  model?: string;
+  options?: Record<string, unknown>;
+  timeoutMs?: number;
+  healthCheckTimeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<OllamaJsonGenerateResult<T>> {
+  const {
+    prompt,
+    model = resolveDefaultOllamaModel(),
+    options = { temperature: 0.2, num_predict: 720 },
+    timeoutMs = OLLAMA_NARRATIVE_CLIENT_TIMEOUT_MS,
+    healthCheckTimeoutMs = 2000,
+    signal: externalSignal,
+  } = params;
+
+  if (externalSignal?.aborted) {
+    return { ok: false, reachable: false, cancelled: true };
+  }
+
+  let linked: LinkedAbortHandle | null = null;
+  try {
+    const status = await checkOllamaConnection(healthCheckTimeoutMs);
+    if (externalSignal?.aborted) {
+      return { ok: false, reachable: status.reachable, cancelled: true };
+    }
+    if (!status.reachable) {
+      return {
+        ok: false,
+        reachable: false,
+        error: status.error || "Ollama hors ligne.",
+      };
+    }
+
+    linked = createLinkedAbortController(timeoutMs, externalSignal);
+    const res = await fetch("/api/ollama/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        model,
+        prompt,
+        stream: false,
+        format: "json",
+        options,
+      }),
+      signal: linked.signal,
+    });
+
+    if (linked.didCancel() || externalSignal?.aborted) {
+      return { ok: false, reachable: true, cancelled: true };
+    }
+
+    if (!res.ok) {
+      return { ok: false, reachable: true, httpStatus: res.status };
+    }
+
+    const data = await res.json();
+    let raw = typeof data === "string" ? data : data?.response || data?.message?.content || "";
+    raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) {
+      return { ok: false, reachable: true, error: "Réponse JSON absente." };
+    }
+    return {
+      ok: true,
+      reachable: true,
+      data: JSON.parse(match[0]) as T,
+    };
+  } catch (err) {
+    if (isOllamaCancelledError(err) || linked?.didCancel() || externalSignal?.aborted) {
+      return { ok: false, reachable: true, cancelled: true };
+    }
+    const timedOut = Boolean(linked?.didTimeout());
+    return {
+      ok: false,
+      reachable: true,
+      timedOut,
+      error: timedOut
+        ? `Délai Ollama dépassé (${Math.round(timeoutMs / 1000)} s)`
+        : err instanceof Error
+          ? err.message
+          : "Erreur Ollama inconnue",
+    };
+  } finally {
+    linked?.cleanup();
+  }
+}
+
 export async function synthesizeExplanatoryNarrativeWithOllama(params: {
   title: string;
   reasoning: EditorialReasoningAnalysis;
@@ -1267,7 +1373,7 @@ export async function synthesizeExplanatoryNarrativeWithOllama(params: {
     angleDirective,
     directQuotes = [],
     model = resolveDefaultOllamaModel(),
-    timeoutMs = 45000,
+    timeoutMs = OLLAMA_NARRATIVE_CLIENT_TIMEOUT_MS,
     signal: externalSignal,
   } = params;
 

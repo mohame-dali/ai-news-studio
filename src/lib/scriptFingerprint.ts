@@ -214,6 +214,13 @@ function roundTiming(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
+/**
+ * Frozen legacy speaking-rate divisor for fallback segment duration inside canonical
+ * approval fingerprints. Intentionally differs from `WORDS_PER_SECOND` (2.4 in
+ * `src/lib/constants.ts:38`) to avoid invalidating existing approval fingerprints.
+ */
+export const FINGERPRINT_LEGACY_WPS = 2.5;
+
 function computeSegmentEffectiveDuration(seg: SegmentType): number {
   const audioDuration =
     typeof seg.audioDuration === "number" && Number.isFinite(seg.audioDuration) && seg.audioDuration > 0
@@ -234,7 +241,7 @@ function computeSegmentEffectiveDuration(seg: SegmentType): number {
   }
   const text = (seg.text || seg.texts?.[0]?.text || seg.texts?.[0]?.displayText || "").trim();
   const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
-  return Math.max(2.0, roundTiming(words / 2.5));
+  return Math.max(2.0, roundTiming(words / FINGERPRINT_LEGACY_WPS));
 }
 
 function isMediaAiAsset(media: MediaAssetType | undefined | null): boolean {

@@ -37,13 +37,11 @@ import {
   TextPlacement,
 } from "@/types";
 import {
-  checkOllamaConnection,
-  createLinkedAbortController,
   ExtractedFact,
   extractFactsWithOllama,
-  isOllamaCancelledError,
-  type LinkedAbortHandle,
+  OLLAMA_NARRATIVE_CLIENT_TIMEOUT_MS,
   OllamaCancelledError,
+  requestOllamaJsonGenerate,
   sanitizeSpokenFrenchSentence,
   synthesizeExplanatoryNarrativeWithOllama,
   UNTRUSTED_DATA_INSTRUCTION,
@@ -812,47 +810,31 @@ Réponds UNIQUEMENT en JSON strict :
     throw new OllamaCancelledError();
   }
 
-  let linked: LinkedAbortHandle | null = null;
   try {
-    const status = await checkOllamaConnection(2000);
-    if (externalSignal?.aborted) {
+    const genResult = await requestOllamaJsonGenerate<{
+      hook?: string;
+      hookVariants?: unknown;
+      quoi?: string;
+      pourquoi?: string;
+      pourLaFrance?: string;
+      flash1?: string;
+      flash2?: string;
+      closing?: string;
+    }>({
+      prompt,
+      model: resolveDefaultOllamaModel(),
+      options: { temperature: 0.2, num_predict: 720 },
+      timeoutMs: OLLAMA_NARRATIVE_CLIENT_TIMEOUT_MS,
+      healthCheckTimeoutMs: 2000,
+      signal: externalSignal,
+    });
+
+    if (genResult.cancelled || externalSignal?.aborted) {
       throw new OllamaCancelledError();
     }
-    if (status.reachable) {
-      linked = createLinkedAbortController(90000, externalSignal);
-      const res = await fetch("/api/ollama/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          model: resolveDefaultOllamaModel(),
-          prompt,
-          stream: false,
-          format: "json",
-          options: { temperature: 0.2, num_predict: 720 },
-        }),
-        signal: linked.signal,
-      });
 
-      if (linked.didCancel() || externalSignal?.aborted) {
-        throw new OllamaCancelledError();
-      }
-
-      if (res.ok) {
-        const data = await res.json();
-        let raw = typeof data === "string" ? data : data?.response || data?.message?.content || "";
-        raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-        const match = raw.match(/\{[\s\S]*\}/);
-        if (match) {
-          const parsed = JSON.parse(match[0]) as {
-            hook?: string;
-            hookVariants?: unknown;
-            quoi?: string;
-            pourquoi?: string;
-            pourLaFrance?: string;
-            flash1?: string;
-            flash2?: string;
-            closing?: string;
-          };
+    if (genResult.ok && genResult.data) {
+      const parsed = genResult.data;
           const hook = sanitizeSpokenFrenchSentence(parsed.hook || "", 15);
           const quoi = composeNaturalSpokenBeat([parsed.quoi || ""], 20, { maxSentenceWords: 16 });
           const pourquoi = composeNaturalSpokenBeat([parsed.pourquoi || ""], 24, { maxSentenceWords: 17 });
@@ -967,23 +949,22 @@ Réponds UNIQUEMENT en JSON strict :
               narrativeValidation.issues[0] ||
               "Sortie Ollama écartée par le contrôle factuel/qualité.";
           }
-        }
-      } else {
-        fallbackReason = `Ollama HTTP ${res.status} — repli déterministe appliqué.`;
-      }
+    } else if (genResult.httpStatus) {
+      fallbackReason = `Ollama HTTP ${genResult.httpStatus} — repli déterministe appliqué.`;
+    } else if (genResult.timedOut) {
+      fallbackReason = `Délai Ollama dépassé (${Math.round(OLLAMA_NARRATIVE_CLIENT_TIMEOUT_MS / 1000)} s) — repli déterministe appliqué.`;
+    } else if (genResult.reachable && genResult.error) {
+      fallbackReason = `Ollama indisponible (${genResult.error}) — repli déterministe appliqué.`;
     }
   } catch (err) {
-    if (isOllamaCancelledError(err) || linked?.didCancel() || externalSignal?.aborted) {
+    if (err instanceof OllamaCancelledError || externalSignal?.aborted) {
       throw new OllamaCancelledError();
     }
-    fallbackReason = linked?.didTimeout()
-      ? "Délai Ollama dépassé (90 s) — repli déterministe appliqué."
-      : err instanceof Error
+    fallbackReason =
+      err instanceof Error
         ? `Ollama indisponible (${err.message}) — repli déterministe appliqué.`
         : "Ollama indisponible — repli déterministe appliqué.";
     console.warn("[TikTok Scriptwriter] Repli déterministe :", err);
-  } finally {
-    linked?.cleanup();
   }
 
   // Deterministic fallback grounded strictly in reasoning + extracted facts (P3.1/P3.2)

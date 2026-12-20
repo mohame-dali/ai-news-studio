@@ -1208,6 +1208,12 @@ export function buildMediaRightsAuditEntry(
 }
 
 /**
+ * Maximum number of historical certification audit entries retained per segment.
+ * Oldest entries are dropped first while keeping newest entries in chronological order.
+ */
+export const MAX_RIGHTS_AUDIT_HISTORY = 50;
+
+/**
  * Toggle license certification strictly on the active asset (`mainMedia` and its
  * matching entry in `images[]` if present), updating audit hash and segment state.
  */
@@ -1294,7 +1300,7 @@ export function applySegmentLicenseCertification(
     : undefined;
 
   const nextHistory = nextAudit
-    ? [...(segment.rightsAuditHistory || []), nextAudit]
+    ? [...(segment.rightsAuditHistory || []), nextAudit].slice(-MAX_RIGHTS_AUDIT_HISTORY)
     : segment.rightsAuditHistory;
 
   return {

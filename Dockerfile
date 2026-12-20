@@ -24,12 +24,13 @@ RUN npm run build && npm prune --omit=dev
 # ==============================================================================
 FROM node:22-bookworm-slim AS runtime
 
+# Security: set STUDIO_ACCESS_TOKEN in runtime env whenever exposing HOST=0.0.0.0 beyond loopback.
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -5,11 +5,32 @@ import { fileURLToPath, URL } from 'node:url';
 import { loadEnvFiles } from './server/env.ts';
 import { createApiMiddleware } from './server/apiRouter.ts';
 
+function warnIfDevBindExposed(host: string | boolean | undefined, accessToken?: string): void {
+  const rawHost = typeof host === 'string' ? host.trim().toLowerCase() : host === true ? '0.0.0.0' : '127.0.0.1';
+  const normalizedHost =
+    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1).trim() : rawHost || '127.0.0.1';
+  const isLoopback =
+    normalizedHost === '127.0.0.1' ||
+    normalizedHost === 'localhost' ||
+    normalizedHost === '::1' ||
+    normalizedHost === '::ffff:127.0.0.1' ||
+    /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(normalizedHost);
+  const authConfigured = typeof accessToken === 'string' && accessToken.trim().length > 0;
+  if (!isLoopback && !authConfigured) {
+    console.warn(
+      `[AI News Studio] AVERTISSEMENT SÉCURITÉ (dev) : Vite écoute sur "${normalizedHost}" ` +
+        `(non-loopback) sans STUDIO_ACCESS_TOKEN défini. Configurez STUDIO_ACCESS_TOKEN ` +
+        `ou limitez l'accès réseau lorsque vous partagez ce poste.`
+    );
+  }
+}
+
 function viteSharedApiPlugin(): Plugin {
   return {
     name: 'vite-shared-api-router',
     configureServer(server) {
       loadEnvFiles(process.cwd());
+      warnIfDevBindExposed(server.config.server.host, process.env.STUDIO_ACCESS_TOKEN);
       server.middlewares.use(createApiMiddleware());
       if (server.httpServer) {
         if ('requestTimeout' in server.httpServer) {
