@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath, URL } from 'node:url';
 import { loadEnvFiles } from './server/env.ts';
 import { createApiMiddleware } from './server/apiRouter.ts';
+import dyadComponentTagger from '@dyad-sh/react-vite-component-tagger';
 
 function warnIfDevBindExposed(host: string | boolean | undefined, accessToken?: string): void {
   const rawHost = typeof host === 'string' ? host.trim().toLowerCase() : host === true ? '0.0.0.0' : '127.0.0.1';
@@ -56,7 +57,7 @@ export default defineConfig(() => {
   loadEnvFiles(process.cwd(), true);
 
   return {
-    plugins: [
+    plugins: [dyadComponentTagger(), 
       react(),
       tailwindcss(),
       viteSharedApiPlugin(),
