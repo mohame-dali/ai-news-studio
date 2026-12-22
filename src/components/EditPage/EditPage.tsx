@@ -337,10 +337,28 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     }, 500);
   }, [tabs, config?.config, generationId, setTabs, form]);
 
-  // Keep AntD Form timing fields in sync when PreviewOutput / DownloadModal persist audioDuration
+  // Keep AntD Form timing and approval fields in sync when PreviewOutput / DownloadModal update tabs
   useEffect(() => {
     if (!tabs || tabs.length === 0) return;
     tabs.forEach((tabItem, tIdx) => {
+      const formTab = form.getFieldValue(["tabs", tIdx]);
+      if (formTab) {
+        if (formTab.editorialStatus !== tabItem.editorialStatus) {
+          form.setFieldValue(["tabs", tIdx, "editorialStatus"], tabItem.editorialStatus);
+        }
+        if (formTab.approvedFingerprint !== tabItem.approvedFingerprint) {
+          form.setFieldValue(["tabs", tIdx, "approvedFingerprint"], tabItem.approvedFingerprint);
+        }
+        if (formTab.approvedAt !== tabItem.approvedAt) {
+          form.setFieldValue(["tabs", tIdx, "approvedAt"], tabItem.approvedAt);
+        }
+        if (formTab.approval !== tabItem.approval) {
+          form.setFieldValue(["tabs", tIdx, "approval"], tabItem.approval);
+        }
+        if (formTab.revisions !== tabItem.revisions) {
+          form.setFieldValue(["tabs", tIdx, "revisions"], tabItem.revisions);
+        }
+      }
       const segs = tabItem?.manuscript?.segments || [];
       segs.forEach((seg, sIdx) => {
         const formSeg = form.getFieldValue([
@@ -373,6 +391,18 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           form.setFieldValue(
             ["tabs", tIdx, "manuscript", "segments", sIdx, "end"],
             seg.end
+          );
+        }
+        if (formSeg.texts !== seg.texts) {
+          form.setFieldValue(
+            ["tabs", tIdx, "manuscript", "segments", sIdx, "texts"],
+            seg.texts
+          );
+        }
+        if (formSeg.wordTimings !== seg.wordTimings) {
+          form.setFieldValue(
+            ["tabs", tIdx, "manuscript", "segments", sIdx, "wordTimings"],
+            seg.wordTimings
           );
         }
       });

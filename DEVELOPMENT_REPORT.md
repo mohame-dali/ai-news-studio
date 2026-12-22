@@ -1,59 +1,30 @@
 # DEVELOPMENT_REPORT.md — AI News Studio (`videofy-news-studio`)
 
-**Date:** 2026-12-22 (Cycle 9 — Responsive Editor Hardening & Certified Production Export Verification)  
-**Environment:** Linux `4.19.0-gvisor` x64 · Node.js `v22.24.0` · Bun `1.4.5` · FFmpeg `4.4.2` · Playwright Chromium `1247` · TypeScript `7.0.2` (`tsgo`)
+**Date:** 2026-12-22 (Cycle 10 — Full Browser-to-Server Certified Production Pipeline Acceptance)  
+**Environment:** Linux `4.19.0-gvisor` x64 · Node.js `v22.24.0` · Bun `1.4.5` · FFmpeg `4.4.2` · Playwright Chromium `1247` · TypeScript `7.0.2`
 
-## Cycle 8 → Cycle 9 Comparison
+## Cycle 9 → Cycle 10 Comparison
 
-| Metric / Area | Cycle 8 Baseline | Cycle 9 Verified State |
+| Metric / Area | Cycle 9 Baseline | Cycle 10 Verified State |
 |---|---|---|
-| Mobile Horizontal Overflow (`390×844`) | `pageHorizOverflow: true` (`+110 px`) | **`0 px` across all 7 viewports (`375×812`..`1920×1080`)** |
-| Export Modal Layout & Grouping | Viewport-bounded, `5` compact grouped rows | **VERIFIED across 7 viewports** (`fitsH: true`, pinned header/footer, `0` nested scroll) |
-| Certified Production MP4 (`POST /api/transcode`) | Not verified (Draft route only) | **VERIFIED server-side (`1080×1920` & `1920×1080`, `h264/aac`, `48 kHz`, `-14.0 LUFS`, `0` leaked tmp dirs, HTTP `403` without auth)** |
-| Unit Tests (`npx tsx --test src/lib/*.test.ts`) | `399` tests / `76` suites (`399` pass) | **`402` tests / `76` suites (`402` pass, `0` fail, `0` skipped)** |
-| Playwright E2E (`npm run test:e2e`) | `27` pass (`5` viewports), `0` skip | **`27` pass (`7` viewports + `0 px` horiz overflow assertion), `0` skip, `0` fail** |
-| TypeScript (`tsc --noEmit`) | `0` errors | **`0` errors (`exit 0`)** |
-| Oxlint (`oxlint src server server.ts --quiet`) | `0` errors, `54` warnings (`199` files) | **`0` errors, `54` warnings (`199` files)** |
-| Production Build (`npm run build`) | `3,713` modules (`1.78 s`) | **`3,713` modules (`1.79 s`)** |
-| Smoke (`npm run smoke`) | PASS (`-14.0 LUFS`) | **PASS (`-14.0 LUFS`, SSRF `403`)** |
-| Dependency Audit (`bun audit`) | `0` vulnerabilities | **`0` vulnerabilities (`370` packages)** |
-| Windows Host (`R-01`) / Docker | `BLOCKED` | **`BLOCKED` (separate infra tasks)** |
+| Browser-to-Server Certified `9:16` MP4 (`1080×1920`) | `NOT TESTED` end-to-end in browser | **VERIFIED** (`1,161,201 B`, `9.000 s`, `270` frames @ `30 fps`, `h264`/`aac` `48 kHz` stereo, `-14.0 LUFS`, `-8.6 dBFS`, `0` decode errors) |
+| Browser-to-Server Certified `16:9` MP4 (`1920×1080`) | `NOT TESTED` end-to-end in browser | **VERIFIED** (`1,316,171 B`, `9.000 s`, `270` frames @ `30 fps`, `h264`/`aac` `48 kHz` stereo, `-14.0 LUFS`, `-8.6 dBFS`, `0` decode errors) |
+| Browser ANFS Canvas Capture (`renderPreparedSinglePass`) | Bypassed in Cycle 9 API check | **VERIFIED** (`application/x-ainews-frame-sequence`: `25.08 MB` vertical / `32.45 MB` horizontal, 6 distinct multi-story scenes rendered with subtitles) |
+| Post-Sync Form/Approval Synchronization (`EditPage.tsx`) | `seg.texts` / `seg.wordTimings` not synced to AntD `form` (risked infinite re-approval revocation loop after audio duration sync) | **VERIFIED FIXED** (`EditPage.tsx` now syncs `seg.texts`, `seg.wordTimings`, and approval fields alongside `audioDuration`/`start`/`end`) |
+| Unit Tests (`npx tsx --test src/lib/*.test.ts`) | Reported `402/402` (combined) / `401/402` in Cycle 9 | **Reconciled via single fresh run:** **`406` tests / `77` suites (`406` pass, `0` fail, `0` skipped, exit `0`, `68.76 s`)** |
+| Playwright E2E (`npm run test:e2e`) | `27/27` PASS | **`27/27` PASS (`0` skip, `0` fail)** |
+| TypeScript (`tsc --noEmit`) & Build (`npm run build`) | `0` errors / `3,713` modules | **`0` errors / clean `vite build` (`exit 0`)** |
+| Oxlint (`oxlint src server server.ts --quiet`) | `0` errors, `54` warnings (`199` files) | **`0` errors, `54` warnings (`200` files — zero new warnings)** |
+| Smoke (`npm run smoke`) & `bun audit` | PASS (`-14.0 LUFS`) / `0` vulns | **PASS (`-14.0 LUFS`, SSRF `403`, `0` leaked tmp dirs) / `0` vulns (`370` pkgs)** |
+| Live External TTS / Stock / AI Providers | `NOT TESTED` | **`NOT TESTED`** (deterministic `48 kHz` WAV TTS & local PNG routes used for offline browser export acceptance) |
+| Windows Host (`R-01`) / Docker (`docker build`) / Python `pytest` | `BLOCKED` | **`BLOCKED`** (`pwsh`, `powershell`, `docker` absent in Linux `4.19.0-gvisor` container) |
 
-## Cycle 6 → Cycle 7 Comparison
+## Cycle 10 Production Pipeline Map (Verified End-to-End)
+`Editorial project (3 French stories, 6 scenes, verified 10-field provenance + factual grounding)` → `Human editorial approval via EditPage / EditorialWorkspace` → `DownloadModal session prep (prepareExportSession + syncEditionAudioTimeline + revalidateApprovedTabs)` → `POST /api/export/authorize (HMAC-SHA256 ExportAuthorization token)` → `Browser Canvas renderPreparedSinglePass (30 fps ANFS binary stream with active scene media & captions)` → `POST /api/transcode (H.264/AAC 48 kHz + EBU R128 -14 LUFS loudness normalization)` → `Browser <a download> .mp4 + FFprobe/FFmpeg/frame pixel inspection`
 
-| Metric / Area | Cycle 6 Baseline | Cycle 7 Verified State |
-|---|---|---|
-| TypeScript (`npx tsc --noEmit`) | `0` errors (`exit 0`) | **`0` errors (`exit 0`)** |
-| Oxlint (`oxlint src server server.ts --quiet`) | `0` errors, `54` warnings (`197` files) | **`0` errors, `54` warnings (`198` files — zero new warnings)** |
-| Production Build (`npm run build`) | Clean Vite bundle (`3,713` modules) | **Clean Vite bundle (`3,713` modules in `1.78 s`)** |
-| Unit Tests (`npx tsx --test src/lib/*.test.ts`) | `391` tests / `74` suites (`391` pass) | **`395` tests / `75` suites (`395` pass, `0` fail, `0` skipped, `67.75 s`)** |
-| Playwright E2E (`npm run test:e2e`) | `20` pass, `2` skip (`C6-2`/`C6-3`), `0` fail | **`23` pass, `0` skip, `0` fail** (`C6-2`, `C6-3` fixed + `C7-1` Openverse UI) |
-| Production Smoke (`npm run smoke`) | All checks green (`-14.0 LUFS`) | **All checks green (`-14.0 LUFS`, `0` `/tmp/ainews-*` leaks, SSRF `403`)** |
-| Dependency Security (`bun audit`) | `0` vulnerabilities (`370` packages) | **`0` vulnerabilities (`370` packages)** |
-| Dev Server Security (`vite.config.ts`) | Warning only; `host: '0.0.0.0'` hardcoded | **`evaluateDevBindExposure()` exported, `HOST` env honored, `"dev:local"` (`127.0.0.1`) added, zero wildcard CORS, Bearer 401 verified** |
-| Openverse 429 Resilience | Server cooldown existed; UI swallowed degraded state | **Exposes `cooldownRemainingSec` & French message across API, `mediaService.ts`, and `ReplaceMedia.tsx` (`openverse-degraded-alert`)** |
-| Real Windows Host (`R-01`) | `BLOCKED` (Linux container) | **`BLOCKED` (Linux container; `$ffprobeCmd` path bug fixed in `scripts/validate-windows.ps1`)** |
-
-## Cycle 7 Deliverables Matrix
-
-| ID | Area | Status | Evidence / Notes |
-|---|---|---|---|
-| **C7-P0-E2E** | Resolve 2 Skipped E2E Checks (`C6-2` & `C6-3`) | **VERIFIED** | Both were accessible-name mismatches (`aria-label` overriding button text in Playwright). Tightened to fail loudly; added `C7-1`; **`23/23` PASS, `0` skip**. |
-| **C7-P0-WIN** | Windows Host Validation (`scripts/validate-windows.ps1`) | **BLOCKED** | Container is Linux `4.19.0-gvisor` with no `pwsh`/`powershell`/`cmd.exe`/`wine`. Fixed `$ffprobeCmd` resolution statically for custom `FFMPEG_PATH`/`FFPROBE_PATH` directories. |
-| **C7-P0-SEC** | Dev Server Security & Auth/CORS Audit | **VERIFIED** | Exported `evaluateDevBindExposure()`, added `"dev:local"`, honored `HOST` env var, verified whitespace tokens cannot suppress warning, zero wildcard CORS, and HTTP `401` across protected routes. |
-| **C7-P1-OPENVERSE** | Openverse HTTP 429 Resilience & UI Notice | **VERIFIED** | 60s cooldown verified (`fetchCalls === 1`, zero fabricated items/licenses), `cooldownRemainingSec` returned by server, `ReplaceMedia.tsx` renders `[data-testid="openverse-degraded-alert"]`, independent approval/export auth unaffected. |
-| **C7-P1-ACCEPT** | Cycle 5 Dataset Acceptance & Exports | **VERIFIED** | Complete/incomplete provenance, 5 epistemic classes, unknown licenses, replacement non-inheritance, JSON save/reload, post-edit approval invalidation, monotonic SRT/VTT (no `[phonetic]`), MP3 (`15,597 B` HTTP / `49,581 B` CLI), MP4 `9:16` (`41,297 B`) & `16:9` (`41,291 B`), `0` `/tmp/ainews-*` leaks. |
-| **R-01 / DOCKER / PY / DVIDS / R-10B** | External Blockers & Deferred Items | **BLOCKED / DEFERRED / NOT TESTED** | Unchanged: Windows host, Docker daemon, Python `pytest`, live DVIDS/external APIs, new Entity Vault SVGs. |
-
-## Cycle 7 Files Created / Modified
+## Cycle 10 Files Created / Modified
 - **Created:**
-  - `src/lib/cycle7ProductionHardening.test.ts`
+  - `src/lib/cycle10PipelineAcceptance.test.ts` (`4/4` tests covering multi-story narration assembly, scene duration changes, scene reordering, French abbreviations/`[phonetic]` stripping in SRT/VTT, post-sync approval stability, and 8 negative/positive `/api/export/authorize` + `/api/transcode` integrity checks)
 - **Modified:**
-  - `scripts/e2e-playwright.mjs`
-  - `vite.config.ts`
-  - `package.json` (`"dev:local"`)
-  - `server/handlers/mediaHandler.ts` (`getOpenverseCooldownRemainingSec`, degraded response fields)
-  - `src/services/mediaService.ts` (`fetchMediaFromOpenverseWithStatus`, `providerStatus` degraded type)
-  - `src/components/EditPage/ReplaceMedia.tsx` (`providerNotices`, degraded tag, `openverse-degraded-alert`)
-  - `scripts/validate-windows.ps1` (`$ffprobeCmd` resolution)
+  - `src/components/EditPage/EditPage.tsx` (extended Zustand → AntD Form sync to include `editorialStatus`, `approvedFingerprint`, `approvedAt`, `approval`, `revisions`, `seg.texts`, and `seg.wordTimings`)
   - Reports: `DEVELOPMENT_REPORT.md`, `COMPLETED_FEATURES.md`, `REMAINING_ISSUES.md`, `TEST_RESULTS.md`, `UPDATED_ARCHITECTURE.md`
