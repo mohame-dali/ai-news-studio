@@ -348,7 +348,7 @@ describe("P3.1.1 — Targeted Stability Fixes", () => {
       manuscript: { meta: { title: baseArticle.title }, segments: [], media: [] },
     };
 
-    const res = await generateScriptFromCombinedResearch(tab, { fetchMedia: false });
+    const res = await generateScriptFromCombinedResearch(tab, { fetchMedia: false, includeSpokenDisclaimer: true });
     const quoteSeg = res.segments.find((s) => s.narrativeRole === "QUOTES");
     const vigilanceSeg = res.segments.find((s) => s.narrativeRole === "VIGILANCE");
 

@@ -110,6 +110,9 @@ export function resolveSegmentThumbnailPreviewMode(params: {
  */
 export function segmentNeedsBrollHydration(segment?: SegmentType | null): boolean {
   if (!segment) return false;
+  if (segment.narrativeRole === "VIGILANCE" || segment.visualRequirement?.visualIntent === "epistemic_caution") {
+    return false;
+  }
   const hasSubBeats =
     Array.isArray(segment.subBeatAssets) && segment.subBeatAssets.length > 0;
   if (hasSubBeats) return false;

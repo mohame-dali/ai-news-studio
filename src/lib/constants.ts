@@ -129,26 +129,160 @@ export const DURATION_PRESETS: Record<"court" | "standard" | "long", DurationPre
 };
 
 export const SENSITIVE_KEYWORDS = [
-  "deces", "décès", "mort", "morte", "morts", "attentat", "attentats",
-  "guerre", "guerres", "massacre", "massacres", "victime", "victimes",
-  "violence", "violent", "violente", "mineur", "mineurs", "enfant", "enfants",
-  "viol", "viols", "suicide", "suicides", "meurtre", "meurtres",
-  "assassinat", "assassinats", "tuerie", "fusillade", "fusillades",
-  "agression", "agressions", "homicide", "homicides", "drame", "otage", "otages",
-  "terrorisme", "terroriste"
+  "deces",
+  "attentat",
+  "attentats",
+  "massacre",
+  "massacres",
+  "viol",
+  "viols",
+  "suicide",
+  "suicides",
+  "meurtre",
+  "meurtres",
+  "assassinat",
+  "assassinats",
+  "tuerie",
+  "tueries",
+  "fusillade",
+  "fusillades",
+  "homicide",
+  "homicides",
+  "otage",
+  "otages",
+  "terrorisme",
+  "terroriste",
+  "terroristes",
+  "pedophilie",
+  "pedocriminalite",
+  "feminicide",
+  "feminicides",
+  "infanticide",
+  "genocide",
+  "bombardement",
+  "bombardements",
+  "sequestration",
+  "enlevement",
+  "enlevements",
+  "meurtrier",
+  "meurtriere",
+  "meurtriers",
+  "meurtrieres",
+  "mortel",
+  "mortelle",
+  "mortels",
+  "mortelles",
+  "violences conjugales",
+  "violences sexuelles",
+  "violences policieres",
+  "violences urbaines",
+  "agression sexuelle",
+  "agressions sexuelles",
+  "abus sur mineur",
+  "crime de guerre",
+  "crimes de guerre",
+  "conflit arme",
+  "crise humanitaire",
+  "bilan humain",
+  "catastrophe sanitaire",
+];
+
+/**
+ * Removes HTML tags, URLs, RSS navigation/read-more promos, and cookie/newsletter
+ * footers before topic or keyword classification.
+ */
+export function stripEditorialBoilerplate(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/<[^>]+>/g, " ")
+    .replace(/https?:\/\/\S+|www\.\S+/gi, " ")
+    .replace(
+      /(?:^|[\n\r.|•])\s*(?:à\s+lire\s+aussi|lire\s+aussi|sur\s+le\s+m[êe]me\s+sujet|voir\s+aussi|[àa]\s+d[ée]couvrir\s+aussi)\s*:?[^\n\r]*/gi,
+      " "
+    )
+    .replace(
+      /(?:^|[\n\r.])\s*(?:newsletter|abonnez[- ]vous|d[ée]j[àa]\s+abonn[ée]|gestion\s+des\s+cookies|param[èe]trer\s+les\s+cookies|politique\s+de\s+confidentialit[ée]|tous\s+droits\s+r[ée]serv[ée]s)[^\n\r]*/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const BENIGN_SENSITIVE_IDIOM_PATTERNS: RegExp[] = [
+  // Weather & natural phenomena ("vents violents", "pluies violentes", etc.)
+  /\b(?:vents?|orages?|pluies?|tempetes?|rafales?|bourrasques?|intemperies?|episode?s?)\s+violent(?:e|s|es)?\b/gi,
+  /\bviolent(?:e|s|es)?\s+(?:rafales?|pluies?|tempetes?|bourrasques?|intemperies?|vents?|orages?)\b/gi,
+  // Commercial / tech / price competition idioms ("guerre commerciale", "guerre des prix", etc.)
+  /\bguerres?\s+(?:commerciale?s?|des\s+prix|des\s+tarifs|tarifaire?s?|technologique?s?|industrielle?s?|economique?s?|de\s+communication|des\s+puces?|des\s+brevets?|des\s+talents|des\s+navigateurs?|des\s+consoles?|de\s+chiffres?|de\s+tranchees\s+politique)\b/gi,
+  /\b(?:apres|avant|entre-deux)-guerres?\b/gi,
+  // Figurative "mort" idioms
+  /\b(?:au\s+|a\s+un\s+)?point\s+mort\b/gi,
+  /\b(?:lettre|nature|saison|eau|eaux|mer|feuille|feuilles|langue)\s+mort(?:e|s|es)?\b/gi,
+  /\b(?:temps|angle|poids)\s+mort\b/gi,
+  /\bmort\s+de\s+rire\b/gi,
+  // Adjective / crypto uses of "mineur"
+  /\b(?:impacts?|problemes?|incidents?|details?|effets?|roles?|ajustements?|changements?|risques?|couts?|retards?|bugs?|defauts?|ecarts?|acteurs?|groupes?|partis?|actionnaires?|faits?|elements?|points?|changements?)\s+mineur(?:e|s|es)?\b/gi,
+  /\b(?:importance|part|hausse|baisse|variation|proportion)\s+mineure\b/gi,
+  /\bmineur(?:e|s|es)?\s+(?:de\s+)?(?:crypto(?:monnaie)?s?|bitcoin|donnees)\b/gi,
+  // Everyday family / school / culture uses of "enfant"
+  /\b(?:garde|mode\s+de\s+garde|conge|allocations?|livres?|jeux?|dessins?\s+animes?|films?|programmes?|menus?|cantine|scolarite|rentree|vacances)\s+(?:d[' ]|pour\s+|des\s+)?enfants?\b/gi,
+  /\benfants?\s+scolarises?\b/gi,
+  // Figurative business/tech "victime" & cultural "drame"
+  /\bvictimes?\s+(?:de\s+son\s+succes|d[' ]une\s+panne|d[' ]un\s+bug|d[' ]une\s+erreur|d[' ]un\s+retard|d[' ]une\s+baisse|de\s+la\s+concurrence|d[' ]intemperies|d[' ]une\s+coupure|d[' ]un\s+krach)\b/gi,
+  /\bdrame\s+(?:psychologique|romantique|historique|cinematographique|theatral|au\s+cinema|sur\s+scene)\b/gi,
+  /\b(?:sans|en\s+faire\s+un)\s+drame\b/gi,
+  /\bagressions?\s+(?:commerciale?s?|tarifaire?s?|fiscale?s?|economique?s?|verbale?s?)\b/gi,
+];
+
+const CONTEXTUAL_SENSITIVE_PATTERNS: RegExp[] = [
+  // Actual armed conflict / war (after benign economic/tech "guerre" idioms are removed)
+  /\bguerres?\b/i,
+  // Actual fatalities ("deux morts", "trouve mort", "mort dans...", "peine de mort", etc.)
+  /\b(?:est|sont|trouve|trouvee|retrouve|retrouvee|declare|declaree|donne|donnee|porte|portee|peine\s+de|condamne\s+a|cause\s+de\s+la|\d+|plusieurs|nombreux|aucun)\s+mort(?:e|s|es)?\b/i,
+  /\bmorts\b/i,
+  /\b(?:la\s+)?mort(?:e)?\s+(?:de|du|des|d[' ]un(?:e)?|dans|par|sur|apres|suite|a\s+l[' ]hopital|en\s+detention|brutale|subite|suspecte|violente|tragique)\b/i,
+  // Physical / criminal violence
+  /\bviolences\b/i,
+  /\b(?:actes?|faits?|auteur|vague|recrudescence)\s+de\s+violence\b/i,
+  /\bviolence\s+(?:physique|armee|domestique|scolaire|conjugale|sexuelle|urbaine|policiere)\b/i,
+  /\bviolente?s?\s+(?:agression|attaque|rixe|collision|altercation|interpellation|charge)\b/i,
+  // Physical / criminal agression (after commercial/verbal idioms removed)
+  /\bagressions?\b/i,
+  // Genuine minor safety / judicial / abuse contexts
+  /\bmineur(?:e|s)?\s+(?:de\s+\d+\s+ans|age|isole|non\s+accompagne|victime|agresse|disparu|en\s+danger|detenu|interpelle|ecroue|condamne)\b/i,
+  /\b(?:protection|abus|agression|exploitation|violence|disparition|enlevement|meurtre|viol|detournement|atteinte)s?\s+(?:des?|sur|envers|impliquant\s+des?)\s+mineurs?\b/i,
+  // Child safety / casualty / abuse co-occurrence
+  /\benfants?\b(?=.*\b(?:tue|tues|mort|morts|deces|blesse|blesses|disparu|disparus|enleve|enleves|victime|victimes|maltraitance|abus|exploitation|pedophil|hospitalise|accident|incendie|agression|violence|abandon)\b)/i,
+  /\b(?:tue|tues|mort|morts|deces|blesse|blesses|disparu|disparus|enleve|enleves|victime|victimes|maltraitance|abus|exploitation|pedophil|hospitalise|agression)\b(?=.*\benfants?\b)/i,
+  // Non-figurative victims of harm, crime, disaster, war
+  /\bvictimes?\s+(?:d[' ]|de\s+l[' ]|du\s+|des\s+)?(?:attentat|accident|incendie|agression|violence|viol|escroquerie|naufrage|effondrement|collision|catastrophe|seisme|inondation|guerre|conflit|abus|harcelement|intoxication|blessure|meurtre|homicide|noyade|fusillade)\b/i,
+  /\b(?:nombreuses?|plusieurs|bilan\s+des?|recensement\s+des?|association\s+de|aide\s+aux?)\s+victimes?\b/i,
+  // Real-life tragedies
+  /\b(?:drame\s+(?:mortel|routier|familial|domestique|ferroviaire|aerien|maritime|humain)|lieux\s+du\s+drame|victimes?\s+du\s+drame|apres\s+le\s+drame|circonstances\s+du\s+drame|enquete\s+sur\s+le\s+drame)\b/i,
 ];
 
 export function isSensitiveTopic(text: string): boolean {
   if (!text) return false;
-  const lower = text
+  const cleaned = stripEditorialBoilerplate(text);
+  if (!cleaned) return false;
+  let normalized = cleaned
     .toLowerCase()
     .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
-  return SENSITIVE_KEYWORDS.some((kw) => {
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/['’]/g, "'");
+
+  for (const idiomPattern of BENIGN_SENSITIVE_IDIOM_PATTERNS) {
+    normalized = normalized.replace(idiomPattern, " ");
+  }
+
+  const hasStrictKeyword = SENSITIVE_KEYWORDS.some((kw) => {
     const normalizedKeyword = kw.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
     const regex = new RegExp(`(^|[^a-z0-9])${normalizedKeyword}([^a-z0-9]|$)`, "i");
-    return regex.test(lower);
+    return regex.test(normalized);
   });
+  if (hasStrictKeyword) return true;
+
+  return CONTEXTUAL_SENSITIVE_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
 export const EDITORIAL_RULES_PROMPT = `Tu es journaliste et réalisateur broadcast pour AI News Studio. Écris en français parlé, naturel, net et calibré pour la voix off.

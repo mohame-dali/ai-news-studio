@@ -3358,6 +3358,7 @@ export async function generateScriptFromCombinedResearch(
   options: {
     teaseStoryTitle?: string;
     includeOpinionQuotes?: boolean;
+    includeSpokenDisclaimer?: boolean;
     fetchMedia?: boolean;
     storyFormatMode?: HybridEditorialFormatMode;
     orientation?: MediaOrientation;
@@ -4063,78 +4064,107 @@ export async function generateScriptFromCombinedResearch(
     });
   }
 
+  const editorialNotes: Array<{
+    id: string;
+    kind: "sensitivity" | "contradiction" | "partial_source" | "rejected_claim" | "opinion_attribution";
+    severity: "info" | "warning";
+    message: string;
+    sourceRef?: string;
+    createdAt: string;
+  }> = [];
+
   if (needsVigilanceBeat && vigilanceText) {
-    const isRejectedOnlyTrigger =
-      !hasContradiction &&
-      !isPaywalledOrPartial &&
-      opinionClaims.length === 0 &&
-      rejectedClaims.length > 0;
-    const vigilanceSupportContext = isRejectedOnlyTrigger
-      ? ""
-      : [
-          vigilanceText,
-          ...traceableDossier.contradictions.map((c) => c.claimText),
-          ...opinionClaims.map((c) => c.claimText),
-          ...reasoning.uncertaintyAndNextSteps.unconfirmedPoints,
-        ].join(" ");
-    const matchedVigilanceFactIds = isRejectedOnlyTrigger
-      ? []
-      : findSupportingFactIdsForText(vigilanceSupportContext, combinedFacts);
-    const partialPrimaryIds =
-      !isRejectedOnlyTrigger && matchedVigilanceFactIds.length === 0 && isPaywalledOrPartial
-        ? combinedFacts
-            .filter((f) => f.sourceId === "src-primary" && f.id)
-            .slice(0, 1)
-            .map((f) => f.id!)
-        : [];
-    const vigilanceFactIds =
-      matchedVigilanceFactIds.length > 0 ? matchedVigilanceFactIds : partialPrimaryIds;
-    const vigilanceCue = makeCombinedCue(vigilanceText, "VIGILANCE", vigilanceFactIds);
-    const vigilanceScene: NewsSceneSpec =
-      prevCombinedSceneType === "kinetic-type"
-        ? routeSemanticSceneForSegment({
-            caption: vigilanceText,
-            facts: combinedFacts,
-            category: broadcastCategory,
-            slotType: "OUTRO",
-            hasFittedExternalMedia: false,
-            title,
-            storyFormat: resolvedStoryFormat,
-            isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
-            directorCue: vigilanceCue,
-            storyArchetype: combinedStoryArchetype,
-            previousSceneType: prevCombinedSceneType,
-          }) || {
-            type: "actu-direct",
-            provenance: "ORIGINAL_GRAPHIC",
-            watermark: "POINT DE VIGILANCE",
-          }
-        : {
-            type: "kinetic-type",
-            provenance: "ORIGINAL_GRAPHIC",
-            kicker: "POINT DE VIGILANCE",
-            headline: "",
-            highlightWords:
-              vigilanceCue.kineticWords.length > 0
-                ? vigilanceCue.kineticWords.slice(0, 3)
-                : pickHighlightWords(vigilanceText),
-            alignment: "center",
-          };
-    prevCombinedSceneType = vigilanceScene.type;
-    beatsSpec.push({
-      slotType: "OUTRO",
-      slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POINT DE VIGILANCE"),
-      narrativeRole: "VIGILANCE",
-      factIds: vigilanceFactIds,
-      text: vigilanceText,
-      mood: "neutral",
-      cameraMovement: "none",
-      style: "bottom",
-      minSec: 3.2,
-      maxSec: 4.8,
-      directorCue: vigilanceCue,
-      scene: vigilanceScene,
+    const noteKind = hasContradiction
+      ? "contradiction"
+      : isPaywalledOrPartial
+      ? "partial_source"
+      : opinionClaims.length > 0
+      ? "opinion_attribution"
+      : rejectedClaims.length > 0
+      ? "rejected_claim"
+      : "sensitivity";
+
+    editorialNotes.push({
+      id: `note-${Date.now()}-${Math.abs(Math.sin(Date.now())).toString(36).slice(2, 6)}`,
+      kind: noteKind,
+      severity: hasContradiction || rejectedClaims.length > 0 ? "warning" : "info",
+      message: vigilanceText,
+      createdAt: new Date().toISOString(),
     });
+
+    if (options.includeSpokenDisclaimer === true) {
+      const isRejectedOnlyTrigger =
+        !hasContradiction &&
+        !isPaywalledOrPartial &&
+        opinionClaims.length === 0 &&
+        rejectedClaims.length > 0;
+      const vigilanceSupportContext = isRejectedOnlyTrigger
+        ? ""
+        : [
+            vigilanceText,
+            ...traceableDossier.contradictions.map((c) => c.claimText),
+            ...opinionClaims.map((c) => c.claimText),
+            ...reasoning.uncertaintyAndNextSteps.unconfirmedPoints,
+          ].join(" ");
+      const matchedVigilanceFactIds = isRejectedOnlyTrigger
+        ? []
+        : findSupportingFactIdsForText(vigilanceSupportContext, combinedFacts);
+      const partialPrimaryIds =
+        !isRejectedOnlyTrigger && matchedVigilanceFactIds.length === 0 && isPaywalledOrPartial
+          ? combinedFacts
+              .filter((f) => f.sourceId === "src-primary" && f.id)
+              .slice(0, 1)
+              .map((f) => f.id!)
+          : [];
+      const vigilanceFactIds =
+        matchedVigilanceFactIds.length > 0 ? matchedVigilanceFactIds : partialPrimaryIds;
+      const vigilanceCue = makeCombinedCue(vigilanceText, "VIGILANCE", vigilanceFactIds);
+      const vigilanceScene: NewsSceneSpec =
+        prevCombinedSceneType === "kinetic-type"
+          ? routeSemanticSceneForSegment({
+              caption: vigilanceText,
+              facts: combinedFacts,
+              category: broadcastCategory,
+              slotType: "OUTRO",
+              hasFittedExternalMedia: false,
+              title,
+              storyFormat: resolvedStoryFormat,
+              isBreakingLimitedUpdate: reasoning.narrativePlan.isBreakingLimitedUpdate,
+              directorCue: vigilanceCue,
+              storyArchetype: combinedStoryArchetype,
+              previousSceneType: prevCombinedSceneType,
+            }) || {
+              type: "actu-direct",
+              provenance: "ORIGINAL_GRAPHIC",
+              watermark: "POINT DE VIGILANCE",
+            }
+          : {
+              type: "kinetic-type",
+              provenance: "ORIGINAL_GRAPHIC",
+              kicker: "POINT DE VIGILANCE",
+              headline: "",
+              highlightWords:
+                vigilanceCue.kineticWords.length > 0
+                  ? vigilanceCue.kineticWords.slice(0, 3)
+                  : pickHighlightWords(vigilanceText),
+              alignment: "center",
+            };
+      prevCombinedSceneType = vigilanceScene.type;
+      beatsSpec.push({
+        slotType: "OUTRO",
+        slotLabel: makeSlotLabel(storyNumber, broadcastCategory, "POINT DE VIGILANCE"),
+        narrativeRole: "VIGILANCE",
+        factIds: vigilanceFactIds,
+        text: vigilanceText,
+        mood: "neutral",
+        cameraMovement: "none",
+        style: "bottom",
+        minSec: 3.2,
+        maxSec: 4.8,
+        directorCue: vigilanceCue,
+        scene: vigilanceScene,
+      });
+    }
   }
 
   const derivedBeats: EditorialBeats = {
@@ -4393,6 +4423,7 @@ export async function generateScriptFromCombinedResearch(
       scriptQuality,
       editorialIntelligence,
     },
+    editorialNotes,
     manuscript: {
       ...tab.manuscript,
       meta: {
@@ -4403,6 +4434,7 @@ export async function generateScriptFromCombinedResearch(
         storyFormatMode: effectiveFormatMode,
         appliedStoryFormat: resolvedStoryFormat,
         isSensitive,
+        editorialNotes,
         scriptQuality,
         editorialIntelligence,
         visualPlan,

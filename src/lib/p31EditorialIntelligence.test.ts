@@ -627,7 +627,7 @@ describe("P3.1 Editorial Intelligence Core Upgrade", () => {
         },
       };
 
-      const res = await generateScriptFromCombinedResearch(tab);
+      const res = await generateScriptFromCombinedResearch(tab, { includeSpokenDisclaimer: true });
       assert.ok(res.segments.length >= 3 && res.segments.length <= 6);
       assert.equal(res.scriptProvenance.fingerprintAlgorithm, "fnv1a64");
       assert.equal(res.scriptProvenance.fallbackUsed, true);

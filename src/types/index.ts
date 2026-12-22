@@ -1405,6 +1405,25 @@ export const manuscriptSchema = z.object({
     appliedStoryFormat: resolvedStoryFormatEnum.optional(),
     voice: z.string().optional(),
     isSensitive: z.boolean().optional(),
+    includeSpokenDisclaimer: z.boolean().optional(),
+    editorialNotes: z
+      .array(
+        z.object({
+          id: z.string(),
+          kind: z.enum([
+            "sensitivity",
+            "contradiction",
+            "partial_source",
+            "rejected_claim",
+            "opinion_attribution",
+          ]),
+          severity: z.enum(["info", "warning"]),
+          message: z.string(),
+          sourceRef: z.string().optional(),
+          createdAt: z.string().optional(),
+        })
+      )
+      .optional(),
     scriptQuality: scriptQualityCheckSchema.optional(),
     editorialIntelligence: editorialIntelligenceBundleSchema.optional(),
     visualPlan: storyVisualPlanSchema.optional(),
@@ -1892,6 +1911,20 @@ export interface ScriptProvenance {
   attributionNotes?: string[];
 }
 
+export interface EditorialNote {
+  id: string;
+  kind:
+    | "sensitivity"
+    | "contradiction"
+    | "partial_source"
+    | "rejected_claim"
+    | "opinion_attribution";
+  severity: "info" | "warning";
+  message: string;
+  sourceRef?: string;
+  createdAt?: string;
+}
+
 export type Tab = {
   storyId?: string;
   articleUrl: string;
@@ -1910,6 +1943,8 @@ export type Tab = {
   approval?: EditorialApprovalRecord;
   durationOption?: DurationOption;
   isSensitive?: boolean;
+  includeSpokenDisclaimer?: boolean;
+  editorialNotes?: EditorialNote[];
   sources?: Array<{ name: string; url?: string }>;
   category?: NewsCategory;
   broadcastCategory?: BroadcastNewsCategory;

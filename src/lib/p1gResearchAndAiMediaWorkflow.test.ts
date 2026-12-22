@@ -335,7 +335,7 @@ test("P1-G Test 4: generateScriptFromCombinedResearch produces 5-6 beats, caps q
   );
 
   const tab = makeBaseTab({ youtubeDossier: makeSampleDossier() });
-  const res = await generateScriptFromCombinedResearch(tab);
+  const res = await generateScriptFromCombinedResearch(tab, { includeSpokenDisclaimer: true });
   // Sample dossier has 2 facts + rejected claim + opinion claim + 2 quotes -> 3-6 beats without inventing filler
   assert.ok(res.segments.length >= 3 && res.segments.length <= 6);
   assert.equal(res.scriptProvenance.fingerprintAlgorithm, "fnv1a64");

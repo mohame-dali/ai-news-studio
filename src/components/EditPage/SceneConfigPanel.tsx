@@ -268,7 +268,7 @@ function suggestGdeltQueryFromText(segmentText?: string): string {
     .replace(/[«»"'(),.!?;:]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!clean) return "France économie";
+  if (!clean) return "";
   const stopWords = new Set([
     "dans",
     "pour",

@@ -342,7 +342,8 @@ describe("LOT-2 Editorial Repetition, Hollow Fallbacks, and Caption Parity", () 
             directQuotes: [],
             opinions: [],
           },
-        })
+        }),
+        { includeSpokenDisclaimer: true }
       )
     );
     const partialVig = partialRes.segments.find((s) => s.narrativeRole === "VIGILANCE");
@@ -375,7 +376,8 @@ describe("LOT-2 Editorial Repetition, Hollow Fallbacks, and Caption Parity", () 
             directQuotes: [],
             opinions: [],
           },
-        })
+        }),
+        { includeSpokenDisclaimer: true }
       )
     );
     const rejVig = rejectedRes.segments.find((s) => s.narrativeRole === "VIGILANCE");
