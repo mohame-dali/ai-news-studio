@@ -1,32 +1,36 @@
 # REMAINING_ISSUES.md — AI News Studio (`videofy-news-studio`)
 
-Separated into **`BLOCKED`** environment/external blockers, pending product decisions (`R-11`), **`DEFERRED`** maintenance, and **`NOT TESTED`** live external services through Cycle 10:
+Separated honestly into **`BLOCKED`** environment/external blockers, **`NOT TESTED`** unconfigured/live integrations, pending product decisions (`R-11`), and **`DEFERRED`** maintenance through Cycle 11:
 
-- **Resolved in Cycle 10 (`VERIFIED`):** Full browser-to-server certified multi-story MP4 export pipeline (`1080×1920` Vertical & `1920×1080` Horizontal) verified end-to-end inside Playwright Chromium (real approval gate → `POST /api/export/authorize` → Canvas ANFS stream → `POST /api/transcode` → browser `<a download>` → FFprobe/EBU R128/frame pixel inspection). Also fixed AntD Form synchronization of `seg.texts` / `seg.wordTimings` / approval metadata in `EditPage.tsx` and reconciled unit test totals via a single fresh complete run (`406/406` pass, `77` suites, `0` fail, `0` skipped).
+- **Resolved in Cycle 11 (`VERIFIED`):** Live `Edge TTS` French narration & `/api/transcode/audio-mp3` transcode (`-14.6 LUFS`), live `NASA` / `Wikimedia Commons` / `FreeNews` RSS discovery, live `Openverse` 429 degraded-mode cooldown & `ECB` timeout handling, fail-closed checks on all unconfigured keyed providers, `bun.lock` (`35/35`) consistency, and full Linux regression (`406/406` unit, `27/27` E2E).
 
 ## Genuine Environment / External Blockers (`BLOCKED`)
-1. **`R-01` — Real Windows Host Execution (`BLOCKED`)**
-   - Checked container environment (`command -v pwsh powershell` absent; Linux `4.19.0-gvisor` x64). Target host (`Windows 11`, `Node v25.4.0`, `FFmpeg 8.1.1`) remains unavailable here. `scripts/validate-windows.ps1` is ready for local Windows execution.
-2. **Docker Image Build (`P1-DOCKER`, `PARTIAL` / `docker build` `BLOCKED`)**
-   - `command -v docker` absent (no Docker daemon in container). Static Dockerfile/`.dockerignore` review was clean, while live `docker build` remains **`BLOCKED`**.
-3. **Python FastAPI Legacy Tests (`P1-PY`, `BLOCKED`)**
-   - Unused by active Node runtime (`server.ts`); Python lacks `pip`/`pytest`/FastAPI deps (`pyproject.toml` requires `>=3.12,<3.13`).
-4. **`R-10` — DVIDS Live Connector (`PARTIAL` Contract / `BLOCKED` Live)**
-   - `/api/ready` truthfully reports `providerStatuses.dvids.implemented: false` and `status: 'disabled'`; live DVIDS search remains **`BLOCKED`**.
-5. **External Keyed / Live Network AI & Media Services (`NOT TESTED`)**
-   - Live Edge TTS outbound synthesis, Kokoro-82M runtime, Ollama live inference, FreeNewsApi, WorldNews, Mediastack, YouTube, Unsplash, Pixabay, Pexels, Europeana, and AI image APIs remain **`NOT TESTED`** in this offline/keyless environment (Cycle 10 browser export acceptance used deterministic `48 kHz` WAV TTS and local PNG image routes).
-6. **`R-10B` — Adding New Institutional SVG Visuals (`PARTIAL`: Framework `COMPLETED`, New Assets `BLOCKED`)**
-   - Provenance/XSS validation framework completed; promoting candidate SVGs (`hotel-matignon`, `bercy-economie`) remains **`BLOCKED`** awaiting human-approved artwork.
+1. **`R-01` — Real Windows 11 Host Validation (`BLOCKED`)**
+   - Linux `4.19.0-gvisor` container has no Windows binaries (`pwsh`/`powershell`/`cmd.exe`/`wine` absent). Additionally, static inspection of `scripts/validate-windows.ps1` line 120 confirms it currently uses `Stop-Process -Id $srvProc.Id -Force` instead of interactive `Ctrl+C` / SIGINT graceful shutdown testing; real Windows 11 interactive shutdown, FFmpeg/path spaces & accents, and port-release checks remain **`BLOCKED`** pending a Windows host.
+2. **Docker Build & Runtime (`P1-DOCKER`, `PARTIAL` Static / `BLOCKED` Execution)**
+   - No `docker`/`docker-compose`/`podman` daemon is present in this container. Static review of `Dockerfile` & `.dockerignore` passed (non-root `USER node`, `--frozen-lockfile`, `ffmpeg` + `fonts-dejavu-core`, `.env*` excluded), while `docker build` and runtime execution remain **`BLOCKED`**.
+3. **Live Kokoro-82M (`BLOCKED` / Unconfigured)**
+   - `KOKORO_TTS_URL` and `KOKORO_PYTHON_PATH` are unset and local model weights are absent (`kokoroAvailable: false` on `/api/ready`). Edge-vs-Kokoro live audio comparison cannot execute here.
+4. **Live Ollama Inference (`BLOCKED` Offline)**
+   - `ollama` binary is `MISSING` and `127.0.0.1:11434` is offline (`HTTP 503`). Offline request/response safety (prompt wrapping, timeout bounds, bounded stream `502`, rate limits, factual claim classification) is covered by unit tests, while live local LLM script generation remains **`BLOCKED` / `NOT TESTED`**.
+5. **Python FastAPI Legacy Tests (`P1-PY`, `BLOCKED`)**
+   - `6` test files exist under `tests/`; unused by the active Node runtime (`server.ts`). Container Python `3.11.2` lacks `pip`/`pytest`/FastAPI dependencies (`pyproject.toml` requires `>=3.12,<3.13`).
+6. **`R-10` — DVIDS Live Connector (`BLOCKED` / `disabled`)**
+   - Intentionally disabled (`providerStatuses.dvids.implemented: false`, `status: 'disabled'`) pending an approved specification and API credentials.
+7. **`R-10B` — New Entity Vault SVG Candidates (`BLOCKED` / Pending Approval)**
+   - Existing `8/8` SVGs pass provenance/XSS checks; staging candidates (`hotel-matignon`, `bercy-economie`) remain gated awaiting explicit approval and clean SVG artwork.
+
+## Keyed External Providers (`NOT TESTED` Live)
+8. **Unconfigured Keyed Media, News & AI Image APIs (`NOT TESTED` Live)**
+   - `UNSPLASH_ACCESS_KEY`, `PIXABAY_API_KEY`, `PEXELS_API_KEY`, `EUROPEANA_API_KEY`, `FREENEWSAPI_KEY`, `WORLD_NEWS_API_KEY`, `MEDIASTACK_API_KEY`, `YOUTUBE_API_KEY`, `CLOUDFLARE_API_TOKEN`, `AZURE_MAI_API_KEY`, `POLLINATIONS_API_KEY`, `GEMINI_API_KEY`, and `COMFYUI_URL` are all `UNSET` in this container. Confirmed fail-closed `HTTP 200 (configured: false)` / `HTTP 503` responses without fabricated provenance; live authenticated calls require keys on a staging host.
 
 ## Pending Product Decisions (`PENDING APPROVAL`)
-7. **`R-11` — Legacy & Disconnected Features Decision Table**
-   - `animeMotionBridge.ts` (`/ui-lab` only): **`DEFER`**
-   - `intro_outro_wipes/*.webm`: **`DEFER`**
-   - `player.reporterVideos` (Zod schema + `scriptFingerprint.ts` input): **`KEEP` (schema) / `DEFER` (UI)**
-   - `POST /api/media/comfyui/generate`: **`KEEP`**
+9. **`R-11` — Legacy & Disconnected Features**
+   - `animeMotionBridge.ts` (`/ui-lab` sandbox): **`DEFER`** (explicit approval requested before wiring to production renderer or removing).
+   - `intro_outro_wipes/*.webm`: **`DEFER`** (requires FFmpeg server-side concat if enabled).
+   - `player.reporterVideos`: **`KEEP` (schema/fingerprint) / `DEFER` (UI)**.
+   - `POST /api/media/comfyui/generate`: **`KEEP`** compatibility alias.
 
-## Deferred / Low-Risk Maintenance (`DEFERRED` / `PARTIAL`)
-8. **Remaining Oversized Modules (`R-12`, `PARTIAL`):** `mediaHandler.ts`, `articleGenerator.ts`, `editorialIntelligence.ts`, `scrapingHandler.ts`, `transcodeHandler.ts` left unchanged outside bug/pipeline scope.
-9. **Baseline Oxlint Advisories (`DEFERRED`):** `54` pre-existing warnings, **`0` errors** (`200` files checked).
-10. **Ant Design v6 Static Call / Modal Prop Warnings (`DEFERRED`):** Pre-existing console warnings (`maskClosable` deprecated -> `mask.closable`, static `message` context warning) observed during Chromium runs; non-blocking UI behavior unchanged.
-11. **Windows Graceful Shutdown Probe (`scripts/validate-windows.ps1`, `NOT TESTED` on host):** PowerShell `Stop-Process -Force` should be verified interactively on Windows (`R-01`).
+## Deferred Maintenance (`DEFERRED`)
+10. **Remaining Oversized Modules (`R-12`):** `mediaHandler.ts` (`5,633` LOC), `articleGenerator.ts` (`4,694` LOC), `editorialIntelligence.ts` (`4,081` LOC), `scrapingHandler.ts` (`3,117` LOC), `transcodeHandler.ts` (`2,744` LOC).
+11. **Oxlint Warnings & AntD v6 Deprecation Notices:** `54` pre-existing oxlint warnings (`0` errors) across `200` files; AntD `maskClosable` / static `message` console warnings remain non-blocking.
