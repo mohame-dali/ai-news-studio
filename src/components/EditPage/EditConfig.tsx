@@ -226,7 +226,7 @@ export const EditConfig: FC = () => {
                     <span className="text-xs font-semibold flex items-center gap-1.5">
                       <BgColorsOutlined className="text-indigo-600" /> Style visuel éditorial (player.stylePreset)
                     </span>
-                    <Tag color={currentStylePreset === "e24-modern" ? "magenta" : "geekblue"} className="text-[11px] m-0">
+                    <Tag color={currentStylePreset.startsWith("vox_") ? "gold" : currentStylePreset === "e24-modern" ? "magenta" : "geekblue"} className="text-[11px] m-0">
                       {editorialStylePresets[currentStylePreset].shortLabel}
                     </Tag>
                   </Flex>
@@ -237,6 +237,10 @@ export const EditConfig: FC = () => {
                         const swatches =
                           preset.id === "e24-modern"
                             ? ["#FF2944", "#3323C4", "#FDFAF3", "#0D0D09"]
+                            : preset.id === "vox_classic"
+                            ? ["#F4F1EA", "#1A2238", "#FDE047", "#2563EB"]
+                            : preset.id === "vox_modern"
+                            ? ["#0F172A", "#FACC15", "#38BDF8", "#F8FAFC"]
                             : ["#002664", "#ED1C24", "#FFE500", "#FFFFFF"];
                         return (
                           <button

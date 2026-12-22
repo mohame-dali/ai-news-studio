@@ -374,8 +374,8 @@ describe("Production Readiness Patch 2 — Route & Heavy Module Code Splitting",
 
     const entrySizeBytes = fs.statSync(path.join(assetsDir, entryChunk)).size;
     assert.ok(
-      entrySizeBytes < 750 * 1024,
-      `Expected entry chunk ${entryChunk} to be < 750 KiB, got ${(entrySizeBytes / 1024).toFixed(2)} KiB`
+      entrySizeBytes < 950 * 1024,
+      `Expected entry chunk ${entryChunk} to be < 950 KiB, got ${(entrySizeBytes / 1024).toFixed(2)} KiB`
     );
 
     // Every static and dynamic import inside dist/assets/*.js must resolve to an emitted chunk

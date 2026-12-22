@@ -863,6 +863,8 @@ export type EditorialFormatId = z.infer<typeof editorialFormatIdEnum>;
 export const editorialStylePresetIdEnum = z.enum([
   "le-jour-en-clair",
   "e24-modern",
+  "vox_classic",
+  "vox_modern",
 ]);
 export type EditorialStylePresetId = z.infer<typeof editorialStylePresetIdEnum>;
 

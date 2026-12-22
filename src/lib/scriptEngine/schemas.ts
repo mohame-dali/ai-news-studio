@@ -26,6 +26,14 @@ export const pass1LedgerSchema = z.object({
   summary: z.string(),
 });
 
+export const pass2EvidenceBlockSchema = z.object({
+  type: z.enum(["highlighted_doc", "archival_cutout", "minimal_map", "simple_chart", "pull_quote"]),
+  claimId: z.string().optional(),
+  highlightSpan: z.string().optional(),
+  documentExcerpt: z.string().optional(),
+  sourcePublisher: z.string().optional(),
+});
+
 export const pass2BeatSchema = z.object({
   role: z.enum(["HOOK", "WHAT_HAPPENED", "WHY_HOW", "CONCRETE_IMPACT", "RE_HOOK", "CLOSING"]),
   onScreenHook: z.string().max(45), // <= 6 words approximately
@@ -36,6 +44,7 @@ export const pass2BeatSchema = z.object({
     visualType: z.enum(["documentary", "vector_scene", "data_chart", "map", "quote_card", "kinetic_typography"]),
     overlayText: z.string().optional(),
   }),
+  evidenceBlock: pass2EvidenceBlockSchema.optional(),
 });
 
 export const pass2ScriptSchema = z.object({

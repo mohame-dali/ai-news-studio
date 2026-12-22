@@ -2,7 +2,13 @@
  * AI News Studio — Versioned French Newsroom Style Profiles & Rules
  */
 
-export type NewsroomStyleProfile = "neutre_jt" | "pedagogique" | "economie_precise" | "alerte_factuelle";
+export type NewsroomStyleProfile =
+  | "neutre_jt"
+  | "pedagogique"
+  | "economie_precise"
+  | "alerte_factuelle"
+  | "vox_classic"
+  | "vox_modern";
 
 export interface NewsroomStyleSpec {
   id: NewsroomStyleProfile;
@@ -110,6 +116,30 @@ export const NEWSROOM_STYLE_PROFILES: Record<NewsroomStyleProfile, NewsroomStyle
       spaceBeforePunctuation: true,
     },
   },
+  vox_classic: {
+    id: "vox_classic",
+    label: "Vox Classic Explainer",
+    description: "Format explainer rétro : amorce par ancre visuelle concrète, question de curiosité, preuves vérifiées et rappel de fin.",
+    bannedIntros: ["bonjour à tous", "bienvenue dans cette vidéo", "aujourd'hui nous allons voir"],
+    bannedOutros: ["n'oubliez pas de vous abonner", "voilà c'est tout", "à bientôt"],
+    aiSlopCatalog: [],
+    typographyRules: {
+      useGuillemetsForQuotes: true,
+      spaceBeforePunctuation: true,
+    },
+  },
+  vox_modern: {
+    id: "vox_modern",
+    label: "Vox Modern Explainer",
+    description: "Format explainer contemporain : rythme dynamique, espace ouvert, blocs de preuves nets et surlignage citron.",
+    bannedIntros: ["bonjour", "bienvenue", "dans ce format"],
+    bannedOutros: ["abonnez-vous", "merci d'avoir regardé"],
+    aiSlopCatalog: [],
+    typographyRules: {
+      useGuillemetsForQuotes: true,
+      spaceBeforePunctuation: true,
+    },
+  },
 };
 
 export const BROADCAST_FORMAT_TAGS_TO_EXCLUDE = [
@@ -141,3 +171,28 @@ export const BROADCAST_FORMAT_TAGS_TO_EXCLUDE = [
   "exclusif",
   "exclusive",
 ];
+
+const EXPLAINER_TRIGGER_WORDS = /\b(?:pourquoi|comment|decryptage|décryptage|analyse|enjeu|historique|reforme|réforme|loi|politique|societe|société|economie|économie|science|technologie|climat|transition)\b/i;
+const CRIME_OR_BREAKING_WORDS = /\b(?:faits divers|accident|meurtre|agression|incendie|fusillade|cambriolage|tribunal|faits-divers)\b/i;
+
+export function suggestVoxModeForStory(title: string, content: string, category?: string): "vox_classic" | "vox_modern" | null {
+  const combined = `${title || ""} ${content || ""} ${category || ""}`.toLowerCase();
+  
+  if (CRIME_OR_BREAKING_WORDS.test(combined)) {
+    return null; // Never recommend Vox for breaking news wires or crime briefs
+  }
+
+  const hasExplainerFraming = EXPLAINER_TRIGGER_WORDS.test(combined) || combined.length > 350;
+  const hasEvidence = /\b(?:\d+[%€$]|\b\d{4}\b|selon|rapport|étude|chiffres|ministère|insee)\b/i.test(combined);
+
+  if (hasExplainerFraming && hasEvidence) {
+    // Choose classic for historical/policy/institutions, modern for economy/tech/societal trends
+    if (/\b(?:historique|loi|politique|institution|siècle|passé)\b/i.test(combined)) {
+      return "vox_classic";
+    }
+    return "vox_modern";
+  }
+
+  return null;
+}
+

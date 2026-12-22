@@ -1,3 +1,5 @@
+import { voxClassicTokens, voxModernTokens } from "@/scenes/vox/voxTokens";
+
 export const motionConfig = {
   previewDriftThresholdSeconds: 0.08,
   highlightColor: "#FFE500",
@@ -147,7 +149,7 @@ export const motionConfig = {
 export type MotionPreset = keyof typeof motionConfig.presets;
 export type EditorialFormatPresetId = keyof typeof motionConfig.editorialFormatPresets;
 export type EditorialFormatPreset = (typeof motionConfig.editorialFormatPresets)[EditorialFormatPresetId];
-export type EditorialStylePresetId = "le-jour-en-clair" | "e24-modern";
+export type EditorialStylePresetId = "le-jour-en-clair" | "e24-modern" | "vox_classic" | "vox_modern";
 
 export const DEFAULT_EDITORIAL_STYLE_PRESET: EditorialStylePresetId = "le-jour-en-clair";
 
@@ -282,6 +284,8 @@ export interface EditorialStyleTokens {
 }
 
 export const editorialStylePresets: Record<EditorialStylePresetId, EditorialStyleTokens> = {
+  "vox_classic": voxClassicTokens,
+  "vox_modern": voxModernTokens,
   "le-jour-en-clair": {
     id: "le-jour-en-clair",
     label: "Le Jour en Clair (Classique)",
