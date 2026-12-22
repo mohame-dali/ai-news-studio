@@ -83,6 +83,7 @@ import {
   RIGHTS_UI_STATE_META,
   type ReplacementCandidateReview,
 } from "@/lib/editorialVisualControl";
+import { PLANNED_EXTERNAL_RANKER_PROVIDERS } from "@/lib/visualRanker";
 
 type ProviderFilter = "all" | Exclude<MediaProviderId, "generated">;
 type MediaTypeFilter = "all" | "image" | "video";
@@ -150,6 +151,7 @@ export const ReplaceMedia: React.FC<Props> = ({
     pixabay: false,
     unsplash: false,
     europeana: false,
+    pexels: false,
     dvids: false,
   });
   const [isSearching, setIsSearching] = useState(false);
@@ -255,7 +257,14 @@ export const ReplaceMedia: React.FC<Props> = ({
   useEffect(() => {
     let active = true;
     void getMediaProvidersStatus().then((status) => {
-      if (active) setProviderStatus(status);
+      if (active) {
+        setProviderStatus({
+          ...status,
+          nasa: status.nasa ?? true,
+          pexels: Boolean(status.pexels),
+          dvids: false,
+        });
+      }
     });
     void getAiProvidersStatus().then((providers) => {
       if (!active) return;
@@ -429,26 +438,53 @@ export const ReplaceMedia: React.FC<Props> = ({
     setHasSearched(true);
     try {
       let results: MediaResult[] = [];
+      const dvidsImplemented = PLANNED_EXTERNAL_RANKER_PROVIDERS.dvids.implemented;
+      const effectiveProviderFilter: ProviderFilter =
+        providerFilter === "dvids" && !dvidsImplemented ? "all" : providerFilter;
 
-      if (providerFilter === "all") {
+      if (providerFilter === "dvids" && !dvidsImplemented) {
+        setProviderFilter("all");
+        message.info(
+          "DVIDS (U.S. DoD) n'est pas encore implémenté — recherche basculée sur les fournisseurs actifs."
+        );
+      }
+
+      const mergeStatus = (next?: MediaProviderStatus) => {
+        if (!next) return;
+        setProviderStatus({
+          ...next,
+          nasa: next.nasa ?? true,
+          pexels: Boolean(next.pexels),
+          dvids: false,
+        });
+      };
+
+      if (effectiveProviderFilter === "all") {
         const res = await searchUnifiedMedia(cleanQuery, {
+          providers: [
+            "pixabay",
+            "unsplash",
+            "europeana",
+            "openverse",
+            "wikimedia",
+            "nasa",
+            "pexels",
+          ],
           type: mediaTypeFilter,
           limit: 6,
         });
         results = res.items;
-        if (res.providers) {
-          setProviderStatus(res.providers);
-        }
-      } else if (providerFilter === "pixabay") {
+        mergeStatus(res.providers);
+      } else if (effectiveProviderFilter === "pixabay") {
         results = await searchPixabayMedia(cleanQuery, {
           type: mediaTypeFilter,
           limit: 12,
         });
-      } else if (providerFilter === "unsplash") {
+      } else if (effectiveProviderFilter === "unsplash") {
         if (mediaTypeFilter !== "video") {
           results = await searchUnsplashMedia(cleanQuery, 12);
         }
-      } else if (providerFilter === "europeana") {
+      } else if (effectiveProviderFilter === "europeana") {
         const raw = await searchEuropeanaMedia(cleanQuery, {
           limit: 12,
           reusability: "open",
@@ -457,16 +493,34 @@ export const ReplaceMedia: React.FC<Props> = ({
           mediaTypeFilter === "all"
             ? raw
             : raw.filter((item) => item.type === mediaTypeFilter);
-      } else if (providerFilter === "openverse") {
+      } else if (effectiveProviderFilter === "openverse") {
         if (mediaTypeFilter !== "video") {
           results = await fetchMediaFromOpenverse(cleanQuery);
         }
-      } else if (providerFilter === "wikimedia") {
+      } else if (effectiveProviderFilter === "wikimedia") {
         const raw = await searchWikimediaMedia(cleanQuery, 12);
         results =
           mediaTypeFilter === "all"
             ? raw
             : raw.filter((item) => item.type === mediaTypeFilter);
+      } else if (effectiveProviderFilter === "nasa") {
+        const res = await searchUnifiedMedia(cleanQuery, {
+          providers: ["nasa"],
+          type: mediaTypeFilter,
+          limit: 12,
+        });
+        results = res.items;
+        mergeStatus(res.providers);
+      } else if (effectiveProviderFilter === "pexels") {
+        if (mediaTypeFilter !== "image") {
+          const res = await searchUnifiedMedia(cleanQuery, {
+            providers: ["pexels"],
+            type: "video",
+            limit: 12,
+          });
+          results = res.items;
+          mergeStatus(res.providers);
+        }
       }
 
       setSearchResults(results);
@@ -1231,28 +1285,51 @@ export const ReplaceMedia: React.FC<Props> = ({
               </Typography.Text>
               <Flex gap={4} wrap="wrap">
                 {(
-                  ["pixabay", "unsplash", "europeana", "openverse", "wikimedia", "dvids"] as Exclude<
-                    MediaProviderId,
-                    "generated"
-                  >[]
-                ).map((prov) => (
-                  <Tag
-                    key={prov}
-                    color={providerStatus[prov] ? PROVIDER_LABELS[prov].color : "default"}
-                    className="text-[10px] !mr-0"
-                  >
-                    {PROVIDER_LABELS[prov].label}
-                    {!providerStatus[prov] ? " (clé requise)" : ""}
-                  </Tag>
-                ))}
+                  [
+                    "pixabay",
+                    "unsplash",
+                    "europeana",
+                    "openverse",
+                    "wikimedia",
+                    "nasa",
+                    "pexels",
+                  ] as Exclude<MediaProviderId, "generated" | "dvids">[]
+                ).map((prov) => {
+                  const isAvailable =
+                    prov === "nasa" ? providerStatus.nasa !== false : Boolean(providerStatus[prov]);
+                  return (
+                    <Tag
+                      key={prov}
+                      color={isAvailable ? PROVIDER_LABELS[prov].color : "default"}
+                      className="text-[10px] !mr-0"
+                    >
+                      {PROVIDER_LABELS[prov].label}
+                      {!isAvailable ? " (clé requise)" : ""}
+                    </Tag>
+                  );
+                })}
+                <Tag color="default" className="text-[10px] !mr-0">
+                  {PROVIDER_LABELS.dvids.label} — non implémenté
+                </Tag>
               </Flex>
             </Flex>
 
             <Flex gap="small" wrap="wrap" align="center">
               <Segmented
                 size="small"
-                value={providerFilter}
-                onChange={(val) => setProviderFilter(val as ProviderFilter)}
+                value={
+                  providerFilter === "dvids" && !PLANNED_EXTERNAL_RANKER_PROVIDERS.dvids.implemented
+                    ? "all"
+                    : providerFilter
+                }
+                onChange={(val) => {
+                  const next = val as ProviderFilter;
+                  if (next === "dvids" && !PLANNED_EXTERNAL_RANKER_PROVIDERS.dvids.implemented) {
+                    setProviderFilter("all");
+                    return;
+                  }
+                  setProviderFilter(next);
+                }}
                 options={[
                   { label: "Tous", value: "all" },
                   { label: "Pixabay", value: "pixabay" },
@@ -1260,7 +1337,13 @@ export const ReplaceMedia: React.FC<Props> = ({
                   { label: "Europeana", value: "europeana" },
                   { label: "Openverse", value: "openverse" },
                   { label: "Wikimedia", value: "wikimedia" },
-                  { label: "DVIDS", value: "dvids" },
+                  { label: "NASA", value: "nasa" },
+                  { label: "Pexels", value: "pexels" },
+                  {
+                    label: "DVIDS (bientôt)",
+                    value: "dvids",
+                    disabled: !PLANNED_EXTERNAL_RANKER_PROVIDERS.dvids.implemented,
+                  },
                 ]}
               />
               <Segmented
@@ -1275,14 +1358,38 @@ export const ReplaceMedia: React.FC<Props> = ({
               />
             </Flex>
 
-            {providerFilter !== "all" && !providerStatus[providerFilter] && (
+            {providerFilter === "dvids" && !PLANNED_EXTERNAL_RANKER_PROVIDERS.dvids.implemented && (
               <Alert
                 type="info"
                 showIcon
                 className="text-xs"
-                title={`Clé serveur non configurée pour ${PROVIDER_LABELS[providerFilter].label}. Openverse et Wikimedia Commons restent immédiatement disponibles.`}
+                title="Le connecteur DVIDS (U.S. DoD) n'est pas encore implémenté. Openverse, Wikimedia Commons et NASA restent immédiatement disponibles."
               />
             )}
+
+            {providerFilter !== "all" &&
+              providerFilter !== "dvids" &&
+              !(providerFilter === "nasa"
+                ? providerStatus.nasa !== false
+                : Boolean(providerStatus[providerFilter])) && (
+                <Alert
+                  type="info"
+                  showIcon
+                  className="text-xs"
+                  title={`Clé serveur non configurée pour ${PROVIDER_LABELS[providerFilter].label}. Openverse, Wikimedia Commons et NASA restent immédiatement disponibles.`}
+                />
+              )}
+
+            {providerFilter === "pexels" &&
+              Boolean(providerStatus.pexels) &&
+              mediaTypeFilter === "image" && (
+                <Alert
+                  type="info"
+                  showIcon
+                  className="text-xs"
+                  title="Pexels fournit uniquement des vidéos dans cette version. Sélectionnez « Vidéos » ou « Tous »."
+                />
+              )}
 
             {effectiveRequirement && effectiveRequirement.searchQueries.length > 0 && (
               <Flex gap={6} wrap="wrap" align="center">

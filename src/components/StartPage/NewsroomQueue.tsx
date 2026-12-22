@@ -1,4 +1,4 @@
-import React, { FC, useMemo, useState } from "react";
+import React, { FC, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   App,
@@ -6,12 +6,15 @@ import {
   Card,
   Checkbox,
   Collapse,
+  Divider,
   Flex,
   Form,
   Input,
   Modal,
+  Popconfirm,
   Select,
   Space,
+  Switch,
   Tag,
   Tooltip,
   Typography,
@@ -20,6 +23,7 @@ import {
   CalendarOutlined,
   CheckCircleFilled,
   CloseCircleOutlined,
+  DeleteOutlined,
   GlobalOutlined,
   LinkOutlined,
   PlusOutlined,
@@ -50,6 +54,17 @@ export interface SourceStatus {
   ok: boolean;
   count: number;
   error?: string;
+  custom?: boolean;
+}
+
+interface CustomRssSource {
+  id: string;
+  name: string;
+  url: string;
+  category?: NewsCategory;
+  region?: string;
+  enabled: boolean;
+  custom?: boolean;
 }
 
 export const CATEGORY_META: Record<NewsCategory, { label: string; color: string }> = {
@@ -144,6 +159,9 @@ export const NewsroomQueue: FC<Props> = ({
   const [clusterModalItem, setClusterModalItem] = useState<RankedNewsItem | null>(null);
   const [rssModalOpen, setRssModalOpen] = useState(false);
   const [addingRss, setAddingRss] = useState(false);
+  const [customSources, setCustomSources] = useState<CustomRssSource[]>([]);
+  const [loadingCustomSources, setLoadingCustomSources] = useState(false);
+  const [busyCustomSourceId, setBusyCustomSourceId] = useState<string | null>(null);
   const [rssForm] = Form.useForm<{ name: string; url: string; category: NewsCategory }>();
 
   const freeNewsQueryPreview = useMemo(
@@ -269,6 +287,31 @@ export const NewsroomQueue: FC<Props> = ({
     };
   }, [mediastackQuota]);
 
+  const loadCustomRssSources = useCallback(async () => {
+    setLoadingCustomSources(true);
+    try {
+      const response = await fetch("/api/news/sources", { method: "GET" });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Impossible de charger les flux RSS personnalisés.");
+      }
+      const list = Array.isArray(data.sources) ? (data.sources as CustomRssSource[]) : [];
+      setCustomSources(list.filter((src) => Boolean(src.custom)));
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Erreur lors du chargement des flux RSS."
+      );
+    } finally {
+      setLoadingCustomSources(false);
+    }
+  }, [message]);
+
+  useEffect(() => {
+    if (rssModalOpen) {
+      void loadCustomRssSources();
+    }
+  }, [rssModalOpen, loadCustomRssSources]);
+
   const handleAddRssSource = async (values: { name: string; url: string; category: NewsCategory }) => {
     setAddingRss(true);
     try {
@@ -289,13 +332,65 @@ export const NewsroomQueue: FC<Props> = ({
       message.success(
         `Flux « ${data.source?.name || values.url} » validé et enregistré (${data.itemCount || 0} articles).`
       );
-      setRssModalOpen(false);
       rssForm.resetFields();
+      await loadCustomRssSources();
       onSourceAdded();
     } catch (err) {
       message.error(err instanceof Error ? err.message : "Erreur lors de l'ajout du flux RSS.");
     } finally {
       setAddingRss(false);
+    }
+  };
+
+  const handleToggleCustomRssSource = async (source: CustomRssSource, enabled: boolean) => {
+    setBusyCustomSourceId(source.id);
+    try {
+      const response = await fetch("/api/news/sources", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: source.id, enabled }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Impossible de mettre à jour ce flux RSS.");
+      }
+      const nextCustom = Array.isArray(data.sources)
+        ? (data.sources as CustomRssSource[]).filter((src) => Boolean(src.custom))
+        : customSources.map((src) => (src.id === source.id ? { ...src, enabled } : src));
+      setCustomSources(nextCustom);
+      message.success(`Flux « ${source.name} » ${enabled ? "activé" : "désactivé"}.`);
+      onSourceAdded();
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Erreur lors de la mise à jour du flux RSS."
+      );
+    } finally {
+      setBusyCustomSourceId(null);
+    }
+  };
+
+  const handleDeleteCustomRssSource = async (source: { id: string; name: string }) => {
+    setBusyCustomSourceId(source.id);
+    try {
+      const response = await fetch(`/api/news/sources?id=${encodeURIComponent(source.id)}`, {
+        method: "DELETE",
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Impossible de supprimer ce flux RSS.");
+      }
+      const nextCustom = Array.isArray(data.sources)
+        ? (data.sources as CustomRssSource[]).filter((src) => Boolean(src.custom))
+        : customSources.filter((src) => src.id !== source.id);
+      setCustomSources(nextCustom);
+      message.success(`Flux « ${source.name} » supprimé.`);
+      onSourceAdded();
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Erreur lors de la suppression du flux RSS."
+      );
+    } finally {
+      setBusyCustomSourceId(null);
     }
   };
 
@@ -817,17 +912,42 @@ export const NewsroomQueue: FC<Props> = ({
               ),
               children: (
                 <Flex wrap="wrap" gap="small">
-                  {sourceStatuses.map((source) => (
-                    <Tag
-                      key={source.id}
-                      color={source.ok ? "success" : "error"}
-                      icon={!source.ok ? <CloseCircleOutlined /> : undefined}
-                    >
-                      {source.name}
-                      {source.category ? ` [${CATEGORY_META[normalizeNewsCategory(source.category)]?.label}]` : ""}:{" "}
-                      {source.ok ? `${source.count} articles` : source.error || "indisponible"}
-                    </Tag>
-                  ))}
+                  {sourceStatuses.map((source) => {
+                    const isCustom = Boolean(source.custom || source.id.startsWith("custom-"));
+                    return (
+                      <Tag
+                        key={source.id}
+                        color={source.ok ? "success" : "error"}
+                        icon={!source.ok ? <CloseCircleOutlined /> : undefined}
+                        className="inline-flex items-center gap-1"
+                      >
+                        <span>
+                          {source.name}
+                          {source.category
+                            ? ` [${CATEGORY_META[normalizeNewsCategory(source.category)]?.label}]`
+                            : ""}
+                          : {source.ok ? `${source.count} articles` : source.error || "indisponible"}
+                        </span>
+                        {isCustom && (
+                          <Popconfirm
+                            title="Supprimer ce flux RSS personnalisé ?"
+                            okText="Supprimer"
+                            cancelText="Annuler"
+                            onConfirm={() => void handleDeleteCustomRssSource(source)}
+                          >
+                            <button
+                              type="button"
+                              aria-label={`Supprimer le flux ${source.name}`}
+                              className="ml-1 text-red-600 hover:text-red-800 cursor-pointer border-0 bg-transparent p-0"
+                              disabled={busyCustomSourceId === source.id}
+                            >
+                              <DeleteOutlined />
+                            </button>
+                          </Popconfirm>
+                        )}
+                      </Tag>
+                    );
+                  })}
                 </Flex>
               ),
             },
@@ -914,13 +1034,13 @@ export const NewsroomQueue: FC<Props> = ({
         )}
       </Modal>
 
-      {/* Modal: Add persistent custom RSS source */}
+      {/* Modal: Add & manage persistent custom RSS sources */}
       <Modal
         open={rssModalOpen}
         onCancel={() => setRssModalOpen(false)}
         footer={null}
         destroyOnHidden
-        title="Ajouter un flux RSS personnalisé"
+        title="Gérer les flux RSS personnalisés"
       >
         <Form
           form={rssForm}
@@ -958,12 +1078,85 @@ export const NewsroomQueue: FC<Props> = ({
             />
           </Form.Item>
           <div className="flex justify-end gap-2 mt-4">
-            <Button onClick={() => setRssModalOpen(false)}>Annuler</Button>
+            <Button onClick={() => setRssModalOpen(false)}>Fermer</Button>
             <Button type="primary" htmlType="submit" loading={addingRss}>
               Valider et enregistrer le flux
             </Button>
           </div>
         </Form>
+
+        <Divider className="!my-4" />
+
+        <div className="space-y-2">
+          <Typography.Text strong className="text-xs block">
+            Flux personnalisés enregistrés ({customSources.length})
+          </Typography.Text>
+          {loadingCustomSources ? (
+            <Typography.Text type="secondary" className="text-xs">
+              Chargement...
+            </Typography.Text>
+          ) : customSources.length === 0 ? (
+            <Typography.Text type="secondary" className="text-xs">
+              Aucun flux RSS personnalisé enregistré.
+            </Typography.Text>
+          ) : (
+            <div className="space-y-2 max-h-56 overflow-y-auto">
+              {customSources.map((src) => {
+                const cat = normalizeNewsCategory(src.category || src.region);
+                return (
+                  <Card
+                    key={src.id}
+                    size="small"
+                    className="border-gray-200 dark:border-gray-700"
+                  >
+                    <Flex justify="space-between" align="center" gap="small">
+                      <div className="min-w-0 flex-1">
+                        <Flex align="center" gap={6} wrap="wrap">
+                          <Typography.Text strong className="text-xs truncate">
+                            {src.name}
+                          </Typography.Text>
+                          <Tag color={CATEGORY_META[cat].color} className="text-[10px] !mr-0">
+                            {CATEGORY_META[cat].label}
+                          </Tag>
+                        </Flex>
+                        <Typography.Text
+                          type="secondary"
+                          className="text-[11px] block truncate"
+                        >
+                          {src.url}
+                        </Typography.Text>
+                      </div>
+                      <Space size="small">
+                        <Switch
+                          size="small"
+                          checked={src.enabled !== false}
+                          loading={busyCustomSourceId === src.id}
+                          onChange={(checked) => void handleToggleCustomRssSource(src, checked)}
+                          aria-label={`Activer ou désactiver ${src.name}`}
+                        />
+                        <Popconfirm
+                          title="Supprimer ce flux RSS personnalisé ?"
+                          okText="Supprimer"
+                          cancelText="Annuler"
+                          onConfirm={() => void handleDeleteCustomRssSource(src)}
+                        >
+                          <Button
+                            size="small"
+                            type="text"
+                            danger
+                            icon={<DeleteOutlined />}
+                            loading={busyCustomSourceId === src.id}
+                            aria-label={`Supprimer ${src.name}`}
+                          />
+                        </Popconfirm>
+                      </Space>
+                    </Flex>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </Modal>
     </section>
   );

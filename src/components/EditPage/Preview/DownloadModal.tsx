@@ -59,7 +59,7 @@ const videoTypes = [
   {
     name: "Piste audio seule",
     label: "Voix off seule",
-    description: "Piste audio de narration seule (.wav / .mp3)",
+    description: "Piste audio de narration seule (.wav)",
   },
   {
     name: "Projet AI News Studio",

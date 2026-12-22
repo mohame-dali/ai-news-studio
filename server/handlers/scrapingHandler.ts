@@ -582,6 +582,116 @@ export function saveCustomSource(
   return updated;
 }
 
+const CUSTOM_SOURCE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+
+export function normalizeCustomSourceUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin.toLowerCase()}${cleanPath}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function isValidSourceId(rawId: unknown): rawId is string {
+  return typeof rawId === 'string' && CUSTOM_SOURCE_ID_RE.test(rawId.trim());
+}
+
+function matchesSourceIdentifier(
+  source: NewsSourceConfig,
+  targetId?: string,
+  targetNormalizedUrl?: string | null
+): boolean {
+  if (targetId && source.id === targetId) return true;
+  if (targetNormalizedUrl) {
+    const srcNorm = normalizeCustomSourceUrl(source.url);
+    if (srcNorm && srcNorm === targetNormalizedUrl) return true;
+  }
+  return false;
+}
+
+export function deleteCustomSource(
+  target: { id?: string; url?: string },
+  filePath = getCustomSourcesFilePath()
+): {
+  deleted: NewsSourceConfig | null;
+  remaining: NewsSourceConfig[];
+  builtinConflict: boolean;
+} {
+  const targetId = target.id?.trim() || undefined;
+  const targetNormalizedUrl = target.url ? normalizeCustomSourceUrl(target.url) : null;
+  const existing = loadCustomSources(filePath);
+  const idx = existing.findIndex((s) =>
+    matchesSourceIdentifier(s, targetId, targetNormalizedUrl)
+  );
+  if (idx === -1) {
+    const builtInSources = loadConfiguredSources(filePath).filter((s) => !s.custom);
+    const matchesBuiltIn = builtInSources.some((s) =>
+      matchesSourceIdentifier(s, targetId, targetNormalizedUrl)
+    );
+    return {
+      deleted: null,
+      remaining: existing,
+      builtinConflict: matchesBuiltIn,
+    };
+  }
+  const [deleted] = existing.splice(idx, 1);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(existing, null, 2), 'utf-8');
+  return {
+    deleted,
+    remaining: existing,
+    builtinConflict: false,
+  };
+}
+
+export function updateCustomSourceEnabled(
+  target: { id?: string; url?: string; enabled: boolean },
+  filePath = getCustomSourcesFilePath()
+): {
+  updated: NewsSourceConfig | null;
+  sources: NewsSourceConfig[];
+  builtinConflict: boolean;
+} {
+  const targetId = target.id?.trim() || undefined;
+  const targetNormalizedUrl = target.url ? normalizeCustomSourceUrl(target.url) : null;
+  const existing = loadCustomSources(filePath);
+  const idx = existing.findIndex((s) =>
+    matchesSourceIdentifier(s, targetId, targetNormalizedUrl)
+  );
+  if (idx === -1) {
+    const builtInSources = loadConfiguredSources(filePath).filter((s) => !s.custom);
+    const matchesBuiltIn = builtInSources.some((s) =>
+      matchesSourceIdentifier(s, targetId, targetNormalizedUrl)
+    );
+    return {
+      updated: null,
+      sources: existing,
+      builtinConflict: matchesBuiltIn,
+    };
+  }
+  const nextSource: NewsSourceConfig = {
+    ...existing[idx],
+    custom: true,
+    enabled: Boolean(target.enabled),
+  };
+  existing[idx] = nextSource;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(existing, null, 2), 'utf-8');
+  return {
+    updated: nextSource,
+    sources: existing,
+    builtinConflict: false,
+  };
+}
+
 let rssTrendingCache: {
   data: {
     rawItems: RawNewsItem[];
@@ -2523,6 +2633,159 @@ export async function handleScrapingRequest(
       }
       console.error('[NewsSources] Custom RSS validation error:', err);
       sendJsonError(res, 400, 'Impossible de valider ce flux RSS.');
+    }
+    return true;
+  }
+
+  if (fullUrl.pathname === '/api/news/sources' && req.method === 'DELETE') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const scrapeLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-scrape', scrapeLimit)) {
+      return true;
+    }
+    try {
+      let rawId: unknown = fullUrl.searchParams.get('id') || undefined;
+      let rawUrl: unknown = fullUrl.searchParams.get('url') || undefined;
+
+      if (rawId === undefined && rawUrl === undefined) {
+        const body = await readBoundedJsonBody<{ id?: unknown; url?: unknown }>(req, 16 * 1024);
+        rawId = body?.id;
+        rawUrl = body?.url;
+      }
+
+      const hasId = rawId !== undefined && rawId !== null && String(rawId).trim() !== '';
+      const hasUrl = rawUrl !== undefined && rawUrl !== null && String(rawUrl).trim() !== '';
+
+      if (!hasId && !hasUrl) {
+        sendJsonError(res, 400, "L'identifiant 'id' ou l'URL 'url' du flux RSS est requis.");
+        return true;
+      }
+
+      if (hasId && !isValidSourceId(rawId)) {
+        sendJsonError(res, 400, "Format d'identifiant de flux RSS invalide.");
+        return true;
+      }
+
+      if (hasUrl && (typeof rawUrl !== 'string' || !normalizeCustomSourceUrl(rawUrl))) {
+        sendJsonError(res, 400, "Format d'URL de flux RSS invalide (http/https requis).");
+        return true;
+      }
+
+      const result = deleteCustomSource({
+        id: hasId ? (rawId as string).trim() : undefined,
+        url: hasUrl ? (rawUrl as string).trim() : undefined,
+      });
+
+      if (result.builtinConflict) {
+        sendJsonError(res, 403, 'Les flux RSS intégrés par défaut ne peuvent pas être supprimés.');
+        return true;
+      }
+
+      if (!result.deleted) {
+        sendJsonError(res, 404, 'Flux RSS personnalisé introuvable.');
+        return true;
+      }
+
+      rssTrendingCache = null;
+
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: true,
+          deleted: result.deleted,
+          sources: loadConfiguredSources(),
+        })
+      );
+    } catch (err: unknown) {
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      console.error('[NewsSources] Custom RSS delete error:', err);
+      sendJsonError(res, 400, 'Impossible de supprimer ce flux RSS.');
+    }
+    return true;
+  }
+
+  if (fullUrl.pathname === '/api/news/sources' && req.method === 'PATCH') {
+    if (!requireStudioAccessAuth(req, res)) {
+      return true;
+    }
+    const scrapeLimit = getConfiguredHourlyQuota('NEWS_SCRAPE_RATE_LIMIT_PER_HOUR', 120);
+    if (!enforcePerIpRateLimit(req, res, 'news-scrape', scrapeLimit)) {
+      return true;
+    }
+    try {
+      const body = await readBoundedJsonBody<{
+        id?: unknown;
+        url?: unknown;
+        enabled?: unknown;
+      }>(req, 16 * 1024);
+
+      if (typeof body?.enabled !== 'boolean') {
+        sendJsonError(res, 400, "Le champ booléen 'enabled' est requis.");
+        return true;
+      }
+
+      const hasId = body.id !== undefined && body.id !== null && String(body.id).trim() !== '';
+      const hasUrl = body.url !== undefined && body.url !== null && String(body.url).trim() !== '';
+
+      if (!hasId && !hasUrl) {
+        sendJsonError(res, 400, "L'identifiant 'id' ou l'URL 'url' du flux RSS est requis.");
+        return true;
+      }
+
+      if (hasId && !isValidSourceId(body.id)) {
+        sendJsonError(res, 400, "Format d'identifiant de flux RSS invalide.");
+        return true;
+      }
+
+      if (hasUrl && (typeof body.url !== 'string' || !normalizeCustomSourceUrl(body.url))) {
+        sendJsonError(res, 400, "Format d'URL de flux RSS invalide (http/https requis).");
+        return true;
+      }
+
+      const result = updateCustomSourceEnabled({
+        id: hasId ? (body.id as string).trim() : undefined,
+        url: hasUrl ? (body.url as string).trim() : undefined,
+        enabled: body.enabled,
+      });
+
+      if (result.builtinConflict) {
+        sendJsonError(
+          res,
+          403,
+          'Les flux RSS intégrés par défaut ne peuvent pas être modifiés via cette route.'
+        );
+        return true;
+      }
+
+      if (!result.updated) {
+        sendJsonError(res, 404, 'Flux RSS personnalisé introuvable.');
+        return true;
+      }
+
+      rssTrendingCache = null;
+
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          success: true,
+          source: result.updated,
+          sources: loadConfiguredSources(),
+        })
+      );
+    } catch (err: unknown) {
+      if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
+        sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      console.error('[NewsSources] Custom RSS toggle error:', err);
+      sendJsonError(res, 400, 'Impossible de modifier ce flux RSS.');
     }
     return true;
   }
