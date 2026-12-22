@@ -47,6 +47,9 @@ import {
   UNTRUSTED_DATA_INSTRUCTION,
   wrapUntrustedData,
 } from "@/services/ollamaClient";
+import { extractPass1FactLedger } from "./scriptEngine/pass1FactLedger";
+import { generatePass2BroadcastScript } from "./scriptEngine/pass2BroadcastScript";
+import { auditScriptDriftAndCompliance } from "./scriptEngine/scriptDriftAudit";
 import {
   DURATION_PRESETS,
   EDITORIAL_RULES_PROMPT,
@@ -1539,19 +1542,47 @@ export async function generateManuscriptFromInput(
     .map((s) => s.trim())
     .filter((s) => s.length > 22 && s.length < 240).length;
 
-  options.onProgress?.("Extraction des faits");
-  const facts = await extractFactsWithOllama(content, undefined, {
-    allowPartialFallback: isPartialSource || sentenceCount < 5,
+  options.onProgress?.("Extraction des faits (Pass 1 Ledger)");
+  const pass1Ledger = await extractPass1FactLedger({
+    title,
+    content,
+    publisher,
     signal: options.signal,
-    ...(extractionMethod === "freenewsapi"
-      ? {
-          sourceAttribution: {
-            publisher,
-            originalUrl: sourceUrl,
-          },
-        }
-      : {}),
-  });
+  }).catch(() => null);
+
+  const facts = pass1Ledger?.persistedFacts && pass1Ledger.persistedFacts.length > 0
+    ? pass1Ledger.persistedFacts
+    : await extractFactsWithOllama(content, undefined, {
+        allowPartialFallback: isPartialSource || sentenceCount < 5,
+        signal: options.signal,
+        ...(extractionMethod === "freenewsapi"
+          ? {
+              sourceAttribution: {
+                publisher,
+                originalUrl: sourceUrl,
+              },
+            }
+          : {}),
+      });
+
+  options.onProgress?.("Génération du script broadcast (Pass 2 & Detox)");
+  const pass2Script = pass1Ledger
+    ? await generatePass2BroadcastScript({
+        title,
+        ledger: pass1Ledger,
+        formatMode: options.storyFormatMode,
+        signal: options.signal,
+      }).catch(() => null)
+    : null;
+
+  const auditedDrift = pass1Ledger && pass2Script
+    ? auditScriptDriftAndCompliance({
+        title,
+        bodyContent: content,
+        ledger: pass1Ledger,
+        script: pass2Script,
+      })
+    : null;
 
   options.onProgress?.("Analyse éditoriale et raisonnement");
   const traceableDossier: TraceableResearchDossier = buildTraceableResearchDossier({

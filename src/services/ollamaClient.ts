@@ -1271,6 +1271,7 @@ export async function requestOllamaJsonGenerate<T = Record<string, unknown>>(par
   prompt: string;
   model?: string;
   options?: Record<string, unknown>;
+  format?: string | Record<string, unknown>;
   timeoutMs?: number;
   healthCheckTimeoutMs?: number;
   signal?: AbortSignal;
@@ -1279,6 +1280,7 @@ export async function requestOllamaJsonGenerate<T = Record<string, unknown>>(par
     prompt,
     model = resolveDefaultOllamaModel(),
     options = { temperature: 0.2, num_predict: 720 },
+    format,
     timeoutMs = OLLAMA_NARRATIVE_CLIENT_TIMEOUT_MS,
     healthCheckTimeoutMs = 2000,
     signal: externalSignal,
@@ -1310,7 +1312,7 @@ export async function requestOllamaJsonGenerate<T = Record<string, unknown>>(par
         model,
         prompt,
         stream: false,
-        format: "json",
+        format: format || "json",
         options,
       }),
       signal: linked.signal,
