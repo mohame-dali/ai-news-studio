@@ -587,12 +587,205 @@ async function runAuthFlow(browser) {
   }
 }
 
+async function runExportModalUiFlow(browser) {
+  const titles = [
+    "Transition énergétique européenne : nouvel accord industriel sur les réseaux électriques à haute tension",
+    "Cybersécurité hospitalière : les établissements régionaux déploient une veille automatisée",
+    "Transport ferroviaire nocturne : ouverture de trois nouvelles liaisons transfrontalières en Europe",
+    "Agriculture urbaine : les serres verticales réduisent la consommation d eau de soixante pour cent",
+    "Intelligence artificielle souveraine : le consortium public double ses capacités de calcul",
+  ];
+  const viewports = [
+    { label: "1920x1080", width: 1920, height: 1080 },
+    { label: "1366x768", width: 1366, height: 768 },
+    { label: "1280x720", width: 1280, height: 720 },
+    { label: "1024x768", width: 1024, height: 768 },
+    { label: "390x844", width: 390, height: 844 },
+  ];
+
+  const seedFiveSubjects = async (page) => {
+    await page.goto(`${APP_URL}/arctic-climate-summit`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector("canvas", { timeout: 25000 });
+    return page.evaluate(async (storyTitles) => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("videofy_news_studio_db");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const tx = db.transaction(["generations"], "readonly");
+      const allGens = await new Promise((res, rej) => {
+        const r = tx.objectStore("generations").getAll();
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+      const base = structuredClone(allGens[0]);
+      const baseTab = structuredClone(base.data[0]);
+      const genId = "e2e-export-modal-5";
+      base.id = genId;
+      base.projectId = genId;
+      base.editorialStatus = "script_generated";
+      base.project = {
+        ...base.project,
+        id: genId,
+        name: "E2E Export Modal 5 Sujets",
+        leadHeadline: storyTitles[0],
+        updatedAt: new Date().toISOString(),
+      };
+      base.data = storyTitles.map((title, i) => {
+        const t = structuredClone(baseTab);
+        const sid = `e2e-story-${i + 1}`;
+        t.storyId = sid;
+        t.projectId = genId;
+        t.editorialStatus = i % 2 === 0 ? "script_generated" : "under_review";
+        if (t.manuscript) {
+          t.manuscript.uniqueId = sid;
+          t.manuscript.title = title;
+          if (t.manuscript.meta) t.manuscript.meta.title = title;
+        }
+        return t;
+      });
+      const wtx = db.transaction(["generations"], "readwrite");
+      wtx.objectStore("generations").put(base);
+      await new Promise((res, rej) => {
+        wtx.oncomplete = () => res();
+        wtx.onerror = () => rej(wtx.error);
+      });
+      db.close();
+      return base.data;
+    }, titles);
+  };
+
+  let seededTabs = [];
+  for (const vp of viewports) {
+    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+    const page = await context.newPage();
+    seededTabs = await seedFiveSubjects(page);
+    await page.goto(`${APP_URL}/e2e-export-modal-5`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector("canvas", { timeout: 25000 });
+    await page.waitForTimeout(500);
+
+    await page.getByRole("button", { name: /Exporter & Télécharger/i }).first().click();
+    await page.waitForSelector(".export-download-modal", { timeout: 10000 });
+    await page.waitForTimeout(300);
+
+    const m = await page.evaluate(() => {
+      const modal = document.querySelector(".export-download-modal");
+      const header = modal.querySelector(".ant-modal-header");
+      const body = modal.querySelector(".ant-modal-body");
+      const footer = modal.querySelector('[data-testid="export-modal-footer"]');
+      const filename = document.querySelector("#download-export-form input");
+      const submitBtn = footer.querySelector('button[type="submit"]');
+      const footerBtns = Array.from(footer.querySelectorAll("button"));
+      const blockerRows = Array.from(document.querySelectorAll('[data-testid^="export-blocker-row-"]'));
+      const radios = Array.from(document.querySelectorAll("#download-export-form input[type=radio]"));
+
+      const mr = modal.getBoundingClientRect();
+      const hr = header.getBoundingClientRect();
+      const br = body.getBoundingClientRect();
+      const fr = footer.getBoundingClientRect();
+      const sbr = submitBtn.getBoundingClientRect();
+      const bodyCs = getComputedStyle(body);
+      const docBodyCs = getComputedStyle(document.body);
+      const htmlCs = getComputedStyle(document.documentElement);
+
+      const nestedScroll = Array.from(body.querySelectorAll("*")).filter((el) => {
+        const cs = getComputedStyle(el);
+        return (cs.overflowY === "auto" || cs.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 2;
+      }).length;
+
+      if (filename) filename.scrollIntoView({ block: "center" });
+      const fnr = filename?.getBoundingClientRect();
+
+      return {
+        top: mr.top,
+        bottom: mr.bottom,
+        right: mr.right,
+        height: mr.height,
+        innerH: window.innerHeight,
+        innerW: window.innerWidth,
+        modalHorizOverflow: body.scrollWidth > body.clientWidth + 1,
+        bodyOverflowY: bodyCs.overflowY,
+        bodyScrolls: body.scrollHeight > body.clientHeight + 1,
+        nestedScroll,
+        scrollLocked: docBodyCs.overflowY === "hidden" || docBodyCs.overflow === "hidden" || htmlCs.overflowY === "hidden",
+        headerInView: hr.top >= -1 && hr.bottom <= window.innerHeight + 1,
+        footerInView: fr.top >= -1 && fr.bottom <= window.innerHeight + 1,
+        footerBtnsInView: footerBtns.every((b) => {
+          const r = b.getBoundingClientRect();
+          return r.top >= fr.top - 2 && r.bottom <= fr.bottom + 2 && r.right <= fr.right + 2;
+        }),
+        submitInView: sbr.top >= -1 && sbr.bottom <= window.innerHeight + 1,
+        filenameReachable: fnr ? fnr.top >= br.top - 2 && fnr.bottom <= br.bottom + 2 : false,
+        blockerRowCount: blockerRows.length,
+        validationText: document.querySelector('[data-testid="export-validation-list"]')?.innerText || "",
+        certDisabled: radios
+          .filter((r) => ["Vertical", "Horizontal", "Piste audio seule", "Piste audio MP3"].includes(r.value))
+          .every((r) => r.disabled),
+        draftEnabled: radios.filter((r) => r.value.startsWith("draft-")).every((r) => !r.disabled),
+        backupEnabled: radios.find((r) => r.value === "Projet AI News Studio")?.disabled === false,
+      };
+    });
+
+    assert.ok(m.height <= m.innerH - 31, `[${vp.label}] modal height ${m.height} exceeds calc(100dvh - 32px)`);
+    assert.ok(m.bottom <= m.innerH + 1, `[${vp.label}] modal bottom overflows viewport`);
+    assert.ok(m.right <= m.innerW + 1, `[${vp.label}] modal right overflows viewport`);
+    assert.equal(m.modalHorizOverflow, false, `[${vp.label}] modal body must not overflow horizontally`);
+    assert.equal(m.bodyOverflowY, "auto", `[${vp.label}] modal body must have overflow-y: auto`);
+    assert.equal(m.nestedScroll, 0, `[${vp.label}] modal must not contain nested scrollbars`);
+    assert.equal(m.scrollLocked, true, `[${vp.label}] background scroll must be locked`);
+    assert.equal(m.headerInView, true, `[${vp.label}] header must stay inside viewport`);
+    assert.equal(m.footerInView, true, `[${vp.label}] footer must stay inside viewport`);
+    assert.equal(m.footerBtnsInView, true, `[${vp.label}] footer buttons must not clip`);
+    assert.equal(m.submitInView, true, `[${vp.label}] submit button must stay visible`);
+    assert.equal(m.filenameReachable, true, `[${vp.label}] filename input must be reachable inside modal body`);
+    assert.equal(m.certDisabled, true, `[${vp.label}] certified export must remain disabled when 0/5 approved`);
+    assert.equal(m.draftEnabled, true, `[${vp.label}] draft export must stay enabled`);
+    assert.equal(m.backupEnabled, true, `[${vp.label}] JSON backup must stay enabled`);
+    assert.ok(m.blockerRowCount >= 5, `[${vp.label}] all 5 unapproved subjects must appear in validation list`);
+    for (const t of titles) {
+      assert.ok(m.validationText.includes(t.slice(0, 28)), `[${vp.label}] missing story title in validation list: ${t}`);
+    }
+
+    if (vp.label === "1366x768") {
+      // Expand non-blocking editorial indicators & verify Escape key closes modal
+      const toggleBtn = page.locator(".export-download-modal").getByRole("button", { name: /Détails|Masquer/i }).first();
+      if ((await toggleBtn.count()) > 0) {
+        await toggleBtn.click();
+        await page.waitForTimeout(150);
+      }
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(500);
+      const stillOpen = await page.locator(".export-download-modal").isVisible().catch(() => false);
+      assert.equal(stillOpen, false, "Escape key must close export modal");
+    }
+
+    await context.close();
+  }
+  record("EM-1. Export modal viewport fit & pinned footer (5 viewports)", "PASS", "1920x1080, 1366x768, 1280x720, 1024x768, 390x844");
+  record("EM-2. Export modal body scroll, lock, Escape & zero nesting", "PASS", "overflow-y: auto, scroll locked, Escape closes cleanly");
+  record("EM-3. 5 unapproved subjects visible, certified blocked, JSON open", "PASS", "All 5 titles shown, certified disabled, draft & JSON enabled");
+
+  // Server-side enforcement check: POST /api/export/authorize must reject unapproved tabs with HTTP 403
+  const authRes = await fetch(`${APP_URL}/api/export/authorize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      generationId: "e2e-export-modal-5",
+      exportType: "Vertical",
+      tabs: seededTabs,
+    }),
+  });
+  assert.equal(authRes.status, 403, `Expected 403 from /api/export/authorize for unapproved 5-subject edition, got ${authRes.status}`);
+  record("EM-4. Server-side /api/export/authorize rejects unapproved", "PASS", "HTTP 403 enforced server-side");
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
   try {
     await runMainFlow(browser);
     await runCycle6EditorialFlow(browser);
+    await runExportModalUiFlow(browser);
     await runAuthFlow(browser);
   } finally {
     await browser.close();

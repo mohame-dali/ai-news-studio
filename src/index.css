@@ -34,3 +34,87 @@ html, body, #root {
   min-width: 0;
   text-align: left;
 }
+
+/* Export & Download Modal — viewport-bounded flex-column layout */
+.export-download-modal-root .ant-modal-wrap {
+  overflow: hidden !important;
+  padding: 16px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.export-download-modal.ant-modal {
+  top: 0 !important;
+  margin: 0 auto !important;
+  padding-bottom: 0 !important;
+  max-width: min(880px, calc(100vw - 24px)) !important;
+  max-height: calc(100dvh - 32px);
+  width: min(880px, calc(100vw - 24px)) !important;
+}
+
+.export-download-modal .ant-modal-container,
+.export-download-modal .ant-modal-content {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+  padding: 0 !important;
+}
+
+.export-download-modal .ant-modal-header {
+  flex-shrink: 0;
+  padding: 14px 20px 12px !important;
+  margin-bottom: 0 !important;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.export-download-modal .ant-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 14px 20px !important;
+}
+
+.export-download-modal .ant-modal-footer {
+  flex-shrink: 0;
+  margin-top: 0 !important;
+  padding: 12px 20px !important;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.export-download-modal .ant-modal-close {
+  top: 12px;
+  inset-inline-end: 14px;
+}
+
+@media (max-width: 640px) {
+  .export-download-modal-root .ant-modal-wrap {
+    padding: 16px 8px;
+  }
+
+  .export-download-modal.ant-modal {
+    max-width: calc(100vw - 16px) !important;
+    max-height: calc(100dvh - 32px);
+    width: calc(100vw - 16px) !important;
+  }
+
+  .export-download-modal .ant-modal-container,
+  .export-download-modal .ant-modal-content {
+    max-height: calc(100dvh - 32px);
+  }
+
+  .export-download-modal .ant-modal-header {
+    padding: 12px 44px 10px 14px !important;
+  }
+
+  .export-download-modal .ant-modal-body {
+    padding: 12px 14px !important;
+  }
+
+  .export-download-modal .ant-modal-footer {
+    padding: 10px 14px !important;
+  }
+}

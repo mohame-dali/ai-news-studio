@@ -1,6 +1,17 @@
 import React, { FC, useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { Alert, Button, Divider, Form, Input, Modal, Progress, Radio, Switch, Tag, Typography, message } from "antd";
-import { DownloadOutlined, ExperimentOutlined, FileProtectOutlined, FileTextOutlined, LoadingOutlined, LockOutlined } from "@ant-design/icons";
+import {
+  CheckCircleOutlined,
+  DownloadOutlined,
+  DownOutlined,
+  ExperimentOutlined,
+  FileProtectOutlined,
+  FileTextOutlined,
+  LoadingOutlined,
+  LockOutlined,
+  SaveOutlined,
+  UpOutlined,
+} from "@ant-design/icons";
 import { useGlobalState } from "@/state/globalState";
 import { fr } from "@/lib/i18n";
 import {
@@ -163,6 +174,7 @@ export const DownloadModal: FC<Props> = ({
   const metadataRequestIdRef = useRef(0);
   const prevOpenRef = useRef(open);
   const [muxElapsedSec, setMuxElapsedSec] = useState(0);
+  const [showIndicatorDetails, setShowIndicatorDetails] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress>({
     percent: 0,
     message: "",
@@ -1160,29 +1172,132 @@ export const DownloadModal: FC<Props> = ({
     }
   };
 
+  const certifiedVideoTypes = videoTypes.filter((t) => t.name !== "Projet AI News Studio");
+  const backupType = videoTypes.find((t) => t.name === "Projet AI News Studio");
+  const isSelectedDraft = isDraftExportType(selectedExportType);
+  const isSelectedBackup = selectedExportType === "Projet AI News Studio";
+  const approvedCount = blockerSummary.gate.validCount;
+  const totalStoriesCount = blockerSummary.gate.totalCount;
+
+  const modalFooter = (
+    <div
+      className="flex flex-wrap items-center justify-between gap-2 w-full"
+      data-testid="export-modal-footer"
+    >
+      <Button
+        size="middle"
+        icon={<FileProtectOutlined />}
+        onClick={exportRightsAuditLog}
+        title="Télécharger l'audit légal et le registre des droits d'auteur du projet en JSON"
+        className="max-w-full"
+      >
+        <span className="truncate">Exporter le registre des droits</span>
+      </Button>
+
+      <div className="flex items-center gap-2 ml-auto">
+        <Button
+          danger={isProcessing}
+          onClick={isProcessing ? handleCancelExport : handleCloseModal}
+        >
+          {fr.editor.cancel}
+        </Button>
+        <Button
+          type="primary"
+          htmlType="submit"
+          form="download-export-form"
+          size="middle"
+          loading={isProcessing}
+          className={isSelectedDraft ? "bg-amber-600 hover:bg-amber-500" : undefined}
+          icon={isProcessing ? <LoadingOutlined /> : isSelectedBackup ? <SaveOutlined /> : <DownloadOutlined />}
+        >
+          {isProcessing
+            ? fr.download.renderingInProgress
+            : isSelectedDraft
+              ? "Exporter le brouillon"
+              : isSelectedBackup
+                ? "Sauvegarder .json"
+                : fr.download.downloadVideo}
+        </Button>
+      </div>
+    </div>
+  );
+
   return (
     <Modal
       open={open}
+      centered
+      keyboard
+      maskClosable
       onCancel={handleCloseModal}
-      footer={null}
-      width={560}
-      title={<Typography.Title level={3} style={{ margin: 0 }}>{fr.download.modalTitle}</Typography.Title>}
+      footer={modalFooter}
+      width={880}
+      className="export-download-modal"
+      rootClassName="export-download-modal-root"
+      title={
+        <div className="flex flex-wrap items-center justify-between gap-2 pr-8">
+          <Typography.Title level={4} style={{ margin: 0 }}>
+            {fr.download.modalTitle}
+          </Typography.Title>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-normal">
+            <Tag color={durationSummary.isBelowTarget ? "warning" : "blue"} className="!mr-0 font-semibold">
+              {durationSummary.displayLabel}
+            </Tag>
+            <span className="text-gray-500 dark:text-gray-400">
+              {durationSummary.totalWords} mots
+              {durationSummary.hasMeasuredAudio ? " (audio mesuré)" : " (estimation)"}
+            </span>
+          </div>
+        </div>
+      }
     >
-      {/* Duration estimate vs target before export */}
-      <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
-        <Tag color={durationSummary.isBelowTarget ? "warning" : "blue"} className="!mr-0 font-semibold">
-          {durationSummary.displayLabel}
-        </Tag>
-        <span className="text-gray-500 dark:text-gray-400">
-          {durationSummary.totalWords} mots
-          {durationSummary.hasMeasuredAudio ? " (audio mesuré)" : " (estimation)"}
-        </span>
+      {/* Clear 3-state export status strip */}
+      <div
+        className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-3"
+        data-testid="export-state-summary"
+      >
+        <div
+          className={`rounded-md border px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 ${
+            blockerSummary.canExportCertified
+              ? "border-green-200 dark:border-green-800/70 bg-green-50/70 dark:bg-green-950/30"
+              : "border-red-200 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30"
+          }`}
+        >
+          <span className="font-semibold text-gray-800 dark:text-gray-100 truncate">
+            Production certifié
+          </span>
+          <Tag
+            color={blockerSummary.canExportCertified ? "success" : "error"}
+            className="!mr-0 shrink-0 text-[10px]"
+            icon={blockerSummary.canExportCertified ? <CheckCircleOutlined /> : <LockOutlined />}
+          >
+            {blockerSummary.canExportCertified
+              ? "Prêt"
+              : `${approvedCount}/${totalStoriesCount} validés`}
+          </Tag>
+        </div>
+        <div className="rounded-md border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/25 px-2.5 py-1.5 text-xs flex items-center justify-between gap-2">
+          <span className="font-semibold text-amber-950 dark:text-amber-200 truncate">
+            Brouillon / Test
+          </span>
+          <Tag color="warning" className="!mr-0 shrink-0 text-[10px]" icon={<ExperimentOutlined />}>
+            Disponible
+          </Tag>
+        </div>
+        <div className="rounded-md border border-slate-200 dark:border-gray-700 bg-slate-50/80 dark:bg-gray-800/50 px-2.5 py-1.5 text-xs flex items-center justify-between gap-2">
+          <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+            Sauvegarde .json
+          </span>
+          <Tag color="blue" className="!mr-0 shrink-0 text-[10px]" icon={<SaveOutlined />}>
+            Disponible
+          </Tag>
+        </div>
       </div>
+
       {durationSummary.shortfallWarning && (
         <Alert
           type="warning"
           showIcon
-          className="mb-3 text-xs"
+          className="mb-3 text-xs !py-2"
           title={durationSummary.shortfallWarning}
           action={
             onEnrichWithMultiSources ? (
@@ -1200,92 +1315,168 @@ export const DownloadModal: FC<Props> = ({
                   );
                 }}
               >
-                Enrichir avec d&apos;autres sources (avis &amp; contexte)
+                Enrichir avec d&apos;autres sources
               </Button>
             ) : undefined
           }
         />
       )}
 
-      {/* Blocking locks (real export blockers with direct jump actions) */}
+      {/* Compact Blocking Locks List (all subjects visible & actionable) */}
       {blockerSummary.blockers.length > 0 && (
-        <Alert
-          type={hasUnvalidatedRights ? "error" : "warning"}
-          showIcon
-          icon={<LockOutlined />}
-          title={blockerSummary.headline}
-          description={
-            <div className="space-y-2 mt-1">
-              <p className="text-xs text-gray-700 dark:text-gray-300 mb-0">
-                Ces verrous bloquent uniquement l&apos;<strong>export Production certifié</strong>. L&apos;<strong>export Brouillon / Test</strong> et la sauvegarde <code>.json</code> restent accessibles.
-              </p>
-              <ul className="space-y-1.5 text-xs mb-0">
-                {blockerSummary.blockers.map((item) => (
-                  <li
-                    key={item.id}
-                    className="flex items-start justify-between gap-2 rounded border border-red-200/70 dark:border-red-900/50 bg-white/60 dark:bg-gray-900/40 px-2 py-1"
-                  >
-                    <span className="min-w-0 font-medium">{item.message}</span>
-                    {onJumpToBlocker && (
-                      <Button
-                        size="small"
-                        type="link"
-                        className="!px-1 !py-0 !h-auto shrink-0 text-xs font-semibold"
-                        onClick={() => {
-                          setOpen(false);
-                          onJumpToBlocker({
-                            storyId: item.storyId,
-                            segmentId: item.segmentId,
-                            actionTarget: item.actionTarget,
-                          });
-                        }}
-                      >
-                        {item.actionLabel}
-                      </Button>
-                    )}
-                  </li>
-                ))}
-              </ul>
+        <section
+          className={`mb-3 rounded-lg border px-3 py-2 ${
+            hasUnvalidatedRights
+              ? "border-red-200 dark:border-red-900/70 bg-red-50/60 dark:bg-red-950/25"
+              : "border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20"
+          }`}
+          data-testid="export-validation-list"
+          aria-label="Validation éditoriale requise"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-gray-900 dark:text-gray-100">
+              <LockOutlined className={hasUnvalidatedRights ? "text-red-600" : "text-amber-600"} />
+              <span>{blockerSummary.headline}</span>
             </div>
-          }
-          className="mb-3"
-        />
+            <span className="text-[11px] text-gray-600 dark:text-gray-300">
+              Bloque uniquement l&apos;export certifié.
+            </span>
+          </div>
+          <ul className="space-y-1 mb-0 p-0 list-none">
+            {blockerSummary.blockers.map((item) => {
+              const statusLabel =
+                item.kind === "media_rights"
+                  ? "Droits médias"
+                  : item.kind === "factual_unverified"
+                    ? "Faits"
+                    : item.kind === "unapproved_ai_media"
+                      ? "Visuel IA"
+                      : item.kind === "approval_invalidated"
+                        ? "Modifié"
+                        : item.kind === "missing_script"
+                          ? "Script"
+                          : item.kind === "research_blocker"
+                            ? "Dossier"
+                            : "À valider";
+              const tagColor =
+                item.kind === "media_rights" || item.kind === "factual_unverified"
+                  ? "error"
+                  : "warning";
+              return (
+                <li
+                  key={item.id}
+                  data-testid={`export-blocker-row-${item.id}`}
+                  className="flex items-center justify-between gap-2 rounded border border-slate-200/80 dark:border-gray-700 bg-white/90 dark:bg-gray-900/60 px-2 py-1 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    {typeof item.storyOrder === "number" && totalStoriesCount > 1 && (
+                      <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        #{item.storyOrder}
+                      </span>
+                    )}
+                    <span
+                      className="min-w-0 flex-1 truncate font-medium text-gray-800 dark:text-gray-100"
+                      title={item.message}
+                    >
+                      {item.storyTitle || item.message}
+                    </span>
+                    <Tag color={tagColor} className="!mr-0 shrink-0 text-[10px]">
+                      {statusLabel}
+                    </Tag>
+                  </div>
+                  {onJumpToBlocker && (
+                    <Button
+                      size="small"
+                      type="link"
+                      className="!px-1.5 !py-0 !h-6 shrink-0 text-xs font-semibold"
+                      onClick={() => {
+                        setOpen(false);
+                        onJumpToBlocker({
+                          storyId: item.storyId,
+                          segmentId: item.segmentId,
+                          actionTarget: item.actionTarget,
+                        });
+                      }}
+                    >
+                      {item.actionLabel}
+                    </Button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       )}
 
-      {/* Informative notes (strictly non-blocking) */}
-      {blockerSummary.informativeNotes.length > 0 && (
-        <div className="mb-4 p-2.5 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50/70 dark:bg-gray-800/40">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
-            Indicateurs informatifs (ne bloquent pas l&apos;export)
+      {/* Compact Informative Indicators (strictly non-blocking, expandable details) */}
+      {(blockerSummary.informativeNotes.length > 0 || backupWarnings.length > 0) && (
+        <section
+          className="mb-3 rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50/70 dark:bg-gray-800/40 px-3 py-2"
+          data-testid="export-editorial-indicators"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+              Indicateurs informatifs (non bloquants) · {blockerSummary.informativeNotes.length}
+              {backupWarnings.length > 0 ? ` · ${backupWarnings.length} alerte(s) JSON` : ""}
+            </span>
+            <Button
+              size="small"
+              type="text"
+              icon={showIndicatorDetails ? <UpOutlined /> : <DownOutlined />}
+              className="!px-1 !py-0 !h-6 text-[11px]"
+              onClick={() => setShowIndicatorDetails((v) => !v)}
+              aria-expanded={showIndicatorDetails}
+            >
+              {showIndicatorDetails ? "Masquer" : "Détails"}
+            </Button>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {blockerSummary.informativeNotes.map((note) => (
-              <Tag key={note.id} color="default" className="!mr-0 text-[11px]" title={note.detail}>
-                {note.storyOrder ? `#${note.storyOrder} · ` : ""}
-                {note.label}
-              </Tag>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {backupWarnings.length > 0 && (
-        <Alert
-          type="info"
-          showIcon
-          title="Sauvegarde JSON complète (.json) — avertissements de conformité"
-          description={
-            <ul className="list-disc list-inside text-xs mt-1 space-y-0.5">
-              {backupWarnings.map((warn, idx) => (
-                <li key={`backup-warn-${idx}`}>{warn}</li>
+          {!showIndicatorDetails && blockerSummary.informativeNotes.length > 0 && (
+            <div className="flex flex-wrap gap-1 mt-1.5">
+              {blockerSummary.informativeNotes.slice(0, 6).map((note) => (
+                <Tag key={note.id} color="default" className="!mr-0 text-[10px]" title={note.detail}>
+                  {note.storyOrder ? `#${note.storyOrder} · ` : ""}
+                  {note.label}
+                </Tag>
               ))}
-            </ul>
-          }
-          className="mb-4"
-        />
+              {blockerSummary.informativeNotes.length > 6 && (
+                <Tag color="default" className="!mr-0 text-[10px]">
+                  +{blockerSummary.informativeNotes.length - 6} autres
+                </Tag>
+              )}
+            </div>
+          )}
+          {showIndicatorDetails && (
+            <div className="mt-2 space-y-2">
+              {blockerSummary.informativeNotes.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {blockerSummary.informativeNotes.map((note) => (
+                    <Tag key={note.id} color="default" className="!mr-0 text-[10px]" title={note.detail}>
+                      {note.storyOrder ? `#${note.storyOrder} · ` : ""}
+                      {note.label}
+                      {note.detail ? ` (${note.detail})` : ""}
+                    </Tag>
+                  ))}
+                </div>
+              )}
+              {backupWarnings.length > 0 && (
+                <div className="rounded border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/25 px-2.5 py-1.5 text-[11px] text-blue-950 dark:text-blue-200">
+                  <div className="font-semibold mb-0.5">
+                    Avertissements de conformité sauvegarde JSON (.json) :
+                  </div>
+                  <ul className="list-disc list-inside space-y-0.5 mb-0">
+                    {backupWarnings.map((warn, idx) => (
+                      <li key={`backup-warn-${idx}`}>{warn}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       <Form
+        id="download-export-form"
         form={downloadForm}
         onFinish={handleDownload}
         layout="vertical"
@@ -1298,90 +1489,156 @@ export const DownloadModal: FC<Props> = ({
           music: true,
         }}
       >
-        <Form.Item name="title" label={fr.download.filenameLabel} rules={[{ required: true }]}>
+        <Form.Item
+          name="title"
+          label={fr.download.filenameLabel}
+          rules={[{ required: true }]}
+          className="!mb-3"
+        >
           <Input placeholder="nom-fichier-export" />
         </Form.Item>
 
-        <Form.Item name="exportType" label={fr.download.formatLabel}>
-          <Radio.Group className="w-full flex flex-col gap-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-              Export Production certifié
+        <Form.Item name="exportType" label={fr.download.formatLabel} className="!mb-3">
+          <Radio.Group className="w-full flex flex-col gap-2.5">
+            {/* 1. Certified Production Export */}
+            <div>
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-600 dark:text-gray-300 mb-1.5 flex items-center gap-1.5">
+                {blockerSummary.canExportCertified ? (
+                  <CheckCircleOutlined className="text-green-600" />
+                ) : (
+                  <LockOutlined className="text-red-500" />
+                )}
+                <span>Export Production certifié</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {certifiedVideoTypes.map((t) => {
+                  const isBlockedByApproval = !isApproved;
+                  const isBlockedByRights = hasUnvalidatedRights;
+                  const isExportRestricted = isBlockedByApproval || isBlockedByRights;
+                  return (
+                    <Radio
+                      key={t.name}
+                      value={t.name}
+                      className="w-full !mr-0 flex items-start p-2 rounded border border-gray-200 dark:border-gray-700 hover:border-blue-400"
+                      disabled={isExportRestricted}
+                    >
+                      <div className="w-full min-w-0">
+                        <div className="font-semibold text-xs">{t.label}</div>
+                        <div className="text-[11px] text-gray-500 leading-snug">{t.description}</div>
+                        {isBlockedByRights && (
+                          <div className="text-[10px] text-red-600 font-semibold mt-0.5 flex items-center gap-1">
+                            <LockOutlined /> Licence média non certifiée
+                          </div>
+                        )}
+                        {isBlockedByApproval && !isBlockedByRights && (
+                          <div className="text-[10px] text-orange-600 mt-0.5 flex items-center gap-1">
+                            <LockOutlined /> {fr.editorial.approvalRequired}
+                          </div>
+                        )}
+                      </div>
+                    </Radio>
+                  );
+                })}
+              </div>
             </div>
-            {videoTypes.map((t) => {
-              const isBlockedByApproval = t.name !== "Projet AI News Studio" && !isApproved;
-              const isBlockedByRights = t.name !== "Projet AI News Studio" && hasUnvalidatedRights;
-              const isExportRestricted = isBlockedByApproval || isBlockedByRights;
-              return (
+
+            <Divider className="!my-0.5" />
+
+            {/* 2. Draft / Test Export */}
+            <div>
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400 flex items-center gap-1.5 mb-1.5">
+                <ExperimentOutlined /> Export Brouillon / Test (non certifié)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {draftTypes.map((t) => (
+                  <Radio
+                    key={t.name}
+                    value={t.name}
+                    className="w-full !mr-0 flex items-start p-2 rounded border border-amber-200 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 hover:border-amber-400"
+                  >
+                    <div className="w-full min-w-0">
+                      <div className="font-semibold text-xs text-amber-950 dark:text-amber-200">{t.label}</div>
+                      <div className="text-[11px] text-amber-800/80 dark:text-amber-300/80 leading-snug">{t.description}</div>
+                    </div>
+                  </Radio>
+                ))}
+              </div>
+            </div>
+
+            {/* 3. JSON Project Backup */}
+            {backupType && (
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5 mb-1.5">
+                  <SaveOutlined /> Sauvegarde de projet (.json)
+                </div>
                 <Radio
-                  key={t.name}
-                  value={t.name}
-                  className="w-full !mr-0 flex items-start p-2 rounded border border-gray-100 hover:border-blue-400"
-                  disabled={isExportRestricted}
+                  key={backupType.name}
+                  value={backupType.name}
+                  className="w-full !mr-0 flex items-start p-2 rounded border border-slate-200 dark:border-gray-700 bg-slate-50/60 dark:bg-gray-800/40 hover:border-blue-400"
                 >
-                  <div className="w-full">
-                    <div className="font-semibold text-sm">{t.label}</div>
-                    <div className="text-xs text-gray-500">{t.description}</div>
-                    {isBlockedByRights && (
-                      <div className="text-xs text-red-600 font-semibold mt-1 flex items-center gap-1">
-                        <LockOutlined /> Licence média externe non certifiée
-                      </div>
-                    )}
-                    {isBlockedByApproval && !isBlockedByRights && (
-                      <div className="text-xs text-orange-600 mt-1 flex items-center gap-1">
-                        <LockOutlined /> {fr.editorial.approvalRequired}
-                      </div>
-                    )}
+                  <div className="w-full min-w-0">
+                    <div className="font-semibold text-xs">{backupType.label}</div>
+                    <div className="text-[11px] text-gray-500 leading-snug">{backupType.description}</div>
                   </div>
                 </Radio>
-              );
-            })}
-
-            <Divider className="!my-1" />
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
-              <ExperimentOutlined /> Export Brouillon / Test (non certifié)
-            </div>
-            {draftTypes.map((t) => (
-              <Radio
-                key={t.name}
-                value={t.name}
-                className="w-full !mr-0 flex items-start p-2 rounded border border-amber-200 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 hover:border-amber-400"
-              >
-                <div className="w-full">
-                  <div className="font-semibold text-sm text-amber-950 dark:text-amber-200">{t.label}</div>
-                  <div className="text-xs text-amber-800/80 dark:text-amber-300/80">{t.description}</div>
-                </div>
-              </Radio>
-            ))}
+              </div>
+            )}
           </Radio.Group>
         </Form.Item>
 
-        <div className="grid grid-cols-2 gap-4 p-3 bg-gray-50 dark:bg-gray-800 rounded-lg mb-4">
-          <Form.Item name="logo" label={fr.download.includeLogo} valuePropName="checked" className="mb-0">
-            <Switch />
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 bg-gray-50 dark:bg-gray-800 rounded-lg mb-3">
+          <Form.Item name="logo" label={fr.download.includeLogo} valuePropName="checked" className="!mb-0">
+            <Switch size="small" />
           </Form.Item>
-          <Form.Item name="audio" label={fr.download.masterAudio} valuePropName="checked" className="mb-0">
-            <Switch />
+          <Form.Item name="audio" label={fr.download.masterAudio} valuePropName="checked" className="!mb-0">
+            <Switch size="small" />
           </Form.Item>
-          <Form.Item name="voice" label={fr.download.voiceover} valuePropName="checked" className="mb-0">
-            <Switch />
+          <Form.Item name="voice" label={fr.download.voiceover} valuePropName="checked" className="!mb-0">
+            <Switch size="small" />
           </Form.Item>
-          <Form.Item name="music" label={fr.download.backgroundMusic} valuePropName="checked" className="mb-0">
-            <Switch />
+          <Form.Item name="music" label={fr.download.backgroundMusic} valuePropName="checked" className="!mb-0">
+            <Switch size="small" />
           </Form.Item>
         </div>
 
-        <section className="mb-4 border-t border-gray-200 dark:border-gray-700 pt-4" aria-labelledby="tiktok-metadata-heading">
-          <Typography.Title id="tiktok-metadata-heading" level={5} className="!mb-2">
-            Métadonnées TikTok
-          </Typography.Title>
-          <Button
-            onClick={() => void handleGenerateMetadata()}
-            loading={isMetadataLoading}
-            disabled={metadataFacts.length === 0 || isProcessing}
-            className="mb-3"
-          >
-            Générer depuis les faits du script
-          </Button>
+        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 mb-3 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
+          <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+            Sous-titres synchronisés (UTF-8)
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="small"
+              icon={<FileTextOutlined />}
+              disabled={!processedManuscripts.length || isProcessing}
+              onClick={() => handleExportSidecar("srt")}
+            >
+              Télécharger .srt
+            </Button>
+            <Button
+              size="small"
+              icon={<FileTextOutlined />}
+              disabled={!processedManuscripts.length || isProcessing}
+              onClick={() => handleExportSidecar("vtt")}
+            >
+              Télécharger .vtt
+            </Button>
+          </div>
+        </div>
+
+        <section className="mb-3 border-t border-gray-200 dark:border-gray-700 pt-3" aria-labelledby="tiktok-metadata-heading">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <Typography.Title id="tiktok-metadata-heading" level={5} className="!mb-0 text-sm">
+              Métadonnées TikTok
+            </Typography.Title>
+            <Button
+              size="small"
+              onClick={() => void handleGenerateMetadata()}
+              loading={isMetadataLoading}
+              disabled={metadataFacts.length === 0 || isProcessing}
+            >
+              Générer depuis les faits du script
+            </Button>
+          </div>
           {tiktokMetadata && (
             <div className="space-y-2">
               {([
@@ -1391,7 +1648,7 @@ export const DownloadModal: FC<Props> = ({
               ] as const).map(([label, value]) => (
                 <div key={label} className="flex items-start gap-2">
                   <Input.TextArea aria-label={label} value={value} readOnly autoSize={{ minRows: 1, maxRows: 4 }} />
-                  <Button onClick={() => void copyMetadata(label, value)}>Copier</Button>
+                  <Button size="small" onClick={() => void copyMetadata(label, value)}>Copier</Button>
                 </div>
               ))}
             </div>
@@ -1399,7 +1656,7 @@ export const DownloadModal: FC<Props> = ({
         </section>
 
         {isProcessing && (
-          <div className="mb-4 p-4 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg">
+          <div className="mb-3 p-3 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg">
             <div className="flex justify-between items-center gap-2 mb-1 text-xs font-semibold text-blue-900 dark:text-blue-200">
               <span>
                 {exportProgress.phase
@@ -1416,7 +1673,7 @@ export const DownloadModal: FC<Props> = ({
               </div>
             </div>
             <Progress percent={exportProgress.percent} showInfo={false} status="active" strokeColor="#2563eb" />
-            <div className="text-[11px] text-gray-600 dark:text-gray-300 mt-2 text-center font-mono">
+            <div className="text-[11px] text-gray-600 dark:text-gray-300 mt-1.5 text-center font-mono">
               {exportProgress.message}
             </div>
             {(exportProgress.phase === "upload" || exportProgress.phase === "mux") && (
@@ -1441,17 +1698,17 @@ export const DownloadModal: FC<Props> = ({
                 {fr.download.manualDownloadLink}
               </a>
             }
-            className="mb-4"
+            className="mb-3"
           />
         )}
 
         {mediaAttributions.length > 0 && (
-          <div className="mb-4 p-3 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
+          <div className="mb-1 p-2.5 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
             <div className="text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1 flex items-center gap-1.5">
               <span>⚖️</span>
-              <span>Crédits médias & droits d'utilisation :</span>
+              <span>Crédits médias & droits d&apos;utilisation :</span>
             </div>
-            <ul className="list-disc list-inside text-[11px] text-gray-600 dark:text-gray-400 space-y-0.5">
+            <ul className="list-disc list-inside text-[11px] text-gray-600 dark:text-gray-400 space-y-0.5 mb-0">
               {mediaAttributions.map((attr, idx) => (
                 <li key={idx} className="truncate">
                   {attr.licenseUrl ? (
@@ -1464,63 +1721,6 @@ export const DownloadModal: FC<Props> = ({
             </ul>
           </div>
         )}
-
-        <div className="flex flex-wrap items-center justify-between gap-2 p-3 mb-4 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
-          <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
-            Sous-titres synchronisés (UTF-8)
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              size="small"
-              icon={<FileTextOutlined />}
-              disabled={!processedManuscripts.length || isProcessing}
-              onClick={() => handleExportSidecar("srt")}
-            >
-              Télécharger .srt
-            </Button>
-            <Button
-              size="small"
-              icon={<FileTextOutlined />}
-              disabled={!processedManuscripts.length || isProcessing}
-              onClick={() => handleExportSidecar("vtt")}
-            >
-              Télécharger .vtt
-            </Button>
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between gap-2 pt-3 border-t border-gray-100 dark:border-gray-800 mt-2">
-          <Button
-            icon={<FileProtectOutlined />}
-            onClick={exportRightsAuditLog}
-            title="Télécharger l'audit légal et le registre des droits d'auteur du projet en JSON"
-          >
-            Exporter le registre des droits
-          </Button>
-
-          <div className="flex gap-2">
-            <Button
-              danger={isProcessing}
-              onClick={isProcessing ? handleCancelExport : handleCloseModal}
-            >
-              {fr.editor.cancel}
-            </Button>
-            <Button
-              type="primary"
-              htmlType="submit"
-              size="large"
-              loading={isProcessing}
-              className={isDraftExportType(selectedExportType) ? "bg-amber-600 hover:bg-amber-500" : undefined}
-              icon={isProcessing ? <LoadingOutlined /> : <DownloadOutlined />}
-            >
-              {isProcessing
-                ? fr.download.renderingInProgress
-                : isDraftExportType(selectedExportType)
-                  ? "Exporter le brouillon"
-                  : fr.download.downloadVideo}
-            </Button>
-          </div>
-        </div>
       </Form>
     </Modal>
   );
