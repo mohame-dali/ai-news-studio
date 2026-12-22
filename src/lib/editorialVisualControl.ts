@@ -25,6 +25,10 @@ import {
   type MediaEvidenceContext,
 } from "@/lib/mediaIntelligence";
 import { buildSegmentVisualRequirement } from "@/lib/visualDirector";
+import {
+  auditMediaAssetProvenance,
+  type TenFieldMediaProvenanceRecord,
+} from "@/lib/mediaProvenance";
 
 export interface VisualEditorialExplanation {
   evidenceBasedReasons: string[];

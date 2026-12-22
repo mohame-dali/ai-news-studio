@@ -3,7 +3,7 @@ import type {
   PersistedExtractedFact,
   SegmentType,
   Tab,
-} from "@/types";
+} from "../types/index.ts";
 
 export type FiveWayEpistemicCategory =
   | "explicit_source_fact"
@@ -604,3 +604,119 @@ export function buildStoryFactualTraceabilityReport(
     missingStoryProvenanceFields,
   };
 }
+
+export interface StoryFactualGateAssessment {
+  hasSourceBaseline: boolean;
+  hasVerifiableSourceText: boolean;
+  hasExplicitDisputedFact: boolean;
+  hasUngroundedNumbersOrDates: boolean;
+  hasBlockingUnverifiedClaims: boolean;
+  blockingReasons: string[];
+  warnings: string[];
+  report: StoryFactualTraceabilityReport;
+}
+
+/**
+ * Evaluate whether a story's factual traceability contains blocking unverified claims
+ * (ungrounded numbers/dates or disputed facts when a verifiable source baseline exists)
+ * versus non-blocking epistemic/provenance warnings (interpretations, inferred summaries,
+ * or incomplete optional metadata such as missing URL/extractedAt).
+ */
+export function evaluateStoryFactualTraceabilityGate(
+  tab: Tab,
+  existingReport?: StoryFactualTraceabilityReport
+): StoryFactualGateAssessment {
+  const report = existingReport ?? buildStoryFactualTraceabilityReport(tab);
+  const facts = tab.sourceMetadata?.facts || [];
+  const hasVerifiableSourceText = Boolean(
+    (tab.originalArticle?.content || "").trim() ||
+      facts.some((f) => Boolean(f?.fact?.trim())) ||
+      (tab.externalSources || []).some(
+        (s) =>
+          s.sourceKind !== "youtube" &&
+          Boolean((s.content || s.excerpt || "").trim())
+      )
+  );
+  const hasSourceBaseline = Boolean(
+    hasVerifiableSourceText || report.originalSourceUrl || report.publisher
+  );
+
+  const factById = new Map<string, PersistedExtractedFact>();
+  for (const f of facts) {
+    if (f.id) factById.set(f.id, f);
+  }
+
+  const blockingReasons: string[] = [];
+  const warnings: string[] = [];
+
+  let hasExplicitDisputedFact = false;
+  let hasUngroundedNumbersOrDates = false;
+
+  if (hasVerifiableSourceText) {
+    for (const scene of report.scenes) {
+      const hasLinkedDisputed = scene.sourceFactIds.some(
+        (id) => factById.get(id)?.epistemicStatus === "disputed_or_unknown"
+      );
+      if (hasLinkedDisputed) {
+        hasExplicitDisputedFact = true;
+      }
+      if (scene.unverifiedNumbers.length > 0 || scene.unverifiedDates.length > 0) {
+        hasUngroundedNumbersOrDates = true;
+        const missingTokens = [
+          ...scene.unverifiedNumbers,
+          ...scene.unverifiedDates,
+        ].join(", ");
+        blockingReasons.push(
+          `Séquence ${scene.segmentIndex + 1} : chiffre ou date non corroboré(e) par les sources (${missingTokens}).`
+        );
+      } else if (scene.epistemicCategory === "unverified" || hasLinkedDisputed) {
+        blockingReasons.push(
+          `Séquence ${scene.segmentIndex + 1} : affirmation classée non vérifiée ou contestée par les sources.`
+        );
+      }
+    }
+  } else {
+    warnings.push(
+      "Aucune dépêche complète ou liste de faits attachée : les affirmations restent classées « Non vérifié » par absence de source de référence."
+    );
+  }
+
+  if (!report.hasCompleteStoryProvenance && report.missingStoryProvenanceFields.length > 0) {
+    warnings.push(
+      `Métadonnées source incomplètes (${report.missingStoryProvenanceFields.join(", ")}) : vérifiez l'URL et l'horodatage avant diffusion.`
+    );
+  }
+
+  if (report.epistemicCounts.editorial_interpretation > 0) {
+    warnings.push(
+      `${report.epistemicCounts.editorial_interpretation} séquence(s) relèvent d'une interprétation éditoriale (analyse à distinguer d'un fait brut).`
+    );
+  }
+
+  if (report.epistemicCounts.generated_or_inferred > 0) {
+    warnings.push(
+      `${report.epistemicCounts.generated_or_inferred} séquence(s) contiennent du texte généré ou inféré sans correspondance factuelle directe.`
+    );
+  }
+
+  const missingAttributionScenes = report.scenes.filter(
+    (s) => s.sourceFactIds.length === 0 && s.sourceIds.length === 0
+  );
+  if (missingAttributionScenes.length > 0) {
+    warnings.push(
+      `${missingAttributionScenes.length} séquence(s) sans identifiant sourceIds / sourceFactIds rattaché.`
+    );
+  }
+
+  return {
+    hasSourceBaseline,
+    hasVerifiableSourceText,
+    hasExplicitDisputedFact,
+    hasUngroundedNumbersOrDates,
+    hasBlockingUnverifiedClaims: blockingReasons.length > 0,
+    blockingReasons: Array.from(new Set(blockingReasons)),
+    warnings: Array.from(new Set(warnings)),
+    report,
+  };
+}
+

@@ -3,14 +3,14 @@ import type {
   MediaRightsUiState,
   SegmentType,
   Tab,
-} from "@/types";
+} from "../types/index.ts";
 import {
   classifyMediaLicenseRights,
   evaluateEditionMediaRights,
   evaluateSegmentMediaRights,
   isAiReconstructionMedia,
   type MediaLicenseRightsClassification,
-} from "./renderedMedia";
+} from "./renderedMedia.ts";
 
 export type TenFieldMediaProvenanceKey =
   | "originalUrl"
