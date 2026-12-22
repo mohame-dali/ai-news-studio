@@ -54,6 +54,7 @@ import {
   renderVisualSceneFrame,
   resolveSceneFromSegment,
 } from "@/scenes/registry";
+import { sampleAnimePreset } from "@/scenes/animeMotionBridge";
 import {
   buildSegmentRenderSpec,
   computeKeyStatFlashcardMotion,
@@ -536,6 +537,7 @@ function drawDeterministicSplitEditorialCard(
     subtitle?: string;
     sourceLabel?: string;
     safeRight?: number;
+    segTime?: number;
   }
 ): void {
   const grad = ctx.createLinearGradient(rect.left, rect.top, rect.right, rect.bottom);
@@ -570,11 +572,17 @@ function drawDeterministicSplitEditorialCard(
   const contentW = Math.max(160, contentRight - contentLeft);
   const accentColor = "#EF4444";
 
-  // Accent bar
+  // Accent bar driven deterministically by animeMotionBridge broadcast-slide-up
+  const cardMotion = sampleAnimePreset(
+    "broadcast-slide-up",
+    typeof params.segTime === "number" ? params.segTime : 0.45,
+    0.45
+  );
   const barY = rect.top + Math.round(rect.height * 0.24);
   ctx.save();
   ctx.fillStyle = accentColor;
-  ctx.fillRect(contentLeft, barY, 56, 6);
+  const accentBarW = Math.max(14, Math.round(56 * cardMotion.clipProgress));
+  ctx.fillRect(contentLeft, barY, accentBarW, 6);
 
   const catText = (params.category || "ACTUALITÉ").toUpperCase();
   const catFont = Math.max(14, Math.round(rect.width * 0.022));
@@ -1315,6 +1323,7 @@ export function renderFrameAtTime(
           headline: parentManuscript?.meta?.title || cleanCaption,
           subtitle: slot.sourceDate || undefined,
           safeRight: sceneContext.safeZone.right,
+          segTime,
         });
       }
       ctx.restore();
@@ -1333,6 +1342,7 @@ export function renderFrameAtTime(
             : slot.sourceDate || undefined,
         sourceLabel: firstFactSource || slot.sourceDate || undefined,
         safeRight: sceneContext.safeZone.right,
+        segTime,
       });
       ctx.restore();
     }
@@ -1384,8 +1394,7 @@ export function renderFrameAtTime(
         blurRegions: primaryBlurRegions,
       });
 
-      const slideEase = 1 - Math.pow(1 - subBeat.slideInProgress, 3);
-      const slideOffsetX = (1 - slideEase) * halfW;
+      const slideOffsetX = (1 - subBeat.slideInProgress) * halfW;
       ctx.save();
       ctx.beginPath();
       ctx.rect(rightRect.x, rightRect.y, rightRect.width, rightRect.height);
@@ -1529,6 +1538,7 @@ export function renderFrameAtTime(
           firstFactSource ||
           slot.sourceDate ||
           undefined,
+        segTime,
       });
       if (resolvedScene && "sourceLabel" in resolvedScene && resolvedScene.sourceLabel) {
         activeAttrText = resolvedScene.sourceLabel;
@@ -1551,6 +1561,7 @@ export function renderFrameAtTime(
         category: enrichedSegment.category,
         headline: resolvedCardHeadline,
         sourceLabel: slot.sourceDate || firstFactSource || undefined,
+        segTime,
       });
     }
 

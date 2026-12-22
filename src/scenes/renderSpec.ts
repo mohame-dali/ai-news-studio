@@ -13,6 +13,7 @@ import {
   syncEditionAudioTimeline,
   syncManuscriptAudioTimeline,
 } from "@/lib/manuscriptProcessor";
+import { sampleAnimePreset } from "./animeMotionBridge";
 import type {
   AudioCue,
   EditorialLayoutMode,
@@ -762,16 +763,17 @@ export interface KeyStatFlashcardMotion {
   visible: boolean;
   alpha: number;
   slideOffsetY: number;
+  scale?: number;
   phase: "hidden" | "enter" | "hold" | "exit";
 }
 
 /**
- * Computes deterministic 3-second "Decisive Stat" Flashcard opacity & slide curve
- * purely from segment `progress` in `[0, 1]`.
+ * Computes deterministic 3-second "Decisive Stat" Flashcard opacity, slide, and pop scale curve
+ * purely from segment `progress` in `[0, 1]` via `animeMotionBridge` (`stat-pop`).
  * Active strictly within `[0.30, 0.70]`:
- * - `[0.30..0.36]`: smooth ease-out enter (`alpha` 0 -> 1)
- * - `[0.36..0.64]`: steady hold (`alpha === 1`, `slideOffsetY === 0`)
- * - `[0.64..0.70]`: smooth ease-out exit (`alpha` 1 -> 0)
+ * - `[0.30..0.36]`: smooth `stat-pop` enter (`alpha` 0 -> 1)
+ * - `[0.36..0.64]`: steady hold (`alpha === 1`, `slideOffsetY === 0`, `scale === 1`)
+ * - `[0.64..0.70]`: smooth `stat-pop` exit (`alpha` 1 -> 0)
  * - Outside `[0.30, 0.70]`: strictly `visible: false, alpha: 0`
  */
 export function computeKeyStatFlashcardMotion(progress: number): KeyStatFlashcardMotion {
@@ -780,16 +782,17 @@ export function computeKeyStatFlashcardMotion(progress: number): KeyStatFlashcar
       visible: false,
       alpha: 0,
       slideOffsetY: 0,
+      scale: 1,
       phase: "hidden",
     };
   }
   if (progress < 0.36) {
-    const t = Math.max(0, Math.min(1, (progress - 0.30) / 0.06));
-    const eased = 1 - Math.pow(1 - t, 3);
+    const enterSample = sampleAnimePreset("stat-pop", progress - 0.30, 0.06);
     return {
       visible: true,
-      alpha: Math.round(eased * 1000) / 1000,
-      slideOffsetY: Math.round((1 - eased) * 12),
+      alpha: Math.round(enterSample.opacity * 1000) / 1000,
+      slideOffsetY: Math.round(enterSample.translateY),
+      scale: Math.round(enterSample.scale * 1000) / 1000,
       phase: "enter",
     };
   }
@@ -798,15 +801,16 @@ export function computeKeyStatFlashcardMotion(progress: number): KeyStatFlashcar
       visible: true,
       alpha: 1,
       slideOffsetY: 0,
+      scale: 1,
       phase: "hold",
     };
   }
-  const tOut = Math.max(0, Math.min(1, (0.70 - progress) / 0.06));
-  const easedOut = 1 - Math.pow(1 - tOut, 3);
+  const exitSample = sampleAnimePreset("stat-pop", 0.70 - progress, 0.06);
   return {
     visible: true,
-    alpha: Math.round(easedOut * 1000) / 1000,
-    slideOffsetY: Math.round((1 - easedOut) * 10),
+    alpha: Math.round(exitSample.opacity * 1000) / 1000,
+    slideOffsetY: Math.round(exitSample.translateY * 0.8),
+    scale: Math.round(exitSample.scale * 1000) / 1000,
     phase: "exit",
   };
 }

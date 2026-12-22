@@ -13,6 +13,7 @@ import type {
 import { useGlobalState } from "@/state/globalState";
 import {
   Alert,
+  App,
   Button,
   Empty,
   Flex,
@@ -22,7 +23,6 @@ import {
   Spin,
   Tag,
   Typography,
-  message,
 } from "antd";
 import {
   SearchOutlined,
@@ -127,6 +127,7 @@ export const ReplaceMedia: React.FC<Props> = ({
   defaultAspectRatio,
   initialSearchQuery,
 }) => {
+  const { message } = App.useApp();
   const globalExportType = useGlobalState((s) => s.config?.config?.exportDefaults?.exportType);
   const currentIsAiReconstruction = isAiReconstructionMedia(currentMedia);
   const [activeTab, setActiveTab] = useState<AcquisitionTab>(

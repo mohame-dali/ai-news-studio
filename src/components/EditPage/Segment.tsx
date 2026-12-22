@@ -2,6 +2,7 @@ import React, { FC, useEffect, useRef, useState } from "react";
 import { Bars3Icon } from "@heroicons/react/20/solid";
 import {
   Alert,
+  App,
   Button,
   Card,
   Col,
@@ -15,7 +16,6 @@ import {
   Switch,
   Tag,
   Tooltip,
-  message,
 } from "antd";
 import {
   CheckCircleOutlined,
@@ -83,6 +83,7 @@ export const Segment: FC<SegmentProps> = ({
   onDuplicate,
   onRemove,
 }) => {
+  const { message } = App.useApp();
   const {
     attributes,
     listeners,

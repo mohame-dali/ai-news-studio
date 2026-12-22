@@ -87,4 +87,84 @@ describe("Anime.js v5 deterministic Canvas bridge & lazy-loaded /ui-lab route", 
     assert.match(appSrc, /lazy\(\s*\(\)\s*=>\s*import\(["']\.\/components\/UiLab\/UiLabPage["']\)\s*\)/);
     assert.match(appSrc, /ui-lab/);
   });
+
+  it("5. Integrates sampleAnimePreset deterministically into production scenes without Math.random()", async () => {
+    const productionFiles = [
+      "src/scenes/renderSpec.ts",
+      "src/scenes/kineticTypography.ts",
+      "src/scenes/subBeatTimeline.ts",
+      "src/scenes/renderFrameAtTime.ts",
+    ];
+    for (const rel of productionFiles) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), rel), "utf8");
+      const codeOnly = src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+      assert.match(codeOnly, /sampleAnimePreset/, `${rel} must invoke sampleAnimePreset`);
+      assert.equal(/Math\.random\s*\(/.test(codeOnly), false, `${rel} must stay deterministic`);
+    }
+
+    const { computeKeyStatFlashcardMotion } = await import("../scenes/renderSpec.ts");
+    const { resolveSubBeatState } = await import("../scenes/subBeatTimeline.ts");
+
+    clearAnimeMotionBridgeCacheForTesting();
+
+    // KeyStat enter phase uses stat-pop scale/alpha cleanly and matches backward seeks
+    const enterEarly = computeKeyStatFlashcardMotion(0.32);
+    const enterMid = computeKeyStatFlashcardMotion(0.33);
+    const hold = computeKeyStatFlashcardMotion(0.5);
+    const enterEarlyReSeek = computeKeyStatFlashcardMotion(0.32);
+    assert.equal(enterEarly.phase, "enter");
+    assert.ok(typeof enterEarly.scale === "number" && enterEarly.scale !== 1);
+    assert.ok(enterMid.alpha >= enterEarly.alpha);
+    assert.deepEqual(enterEarlyReSeek, enterEarly);
+    assert.deepEqual(hold, {
+      visible: true,
+      alpha: 1,
+      slideOffsetY: 0,
+      scale: 1,
+      phase: "hold",
+    });
+
+    // Sub-beat split reveal & Ken Burns drift stay seek-deterministic
+    const seg = {
+      id: "anime-prod-seg",
+      type: "segment",
+      mood: "neutral",
+      style: "bottom",
+      cameraMovement: "zoom-in",
+      text: "À Paris, les tarifs ferroviaires évoluent ce trimestre.",
+      start: 0,
+      end: 9,
+      subBeatAssets: [
+        {
+          provider: "wikimedia",
+          mediaId: "a1",
+          url: "https://example.org/a1.jpg",
+          mediaType: "image",
+          license: "CC BY 4.0",
+          attribution: "Archive 1",
+          sourceUrl: "https://example.org/a1",
+          editorialUseAllowed: true,
+        },
+        {
+          provider: "wikimedia",
+          mediaId: "a2",
+          url: "https://example.org/a2.jpg",
+          mediaType: "image",
+          license: "CC BY 4.0",
+          attribution: "Archive 2",
+          sourceUrl: "https://example.org/a2",
+          editorialUseAllowed: true,
+        },
+      ],
+    } as const;
+
+    const splitInit = resolveSubBeatState(seg as never, 4.55);
+    const splitSettled = resolveSubBeatState(seg as never, 5.2);
+    const splitReSeek = resolveSubBeatState(seg as never, 4.55);
+    assert.equal(splitInit.mode, "2-up-split");
+    assert.ok(splitInit.slideInProgress > 0 && splitInit.slideInProgress < 1);
+    assert.equal(splitSettled.slideInProgress, 1);
+    assert.deepEqual(splitReSeek, splitInit);
+  });
 });
+

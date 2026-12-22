@@ -1,6 +1,7 @@
 import React, { FC, useEffect, useMemo, useState } from "react";
 import {
   Alert,
+  App,
   Button,
   Checkbox,
   Divider,
@@ -13,7 +14,6 @@ import {
   Space,
   Tag,
   Typography,
-  message,
 } from "antd";
 import {
   CheckCircleOutlined,
@@ -75,6 +75,7 @@ export const YouTubeResearchModal: FC<YouTubeResearchModalProps> = ({
   onSaveDossier,
   onGenerateCombinedScript,
 }) => {
+  const { message } = App.useApp();
   const storyId = getTabStoryId(tab, 0);
   const storyTitle =
     tab.originalArticle?.title ||

@@ -1,5 +1,5 @@
 import React, { FC, Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Alert, Button, Flex, Form, Spin, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, App, Button, Flex, Form, Spin, Tag, Tooltip, Typography } from "antd";
 import {
   ArrowLeftOutlined,
   CheckCircleFilled,
@@ -56,6 +56,7 @@ import {
 import {
   type ExportBlockerActionTarget,
   shouldResetEditionSwitchState,
+  summarizeEditionExportBlockers,
 } from "@/lib/exportBlockers";
 import {
   applyFormatModePreferenceOnly,
@@ -94,6 +95,7 @@ interface Props {
 export { shouldResetEditionSwitchState };
 
 export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
+  const { message } = App.useApp();
   const {
     config,
     tabs,
@@ -113,6 +115,11 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   );
   const [openArticleModal, setOpenArticleModal] = useState(false);
   const [hasOpenedArticleModal, setHasOpenedArticleModal] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [pendingExportReturn, setPendingExportReturn] = useState<{
+    storyId?: string;
+    actionTarget: ExportBlockerActionTarget;
+  } | null>(null);
   const [loadingGeneration, setLoadingGeneration] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSplitView, setIsSplitView] = useState(false);
@@ -173,7 +180,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       unsubscribeErr();
       unsubscribeMode();
     };
-  }, []);
+  }, [message]);
 
   useEffect(() => {
     const targetId = generationParamId || generationId || "arctic-climate-summit";
@@ -189,6 +196,8 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
       setCombinedGenerating(false);
       setRevocationNotice(null);
       setCombinedCancelNotice(null);
+      setPendingExportReturn(null);
+      setExportModalOpen(false);
       setEditTheme(false);
     }
 
@@ -430,6 +439,10 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     if (editTheme) {
       setEditTheme(false);
     }
+    setPendingExportReturn({
+      storyId: target.storyId,
+      actionTarget: target.actionTarget,
+    });
     if (target.storyId) {
       handleSelectStory(target.storyId);
     }
@@ -441,14 +454,39 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           return;
         }
       }
-      const approveBtn = document.querySelector<HTMLElement>("[data-editorial-approve-btn]");
+      const storyScope = target.storyId
+        ? Array.from(document.querySelectorAll<HTMLElement>("[data-story-id]")).find(
+            (el) => el.dataset.storyId === target.storyId
+          ) || null
+        : null;
+      const approveBtn =
+        storyScope?.querySelector<HTMLElement>("[data-editorial-approve-btn]") ||
+        document.querySelector<HTMLElement>(".ant-tabs-tabpane-active [data-editorial-approve-btn]") ||
+        document.querySelector<HTMLElement>("[data-editorial-approve-btn]");
       if (approveBtn && target.actionTarget === "approve_story") {
         approveBtn.scrollIntoView({ behavior: "smooth", block: "center" });
         approveBtn.focus();
         return;
       }
       window.scrollTo({ top: 0, behavior: "smooth" });
-    }, 80);
+    }, 120);
+  };
+
+  const handleReopenExportFromBanner = () => {
+    const currentTabs = getLatestTabsSnapshot();
+    const { tabs: revalidatedTabs, invalidatedStories } = revalidateApprovedTabs(
+      currentTabs,
+      config?.config
+    );
+    if (invalidatedStories.length > 0) {
+      setTabs(revalidatedTabs);
+      form.setFieldValue("tabs", revalidatedTabs);
+      if (generationId) {
+        updateGenerationData(generationId, revalidatedTabs);
+      }
+    }
+    setPendingExportReturn(null);
+    setExportModalOpen(true);
   };
 
   const handleMoveStory = (fromIndex: number, toIndex: number) => {
@@ -1209,6 +1247,12 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   }
 
   const isMultiStoryWorkspace = tabs.length > 1 || Boolean(edition?.isDailyEdition);
+  const reapprovalSummary = pendingExportReturn
+    ? summarizeEditionExportBlockers({
+        tabs,
+        productionContext: config?.config,
+      })
+    : null;
 
   return (
     <Form
@@ -1410,6 +1454,64 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           />
         )}
 
+        {reapprovalSummary && (
+          <div
+            data-testid="export-reapproval-banner"
+            className={`mb-4 rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+              reapprovalSummary.canExportCertified
+                ? "border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-950 dark:text-emerald-100"
+                : "border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 text-amber-950 dark:text-amber-100"
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0 font-medium">
+              {reapprovalSummary.canExportCertified ? (
+                <CheckCircleFilled className="text-emerald-600 shrink-0" />
+              ) : (
+                <ClockCircleOutlined className="text-amber-600 shrink-0" />
+              )}
+              <span className="truncate">
+                {reapprovalSummary.canExportCertified
+                  ? "Tous les sujets sont validés — export certifié prêt."
+                  : `Validation export : ${reapprovalSummary.blockers.length} verrou(x) restant(s).`}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {!reapprovalSummary.canExportCertified && reapprovalSummary.blockers[0] && (
+                <Button
+                  size="small"
+                  data-testid="next-export-blocker-btn"
+                  onClick={() => {
+                    const nextBlocker = reapprovalSummary.blockers[0];
+                    handleJumpToBlocker({
+                      storyId: nextBlocker.storyId,
+                      segmentId: nextBlocker.segmentId,
+                      actionTarget: nextBlocker.actionTarget,
+                    });
+                  }}
+                >
+                  {reapprovalSummary.blockers[0].actionLabel}
+                </Button>
+              )}
+              <Button
+                size="small"
+                type="primary"
+                icon={<DownloadOutlined />}
+                data-testid="reopen-export-btn"
+                onClick={handleReopenExportFromBanner}
+              >
+                Rouvrir l&apos;export
+              </Button>
+              <Button
+                size="small"
+                type="text"
+                onClick={() => setPendingExportReturn(null)}
+              >
+                Fermer
+              </Button>
+            </div>
+          </div>
+        )}
+
         {/* Main Workspace Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left Column: Player & Preview Output */}
@@ -1420,6 +1522,8 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                 return (
                   <PreviewOutput
                     tabs={currentTabs}
+                    downloadOpen={exportModalOpen}
+                    onDownloadOpenChange={setExportModalOpen}
                     onJumpToBlocker={handleJumpToBlocker}
                     onEnrichWithMultiSources={handleEnrichTabWithFreeNews}
                   />
@@ -1485,7 +1589,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                             </span>
                           ),
                           children: tab ? (
-                            <div className="space-y-4 min-w-0 max-w-full">
+                            <div data-story-id={uniqueId} className="space-y-4 min-w-0 max-w-full">
                               <EditorialWorkspace
                                 tab={tab}
                                 storyOrder={isMultiStoryWorkspace ? idx + 1 : undefined}

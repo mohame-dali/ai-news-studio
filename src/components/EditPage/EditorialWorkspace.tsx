@@ -1,6 +1,7 @@
 import React, { FC, Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   Alert,
+  App,
   Badge,
   Button,
   Card,
@@ -18,7 +19,6 @@ import {
   Tag,
   Tooltip,
   Typography,
-  message,
 } from "antd";
 import {
   AuditOutlined,
@@ -181,6 +181,7 @@ export const EditorialWorkspace: FC<Props> = ({
   isSplitView,
   onToggleSplitView,
 }) => {
+  const { message } = App.useApp();
   const [showVerificationModal, setShowVerificationModal] = useState(false);
   const [showApprovalModal, setShowApprovalModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);

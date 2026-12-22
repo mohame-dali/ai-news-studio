@@ -10,7 +10,7 @@ import ErrorCard from "./ErrorCard";
 import LoadingCard from "./LoadingCard";
 import { useGlobalState } from "@/state/globalState";
 import { DesktopOutlined, MobileOutlined, DownloadOutlined, SyncOutlined } from "@ant-design/icons";
-import { Button, Segmented, Spin, Tooltip, message, Alert } from "antd";
+import { App, Button, Segmented, Spin, Tooltip, Alert } from "antd";
 import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
 
 const LazyDownloadModal = lazy(() => import("./DownloadModal"));
@@ -28,20 +28,51 @@ interface Props {
     actionTarget: ExportBlockerActionTarget;
   }) => void;
   onEnrichWithMultiSources?: (storyId?: string) => Promise<void> | void;
+  downloadOpen?: boolean;
+  onDownloadOpenChange?: (open: boolean) => void;
 }
 
 export const PreviewOutput: React.FC<Props> = ({
   tabs,
   onJumpToBlocker,
   onEnrichWithMultiSources,
+  downloadOpen: controlledDownloadOpen,
+  onDownloadOpenChange,
 }) => {
+  const { message } = App.useApp();
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previewType, setPreviewType] = useState<"Vertical" | "Horizontal">("Vertical");
-  const [downloadOpen, setDownloadOpen] = useState(false);
+  const [internalDownloadOpen, setInternalDownloadOpen] = useState(false);
   const [hasOpenedDownload, setHasOpenedDownload] = useState(false);
   const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
+
+  const downloadOpen =
+    typeof controlledDownloadOpen === "boolean"
+      ? controlledDownloadOpen
+      : internalDownloadOpen;
+
+  const setDownloadOpen = useCallback(
+    (next: boolean) => {
+      if (next) {
+        setHasOpenedDownload(true);
+      }
+      if (onDownloadOpenChange) {
+        onDownloadOpenChange(next);
+      }
+      if (typeof controlledDownloadOpen !== "boolean") {
+        setInternalDownloadOpen(next);
+      }
+    },
+    [controlledDownloadOpen, onDownloadOpenChange]
+  );
+
+  useEffect(() => {
+    if (downloadOpen) {
+      setHasOpenedDownload(true);
+    }
+  }, [downloadOpen]);
 
   const {
     config: { config },

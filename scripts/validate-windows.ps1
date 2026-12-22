@@ -58,7 +58,10 @@ $env:PORT = "$port"
 $env:HOST = "127.0.0.1"
 $env:STUDIO_ACCESS_TOKEN = $token
 
-$srvProc = Start-Process -FilePath "node" -ArgumentList "server.ts" -PassThru -NoNewWindow
+$srvProc = Start-Process -FilePath "node" -ArgumentList "server.ts" -WindowStyle Hidden -PassThru
+$null = $srvProc.Handle
+$gracefulShutdownOk = $false
+$shutdownFailureReason = ""
 try {
   $healthy = $false
   for ($i = 0; $i -lt 40; $i++) {
@@ -113,14 +116,99 @@ try {
   } else {
     Write-Host "Skipped Playwright E2E (set `$env:RUN_WINDOWS_E2E='1' to run against port $port)."
   }
+
+  Write-Host "`n[9/9] Real Ctrl+C (SIGINT) Graceful Shutdown Probe..."
+  if ($srvProc.HasExited) {
+    throw "Server exited prematurely before Ctrl+C probe (ExitCode=$($srvProc.ExitCode))."
+  }
+
+  $ctrlCSenderScript = @'
+param([int]$TargetPid)
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinCtrlCProbe {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool FreeConsole();
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool AttachConsole(uint dwProcessId);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool SetConsoleCtrlHandler(IntPtr HandlerRoutine, bool Add);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
+}
+"@
+if (-not [WinCtrlCProbe]::FreeConsole()) {
+  throw "FreeConsole failed (Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))."
+}
+if (-not [WinCtrlCProbe]::AttachConsole([uint32]$TargetPid)) {
+  throw "AttachConsole($TargetPid) failed (Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))."
+}
+[void][WinCtrlCProbe]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+if (-not [WinCtrlCProbe]::GenerateConsoleCtrlEvent(0, 0)) {
+  throw "GenerateConsoleCtrlEvent failed (Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))."
+}
+'@
+  $ctrlCHelperPath = Join-Path $workRoot "send-ctrl-c.ps1"
+  [System.IO.File]::WriteAllText($ctrlCHelperPath, $ctrlCSenderScript, [System.Text.Encoding]::UTF8)
+
+  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ctrlCHelperPath -TargetPid $srvProc.Id
+  if ($LASTEXITCODE -ne 0) {
+    $shutdownFailureReason = "Ctrl+C sender helper exited with code $LASTEXITCODE."
+    throw $shutdownFailureReason
+  }
+
+  if (-not $srvProc.WaitForExit(10000)) {
+    $shutdownFailureReason = "Server did not exit within 10s after real CTRL_C_EVENT (PID $($srvProc.Id))."
+    throw $shutdownFailureReason
+  }
+  if ($srvProc.ExitCode -ne 0) {
+    $shutdownFailureReason = "Server exited with non-zero code $($srvProc.ExitCode) after CTRL_C_EVENT."
+    throw $shutdownFailureReason
+  }
+
+  # Verify TCP port is released cleanly
+  Start-Sleep -Milliseconds 250
+  $portStillListening = $false
+  $probeClient = New-Object System.Net.Sockets.TcpClient
+  try {
+    $iar = $probeClient.BeginConnect("127.0.0.1", $port, $null, $null)
+    if ($iar.AsyncWaitHandle.WaitOne(400, $false) -and $probeClient.Connected) {
+      $portStillListening = $true
+    }
+  } catch {
+    $portStillListening = $false
+  } finally {
+    $probeClient.Dispose()
+  }
+  if ($portStillListening) {
+    $shutdownFailureReason = "Port $port remained open after server exited on CTRL_C_EVENT."
+    throw $shutdownFailureReason
+  }
+
+  # Verify zero orphaned child node/ffmpeg processes
+  $orphans = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($srvProc.Id)" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^(node|ffmpeg|ffprobe)(\.exe)?$' }
+  if ($orphans) {
+    $orphanList = ($orphans | ForEach-Object { $_.Name + '#' + $_.ProcessId }) -join ', '
+    $shutdownFailureReason = "Orphaned child process(es) left behind: $orphanList"
+    throw $shutdownFailureReason
+  }
+
+  $gracefulShutdownOk = $true
+  Write-Host "✔ Graceful CTRL_C_EVENT shutdown verified (ExitCode=0, port $port released, 0 orphan children)."
 }
 finally {
-  Write-Host "`n[9/9] Graceful Shutdown & Cleanup..."
-  if ($srvProc -and -not $srvProc.HasExited) {
-    Stop-Process -Id $srvProc.Id -Force
+  if (-not $gracefulShutdownOk -and $srvProc -and -not $srvProc.HasExited) {
+    Write-Warning "Emergency cleanup: force-killing hung server PID $($srvProc.Id) after Ctrl+C probe failure."
+    Stop-Process -Id $srvProc.Id -Force -ErrorAction SilentlyContinue
   }
   Remove-Item -Path $workRoot -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item Env:STUDIO_ACCESS_TOKEN -ErrorAction SilentlyContinue
+}
+
+if (-not $gracefulShutdownOk -and $shutdownFailureReason) {
+  throw $shutdownFailureReason
 }
 
 Write-Host "`nWINDOWS VALIDATION COMPLETED SUCCESSFULLY."

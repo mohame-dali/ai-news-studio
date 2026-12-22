@@ -1,4 +1,5 @@
 import type { MediaAsset, MediaAssetType, SegmentType } from "@/types";
+import { sampleAnimePreset } from "./animeMotionBridge";
 
 export interface SubBeatWindowState {
   windowIndex: number;
@@ -163,8 +164,11 @@ export function resolveSubBeatState(
     : Math.max(0, clampedTime - windowStartSec);
   const windowProgress = Math.max(0, Math.min(1, localTimeSec / Math.max(0.1, windowDurationSec)));
 
+  const kbRawScale = sampleAnimePreset("ken-burns-drift", windowProgress, 1).scale;
+  const kbNormalized = Math.max(0, Math.min(1, (kbRawScale - 1) / 0.08));
+
   if (windowIndex === 1 && assets.length >= 2) {
-    const slideInProgress = Math.max(0, Math.min(1, localTimeSec / 0.25));
+    const slideInProgress = sampleAnimePreset("split-curtain-in", localTimeSec, 0.25).clipProgress;
     return {
       windowIndex,
       totalWindows,
@@ -176,7 +180,7 @@ export function resolveSubBeatState(
       secondaryAsset: assets[1] ?? null,
       slideInProgress,
       dividerWidthPx: 3,
-      kenBurnsScale: 1.04 - windowProgress * 0.03,
+      kenBurnsScale: 1.04 - kbNormalized * 0.03,
       kenBurnsDirection: "zoom-out",
     };
   }
@@ -185,8 +189,8 @@ export function resolveSubBeatState(
     assets.length === 0 ? 0 : Math.min(windowIndex, assets.length - 1);
   const zoomIn = windowIndex % 2 === 0;
   const kenBurnsScale = zoomIn
-    ? 1.0 + windowProgress * 0.05
-    : 1.05 - windowProgress * 0.05;
+    ? 1.0 + kbNormalized * 0.05
+    : 1.05 - kbNormalized * 0.05;
 
   return {
     windowIndex,

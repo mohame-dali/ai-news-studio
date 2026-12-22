@@ -1,5 +1,5 @@
 import React, { FC, useState, useMemo, useRef, useEffect, useCallback } from "react";
-import { Alert, Button, Divider, Form, Input, Modal, Progress, Radio, Switch, Tag, Typography, message } from "antd";
+import { Alert, App, Button, Divider, Form, Input, Modal, Progress, Radio, Switch, Tag, Typography } from "antd";
 import {
   CheckCircleOutlined,
   DownloadOutlined,
@@ -153,8 +153,11 @@ export const DownloadModal: FC<Props> = ({
   onJumpToBlocker,
   onEnrichWithMultiSources,
 }) => {
+  const { message } = App.useApp();
   const { tabs, processedManuscripts, config, edition, generationId, setTabs } = useGlobalState();
   const [isEnrichingSources, setIsEnrichingSources] = useState(false);
+  const [postSyncWarning, setPostSyncWarning] = useState<string | null>(null);
+  const [suppressFocusRestore, setSuppressFocusRestore] = useState(false);
   const [downloadForm] = Form.useForm<FormType>();
   const selectedExportType = Form.useWatch("exportType", downloadForm);
   const selectedTitle = Form.useWatch("title", downloadForm);
@@ -231,7 +234,7 @@ export const DownloadModal: FC<Props> = ({
     setIsProcessing(false);
     setMuxElapsedSec(0);
     setExportProgress({ percent: 0, message: "" });
-  }, [abortActiveServerBatch, updateDownloadUrl]);
+  }, [abortActiveServerBatch, message, updateDownloadUrl]);
 
   const handleCloseModal = useCallback(() => {
     if (exportAbortControllerRef.current && !exportAbortControllerRef.current.signal.aborted) {
@@ -284,6 +287,8 @@ export const DownloadModal: FC<Props> = ({
   useEffect(() => {
     if (open) {
       downloadForm.setFieldValue("title", defaultExportFilename);
+      setPostSyncWarning(null);
+      setSuppressFocusRestore(false);
     } else {
       if (exportAbortControllerRef.current && !exportAbortControllerRef.current.signal.aborted) {
         exportAbortControllerRef.current.abort();
@@ -293,6 +298,7 @@ export const DownloadModal: FC<Props> = ({
           abortActiveServerBatch(batchSession);
         }
       }
+      setPostSyncWarning(null);
       updateDownloadUrl(null);
     }
   }, [open, defaultExportFilename, downloadForm, updateDownloadUrl, abortActiveServerBatch]);
@@ -346,6 +352,17 @@ export const DownloadModal: FC<Props> = ({
   const gate = blockerSummary.gate;
   const editorialStatus = gate.derivedEditorialStatus;
   const isApproved = gate.canExport;
+
+  useEffect(() => {
+    if (!open) return;
+    if (blockerSummary.canExportCertified) {
+      const currentType = downloadForm.getFieldValue("exportType");
+      if (!currentType || currentType === "Projet AI News Studio") {
+        downloadForm.setFieldValue("exportType", "Vertical");
+      }
+      setPostSyncWarning(null);
+    }
+  }, [open, blockerSummary.canExportCertified, downloadForm]);
 
   const durationSummary = useMemo(
     () =>
@@ -596,6 +613,7 @@ export const DownloadModal: FC<Props> = ({
     cancelNotifiedRef.current = false;
     activeBatchSessionRef.current = null;
     setMuxElapsedSec(0);
+    setPostSyncWarning(null);
     setIsProcessing(true);
     updateDownloadUrl(null);
 
@@ -905,6 +923,12 @@ export const DownloadModal: FC<Props> = ({
             updateGenerationData(generationId, postSyncRevalidation.tabs);
           }
           if (postSyncRevalidation.invalidatedStories.length > 0) {
+            const labels = postSyncRevalidation.invalidatedStories
+              .map((st) => `Sujet #${st.index + 1}`)
+              .join(", ");
+            setPostSyncWarning(
+              `La durée audio mesurée a modifié la timeline (${labels}). Revalidez ci-dessous avant de relancer l'export certifié.`
+            );
             message.error(fr.editorial.approvalInvalidatedOnEdit);
             return;
           }
@@ -1277,7 +1301,8 @@ export const DownloadModal: FC<Props> = ({
       open={open}
       centered
       keyboard
-      maskClosable
+      mask={{ closable: true }}
+      focusable={{ focusTriggerAfterClose: !suppressFocusRestore }}
       onCancel={handleCloseModal}
       footer={modalFooter}
       width={880}
@@ -1342,6 +1367,19 @@ export const DownloadModal: FC<Props> = ({
           </Tag>
         </div>
       </div>
+
+      {postSyncWarning && (
+        <Alert
+          type="warning"
+          showIcon
+          closable
+          onClose={() => setPostSyncWarning(null)}
+          data-testid="export-post-sync-warning"
+          className="mb-3 text-xs !py-2"
+          title="Revalidation requise après synchronisation audio"
+          description={postSyncWarning}
+        />
+      )}
 
       {durationSummary.shortfallWarning && (
         <Alert
@@ -1457,6 +1495,7 @@ export const DownloadModal: FC<Props> = ({
                           type="link"
                           className="!px-1.5 !py-0 !h-6 shrink-0 text-xs font-semibold"
                           onClick={() => {
+                            setSuppressFocusRestore(true);
                             setOpen(false);
                             onJumpToBlocker({
                               storyId: primaryItem.storyId,
@@ -1501,6 +1540,7 @@ export const DownloadModal: FC<Props> = ({
                                 type="link"
                                 className="!px-1 !py-0 !h-5 shrink-0 text-[11px]"
                                 onClick={() => {
+                                  setSuppressFocusRestore(true);
                                   setOpen(false);
                                   onJumpToBlocker({
                                     storyId: item.storyId,

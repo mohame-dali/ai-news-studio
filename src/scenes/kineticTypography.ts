@@ -28,6 +28,7 @@ import {
 } from "@/lib/captionChunker";
 import type { DirectorKeyStatCard, EditorialLayoutMode, SceneProvenance } from "@/types";
 import type { KineticTypeSceneSpec, SceneRenderContext } from "./types";
+import { sampleAnimePreset } from "./animeMotionBridge";
 import {
   clampConciseKickerWords,
   getBroadcastSplitGrid,
@@ -1606,6 +1607,13 @@ export function drawKeyStatFlashcard(
 
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, ctx.globalAlpha * motion.alpha));
+  if (typeof motion.scale === "number" && Number.isFinite(motion.scale) && Math.abs(motion.scale - 1) > 0.001) {
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    ctx.translate(cx, cy);
+    ctx.scale(motion.scale, motion.scale);
+    ctx.translate(-cx, -cy);
+  }
 
   // Tactical HUD backdrop
   ctx.fillStyle = "rgba(11, 15, 25, 0.92)";
@@ -1715,7 +1723,8 @@ export function drawKineticHeadlineStage(
   ctx.save();
 
   if (suppressHeadline && isWorldRoundupOpener) {
-    const entryEase = easeOutCubic(clamp01(progress / 0.25));
+    const heroMotion = sampleAnimePreset("broadcast-slide-up", clamp01(progress / 0.25), 1);
+    const entryEase = heroMotion.opacity;
     const badgeLabel = (roundup?.badge || "GÉOPOLITIQUE").toUpperCase();
     const accentNumber = (roundup?.accentNumber || "24").trim();
     const accentLabel = (roundup?.accentLabel || "HEURES").toUpperCase();
@@ -1739,7 +1748,7 @@ export function drawKineticHeadlineStage(
     const badgeW = Math.min(cardW * 0.82, ctx.measureText(badgeLabel).width + badgePadX * 2);
     const badgeX = centerX - badgeW / 2;
     const contentTopY = stage.top + Math.round(stage.height * (context.isVertical ? 0.08 : 0.05));
-    const badgeY = contentTopY + (1 - entryEase) * 16;
+    const badgeY = contentTopY + heroMotion.translateY * 0.55;
 
     ctx.globalAlpha = entryEase;
     ctx.fillStyle = theme.accent.primary;
@@ -1832,13 +1841,16 @@ export function drawKineticHeadlineStage(
 
       candidateTickers.forEach((headlineText, idx) => {
         const appearStart = 0.14 + idx * 0.18;
-        const tickerEase = easeOutCubic(clamp01((progress - appearStart) / 0.24));
+        const tickerProgress = clamp01((progress - appearStart) / 0.24);
+        if (tickerProgress <= 0.01) return;
+        const tickerMotion = sampleAnimePreset("lower-third-wipe", tickerProgress, 1);
+        const tickerEase = tickerMotion.opacity;
         if (tickerEase <= 0.01) return;
 
         const boxY = tickerStartY + idx * (tickerH + tickerGap);
         if (boxY + tickerH > stage.bottom) return;
 
-        const slideOffsetX = (1 - tickerEase) * 28;
+        const slideOffsetX = Math.max(0, -tickerMotion.translateX * 0.78);
         const boxX = cardX + cardPadX + slideOffsetX;
         const boxW = cardW - cardPadX * 2 - slideOffsetX;
         if (boxW < 120) return;
@@ -1896,6 +1908,7 @@ export function drawKineticHeadlineStage(
 
   if (suppressHeadline) {
     if (conciseKicker) {
+      const kickerMotion = sampleAnimePreset("broadcast-slide-up", progress, 0.45);
       const kickerLabel = conciseKicker.toUpperCase();
       ctx.font = `800 ${kickerSize}px ${styleTokens.subtitle.fontFamily}`;
       const padX = Math.round(kickerSize * 0.72);
@@ -1909,9 +1922,13 @@ export function drawKineticHeadlineStage(
           : stage.left + (stage.width - pillW) / 2;
       const pillY = Math.max(
         stage.top,
-        Math.min(stage.bottom - pillH, stage.top + stage.height * 0.36 - pillH / 2)
+        Math.min(
+          stage.bottom - pillH,
+          stage.top + stage.height * 0.36 - pillH / 2 + kickerMotion.translateY * 0.45
+        )
       );
 
+      ctx.globalAlpha = Math.max(0.15, kickerMotion.opacity);
       ctx.fillStyle = theme.tvChrome.pillBg || "rgba(15, 23, 42, 0.84)";
       ctx.beginPath();
       ctx.roundRect(pillX, pillY, pillW, pillH, Math.round(pillH * 0.28));
@@ -1978,11 +1995,12 @@ export function drawKineticHeadlineStage(
   cachedLines.forEach((line, idx) => {
     const appearStart = (idx / Math.max(1, cachedLines.length)) * 0.45;
     const localProgress = Math.max(0, Math.min(1, (progress - appearStart) / 0.35));
-    const eased = 1 - Math.pow(1 - localProgress, 3);
+    const lineMotion = sampleAnimePreset("headline-reveal", localProgress, 1);
+    const eased = lineMotion.opacity;
 
     const lineY = Math.min(
       stage.bottom - lineHeight * 0.45,
-      startY + idx * lineHeight + lineHeight / 2 + (1 - eased) * 24
+      startY + idx * lineHeight + lineHeight / 2 + lineMotion.translateY * 1.33
     );
     const tokens = line.split(/\s+/u).filter(Boolean);
     const totalLineW = ctx.measureText(line).width;

@@ -3,7 +3,7 @@ import { Tab } from "@/types";
 import { defaultFetchers } from "@/lib/constants";
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
 import { useGlobalState } from "@/state/globalState";
-import { Button, Form, Input, Modal, Select, Typography, message } from "antd";
+import { App, Button, Form, Input, Modal, Select, Typography } from "antd";
 import { fr } from "@/lib/i18n";
 
 interface Props {
@@ -14,6 +14,7 @@ interface Props {
 }
 
 export const AddFetchedArticle: FC<Props> = ({ open, setOpen, onChange }) => {
+  const { message } = App.useApp();
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const { config } = useGlobalState();

@@ -7,7 +7,7 @@ import {
   SegmentType,
   Tab,
 } from "@/types";
-import { Alert, Button, Form, Input, Modal, Space, Tag, Tooltip, Upload, message } from "antd";
+import { Alert, App, Button, Form, Input, Modal, Space, Tag, Tooltip, Upload } from "antd";
 import ReactCrop, { Crop, PixelCrop } from "react-image-crop";
 import "react-image-crop/dist/ReactCrop.css";
 import {
@@ -40,6 +40,7 @@ export const EditImage: React.FC<Props> = ({
   onUpdateAiCandidates,
   initialSearchQuery,
 }) => {
+  const { message } = App.useApp();
   const [form] = Form.useForm();
   const [activeTool, setActiveTool] = useState<"crop" | "blur">("crop");
   const [blurRegions, setBlurRegions] = useState<BlurRegion[]>(image?.blurRegions || []);

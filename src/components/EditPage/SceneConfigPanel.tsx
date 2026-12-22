@@ -1,6 +1,7 @@
 import React, { FC, useState } from "react";
 import {
   Alert,
+  App,
   Button,
   Col,
   Collapse,
@@ -11,7 +12,6 @@ import {
   Select,
   Switch,
   Tag,
-  message,
 } from "antd";
 import {
   DeleteOutlined,
@@ -312,6 +312,7 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
   segmentText,
   legacyGraphicMode,
 }) => {
+  const { message } = App.useApp();
   const selectedType = getSelectedTemplate(value);
   const [expandedKeys, setExpandedKeys] = useState<string[]>(
     value ? ["scene-config"] : []

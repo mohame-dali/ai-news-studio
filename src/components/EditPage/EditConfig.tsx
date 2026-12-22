@@ -1,6 +1,7 @@
 import React, { FC, useEffect, useState } from "react";
 import {
   Alert,
+  App,
   Button,
   Card,
   Col,
@@ -17,7 +18,6 @@ import {
   Tabs,
   Tag,
   Typography,
-  message,
 } from "antd";
 import { BgColorsOutlined, CheckCircleOutlined, EyeOutlined, LayoutOutlined, SaveOutlined, SoundOutlined } from "@ant-design/icons";
 import { appConfigSchema, Config, EditorialLayoutMode } from "@/types";
@@ -43,6 +43,7 @@ import { resolveEffectiveEditorialLayoutMode } from "@/scenes/renderSpec";
 const { TextArea } = Input;
 
 export const EditConfig: FC = () => {
+  const { message } = App.useApp();
   const { config, setConfig, generationId, tabs, setTabs, setSelectedProject, setEdition } =
     useGlobalState();
   const [configJsonString, setConfigJsonString] = useState("");

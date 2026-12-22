@@ -1,5 +1,5 @@
 import React, { FC, useEffect, useRef, useState } from "react";
-import { Button, message, Space, Tag, Tooltip } from "antd";
+import { App, Button, Space, Tag, Tooltip } from "antd";
 import {
   AudioOutlined,
   PauseCircleOutlined,
@@ -97,6 +97,7 @@ export async function measureAudioBlobDurationSeconds(
 }
 
 export const AudioRecorder: FC<Props> = ({ value, onChange, disabled = false }) => {
+  const { message } = App.useApp();
   const [isRecording, setIsRecording] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [hydratedUrl, setHydratedUrl] = useState<string | undefined>(undefined);

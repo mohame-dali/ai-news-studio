@@ -8,6 +8,7 @@ import {
 } from "@/types";
 import {
   Alert,
+  App,
   Button,
   Form,
   Input,
@@ -16,7 +17,6 @@ import {
   Space,
   Spin,
   Tag,
-  message,
 } from "antd";
 import {
   SearchOutlined,
@@ -52,6 +52,7 @@ export const EditVideo: FC<Props> = ({
   tab,
   initialSearchQuery,
 }) => {
+  const { message } = App.useApp();
   const [form] = Form.useForm();
   const videoRef = useRef<HTMLVideoElement | null>(null);
 

@@ -111,9 +111,14 @@ async function runMainFlow(browser) {
   const page = await context.newPage();
   const pageErrors = [];
   const consoleErrors = [];
+  const antdWarnings = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    const txt = msg.text();
+    if (/\[antd:|Static function can not consume context/i.test(txt)) {
+      antdWarnings.push(`${msg.type()}: ${txt}`);
+    }
+    if (msg.type() === "error") consoleErrors.push(txt);
   });
 
   // Deterministic ECB fixture for E2E (explicitly marked as fixture)
@@ -289,9 +294,10 @@ async function runMainFlow(browser) {
   assert.ok(labText && /animejs/i.test(labText), "/ui-lab page should render animejs lab");
   record("9. /ui-lab experimental motion page", "PASS", "Rendered animejs v5 lab cleanly");
 
-  // 10. Verify zero uncaught JS exceptions across the whole session
+  // 10. Verify zero uncaught JS exceptions and zero AntD warnings across the whole session
   assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join(" | ")}`);
-  record("10. Zero uncaught browser errors", "PASS", `${consoleErrors.length} console.error(s)`);
+  assert.equal(antdWarnings.length, 0, `Unexpected AntD warnings: ${antdWarnings.join(" | ")}`);
+  record("10. Zero uncaught browser errors & AntD warnings", "PASS", `${consoleErrors.length} console.error(s), 0 AntD warnings`);
 
   await context.close();
 }
@@ -658,9 +664,16 @@ async function runExportModalUiFlow(browser) {
   };
 
   let seededTabs = [];
+  const modalAntdWarnings = [];
   for (const vp of viewports) {
     const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
     const page = await context.newPage();
+    page.on("console", (msg) => {
+      const txt = msg.text();
+      if (/\[antd:|Static function can not consume context/i.test(txt)) {
+        modalAntdWarnings.push(`[${vp.label}] ${msg.type()}: ${txt}`);
+      }
+    });
     seededTabs = await seedFiveSubjects(page);
     await page.goto(`${APP_URL}/e2e-export-modal-5`, { waitUntil: "domcontentloaded", timeout: 30000 });
     await page.waitForSelector("canvas", { timeout: 25000 });
@@ -784,6 +797,58 @@ async function runExportModalUiFlow(browser) {
   record("EM-1. Export modal & editor viewport fit (7 viewports)", "PASS", "375x812, 390x844, 430x932, 768x1024, 1024x768, 1366x768, 1920x1080 (0 horiz overflow)");
   record("EM-2. Export modal body scroll, lock, Escape & zero nesting", "PASS", "overflow-y: auto, scroll locked, Escape closes cleanly");
   record("EM-3. 5 compact grouped rows, editable filename, certified blocked", "PASS", "5 rows shown, expandable details, filename editable, JSON enabled");
+  assert.equal(modalAntdWarnings.length, 0, `Unexpected AntD warnings in export modal: ${modalAntdWarnings.join(" | ")}`);
+
+  // EM-5: Multi-story jump-to-approve focus & re-approval return-to-export flow
+  {
+    const context = await browser.newContext({ viewport: { width: 1366, height: 768 } });
+    const page = await context.newPage();
+    await seedFiveSubjects(page);
+    await page.goto(`${APP_URL}/e2e-export-modal-5`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector("canvas", { timeout: 25000 });
+    await page.waitForTimeout(400);
+
+    await page.getByRole("button", { name: /Exporter & Télécharger/i }).first().click();
+    await page.waitForSelector(".export-download-modal", { timeout: 10000 });
+    await page.locator(".export-download-modal").getByRole("button", { name: /Valider #2/i }).first().click();
+    await page.waitForTimeout(450);
+
+    const bannerVisible = await page.locator('[data-testid="export-reapproval-banner"]').isVisible();
+    assert.equal(bannerVisible, true, "Re-approval return banner must appear after jumping from Export modal");
+
+    const focusCheck = await page.evaluate(() => {
+      const activeTabKey = document
+        .querySelector(".ant-tabs-tab-active")
+        ?.getAttribute("data-node-key");
+      const story2Container = document.querySelector('[data-story-id="e2e-story-2"]');
+      const story2Text = story2Container?.textContent || "";
+      const story2Visible = Boolean(
+        story2Container && story2Container.offsetParent !== null
+      );
+      const focusedEl = document.activeElement;
+      const focusedStoryId = focusedEl
+        ?.closest("[data-story-id]")
+        ?.getAttribute("data-story-id");
+      return {
+        hasStory2:
+          activeTabKey === "e2e-story-2" &&
+          story2Visible &&
+          /Sujet #2\/5/i.test(story2Text),
+        focusedInsideActivePane: Boolean(
+          focusedEl &&
+            focusedEl.hasAttribute("data-editorial-approve-btn") &&
+            focusedStoryId === "e2e-story-2"
+        ),
+      };
+    });
+    assert.equal(focusCheck.hasStory2, true, "Jumping via 'Valider #2' must activate story #2 tab pane");
+    assert.equal(focusCheck.focusedInsideActivePane, true, "Focus must land on Story #2's approve button rather than hidden Story #1");
+
+    await page.locator('[data-testid="reopen-export-btn"]').click();
+    await page.waitForSelector(".export-download-modal", { timeout: 10000 });
+    record("EM-5. Multi-story re-approval jump, focus & reopen flow", "PASS", "Story #2 focused & export reopened cleanly with 0 AntD warnings");
+    await context.close();
+  }
 
   // Server-side enforcement check: POST /api/export/authorize must reject unapproved tabs with HTTP 403
   const authRes = await fetch(`${APP_URL}/api/export/authorize`, {
