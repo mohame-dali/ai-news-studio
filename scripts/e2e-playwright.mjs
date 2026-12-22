@@ -741,12 +741,28 @@ async function runExportModalUiFlow(browser) {
     assert.equal(m.certDisabled, true, `[${vp.label}] certified export must remain disabled when 0/5 approved`);
     assert.equal(m.draftEnabled, true, `[${vp.label}] draft export must stay enabled`);
     assert.equal(m.backupEnabled, true, `[${vp.label}] JSON backup must stay enabled`);
-    assert.ok(m.blockerRowCount >= 5, `[${vp.label}] all 5 unapproved subjects must appear in validation list`);
+    assert.equal(m.blockerRowCount, 5, `[${vp.label}] expected exactly 5 grouped subject rows, got ${m.blockerRowCount}`);
     for (const t of titles) {
       assert.ok(m.validationText.includes(t.slice(0, 28)), `[${vp.label}] missing story title in validation list: ${t}`);
     }
 
+    // Verify filename input is actually usable (focusable & editable)
+    const filenameInput = page.locator("#download-export-form input").first();
+    await filenameInput.scrollIntoViewIfNeeded();
+    const originalVal = await filenameInput.inputValue();
+    await filenameInput.fill("audit-cycle-8-export");
+    assert.equal(await filenameInput.inputValue(), "audit-cycle-8-export", `[${vp.label}] filename input must be editable`);
+    await filenameInput.fill(originalVal);
+
     if (vp.label === "1366x768") {
+      // Expand first grouped blocker row to verify secondary lock reason remains accessible
+      const expandLockBtn = page.locator(".export-download-modal").getByRole("button", { name: /Voir les .* verrous du sujet/i }).first();
+      if ((await expandLockBtn.count()) > 0) {
+        await expandLockBtn.click();
+        await page.waitForTimeout(150);
+        const expandedText = await page.locator('[data-testid="export-validation-list"]').innerText();
+        assert.ok(/Droits médias/i.test(expandedText), "Expanded subject row must reveal media rights detail");
+      }
       // Expand non-blocking editorial indicators & verify Escape key closes modal
       const toggleBtn = page.locator(".export-download-modal").getByRole("button", { name: /Détails|Masquer/i }).first();
       if ((await toggleBtn.count()) > 0) {
@@ -763,7 +779,7 @@ async function runExportModalUiFlow(browser) {
   }
   record("EM-1. Export modal viewport fit & pinned footer (5 viewports)", "PASS", "1920x1080, 1366x768, 1280x720, 1024x768, 390x844");
   record("EM-2. Export modal body scroll, lock, Escape & zero nesting", "PASS", "overflow-y: auto, scroll locked, Escape closes cleanly");
-  record("EM-3. 5 unapproved subjects visible, certified blocked, JSON open", "PASS", "All 5 titles shown, certified disabled, draft & JSON enabled");
+  record("EM-3. 5 compact grouped rows, editable filename, certified blocked", "PASS", "5 rows shown, expandable details, filename editable, JSON enabled");
 
   // Server-side enforcement check: POST /api/export/authorize must reject unapproved tabs with HTTP 403
   const authRes = await fetch(`${APP_URL}/api/export/authorize`, {

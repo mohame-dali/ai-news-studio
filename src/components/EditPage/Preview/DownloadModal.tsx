@@ -175,6 +175,7 @@ export const DownloadModal: FC<Props> = ({
   const prevOpenRef = useRef(open);
   const [muxElapsedSec, setMuxElapsedSec] = useState(0);
   const [showIndicatorDetails, setShowIndicatorDetails] = useState(false);
+  const [expandedBlockerKeys, setExpandedBlockerKeys] = useState<Record<string, boolean>>({});
   const [exportProgress, setExportProgress] = useState<ExportProgress>({
     percent: 0,
     message: "",
@@ -1179,6 +1180,55 @@ export const DownloadModal: FC<Props> = ({
   const approvedCount = blockerSummary.gate.validCount;
   const totalStoriesCount = blockerSummary.gate.totalCount;
 
+  const blockerStatusMeta = (kind: (typeof blockerSummary.blockers)[number]["kind"]) => {
+    const label =
+      kind === "media_rights"
+        ? "Droits médias"
+        : kind === "factual_unverified"
+          ? "Faits"
+          : kind === "unapproved_ai_media"
+            ? "Visuel IA"
+            : kind === "approval_invalidated"
+              ? "Modifié"
+              : kind === "missing_script"
+                ? "Script"
+                : kind === "research_blocker"
+                  ? "Dossier"
+                  : "À valider";
+    const color =
+      kind === "media_rights" || kind === "factual_unverified" ? "error" : "warning";
+    return { label, color };
+  };
+
+  const groupedBlockers = (() => {
+    const groups = new Map<
+      string,
+      {
+        key: string;
+        storyOrder?: number;
+        storyTitle: string;
+        items: (typeof blockerSummary.blockers)[number][];
+      }
+    >();
+    for (const item of blockerSummary.blockers) {
+      const key =
+        item.storyId ||
+        (typeof item.storyOrder === "number" ? `order-${item.storyOrder}` : item.id);
+      const existing = groups.get(key);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        groups.set(key, {
+          key,
+          storyOrder: item.storyOrder,
+          storyTitle: item.storyTitle || item.message,
+          items: [item],
+        });
+      }
+    }
+    return Array.from(groups.values());
+  })();
+
   const modalFooter = (
     <div
       className="flex flex-wrap items-center justify-between gap-2 w-full"
@@ -1343,63 +1393,129 @@ export const DownloadModal: FC<Props> = ({
             </span>
           </div>
           <ul className="space-y-1 mb-0 p-0 list-none">
-            {blockerSummary.blockers.map((item) => {
-              const statusLabel =
-                item.kind === "media_rights"
-                  ? "Droits médias"
-                  : item.kind === "factual_unverified"
-                    ? "Faits"
-                    : item.kind === "unapproved_ai_media"
-                      ? "Visuel IA"
-                      : item.kind === "approval_invalidated"
-                        ? "Modifié"
-                        : item.kind === "missing_script"
-                          ? "Script"
-                          : item.kind === "research_blocker"
-                            ? "Dossier"
-                            : "À valider";
-              const tagColor =
-                item.kind === "media_rights" || item.kind === "factual_unverified"
-                  ? "error"
-                  : "warning";
+            {groupedBlockers.map((group) => {
+              const primaryItem =
+                group.items.find((it) => it.actionTarget === "approve_story") || group.items[0];
+              const isExpanded = !!expandedBlockerKeys[group.key];
+              const hasMultiple = group.items.length > 1;
               return (
                 <li
-                  key={item.id}
-                  data-testid={`export-blocker-row-${item.id}`}
-                  className="flex items-center justify-between gap-2 rounded border border-slate-200/80 dark:border-gray-700 bg-white/90 dark:bg-gray-900/60 px-2 py-1 text-xs"
+                  key={group.key}
+                  data-testid={`export-blocker-row-${group.key}`}
+                  className="rounded border border-slate-200/80 dark:border-gray-700 bg-white/90 dark:bg-gray-900/60 px-2 py-1 text-xs"
                 >
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    {typeof item.storyOrder === "number" && totalStoriesCount > 1 && (
-                      <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                        #{item.storyOrder}
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                      {typeof group.storyOrder === "number" && totalStoriesCount > 1 && (
+                        <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                          #{group.storyOrder}
+                        </span>
+                      )}
+                      <span
+                        className="min-w-0 flex-1 truncate font-medium text-gray-800 dark:text-gray-100"
+                        title={group.storyTitle}
+                      >
+                        {group.storyTitle}
                       </span>
-                    )}
-                    <span
-                      className="min-w-0 flex-1 truncate font-medium text-gray-800 dark:text-gray-100"
-                      title={item.message}
-                    >
-                      {item.storyTitle || item.message}
-                    </span>
-                    <Tag color={tagColor} className="!mr-0 shrink-0 text-[10px]">
-                      {statusLabel}
-                    </Tag>
+                      <div className="hidden sm:flex items-center gap-1 shrink-0">
+                        {Array.from(new Set(group.items.map((it) => it.kind))).map((kind) => {
+                          const meta = blockerStatusMeta(kind);
+                          return (
+                            <Tag key={kind} color={meta.color} className="!mr-0 text-[10px] leading-tight">
+                              {meta.label}
+                            </Tag>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {hasMultiple && (
+                        <Button
+                          size="small"
+                          type="text"
+                          className="!px-1 !py-0 !h-6 text-[11px] text-slate-500"
+                          aria-expanded={isExpanded}
+                          aria-label={
+                            isExpanded
+                              ? `Masquer les détails du sujet ${group.storyOrder ?? ""}`
+                              : `Voir les ${group.items.length} verrous du sujet ${group.storyOrder ?? ""}`
+                          }
+                          onClick={() =>
+                            setExpandedBlockerKeys((prev) => ({
+                              ...prev,
+                              [group.key]: !prev[group.key],
+                            }))
+                          }
+                          icon={isExpanded ? <UpOutlined /> : <DownOutlined />}
+                        >
+                          {group.items.length}
+                        </Button>
+                      )}
+                      {onJumpToBlocker && primaryItem && (
+                        <Button
+                          size="small"
+                          type="link"
+                          className="!px-1.5 !py-0 !h-6 shrink-0 text-xs font-semibold"
+                          onClick={() => {
+                            setOpen(false);
+                            onJumpToBlocker({
+                              storyId: primaryItem.storyId,
+                              segmentId: primaryItem.segmentId,
+                              actionTarget: primaryItem.actionTarget,
+                            });
+                          }}
+                        >
+                          {primaryItem.actionLabel}
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                  {onJumpToBlocker && (
-                    <Button
-                      size="small"
-                      type="link"
-                      className="!px-1.5 !py-0 !h-6 shrink-0 text-xs font-semibold"
-                      onClick={() => {
-                        setOpen(false);
-                        onJumpToBlocker({
-                          storyId: item.storyId,
-                          segmentId: item.segmentId,
-                          actionTarget: item.actionTarget,
-                        });
-                      }}
-                    >
-                      {item.actionLabel}
-                    </Button>
+                  <div className="flex sm:hidden flex-wrap items-center gap-1 mt-1">
+                    {Array.from(new Set(group.items.map((it) => it.kind))).map((kind) => {
+                      const meta = blockerStatusMeta(kind);
+                      return (
+                        <Tag key={kind} color={meta.color} className="!mr-0 text-[10px] leading-tight">
+                          {meta.label}
+                        </Tag>
+                      );
+                    })}
+                  </div>
+                  {isExpanded && (
+                    <div className="mt-1.5 pt-1.5 border-t border-slate-200/70 dark:border-gray-700/70 space-y-1">
+                      {group.items.map((item) => {
+                        const meta = blockerStatusMeta(item.kind);
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <Tag color={meta.color} className="!mr-0 shrink-0 text-[10px]">
+                                {meta.label}
+                              </Tag>
+                              <span className="min-w-0 break-words">{item.message}</span>
+                            </div>
+                            {onJumpToBlocker && (
+                              <Button
+                                size="small"
+                                type="link"
+                                className="!px-1 !py-0 !h-5 shrink-0 text-[11px]"
+                                onClick={() => {
+                                  setOpen(false);
+                                  onJumpToBlocker({
+                                    storyId: item.storyId,
+                                    segmentId: item.segmentId,
+                                    actionTarget: item.actionTarget,
+                                  });
+                                }}
+                              >
+                                {item.actionLabel}
+                              </Button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </li>
               );
