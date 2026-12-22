@@ -22,7 +22,7 @@ import {
   parseExplicitFrenchDatesFromText,
   resolveGeoContextFromText,
 } from "@/lib/visualExtractors";
-import { isBlockedCommercialAutoDomain } from "@/lib/visualRanker";
+import { isBlockedCommercialAutoDomain } from "@/lib/mediaDomainRules";
 
 const EVIDENCE_STOP_WORDS = new Set([
   "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux", "et", "ou",

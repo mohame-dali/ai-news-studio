@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useState } from "react";
 import { App as AntdApp, ConfigProvider, Spin, theme } from "antd";
 import StartPage from "./components/StartPage/StartPage";
+import StudioAuthModal from "./components/Auth/StudioAuthModal";
 import { hydrateStorageFromIndexedDb, initializeStorage } from "./lib/storage";
 
 const LazyEditPage = lazy(() => import("./components/EditPage/EditPage"));
@@ -102,6 +103,7 @@ export function App() {
               />
             </Suspense>
           )}
+          <StudioAuthModal />
         </div>
       </AntdApp>
     </ConfigProvider>

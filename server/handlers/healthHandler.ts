@@ -146,7 +146,116 @@ export async function handleHealthRequest(
           freeNewsApiConfigured: Boolean(process.env.FREENEWSAPI_KEY?.trim()),
           unsplashConfigured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()),
           pixabayConfigured: Boolean(process.env.PIXABAY_API_KEY?.trim()),
+          pexelsConfigured: Boolean(process.env.PEXELS_API_KEY?.trim()),
+          europeanaConfigured: Boolean(process.env.EUROPEANA_API_KEY?.trim()),
+          worldNewsConfigured: Boolean(process.env.WORLD_NEWS_API_KEY?.trim()),
+          mediastackConfigured: Boolean(process.env.MEDIASTACK_API_KEY?.trim()),
+          youtubeConfigured: Boolean(process.env.YOUTUBE_API_KEY?.trim()),
+          dvidsConfigured: Boolean(process.env.DVIDS_API_KEY?.trim()),
+          aiImageConfigured: Boolean(
+            (process.env.CLOUDFLARE_ACCOUNT_ID?.trim() &&
+              process.env.CLOUDFLARE_API_TOKEN?.trim()) ||
+              (process.env.AZURE_MAI_API_KEY?.trim() &&
+                process.env.AZURE_MAI_ENDPOINT?.trim()) ||
+              process.env.POLLINATIONS_API_KEY?.trim() ||
+              process.env.COMFYUI_BASE_URL?.trim() ||
+              process.env.COMFYUI_URL?.trim()
+          ),
           studioAuthEnabled: Boolean(process.env.STUDIO_ACCESS_TOKEN?.trim()),
+        },
+        providerStatuses: {
+          freeNewsApi: {
+            configured: Boolean(process.env.FREENEWSAPI_KEY?.trim()),
+            status: process.env.FREENEWSAPI_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          worldNews: {
+            configured: Boolean(process.env.WORLD_NEWS_API_KEY?.trim()),
+            status: process.env.WORLD_NEWS_API_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          mediastack: {
+            configured: Boolean(process.env.MEDIASTACK_API_KEY?.trim()),
+            status: process.env.MEDIASTACK_API_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          youtube: {
+            configured: Boolean(process.env.YOUTUBE_API_KEY?.trim()),
+            status: process.env.YOUTUBE_API_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          pexels: {
+            configured: Boolean(process.env.PEXELS_API_KEY?.trim()),
+            status: process.env.PEXELS_API_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          unsplash: {
+            configured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()),
+            status: process.env.UNSPLASH_ACCESS_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          pixabay: {
+            configured: Boolean(process.env.PIXABAY_API_KEY?.trim()),
+            status: process.env.PIXABAY_API_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          europeana: {
+            configured: Boolean(process.env.EUROPEANA_API_KEY?.trim()),
+            status: process.env.EUROPEANA_API_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          nasa: { configured: true, status: 'not_tested' },
+          openverse: { configured: true, status: 'not_tested' },
+          wikimedia: { configured: true, status: 'not_tested' },
+          ecb: { configured: true, status: 'not_tested' },
+          dvids: {
+            configured: Boolean(process.env.DVIDS_API_KEY?.trim()),
+            status: process.env.DVIDS_API_KEY?.trim() ? 'not_tested' : 'disabled',
+          },
+          aiImage: {
+            configured: Boolean(
+              (process.env.CLOUDFLARE_ACCOUNT_ID?.trim() &&
+                process.env.CLOUDFLARE_API_TOKEN?.trim()) ||
+                (process.env.AZURE_MAI_API_KEY?.trim() &&
+                  process.env.AZURE_MAI_ENDPOINT?.trim()) ||
+                process.env.POLLINATIONS_API_KEY?.trim() ||
+                process.env.COMFYUI_BASE_URL?.trim() ||
+                process.env.COMFYUI_URL?.trim()
+            ),
+            status: Boolean(
+              (process.env.CLOUDFLARE_ACCOUNT_ID?.trim() &&
+                process.env.CLOUDFLARE_API_TOKEN?.trim()) ||
+                (process.env.AZURE_MAI_API_KEY?.trim() &&
+                  process.env.AZURE_MAI_ENDPOINT?.trim()) ||
+                process.env.POLLINATIONS_API_KEY?.trim() ||
+                process.env.COMFYUI_BASE_URL?.trim() ||
+                process.env.COMFYUI_URL?.trim()
+            )
+              ? 'not_tested'
+              : 'disabled',
+            providers: {
+              cloudflare: Boolean(
+                process.env.CLOUDFLARE_ACCOUNT_ID?.trim() &&
+                  process.env.CLOUDFLARE_API_TOKEN?.trim()
+              ),
+              azureMai: Boolean(
+                process.env.AZURE_MAI_API_KEY?.trim() &&
+                  process.env.AZURE_MAI_ENDPOINT?.trim()
+              ),
+              pollinations: Boolean(process.env.POLLINATIONS_API_KEY?.trim()),
+              comfyui: Boolean(
+                process.env.COMFYUI_BASE_URL?.trim() || process.env.COMFYUI_URL?.trim()
+              ),
+            },
+          },
+          ollama: {
+            configured: true,
+            status: 'not_tested',
+          },
+          edgeTts: {
+            configured: true,
+            status: edgeCircuit.isOpen ? 'unavailable' : 'not_tested',
+          },
+          kokoro: {
+            configured: kokoroConfigured,
+            status: !kokoroConfigured
+              ? 'disabled'
+              : kokoro.available && !kokoroCircuit.isOpen
+                ? 'available'
+                : 'unavailable',
+          },
         },
       },
       timestamp: new Date().toISOString(),

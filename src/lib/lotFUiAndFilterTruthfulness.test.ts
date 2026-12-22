@@ -70,14 +70,15 @@ describe("LOT-F — ReplaceMedia filter parity, DVIDS guard, WAV label accuracy 
     );
   });
 
-  it("2. DownloadModal.tsx advertises .wav only for audio-only export (no false .mp3 claim)", () => {
+  it("2. DownloadModal.tsx accurately separates .wav export and real FFmpeg-backed .mp3 export", () => {
     const src = fs.readFileSync(
       path.resolve(process.cwd(), "src/components/EditPage/Preview/DownloadModal.tsx"),
       "utf-8"
     );
 
     assert.match(src, /description:\s*"Piste audio de narration seule \(\.wav\)"/);
-    assert.equal(/\.mp3/i.test(src), false, "DownloadModal.tsx must not advertise .mp3 export");
+    assert.match(src, /name:\s*"Piste audio MP3"/);
+    assert.match(src, /\/api\/transcode\/audio-mp3/);
   });
 
   it("3. DELETE & PATCH /api/news/sources manage custom feeds cleanly, protect built-in sources, enforce validation/auth, and preserve POST SSRF guards", async () => {

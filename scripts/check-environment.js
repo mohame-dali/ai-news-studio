@@ -80,19 +80,22 @@ function checkOllama() {
   });
 }
 
-// 4. Détection Piper TTS
-function checkPiper() {
-  try {
-    const cmd = isWindows ? 'where piper' : 'which piper';
-    const pathOutput = execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }).toString().trim();
-    return { name: 'Piper TTS (Synthèse vocale locale)', status: 'PASS', details: `Trouvé: ${pathOutput}` };
-  } catch {
+// 4. Diagnostic Synthèse Vocale (Edge TTS / Kokoro-82M)
+function checkTtsConfig() {
+  const kokoroUrl = (process.env.KOKORO_TTS_URL || process.env.KOKORO_BASE_URL || '').trim();
+  const kokoroPython = (process.env.KOKORO_PYTHON_PATH || '').trim();
+  if (kokoroUrl || kokoroPython) {
     return {
-      name: 'Piper TTS (Synthèse vocale locale)',
-      status: 'INFO',
-      details: 'Non détecté dans le PATH (requis pour la Phase 4). Téléchargement direct ou binaire local.'
+      name: 'Synthèse vocale (Edge TTS + Kokoro-82M)',
+      status: 'PASS',
+      details: `Edge TTS actif par défaut ; repli local Kokoro-82M configuré (${kokoroUrl ? 'HTTP' : 'Python'}).`,
     };
   }
+  return {
+    name: 'Synthèse vocale (Edge TTS + Kokoro-82M)',
+    status: 'INFO',
+    details: 'Edge TTS (msedge-tts) actif par défaut. Kokoro-82M local optionnel non configuré (KOKORO_TTS_URL / KOKORO_PYTHON_PATH).',
+  };
 }
 
 // 5. Test Port 3000
@@ -115,7 +118,7 @@ function checkPort3000() {
 }
 
 async function run() {
-  checks.push(checkPiper());
+  checks.push(checkTtsConfig());
   checks.push(await checkOllama());
   checks.push(await checkPort3000());
 

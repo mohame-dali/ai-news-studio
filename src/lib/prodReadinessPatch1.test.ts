@@ -225,9 +225,9 @@ describe("Production Readiness Patch 1 — Code & Asset Closure", () => {
     }
   });
 
-  it("5. Marks DVIDS/ECB ranker slots implemented=false and preserves legacy classic-bottom layout fallback", () => {
+  it("5. Keeps DVIDS implemented=false, marks ECB implemented=true, and preserves legacy classic-bottom layout fallback", () => {
     assert.equal(PLANNED_EXTERNAL_RANKER_PROVIDERS.dvids.implemented, false);
-    assert.equal(PLANNED_EXTERNAL_RANKER_PROVIDERS.ecb.implemented, false);
+    assert.equal(PLANNED_EXTERNAL_RANKER_PROVIDERS.ecb.implemented, true);
 
     // Legacy manuscript with neither editorialLayoutMode nor TOP_5_24H/ONE_MINUTE_BRIEF
     const legacyMode = resolveEffectiveEditorialLayoutMode({

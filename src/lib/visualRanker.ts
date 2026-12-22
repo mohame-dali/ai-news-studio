@@ -16,7 +16,10 @@
  */
 
 import { buildMediaCandidateDeduplicationKeys } from "@/lib/mediaIntelligence";
+import { isBlockedCommercialAutoDomain } from "@/lib/mediaDomainRules";
 import type { MediaCategory } from "@/types";
+
+export { isBlockedCommercialAutoDomain };
 
 export type VisualRankerTier = 1 | 2 | 3 | 4;
 
@@ -32,9 +35,9 @@ export const PLANNED_EXTERNAL_RANKER_PROVIDERS = {
     note: "Inert ranking placeholder only; live DVIDS API connector deferred post-smoke.",
   },
   ecb: {
-    implemented: false,
+    implemented: true,
     tier: 1 as VisualRankerTier,
-    note: "Inert ranking placeholder only; live ECB Data Portal API connector deferred post-smoke.",
+    note: "Live ECB Data Portal connector active via GET /api/finance/ecb and src/services/financeService.ts.",
   },
 } as const;
 
@@ -487,35 +490,6 @@ export function selectTopVisualCandidate<T extends VisualRankerCandidate>(
     context.usedAssetKeys.add(top.assetKey);
   }
   return top;
-}
-
-const BLOCKED_COMMERCIAL_AUTO_DOMAINS = [
-  "parliamentlive.tv",
-  "cgtn.com",
-  "webtv.un.org",
-  "media.un.org",
-];
-
-/**
- * Blocks domains excluded from commercial auto-ingestion (e.g. Parliament Live TV,
- * CGTN, UN Web TV) unless explicitly cleared manually by the editor.
- */
-export function isBlockedCommercialAutoDomain(
-  url?: string | null,
-  options: { manualCleared?: boolean } = {}
-): boolean {
-  if (options.manualCleared) return false;
-  const clean = String(url || "").trim().toLowerCase();
-  if (!clean) return false;
-  try {
-    const parsed = new URL(clean);
-    const host = parsed.hostname.replace(/^www\./, "");
-    return BLOCKED_COMMERCIAL_AUTO_DOMAINS.some(
-      (domain) => host === domain || host.endsWith(`.${domain}`)
-    );
-  } catch {
-    return BLOCKED_COMMERCIAL_AUTO_DOMAINS.some((domain) => clean.includes(domain));
-  }
 }
 
 /**

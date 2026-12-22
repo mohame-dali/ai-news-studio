@@ -62,6 +62,11 @@ const videoTypes = [
     description: "Piste audio de narration seule (.wav)",
   },
   {
+    name: "Piste audio MP3",
+    label: "Voix off MP3",
+    description: "Piste audio de narration compressée (.mp3, 192 kbps, -14 LUFS)",
+  },
+  {
     name: "Projet AI News Studio",
     label: "Archive de projet",
     description: "Fichier de projet complet et rééditable (.json)",
@@ -84,10 +89,20 @@ const draftTypes = [
     label: "Voix off brouillon (.wav)",
     description: "Test de rythme, prononciation et durée réelle (_BROUILLON, non certifié)",
   },
+  {
+    name: "draft-audio-mp3",
+    label: "Voix off brouillon (.mp3)",
+    description: "Compression MP3 192 kbps normalisée -14 LUFS (_BROUILLON, non certifié)",
+  },
 ];
 
 function isDraftExportType(exportType?: string): boolean {
-  return exportType === "draft-vertical" || exportType === "draft-horizontal" || exportType === "draft-audio";
+  return (
+    exportType === "draft-vertical" ||
+    exportType === "draft-horizontal" ||
+    exportType === "draft-audio" ||
+    exportType === "draft-audio-mp3"
+  );
 }
 
 const EXPORT_PHASE_LABELS: Record<NonNullable<ExportProgress["phase"]>, string> = {
@@ -378,7 +393,11 @@ export const DownloadModal: FC<Props> = ({
     setOpen(false);
   };
 
-  const downloadAudio = async (title: string, options?: { isDraft?: boolean }) => {
+  const downloadAudio = async (
+    title: string,
+    options?: { isDraft?: boolean; format?: "wav" | "mp3" }
+  ) => {
+    const format = options?.format || "wav";
     const { synced, wav } = await buildSynchronizedAudioOnlyExport(tabs, {
       voice: config?.config?.people?.default?.voice,
     });
@@ -390,18 +409,39 @@ export const DownloadModal: FC<Props> = ({
       }
     }
 
-    const url = URL.createObjectURL(wav.blob);
+    let outputBlob = wav.blob;
+    if (format === "mp3") {
+      const mp3Res = await fetch("/api/transcode/audio-mp3?bitrateKbps=192", {
+        method: "POST",
+        headers: {
+          "Content-Type": "audio/wav",
+        },
+        body: wav.blob,
+      });
+      if (!mp3Res.ok) {
+        const errJson = (await mp3Res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(
+          errJson?.error || `Échec de la conversion MP3 (HTTP ${mp3Res.status}).`
+        );
+      }
+      outputBlob = await mp3Res.blob();
+      if (outputBlob.size === 0) {
+        throw new Error("Le fichier MP3 retourné par le serveur est vide.");
+      }
+    }
+
+    const url = URL.createObjectURL(outputBlob);
     const a = document.createElement("a");
     a.href = url;
     a.download = options?.isDraft
-      ? buildDraftFilename(title || "narration-voix", "wav")
-      : `${title || "narration-voix"}.wav`;
+      ? buildDraftFilename(title || "narration-voix", format)
+      : `${title || "narration-voix"}.${format}`;
     a.click();
     URL.revokeObjectURL(url);
     message.success(
       options?.isDraft
-        ? "Piste audio brouillon téléchargée (.wav — non certifiée)"
-        : "Piste audio synchronisée téléchargée avec succès (.wav)"
+        ? `Piste audio brouillon téléchargée (.${format} — non certifiée)`
+        : `Piste audio synchronisée téléchargée avec succès (.${format})`
     );
     setOpen(false);
   };
@@ -561,12 +601,15 @@ export const DownloadModal: FC<Props> = ({
 
       // Separate non-certified Draft / Test export flow (NEVER calls /api/export/authorize)
       if (isDraftExportType(values.exportType)) {
-        if (values.exportType === "draft-audio") {
+        if (values.exportType === "draft-audio" || values.exportType === "draft-audio-mp3") {
           if (!values.audio || !values.voice) {
             message.error("Activez l'audio principal et la voix off pour exporter la piste audio brouillon.");
             return;
           }
-          await downloadAudio(values.title, { isDraft: true });
+          await downloadAudio(values.title, {
+            isDraft: true,
+            format: values.exportType === "draft-audio-mp3" ? "mp3" : "wav",
+          });
           return;
         }
 
@@ -758,7 +801,10 @@ export const DownloadModal: FC<Props> = ({
         return;
       }
 
-      if (values.exportType === "Piste audio seule" && (!values.audio || !values.voice)) {
+      if (
+        (values.exportType === "Piste audio seule" || values.exportType === "Piste audio MP3") &&
+        (!values.audio || !values.voice)
+      ) {
         message.error("Activez l'audio principal et la voix off pour exporter la piste audio.");
         return;
       }
@@ -800,8 +846,10 @@ export const DownloadModal: FC<Props> = ({
         return;
       }
 
-      if (values.exportType === "Piste audio seule") {
-        await downloadAudio(values.title);
+      if (values.exportType === "Piste audio seule" || values.exportType === "Piste audio MP3") {
+        await downloadAudio(values.title, {
+          format: values.exportType === "Piste audio MP3" ? "mp3" : "wav",
+        });
         return;
       }
 

@@ -29,6 +29,13 @@ import {
   buildGdeltD3ChartScene,
   fetchGdeltCoverageContextClient,
 } from "@/services/gdeltService";
+import {
+  buildEcbBigNumberScene,
+  buildEcbD3ChartScene,
+  fetchEcbSeriesClient,
+  inferEcbSeriesIdForBeat,
+  type EcbSeriesId,
+} from "@/services/financeService";
 import type {
   BigNumberSceneSpec,
   D3ChartSceneSpec,
@@ -318,9 +325,48 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
   );
   const [gdeltLoading, setGdeltLoading] = useState(false);
   const [gdeltWarning, setGdeltWarning] = useState<string | null>(null);
+  const [ecbSeries, setEcbSeries] = useState<EcbSeriesId>(() =>
+    inferEcbSeriesIdForBeat(segmentText || "")
+  );
+  const [ecbKind, setEcbKind] = useState<"d3-chart" | "big-number">("d3-chart");
+  const [ecbLoading, setEcbLoading] = useState(false);
+  const [ecbWarning, setEcbWarning] = useState<string | null>(null);
 
   const emit = (next?: NewsSceneSpec) => {
     onChange?.(next);
+  };
+
+  const handleLoadEcbData = async () => {
+    setEcbLoading(true);
+    setEcbWarning(null);
+    try {
+      const data = await fetchEcbSeriesClient({
+        series: ecbSeries,
+        lastNObservations: 10,
+      });
+      if (!data.ok || !data.success || data.degraded || data.values.length === 0) {
+        setEcbWarning(
+          data.error ||
+            "Aucune série BCE exploitable pour le moment (mode dégradé sans blocage)."
+        );
+        return;
+      }
+      const spec =
+        ecbKind === "big-number"
+          ? buildEcbBigNumberScene(data)
+          : buildEcbD3ChartScene(data);
+      emit(spec);
+      if (!expandedKeys.includes("scene-config")) {
+        setExpandedKeys(["scene-config"]);
+      }
+      message.success(
+        ecbKind === "big-number"
+          ? `Chiffre clé BCE (${data.seriesId}) importé.`
+          : `Courbe BCE (${data.seriesId}) importée dans la scène graphique.`
+      );
+    } finally {
+      setEcbLoading(false);
+    }
   };
 
   const handleLoadGdeltChart = async () => {
@@ -1338,6 +1384,59 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
                       type="warning"
                       showIcon
                       title={<span className="text-[11px]">{gdeltWarning}</span>}
+                      className="py-1 px-2"
+                    />
+                  )}
+                </div>
+              )}
+
+              {(value?.type === "d3-chart" || value?.type === "big-number") && (
+                <div className="p-2.5 rounded-md border border-indigo-200 dark:border-indigo-900 bg-indigo-50/60 dark:bg-indigo-950/30 space-y-2">
+                  <Flex justify="space-between" align="center" wrap="wrap" gap={6}>
+                    <span className="text-[11px] font-semibold text-indigo-800 dark:text-indigo-200 flex items-center gap-1.5">
+                      <InfoCircleOutlined /> Données macroéconomiques (BCE / ECB Data Portal)
+                    </span>
+                    <Tag color="geekblue" className="text-[10px] m-0">
+                      Source officielle BCE
+                    </Tag>
+                  </Flex>
+                  <Flex gap={6} wrap="wrap" align="center">
+                    <Select
+                      size="small"
+                      className="flex-1 min-w-[160px]"
+                      value={ecbSeries}
+                      onChange={setEcbSeries}
+                      options={[
+                        { value: "EXR", label: "Change EUR/USD (EXR)" },
+                        { value: "FM", label: "Taux directeur BCE (FM)" },
+                        { value: "ICP", label: "Inflation zone euro IPCH (ICP)" },
+                      ]}
+                    />
+                    <Select
+                      size="small"
+                      className="w-32"
+                      value={ecbKind}
+                      onChange={setEcbKind}
+                      options={[
+                        { value: "d3-chart", label: "Courbe D3" },
+                        { value: "big-number", label: "Chiffre clé" },
+                      ]}
+                    />
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      loading={ecbLoading}
+                      onClick={() => void handleLoadEcbData()}
+                    >
+                      Charger BCE
+                    </Button>
+                  </Flex>
+                  {ecbWarning && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      title={<span className="text-[11px]">{ecbWarning}</span>}
                       className="py-1 px-2"
                     />
                   )}

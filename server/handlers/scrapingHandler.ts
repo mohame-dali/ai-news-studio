@@ -1,4 +1,3 @@
-import * as cheerio from 'cheerio';
 import { JSDOM } from 'jsdom';
 import { Readability } from '@mozilla/readability';
 import Parser from 'rss-parser';
@@ -46,26 +45,33 @@ const HIDDEN_STYLE_RE = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden
  * and factual attribution.
  */
 export function extractCleanDomParagraphs(html: string): string[] {
-  const $clean = cheerio.load(html);
-  $clean(
-    'script, style, noscript, iframe, svg, nav, header, footer, aside, .ad, .ads, .advertisement, .cookie-banner, .social-share, .share-buttons, .newsletter, .subscription-box'
-  ).remove();
+  const dom = new JSDOM(html);
+  const doc = dom.window.document;
+  for (const el of Array.from(
+    doc.querySelectorAll(
+      'script, style, noscript, iframe, svg, nav, header, footer, aside, .ad, .ads, .advertisement, .cookie-banner, .social-share, .share-buttons, .newsletter, .subscription-box'
+    )
+  )) {
+    el.remove();
+  }
 
   // Strip explicitly hidden DOM nodes without removing valid visible elements
   // (e.g., aria-hidden="false" or style="display: block").
-  $clean('[hidden]').remove();
-  $clean('[aria-hidden]').each((_, el) => {
-    const val = ($clean(el).attr('aria-hidden') || '').trim().toLowerCase();
+  for (const el of Array.from(doc.querySelectorAll('[hidden]'))) {
+    el.remove();
+  }
+  for (const el of Array.from(doc.querySelectorAll('[aria-hidden]'))) {
+    const val = (el.getAttribute('aria-hidden') || '').trim().toLowerCase();
     if (val === 'true') {
-      $clean(el).remove();
+      el.remove();
     }
-  });
-  $clean('[style]').each((_, el) => {
-    const styleAttr = $clean(el).attr('style') || '';
+  }
+  for (const el of Array.from(doc.querySelectorAll('[style]'))) {
+    const styleAttr = el.getAttribute('style') || '';
     if (HIDDEN_STYLE_RE.test(styleAttr)) {
-      $clean(el).remove();
+      el.remove();
     }
-  });
+  }
 
   const domParagraphs: string[] = [];
   const isBoilerplate = (text: string) => {
@@ -93,16 +99,17 @@ export function extractCleanDomParagraphs(html: string): string[] {
   ];
 
   for (const selector of articleContainers) {
-    if ($clean(selector).length > 0) {
-      $clean(selector)
-        .find('p')
-        .each((_, el) => {
-          const rawText = $clean(el).text().replace(/\s+/g, ' ').trim();
+    const containers = Array.from(doc.querySelectorAll(selector));
+    if (containers.length > 0) {
+      for (const container of containers) {
+        for (const el of Array.from(container.querySelectorAll('p'))) {
+          const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
           const text = stripPrHype(rawText);
           if (text.length > 25 && !isBoilerplate(text) && !domParagraphs.includes(text)) {
             domParagraphs.push(text);
           }
-        });
+        }
+      }
       if (domParagraphs.join('\n\n').length >= 200) break;
     }
   }
@@ -2119,22 +2126,27 @@ export async function handleScrapingRequest(
       }
 
       const html = response.text();
-      const $ = cheerio.load(html);
+      const pageDom = new JSDOM(html, { url: targetUrl });
+      const pageDoc = pageDom.window.document;
+      const getAttr = (sel: string, attr: string): string | undefined =>
+        pageDoc.querySelector(sel)?.getAttribute(attr) || undefined;
+      const getText = (sel: string): string =>
+        (pageDoc.querySelector(sel)?.textContent || '').trim();
 
       let title =
-        $('meta[property="og:title"]').attr('content') ||
-        $('meta[name="twitter:title"]').attr('content') ||
-        $('h1').first().text() ||
-        $('title').text() ||
+        getAttr('meta[property="og:title"]', 'content') ||
+        getAttr('meta[name="twitter:title"]', 'content') ||
+        getText('h1') ||
+        getText('title') ||
         '';
       title = title.replace(/\s+/g, ' ').trim();
 
       let image =
-        $('meta[property="og:image"]').attr('content') ||
-        $('meta[name="twitter:image"]').attr('content') ||
-        $('meta[property="og:image:url"]').attr('content') ||
-        $('article img').first().attr('src') ||
-        $('main img').first().attr('src');
+        getAttr('meta[property="og:image"]', 'content') ||
+        getAttr('meta[name="twitter:image"]', 'content') ||
+        getAttr('meta[property="og:image:url"]', 'content') ||
+        getAttr('article img', 'src') ||
+        getAttr('main img', 'src');
 
       if (image && !image.startsWith('http://') && !image.startsWith('https://')) {
         try {
@@ -2145,28 +2157,28 @@ export async function handleScrapingRequest(
       }
 
       const publisher =
-        $('meta[property="og:site_name"]').attr('content') ||
-        $('meta[name="application-name"]').attr('content') ||
+        getAttr('meta[property="og:site_name"]', 'content') ||
+        getAttr('meta[name="application-name"]', 'content') ||
         parsedTarget.hostname.replace(/^www\./, '');
 
       let author: string | undefined =
-        $('meta[name="author"]').attr('content') ||
-        $('meta[property="article:author"]').attr('content') ||
-        $('[rel="author"]').first().text().trim() ||
-        $('.author, .byline').first().text().trim() ||
+        getAttr('meta[name="author"]', 'content') ||
+        getAttr('meta[property="article:author"]', 'content') ||
+        getText('[rel="author"]') ||
+        getText('.author, .byline') ||
         undefined;
 
       const pubdate =
-        $('meta[property="article:published_time"]').attr('content') ||
-        $('meta[name="publish-date"]').attr('content') ||
-        $('time').first().attr('datetime') ||
-        $('time').first().text().trim() ||
+        getAttr('meta[property="article:published_time"]', 'content') ||
+        getAttr('meta[name="publish-date"]', 'content') ||
+        getAttr('time', 'datetime') ||
+        getText('time') ||
         new Date().toISOString();
 
       const metaFallbackDescription = (
-        $('meta[property="og:description"]').attr('content') ||
-        $('meta[name="description"]').attr('content') ||
-        $('meta[name="twitter:description"]').attr('content') ||
+        getAttr('meta[property="og:description"]', 'content') ||
+        getAttr('meta[name="description"]', 'content') ||
+        getAttr('meta[name="twitter:description"]', 'content') ||
         ''
       )
         .replace(/\s+/g, ' ')
@@ -2201,10 +2213,9 @@ export async function handleScrapingRequest(
 
           let rParagraphs: string[] = [];
           if (article.content) {
-            const $art = cheerio.load(article.content);
-            rParagraphs = $art('p')
-              .map((_, el) => $art(el).text().replace(/\s+/g, ' ').trim())
-              .get()
+            const artDom = new JSDOM(article.content);
+            rParagraphs = Array.from(artDom.window.document.querySelectorAll('p'))
+              .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
               .filter(
                 (p) =>
                   p.length > 25 &&
@@ -2254,15 +2265,17 @@ export async function handleScrapingRequest(
           }
         };
 
-        $('script[type="application/ld+json"]').each((_, el) => {
-          const rawJson = $(el).html();
-          if (!rawJson) return;
+        for (const el of Array.from(
+          pageDoc.querySelectorAll('script[type="application/ld+json"]')
+        )) {
+          const rawJson = el.innerHTML;
+          if (!rawJson) continue;
           try {
             collectJsonLdText(JSON.parse(rawJson));
           } catch {
             // ignore malformed JSON-LD blocks
           }
-        });
+        }
 
         const jsonLdCombined = Array.from(new Set(jsonLdTexts))
           .map((t) => stripPrHype(t))
@@ -2307,9 +2320,9 @@ export async function handleScrapingRequest(
       }
 
       const contentTierMeta =
-        $('meta[property="article:content_tier"]').attr('content') ||
-        $('meta[name="article:content_tier"]').attr('content') ||
-        $('meta[name="paywall"]').attr('content') ||
+        getAttr('meta[property="article:content_tier"]', 'content') ||
+        getAttr('meta[name="article:content_tier"]', 'content') ||
+        getAttr('meta[name="paywall"]', 'content') ||
         null;
 
       let isAccessibleForFree: boolean | null = null;
@@ -2327,15 +2340,17 @@ export async function handleScrapingRequest(
           inspectAccessibleForFree(obj['@graph']);
         }
       };
-      $('script[type="application/ld+json"]').each((_, el) => {
-        const rawJson = $(el).html();
-        if (!rawJson) return;
+      for (const el of Array.from(
+        pageDoc.querySelectorAll('script[type="application/ld+json"]')
+      )) {
+        const rawJson = el.innerHTML;
+        if (!rawJson) continue;
         try {
           inspectAccessibleForFree(JSON.parse(rawJson));
         } catch {
           // ignore malformed JSON-LD blocks
         }
-      });
+      }
 
       const localPaywallCheck = detectPaywallSignals({
         status: response.status,
@@ -2506,8 +2521,10 @@ export async function handleScrapingRequest(
           '';
         let cleanContent = rawContent;
         if (typeof cleanContent === 'string' && cleanContent.includes('<')) {
-          const $clean = cheerio.load(cleanContent);
-          cleanContent = $clean.text().replace(/\s+/g, ' ').trim();
+          const cleanDom = new JSDOM(cleanContent);
+          cleanContent = (cleanDom.window.document.body?.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim();
         }
 
         let image: string | undefined = undefined;

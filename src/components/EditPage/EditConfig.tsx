@@ -1,5 +1,24 @@
 import React, { FC, useEffect, useState } from "react";
-import { Alert, Button, Card, Flex, Input, List, Modal, Select, Tabs, Tag, Typography, message } from "antd";
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Collapse,
+  Flex,
+  Input,
+  InputNumber,
+  List,
+  Modal,
+  Row,
+  Select,
+  Slider,
+  Switch,
+  Tabs,
+  Tag,
+  Typography,
+  message,
+} from "antd";
 import { BgColorsOutlined, CheckCircleOutlined, EyeOutlined, LayoutOutlined, SaveOutlined, SoundOutlined } from "@ant-design/icons";
 import { appConfigSchema, Config, EditorialLayoutMode } from "@/types";
 import { useGlobalState } from "@/state/globalState";
@@ -384,6 +403,266 @@ export const EditConfig: FC = () => {
                     }))}
                   />
                 </div>
+
+                <Collapse
+                  size="small"
+                  items={[
+                    {
+                      key: "branding",
+                      label: "Identité visuelle, couleurs & logo",
+                      children: (
+                        <Row gutter={[10, 10]}>
+                          {(() => {
+                            const fallbackColors = {
+                              text: { text: "#0D0D09", background: "#FDFAF3" },
+                              progress: {
+                                active: { background: "#FF2944", text: "#FFFFFF" },
+                                inactive: { background: "#E5E7EB", text: "#111827" },
+                              },
+                              map: { marker: "#FF2944" },
+                              fotoCredits: { text: "#FFFFFF", icon: "#FFFFFF" },
+                            };
+                            const currentColors = config?.config?.player?.colors || fallbackColors;
+                            const updateColors = (
+                              nextColors: typeof currentColors
+                            ) => {
+                              if (!config?.config) return;
+                              persistUpdatedConfig({
+                                ...config.config,
+                                player: {
+                                  ...config.config.player,
+                                  colors: nextColors,
+                                },
+                              });
+                            };
+                            return (
+                              <>
+                                <Col xs={24} sm={12}>
+                                  <div className="text-[11px] font-medium mb-1">Couleur texte sous-titres</div>
+                                  <Input
+                                    size="small"
+                                    value={currentColors.text.text}
+                                    onChange={(e) =>
+                                      updateColors({
+                                        ...currentColors,
+                                        text: { ...currentColors.text, text: e.target.value },
+                                      })
+                                    }
+                                  />
+                                </Col>
+                                <Col xs={24} sm={12}>
+                                  <div className="text-[11px] font-medium mb-1">Fond sous-titres</div>
+                                  <Input
+                                    size="small"
+                                    value={currentColors.text.background}
+                                    onChange={(e) =>
+                                      updateColors({
+                                        ...currentColors,
+                                        text: { ...currentColors.text, background: e.target.value },
+                                      })
+                                    }
+                                  />
+                                </Col>
+                                <Col xs={24} sm={12}>
+                                  <div className="text-[11px] font-medium mb-1">Couleur barre active</div>
+                                  <Input
+                                    size="small"
+                                    value={currentColors.progress.active.background}
+                                    onChange={(e) =>
+                                      updateColors({
+                                        ...currentColors,
+                                        progress: {
+                                          ...currentColors.progress,
+                                          active: {
+                                            ...currentColors.progress.active,
+                                            background: e.target.value,
+                                          },
+                                        },
+                                      })
+                                    }
+                                  />
+                                </Col>
+                                <Col xs={24} sm={12}>
+                                  <div className="text-[11px] font-medium mb-1">Couleur marqueur carte</div>
+                                  <Input
+                                    size="small"
+                                    value={currentColors.map.marker}
+                                    onChange={(e) =>
+                                      updateColors({
+                                        ...currentColors,
+                                        map: { marker: e.target.value },
+                                      })
+                                    }
+                                  />
+                                </Col>
+                              </>
+                            );
+                          })()}
+                          <Col xs={24}>
+                            <div className="text-[11px] font-medium mb-1">URL / chemin du logo chaîne (channelLogoUrl)</div>
+                            <Input
+                              size="small"
+                              value={config?.config?.player?.channelLogoUrl || config?.config?.player?.logo || ""}
+                              placeholder="/brand_assets/vs-logo.svg"
+                              onChange={(e) => {
+                                if (!config?.config) return;
+                                persistUpdatedConfig({
+                                  ...config.config,
+                                  player: {
+                                    ...config.config.player,
+                                    channelLogoUrl: e.target.value || undefined,
+                                  },
+                                });
+                              }}
+                            />
+                          </Col>
+                        </Row>
+                      ),
+                    },
+                    {
+                      key: "audio-timing",
+                      label: "Audio, musique de fond & rythme",
+                      children: (
+                        <Row gutter={[10, 10]}>
+                          <Col xs={24}>
+                            <div className="text-[11px] font-medium mb-1">
+                              Volume musique de fond :{" "}
+                              {Math.round((config?.config?.player?.backgroundMusicVolume ?? 0.14) * 100)}%
+                            </div>
+                            <Slider
+                              min={0}
+                              max={0.6}
+                              step={0.02}
+                              value={config?.config?.player?.backgroundMusicVolume ?? 0.14}
+                              onChange={(val) => {
+                                if (!config?.config) return;
+                                persistUpdatedConfig({
+                                  ...config.config,
+                                  player: {
+                                    ...config.config.player,
+                                    backgroundMusicVolume: val,
+                                  },
+                                });
+                              }}
+                            />
+                          </Col>
+                          <Col xs={12}>
+                            <div className="text-[11px] font-medium mb-1">Pause inter-segment (s)</div>
+                            <InputNumber
+                              size="small"
+                              min={0}
+                              max={3}
+                              step={0.1}
+                              className="w-full"
+                              value={config?.config?.audio?.segment_pause ?? 0.35}
+                              onChange={(val) => {
+                                if (!config?.config || typeof val !== "number") return;
+                                persistUpdatedConfig({
+                                  ...config.config,
+                                  audio: {
+                                    ...config.config.audio,
+                                    segment_pause: val,
+                                  },
+                                });
+                              }}
+                            />
+                          </Col>
+                          <Col xs={12}>
+                            <div className="text-[11px] font-medium mb-1">Silence synchro (s)</div>
+                            <InputNumber
+                              size="small"
+                              min={0}
+                              max={2}
+                              step={0.05}
+                              className="w-full"
+                              value={config?.config?.audio?.sync_silence ?? 0.2}
+                              onChange={(val) => {
+                                if (!config?.config || typeof val !== "number") return;
+                                persistUpdatedConfig({
+                                  ...config.config,
+                                  audio: {
+                                    ...config.config.audio,
+                                    sync_silence: val,
+                                  },
+                                });
+                              }}
+                            />
+                          </Col>
+                        </Row>
+                      ),
+                    },
+                    {
+                      key: "export-defaults",
+                      label: "Préférences d’export par défaut",
+                      children: (
+                        <Row gutter={[10, 10]} align="middle">
+                          <Col xs={24} sm={12}>
+                            <div className="text-[11px] font-medium mb-1">Format par défaut</div>
+                            <Select
+                              size="small"
+                              className="w-full"
+                              value={config?.config?.exportDefaults?.exportType || "Vertical"}
+                              onChange={(exportType) => {
+                                if (!config?.config) return;
+                                persistUpdatedConfig({
+                                  ...config.config,
+                                  exportDefaults: {
+                                    ...config.config.exportDefaults,
+                                    exportType,
+                                  },
+                                });
+                              }}
+                              options={[
+                                { value: "Vertical", label: "Vertical (9:16)" },
+                                { value: "Horizontal", label: "Horizontal (16:9)" },
+                                { value: "Piste audio seule", label: "Audio WAV" },
+                                { value: "Piste audio MP3", label: "Audio MP3" },
+                              ]}
+                            />
+                          </Col>
+                          <Col xs={24} sm={12}>
+                            <Flex gap={12} wrap="wrap" className="pt-3">
+                              <label className="text-[11px] flex items-center gap-1.5">
+                                <Switch
+                                  size="small"
+                                  checked={config?.config?.exportDefaults?.logo ?? true}
+                                  onChange={(logo) => {
+                                    if (!config?.config) return;
+                                    persistUpdatedConfig({
+                                      ...config.config,
+                                      exportDefaults: {
+                                        ...config.config.exportDefaults,
+                                        logo,
+                                      },
+                                    });
+                                  }}
+                                />
+                                Logo
+                              </label>
+                              <label className="text-[11px] flex items-center gap-1.5">
+                                <Switch
+                                  size="small"
+                                  checked={config?.config?.exportDefaults?.music ?? true}
+                                  onChange={(music) => {
+                                    if (!config?.config) return;
+                                    persistUpdatedConfig({
+                                      ...config.config,
+                                      exportDefaults: {
+                                        ...config.config.exportDefaults,
+                                        music,
+                                      },
+                                    });
+                                  }}
+                                />
+                                Musique
+                              </label>
+                            </Flex>
+                          </Col>
+                        </Row>
+                      ),
+                    },
+                  ]}
+                />
 
                 <Typography.Paragraph type="secondary" className="text-xs">
                   {fr.config.description}

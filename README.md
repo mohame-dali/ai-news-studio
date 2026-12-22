@@ -20,14 +20,14 @@ It fetches article content from news sources (Web URLs, Reuters, AP, or direct c
   - Media asset editor:
     - **Image**: crop and focal hotspot positioning via `react-image-crop`
     - **Video**: trim duration start / end timecodes and preview
-    - **Map**: latitude/longitude coordinates with interactive tile preview
+    - **Map**: latitude/longitude coordinates with interactive offline vector map preview (click/drag marker)
   - Voiceover manuscript line editor with pronunciation bracket hints.
   - Custom audio voice recorder per segment.
   - Brand theme & JSON configuration editor with asset library viewer.
 - **Export & Download**:
   - Vertical video format (1080x1920) for 9:16 mobile feeds.
   - Horizontal video format (1920x1080) for 16:9 displays.
-  - Narration sound-only audio track (.wav / .mp3).
+  - Narration sound-only audio track (.wav and FFmpeg-encoded .mp3, 192 kbps, -14 LUFS).
   - Videofy Project JSON archive for full workflow preservation.
 
 ## Development & Lancement Windows
@@ -37,7 +37,7 @@ It fetches article content from news sources (Web URLs, Reuters, AP, or direct c
 # Installation des dépendances
 npm install
 
-# Diagnostic d'environnement (FFmpeg, Ollama, Piper, Node)
+# Diagnostic d'environnement (FFmpeg, Ollama, Edge TTS / Kokoro-82M, Node)
 npm run check:env
 
 # Démarrer le serveur de développement sur http://localhost:3000

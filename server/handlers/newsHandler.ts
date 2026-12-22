@@ -1,4 +1,4 @@
-import * as cheerio from 'cheerio';
+import { JSDOM } from 'jsdom';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { loadEnvFiles } from '../env.ts';
@@ -336,25 +336,34 @@ export function sanitizeArticleHtmlToText(rawHtmlOrText?: string | null): string
     .replace(/[\u200B-\u200D\uFEFF\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
 
   if (/<[a-z!/][^>]*>/i.test(cleanedSource)) {
-    const $ = cheerio.load(cleanedSource);
-    $(
-      'script, style, noscript, template, iframe, svg, object, embed, canvas, audio, video, [hidden], [aria-hidden="true"]'
-    ).remove();
+    const dom = new JSDOM(cleanedSource);
+    const doc = dom.window.document;
+    for (const el of Array.from(
+      doc.querySelectorAll(
+        'script, style, noscript, template, iframe, svg, object, embed, canvas, audio, video, [hidden], [aria-hidden="true"]'
+      )
+    )) {
+      el.remove();
+    }
 
-    $('[style]').each((_idx, el) => {
-      const style = ($(el).attr('style') || '').toLowerCase();
+    for (const el of Array.from(doc.querySelectorAll('[style]'))) {
+      const style = (el.getAttribute('style') || '').toLowerCase();
       if (
         /display\s*:\s*none/.test(style) ||
         /visibility\s*:\s*hidden/.test(style) ||
         /opacity\s*:\s*0(?:\.0+)?(?:\s*;|$)/.test(style) ||
         /font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*;|$)/.test(style)
       ) {
-        $(el).remove();
+        el.remove();
       }
-    });
+    }
 
-    $('p, div, br, li, h1, h2, h3, h4, h5, h6, blockquote').after('\n');
-    cleanedSource = $.root().text();
+    for (const el of Array.from(
+      doc.querySelectorAll('p, div, br, li, h1, h2, h3, h4, h5, h6, blockquote')
+    )) {
+      el.after(doc.createTextNode('\n'));
+    }
+    cleanedSource = doc.documentElement?.textContent || doc.body?.textContent || '';
   }
 
   return cleanedSource
