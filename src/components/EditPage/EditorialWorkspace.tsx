@@ -72,6 +72,11 @@ import {
   evaluateScriptGenerationReadiness,
   hasValidStoryScript,
 } from "@/lib/editorialGate";
+import {
+  evaluateStoryFactualTraceabilityGate,
+  FIVE_WAY_EPISTEMIC_LABELS_FR,
+  type FiveWayEpistemicCategory,
+} from "@/lib/factualTraceability";
 import { estimateEditionDurationSummary } from "@/lib/exportBlockers";
 import { evaluateSegmentMediaRights } from "@/lib/renderedMedia";
 import { computeEditionVisualSummary } from "@/lib/editorialVisualControl";
@@ -133,6 +138,22 @@ const statusConfig: Record<
   corrections_required: { label: fr.editorial.status.corrections_required, color: "red", badgeStatus: "error" },
   approved: { label: fr.editorial.status.approved, color: "green", badgeStatus: "success" },
 };
+
+const EPISTEMIC_CATEGORY_COLORS: Record<FiveWayEpistemicCategory, string> = {
+  explicit_source_fact: "success",
+  source_derived_summary: "blue",
+  editorial_interpretation: "purple",
+  generated_or_inferred: "gold",
+  unverified: "error",
+};
+
+const EPISTEMIC_CATEGORY_ORDER: FiveWayEpistemicCategory[] = [
+  "explicit_source_fact",
+  "source_derived_summary",
+  "editorial_interpretation",
+  "generated_or_inferred",
+  "unverified",
+];
 
 export const EditorialWorkspace: FC<Props> = ({
   tab,
@@ -368,17 +389,25 @@ export const EditorialWorkspace: FC<Props> = ({
     return evaluateScriptGenerationReadiness(tab);
   }, [tab]);
 
+  const factualGate = useMemo(() => {
+    return evaluateStoryFactualTraceabilityGate(tab);
+  }, [tab]);
+
   const hasYoutubeDossier = Boolean(tab.youtubeDossier);
   const researchBlocksApproval =
     (hasYoutubeDossier && !researchReadiness.canGenerate) ||
     (Boolean(tab.scriptProvenance) && !researchReadiness.provenanceMatchesCurrentSources);
+  const factualBlocksApproval = factualGate.hasBlockingUnverifiedClaims;
 
   const approvalDisabledReason = !hasValidScript
     ? "Ajoutez au moins une séquence de narration non vide avant de valider ce sujet."
     : researchBlocksApproval
       ? researchReadiness.blockingReasons[0] ||
         "Le dossier de recherche (RSS + YouTube) doit être résolu et à jour avant validation."
-      : undefined;
+      : factualBlocksApproval
+        ? factualGate.blockingReasons[0] ||
+          "Des affirmations factuelles non vérifiées ou contestées bloquent la validation éditoriale."
+        : undefined;
 
   const pendingMediaSummary = useMemo(() => {
     let pendingAiCount = 0;
@@ -442,6 +471,13 @@ export const EditorialWorkspace: FC<Props> = ({
   const handleConfirmApproval = () => {
     if (!hasValidScript) {
       message.error("Ce sujet ne contient aucun script valide à certifier.");
+      return;
+    }
+    if (factualBlocksApproval) {
+      message.error(
+        factualGate.blockingReasons[0] ||
+          "Validation impossible : corrigez ou sourcez les affirmations non vérifiées avant de certifier."
+      );
       return;
     }
     // Capture the current script snapshot when approving this story
@@ -631,7 +667,7 @@ export const EditorialWorkspace: FC<Props> = ({
                 size="small"
                 type="primary"
                 data-editorial-approve-btn="true"
-                disabled={!hasValidScript || researchBlocksApproval}
+                disabled={!hasValidScript || researchBlocksApproval || factualBlocksApproval}
                 className="bg-emerald-600 hover:bg-emerald-500 font-semibold"
                 icon={<SafetyCertificateOutlined />}
                 onClick={() => setShowApprovalModal(true)}
@@ -670,6 +706,26 @@ export const EditorialWorkspace: FC<Props> = ({
                 <Text type="secondary" className="text-[11px]">
                   ({durSummary.totalWords} mots)
                 </Text>
+                <Tag
+                  color={factualGate.hasBlockingUnverifiedClaims ? "error" : "success"}
+                  className="!mr-0 text-[11px] font-medium cursor-pointer"
+                  data-testid="factual-traceability-badge"
+                  onClick={() => setShowVerificationModal(true)}
+                >
+                  {factualGate.hasBlockingUnverifiedClaims
+                    ? `Traçabilité : ${factualGate.blockingReasons.length} blocage(s)`
+                    : `Traçabilité : ${factualGate.report.scenes.length} scène(s) analysée(s)`}
+                </Tag>
+                {factualGate.missingAttributionSceneIndices.length > 0 && (
+                  <Tag
+                    color="warning"
+                    className="!mr-0 text-[11px] cursor-pointer"
+                    onClick={() => setShowVerificationModal(true)}
+                  >
+                    Attribution explicite manquante :{" "}
+                    {factualGate.missingAttributionSceneIndices.map((i) => `#${i + 1}`).join(", ")}
+                  </Tag>
+                )}
               </Flex>
             </Flex>
             {durSummary.shortfallWarning && (
@@ -1706,6 +1762,138 @@ export const EditorialWorkspace: FC<Props> = ({
             )}
           </div>
 
+          {/* Cycle 6 — 5-Way Factual Traceability & Epistemic Classification */}
+          <div
+            className="p-3 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-700 rounded-lg space-y-2.5 text-xs"
+            data-testid="factual-traceability-panel"
+          >
+            <Flex justify="space-between" align="center" wrap="wrap" gap="small">
+              <Text strong className="text-xs uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                Traçabilité factuelle (5 catégories épistémiques)
+              </Text>
+              <Tag
+                color={factualGate.hasBlockingUnverifiedClaims ? "error" : "success"}
+                className="!mr-0 text-[11px] font-semibold"
+              >
+                {factualGate.hasBlockingUnverifiedClaims
+                  ? `${factualGate.blockingReasons.length} blocage(s) éditorial(aux)`
+                  : "Aucun blocage factuel critique"}
+              </Tag>
+            </Flex>
+
+            <Flex gap={6} wrap="wrap">
+              {EPISTEMIC_CATEGORY_ORDER.map((cat) => (
+                <Tag
+                  key={cat}
+                  color={EPISTEMIC_CATEGORY_COLORS[cat]}
+                  className="!mr-0 text-[11px]"
+                  data-testid={`epistemic-count-${cat}`}
+                >
+                  {FIVE_WAY_EPISTEMIC_LABELS_FR[cat]} : {factualGate.report.epistemicCounts[cat]}
+                </Tag>
+              ))}
+            </Flex>
+
+            {factualGate.blockingReasons.length > 0 && (
+              <Alert
+                type="error"
+                showIcon
+                className="text-xs"
+                title="Blocages factuels empêchant la validation et l'export certifié"
+                description={
+                  <ul className="list-disc list-inside mb-0 space-y-0.5">
+                    {factualGate.blockingReasons.map((reason, idx) => (
+                      <li key={`ft-block-${idx}`}>{reason}</li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
+
+            {factualGate.warnings.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                className="text-xs"
+                title="Avertissements de traçabilité (non bloquants)"
+                description={
+                  <ul className="list-disc list-inside mb-0 space-y-0.5">
+                    {factualGate.warnings.map((warn, idx) => (
+                      <li key={`ft-warn-${idx}`}>{warn}</li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
+
+            <div className="space-y-2 max-h-[260px] overflow-y-auto">
+              {factualGate.report.scenes.map((scene) => (
+                <div
+                  key={`ft-scene-${scene.sceneId}-${scene.segmentIndex}`}
+                  className="p-2 rounded border border-gray-200 dark:border-gray-700 bg-slate-50/70 dark:bg-gray-800/50 space-y-1 text-[11px]"
+                >
+                  <Flex justify="space-between" align="center" wrap="wrap" gap={4}>
+                    <Space size={4} wrap>
+                      <Text strong>Scène #{scene.segmentIndex + 1} · {scene.segmentTitle}</Text>
+                      <Tag
+                        color={EPISTEMIC_CATEGORY_COLORS[scene.epistemicCategory]}
+                        className="!mr-0 text-[10px]"
+                      >
+                        {scene.epistemicLabelFr}
+                      </Tag>
+                      {!scene.hasExplicitSceneAttribution && (
+                        <Tag color="warning" className="!mr-0 text-[10px]">
+                          Sans sourceIds/sourceFactIds explicites
+                        </Tag>
+                      )}
+                    </Space>
+                    <Text type="secondary" className="text-[10px]">
+                      {scene.attributionLabel}
+                    </Text>
+                  </Flex>
+                  {scene.originalSourceUrl && (
+                    <div className="truncate">
+                      <span className="text-gray-500">Source : </span>
+                      <a
+                        href={scene.originalSourceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-blue-600 hover:underline"
+                      >
+                        {scene.originalSourceUrl}
+                      </a>
+                    </div>
+                  )}
+                  {scene.relevantSourceText && (
+                    <div className="text-gray-700 dark:text-gray-300 italic line-clamp-2">
+                      « {scene.relevantSourceText} »
+                    </div>
+                  )}
+                  <Flex gap={4} wrap="wrap">
+                    {scene.numericalValues.map((n, ni) => (
+                      <Tag
+                        key={`fn-${scene.segmentIndex}-${ni}`}
+                        color={n.groundedInSource ? "success" : "error"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        Chiffre : {n.value} {n.groundedInSource ? "✓" : "(non corroboré)"}
+                      </Tag>
+                    ))}
+                    {scene.dates.map((d, di) => (
+                      <Tag
+                        key={`fd-${scene.segmentIndex}-${di}`}
+                        color={d.groundedInSource ? "success" : "error"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        Date : {d.value} {d.groundedInSource ? "✓" : "(non corroborée)"}
+                      </Tag>
+                    ))}
+                  </Flex>
+                </div>
+              ))}
+            </div>
+          </div>
+
           <div className="space-y-2.5 max-h-[360px] overflow-y-auto">
             {verificationReport.alerts.length === 0 ? (
               <div className="p-6 text-center text-gray-500">
@@ -1765,6 +1953,21 @@ export const EditorialWorkspace: FC<Props> = ({
             description={fr.editorial.approvalModalDesc}
             showIcon
           />
+
+          {factualGate.hasBlockingUnverifiedClaims && (
+            <Alert
+              type="error"
+              showIcon
+              title="Validation bloquée : affirmations non vérifiées ou contestées"
+              description={
+                <ul className="list-disc list-inside text-xs mb-0 space-y-0.5">
+                  {factualGate.blockingReasons.map((r, i) => (
+                    <li key={`app-ft-b-${i}`}>{r}</li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
 
           {verificationReport.totalAlerts > 0 && (
             <div className="rounded-xl border border-amber-300 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/30 p-3.5 shadow-xs">

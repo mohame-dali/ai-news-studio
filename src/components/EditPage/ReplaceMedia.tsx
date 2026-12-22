@@ -1155,38 +1155,39 @@ export const ReplaceMedia: React.FC<Props> = ({
             </Flex>
           </Flex>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] text-gray-700 dark:text-gray-300">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] text-gray-700 dark:text-gray-300" data-testid="media-ten-field-provenance">
             <div>
-              <span className="text-gray-500 block">Fournisseur / Source :</span>
-              {currentProvenance?.sourceUrl ? (
+              <span className="text-gray-500 block">1. URL originale :</span>
+              {currentProvenance?.tenFieldRecord?.originalUrl || currentProvenance?.sourceUrl ? (
                 <a
-                  href={currentProvenance.sourceUrl}
+                  href={currentProvenance?.tenFieldRecord?.originalUrl || currentProvenance?.sourceUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="font-semibold text-blue-600 hover:underline"
+                  className="font-semibold text-blue-600 hover:underline truncate block"
+                  title={currentProvenance?.tenFieldRecord?.originalUrl || currentProvenance?.sourceUrl}
                 >
-                  {currentProvenance.source || currentProvenance.providerLabel}
+                  {currentProvenance?.tenFieldRecord?.originalUrl || currentProvenance?.sourceUrl}
                 </a>
               ) : (
-                <span className="font-semibold">
-                  {currentProvenance?.source || currentMedia.source || "Non renseignée"}
+                <span className="font-semibold text-amber-600 dark:text-amber-400">
+                  Non renseignée
                 </span>
               )}
             </div>
             <div>
-              <span className="text-gray-500 block">Auteur / Crédit :</span>
-              <span className="font-semibold truncate block" title={currentMedia.byline}>
-                {currentProvenance?.author || "Non renseigné"}
-              </span>
-            </div>
-            <div>
-              <span className="text-gray-500 block">Localisation :</span>
+              <span className="text-gray-500 block">2. Plateforme source :</span>
               <span className="font-semibold">
-                {currentProvenance?.locationHint || "Non renseignée"}
+                {currentProvenance?.tenFieldRecord?.sourcePlatform || currentProvenance?.source || currentMedia.source || "Non renseignée"}
               </span>
             </div>
             <div>
-              <span className="text-gray-500 block">Licence d&apos;exploitation :</span>
+              <span className="text-gray-500 block">3. Créateur / Auteur :</span>
+              <span className="font-semibold truncate block" title={currentMedia.byline}>
+                {currentProvenance?.tenFieldRecord?.creator || currentProvenance?.author || "Non renseigné"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">4. Licence d&apos;exploitation :</span>
               {currentLicenseKnown && currentMedia.licenseUrl ? (
                 <a
                   href={currentMedia.licenseUrl}
@@ -1204,9 +1205,69 @@ export const ReplaceMedia: React.FC<Props> = ({
                       : "text-red-600 dark:text-red-400"
                   }`}
                 >
-                  {currentMedia.license || "Non renseignée"}
+                  {currentProvenance?.tenFieldRecord?.license || currentMedia.license || "Licence manquante / inconnue"}
                 </span>
               )}
+            </div>
+            <div>
+              <span className="text-gray-500 block">5. Conditions d&apos;attribution :</span>
+              <span className="font-semibold truncate block" title={currentProvenance?.tenFieldRecord?.attributionRequirements.text || currentProvenance?.attribution || undefined}>
+                {currentProvenance?.tenFieldRecord?.attributionRequirements.required
+                  ? `Requise${currentProvenance.tenFieldRecord.attributionRequirements.text ? ` · ${currentProvenance.tenFieldRecord.attributionRequirements.text}` : ""}`
+                  : "Non requise"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">6. Date de récupération :</span>
+              <span className="font-semibold">
+                {currentProvenance?.tenFieldRecord?.retrievedAt || currentProvenance?.retrievedAt || "Non renseignée"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">7. Nom de fichier d&apos;origine :</span>
+              <span className="font-semibold truncate block" title={currentProvenance?.tenFieldRecord?.originalFilename || undefined}>
+                {currentProvenance?.tenFieldRecord?.originalFilename || "Non renseigné"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">8. Emplacement local :</span>
+              <span className="font-semibold truncate block" title={currentProvenance?.tenFieldRecord?.localAssetLocation || undefined}>
+                {currentProvenance?.tenFieldRecord?.localAssetLocation || "Distant uniquement"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">9. Type de média :</span>
+              <span className="font-semibold">
+                {currentProvenance?.tenFieldRecord?.mediaType === "entity_vault"
+                  ? "Entity Vault (SVG)"
+                  : currentProvenance?.tenFieldRecord?.mediaType === "ai_reconstruction"
+                    ? "Reconstitution IA"
+                    : currentProvenance?.tenFieldRecord?.mediaType === "map"
+                      ? "Carte vectorielle"
+                      : currentProvenance?.tenFieldRecord?.mediaType === "video"
+                        ? "Vidéo"
+                        : "Image"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">10. Usage éditorial :</span>
+              <span
+                className={`font-semibold ${
+                  currentProvenance?.tenFieldRecord?.editorialUsage.blocksExport
+                    ? "text-red-600 dark:text-red-400"
+                    : "text-emerald-700 dark:text-emerald-400"
+                }`}
+              >
+                {currentProvenance?.tenFieldRecord?.editorialUsage.blocksExport
+                  ? "Bloque l'export certifié"
+                  : "Autorisé"}
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-500 block">Localisation :</span>
+              <span className="font-semibold">
+                {currentProvenance?.locationHint || "Non renseignée"}
+              </span>
             </div>
             <div>
               <span className="text-gray-500 block">Date publication / capture :</span>
@@ -1214,12 +1275,6 @@ export const ReplaceMedia: React.FC<Props> = ({
                 {currentProvenance?.capturedAt ||
                   currentProvenance?.publishedAt ||
                   "Non renseignée"}
-              </span>
-            </div>
-            <div>
-              <span className="text-gray-500 block">Date de récupération :</span>
-              <span className="font-semibold">
-                {currentProvenance?.retrievedAt || "Non renseignée"}
               </span>
             </div>
           </div>

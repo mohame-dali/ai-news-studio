@@ -4,6 +4,7 @@ import type {
   SegmentType,
   Tab,
 } from "../types/index.ts";
+import { splitFrenchSentences } from "./frenchSentenceUtils.ts";
 
 export type FiveWayEpistemicCategory =
   | "explicit_source_fact"
@@ -47,6 +48,7 @@ export interface SceneFactualTraceability {
   relevantSourceText: string | null;
   sourceIds: string[];
   sourceFactIds: string[];
+  hasExplicitSceneAttribution: boolean;
   claimsUsed: TraceableClaimRecord[];
   numericalValues: TraceableValueRecord[];
   dates: TraceableValueRecord[];
@@ -285,11 +287,13 @@ function findBestMatchingFact(
   return best && best.score >= 0.25 ? best : null;
 }
 
-function splitClaimsNaive(text: string): string[] {
-  return (text || "")
-    .split(/(?<=[.!?…])\s+/)
+function splitClaimsFrench(text: string): string[] {
+  const sentences = splitFrenchSentences(text || "")
     .map((s) => s.trim())
     .filter((s) => s.length >= 12);
+  if (sentences.length > 0) return sentences;
+  const trimmed = (text || "").trim();
+  return trimmed.length >= 12 ? [trimmed] : [];
 }
 
 function classifySegmentEpistemic(params: {
@@ -431,6 +435,8 @@ export function buildStoryFactualTraceabilityReport(
         .map((id) => factById.get(id))
         .filter((f): f is PersistedExtractedFact => Boolean(f));
 
+      const hasExplicitSceneAttribution =
+        sourceFactIds.length > 0 || explicitSourceIds.length > 0;
       const derivedSourceIds = Array.from(
         new Set([
           ...explicitSourceIds,
@@ -472,7 +478,7 @@ export function buildStoryFactualTraceabilityReport(
         .filter((d) => !d.groundedInSource)
         .map((d) => d.value);
 
-      const sentences = splitClaimsNaive(segText);
+      const sentences = splitClaimsFrench(segText);
       const claimsUsed: TraceableClaimRecord[] = (sentences.length > 0 ? sentences : segText ? [segText] : []).map(
         (sentence) => {
           const sentNums = extractNumbersFromText(sentence);
@@ -550,8 +556,10 @@ export function buildStoryFactualTraceabilityReport(
             : null;
 
       const missingProvenanceFields: string[] = [...missingStoryProvenanceFields];
-      if (sourceFactIds.length === 0 && derivedSourceIds.length === 0) {
+      if (!hasExplicitSceneAttribution && derivedSourceIds.length === 0) {
         missingProvenanceFields.push("sceneAttribution");
+      } else if (!hasExplicitSceneAttribution) {
+        missingProvenanceFields.push("explicitSceneAttribution");
       }
 
       const attributionLabel = publisher
@@ -572,6 +580,7 @@ export function buildStoryFactualTraceabilityReport(
         relevantSourceText: sceneRelevantText,
         sourceIds: derivedSourceIds,
         sourceFactIds,
+        hasExplicitSceneAttribution,
         claimsUsed,
         numericalValues,
         dates,
@@ -611,6 +620,7 @@ export interface StoryFactualGateAssessment {
   hasExplicitDisputedFact: boolean;
   hasUngroundedNumbersOrDates: boolean;
   hasBlockingUnverifiedClaims: boolean;
+  missingAttributionSceneIndices: number[];
   blockingReasons: string[];
   warnings: string[];
   report: StoryFactualTraceabilityReport;
@@ -700,11 +710,14 @@ export function evaluateStoryFactualTraceabilityGate(
   }
 
   const missingAttributionScenes = report.scenes.filter(
-    (s) => s.sourceFactIds.length === 0 && s.sourceIds.length === 0
+    (s) => !s.hasExplicitSceneAttribution
+  );
+  const missingAttributionSceneIndices = missingAttributionScenes.map(
+    (s) => s.segmentIndex
   );
   if (missingAttributionScenes.length > 0) {
     warnings.push(
-      `${missingAttributionScenes.length} séquence(s) sans identifiant sourceIds / sourceFactIds rattaché.`
+      `${missingAttributionScenes.length} séquence(s) sans identifiant sourceIds / sourceFactIds rattaché (${missingAttributionSceneIndices.map((i) => `#${i + 1}`).join(", ")}).`
     );
   }
 
@@ -714,6 +727,7 @@ export function evaluateStoryFactualTraceabilityGate(
     hasExplicitDisputedFact,
     hasUngroundedNumbersOrDates,
     hasBlockingUnverifiedClaims: blockingReasons.length > 0,
+    missingAttributionSceneIndices,
     blockingReasons: Array.from(new Set(blockingReasons)),
     warnings: Array.from(new Set(warnings)),
     report,

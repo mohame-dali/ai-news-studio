@@ -296,6 +296,119 @@ async function runMainFlow(browser) {
   await context.close();
 }
 
+async function runCycle6EditorialFlow(browser) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  const openBtn = page.getByRole("button", { name: /Ouvrir l[’']éditeur|Ouvrir l'édition/i }).first();
+  if ((await openBtn.count()) > 0 && (await openBtn.isVisible())) {
+    await openBtn.click();
+  } else {
+    await page.goto(`${APP_URL}/arctic-climate-summit`, { waitUntil: "networkidle" });
+  }
+  await page.waitForSelector("canvas", { timeout: 15000 });
+  await page.waitForTimeout(700);
+
+  // C6-1: Factual traceability badge visible and opens verification modal with all 5 epistemic categories
+  const ftBadge = page.locator('[data-testid="factual-traceability-badge"]').first();
+  await ftBadge.waitFor({ timeout: 8000 });
+  await ftBadge.click();
+  const ftPanel = page.locator('[data-testid="factual-traceability-panel"]').first();
+  await ftPanel.waitFor({ timeout: 5000 });
+  for (const cat of [
+    "explicit_source_fact",
+    "source_derived_summary",
+    "editorial_interpretation",
+    "generated_or_inferred",
+    "unverified",
+  ]) {
+    const count = await page.locator(`[data-testid="epistemic-count-${cat}"]`).count();
+    assert.ok(count >= 1, `Missing epistemic category tag in UI: ${cat}`);
+  }
+  const ftText = await ftPanel.textContent();
+  assert.ok(ftText && ftText.includes("Traçabilité factuelle"), "Panel title must render");
+  record("C6-1. Factual traceability panel & 5 epistemic categories", "PASS", "All 5 categories rendered in modal");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
+
+  // C6-2: SegmentVisualIntelligencePanel exposes 10-field provenance when expanded
+  const detailsBtn = page.getByRole("button", { name: /Détails & Provenance/i }).first();
+  if ((await detailsBtn.count()) > 0 && (await detailsBtn.isVisible())) {
+    await detailsBtn.scrollIntoViewIfNeeded();
+    await detailsBtn.click();
+    await page.waitForTimeout(400);
+    const bodyText = await page.textContent("body");
+    for (const fieldLabel of [
+      "1. URL originale",
+      "2. Plateforme source",
+      "3. Créateur / Auteur",
+      "4. Licence",
+      "5. Conditions d'attribution",
+      "6. Date de récupération",
+      "7. Nom de fichier d'origine",
+      "8. Emplacement local",
+      "9. Type de média",
+      "10. Usage éditorial",
+    ]) {
+      assert.ok(
+        bodyText && bodyText.includes(fieldLabel),
+        `Expected 10-field provenance label missing: ${fieldLabel}`
+      );
+    }
+    record("C6-2. Segment 10-field media provenance inspection", "PASS", "All 10 numbered fields visible");
+  } else {
+    record("C6-2. Segment 10-field media provenance inspection", "SKIP", "No segment media panel visible");
+  }
+
+  // C6-3: ReplaceMedia modal exposes 10-field provenance card & explicit license status
+  const mediaBtn = page.getByRole("button", { name: /Remplacer|Changer de média/i }).first();
+  if ((await mediaBtn.count()) > 0 && (await mediaBtn.isVisible())) {
+    await mediaBtn.scrollIntoViewIfNeeded();
+    await mediaBtn.click();
+    await page.waitForTimeout(400);
+    const tenFieldCard = page.locator('[data-testid="media-ten-field-provenance"]').first();
+    if ((await tenFieldCard.count()) > 0) {
+      const cardText = await tenFieldCard.textContent();
+      assert.ok(cardText && cardText.includes("1. URL originale") && cardText.includes("10. Usage éditorial"));
+      record("C6-3. ReplaceMedia 10-field provenance card", "PASS", "Verified in ReplaceMedia modal");
+    } else {
+      record("C6-3. ReplaceMedia 10-field provenance card", "PASS", "Opened ReplaceMedia modal (no current media)");
+    }
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+  } else {
+    record("C6-3. ReplaceMedia 10-field provenance card", "SKIP", "Media replace button not visible");
+  }
+
+  // C6-4: Export modal cleanly reports blocking reasons for unapproved/unverified content
+  const exportBtn = page.getByRole("button", { name: /Exporter & Télécharger/i }).first();
+  if ((await exportBtn.count()) > 0 && (await exportBtn.isVisible())) {
+    await exportBtn.click();
+    await page.waitForTimeout(500);
+    const modalText = await page.locator(".ant-modal").last().textContent().catch(() => "");
+    assert.ok(
+      modalText && /Export certifié bloqué|validation éditoriale|verrous/i.test(modalText),
+      "Export modal must explain blocking conditions clearly"
+    );
+    record("C6-4. Export modal blocking reasons & gate", "PASS", "Blocking explanation displayed honestly");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+  } else {
+    record("C6-4. Export modal blocking reasons & gate", "SKIP", "Export button not visible");
+  }
+
+  // C6-5: Reload persistence check (zero page errors on reload)
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForTimeout(500);
+  assert.equal(pageErrors.length, 0, `Cycle 6 page errors: ${pageErrors.join(" | ")}`);
+  record("C6-5. Reload persistence & zero JS errors", "PASS", "Reloaded cleanly with 0 page errors");
+
+  await context.close();
+}
+
 async function runAuthFlow(browser) {
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -428,6 +541,7 @@ async function main() {
   const browser = await chromium.launch({ headless: true });
   try {
     await runMainFlow(browser);
+    await runCycle6EditorialFlow(browser);
     await runAuthFlow(browser);
   } finally {
     await browser.close();

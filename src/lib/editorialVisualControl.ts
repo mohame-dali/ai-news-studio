@@ -57,6 +57,7 @@ export interface MediaProvenanceSummary {
   mediaCategory?: MediaCategory;
   rightsClassification: MediaLicenseRightsClassification;
   missingFields: string[];
+  tenFieldRecord?: TenFieldMediaProvenanceRecord;
 }
 
 export interface ReplacementCandidateReview {
@@ -298,6 +299,7 @@ export function extractMediaProvenanceSummary(
   if (!media) return null;
 
   if (media.type === "map") {
+    const tenFieldRecord = auditMediaAssetProvenance(media, segment ? { segment } : undefined);
     return {
       providerLabel: "Carte vectorielle hors-ligne",
       source: media.byline || "Données cartographiques intégrées",
@@ -319,6 +321,7 @@ export function extractMediaProvenanceSummary(
         restrictionDetails: [],
       },
       missingFields: [],
+      tenFieldRecord,
     };
   }
 
@@ -441,6 +444,7 @@ export function extractMediaProvenanceSummary(
     mediaCategory,
     rightsClassification,
     missingFields,
+    tenFieldRecord: auditMediaAssetProvenance(media, segment ? { segment } : undefined),
   };
 }
 

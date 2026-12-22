@@ -18,6 +18,10 @@ import {
   evaluateEditionMediaRights,
   evaluateSegmentMediaRights,
 } from "./renderedMedia.ts";
+import {
+  evaluateStoryFactualTraceabilityGate,
+  type FiveWayEpistemicCategory,
+} from "./factualTraceability.ts";
 
 export interface ScriptGenerationReadiness {
   canGenerate: boolean;
@@ -317,6 +321,10 @@ export interface StoryGateEvaluation {
   aiBlockingReasons: string[];
   hasResearchBlocker: boolean;
   researchBlockingReasons: string[];
+  hasFactualBlocker: boolean;
+  factualBlockingReasons: string[];
+  factualWarnings: string[];
+  factualEpistemicCounts?: Record<FiveWayEpistemicCategory, number>;
   invalidationReason?: TabApprovalValidationResult["reason"];
   isReadyForExport: boolean;
 }
@@ -425,6 +433,12 @@ export function evaluateStoryReadiness(
   }
   const hasResearchBlocker = researchBlockingReasons.length > 0;
 
+  const factualGate = evaluateStoryFactualTraceabilityGate(tab);
+  const factualBlockingReasons = factualGate.hasBlockingUnverifiedClaims
+    ? factualGate.blockingReasons
+    : [];
+  const hasFactualBlocker = factualBlockingReasons.length > 0;
+
   return {
     storyId,
     index,
@@ -439,13 +453,18 @@ export function evaluateStoryReadiness(
     aiBlockingReasons,
     hasResearchBlocker,
     researchBlockingReasons,
+    hasFactualBlocker,
+    factualBlockingReasons,
+    factualWarnings: factualGate.warnings,
+    factualEpistemicCounts: factualGate.report.epistemicCounts,
     invalidationReason: integrity.reason,
     isReadyForExport:
       validScript &&
       isApprovedStatus &&
       isApprovalIntegrityValid &&
       !hasUnapprovedAiMedia &&
-      !hasResearchBlocker,
+      !hasResearchBlocker &&
+      !hasFactualBlocker,
   };
 }
 
@@ -468,7 +487,10 @@ export function deriveEditionEditorialStatus(stories: StoryGateEvaluation[]): Ed
       (s) =>
         s.editorialStatus === "under_review" ||
         (s.isApprovedStatus &&
-          (!s.isApprovalIntegrityValid || s.hasUnapprovedAiMedia || s.hasResearchBlocker))
+          (!s.isApprovalIntegrityValid ||
+            s.hasUnapprovedAiMedia ||
+            s.hasResearchBlocker ||
+            s.hasFactualBlocker))
     )
   ) {
     return "under_review";
@@ -534,6 +556,11 @@ export function evaluateEditionGate(
     }
     if (story.hasResearchBlocker) {
       story.researchBlockingReasons.forEach((reason) => {
+        blockingReasons.push(`${prefix} : ${reason}`);
+      });
+    }
+    if (story.hasFactualBlocker) {
+      story.factualBlockingReasons.forEach((reason) => {
         blockingReasons.push(`${prefix} : ${reason}`);
       });
     }

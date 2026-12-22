@@ -1,4 +1,4 @@
-import React, { FC, useEffect, useMemo, useRef, useState } from "react";
+import React, { FC, useEffect, useRef, useState } from "react";
 import { Bars3Icon } from "@heroicons/react/20/solid";
 import {
   Alert,

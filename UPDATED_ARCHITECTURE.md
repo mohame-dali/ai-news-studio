@@ -23,3 +23,7 @@
 - **`src/lib/mediaProvenance.ts`:** Audits all 10 required media provenance fields across providers, local caches, AI sidecars, Entity Vault SVGs, and replacement transitions using `classifyMediaLicenseRights` and `evaluateSegmentMediaRights`.
 - **`src/lib/entityVaultProvenance.ts`:** Enforces Zod validation, explicit reuse conditions, XSS/SSRF SVG scanning, and an isolated `UNVERIFIED_ENTITY_CANDIDATES` staging gate (`R-10B`).
 - **`src/lib/cycle5EditorialDataset.fixture.ts`:** Deterministic, synthetic French multi-category (`6` themes) test dataset exercising short/long formats, complete/incomplete provenance, French abbreviations/acronyms, and `9:16` / `16:9` aspect targets.
+
+## Cycle 6 Live Production Wiring
+- **Factual Traceability Gate & UI:** `EditorialWorkspace.tsx` (`data-testid="factual-traceability-badge"` & `factual-traceability-panel`) + `editorialGate.ts` (`hasFactualBlocker`, `factualBlockingReasons`, `factualWarnings`, `factualEpistemicCounts`) + `exportBlockers.ts` (`"factual_unverified"`) → `src/lib/factualTraceability.ts` (now using `splitFrenchSentences` and explicit per-scene attribution via `hasExplicitSceneAttribution`).
+- **10-Field Media Provenance UI:** `SegmentVisualIntelligencePanel.tsx` (Section 3) + `ReplaceMedia.tsx` (`data-testid="media-ten-field-provenance"`) → `src/lib/editorialVisualControl.ts` (`MediaProvenanceSummary.tenFieldRecord`) → `src/lib/mediaProvenance.ts` (`auditMediaAssetProvenance`).

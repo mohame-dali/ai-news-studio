@@ -601,54 +601,118 @@ export const SegmentVisualIntelligencePanel: FC<
                   column={{ xs: 1, sm: 2, md: 3 }}
                   className="text-[11px]"
                 >
-                  <Descriptions.Item label="Fournisseur">
-                    {provenance.providerLabel}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="Source">
-                    {provenance.sourceUrl ? (
+                  <Descriptions.Item label="1. URL originale">
+                    {provenance.tenFieldRecord?.originalUrl || provenance.sourceUrl ? (
                       <a
-                        href={provenance.sourceUrl}
+                        href={provenance.tenFieldRecord?.originalUrl || provenance.sourceUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-blue-600 hover:underline"
+                        className="text-blue-600 hover:underline break-all"
                       >
-                        {provenance.source || provenance.sourceUrl}
+                        {provenance.tenFieldRecord?.originalUrl || provenance.sourceUrl}
                       </a>
                     ) : (
-                      provenance.source || "Non renseignée"
+                      <span className="text-red-600 dark:text-red-400 font-medium">
+                        Non renseignée
+                      </span>
                     )}
                   </Descriptions.Item>
-                  <Descriptions.Item label="Auteur">
-                    {provenance.author || "Non renseigné"}
+                  <Descriptions.Item label="2. Plateforme source">
+                    {provenance.tenFieldRecord?.sourcePlatform || provenance.providerLabel || "Non renseignée"}
                   </Descriptions.Item>
-                  <Descriptions.Item label="Licence">
+                  <Descriptions.Item label="3. Créateur / Auteur">
+                    {provenance.tenFieldRecord?.creator || provenance.author || (
+                      <span className="text-amber-600 dark:text-amber-400">Non renseigné</span>
+                    )}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="4. Licence">
                     {provenance.licenseUrl && provenance.license ? (
                       <a
                         href={provenance.licenseUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-blue-600 hover:underline"
+                        className="text-blue-600 hover:underline font-semibold"
                       >
                         {provenance.license}
                       </a>
+                    ) : provenance.tenFieldRecord?.license || provenance.license ? (
+                      <span className="font-semibold">
+                        {provenance.tenFieldRecord?.license || provenance.license}
+                      </span>
                     ) : (
-                      provenance.license || "Non renseignée"
+                      <Tag color="error" className="!mr-0 text-[10px]">
+                        Licence manquante / inconnue
+                      </Tag>
                     )}
                   </Descriptions.Item>
-                  <Descriptions.Item label="Attribution">
-                    {provenance.attribution || "Non renseignée"}
+                  <Descriptions.Item label="5. Conditions d'attribution">
+                    {provenance.tenFieldRecord?.attributionRequirements ? (
+                      <span>
+                        {provenance.tenFieldRecord.attributionRequirements.required
+                          ? "Requise"
+                          : "Non requise"}
+                        {provenance.tenFieldRecord.attributionRequirements.text
+                          ? ` — ${provenance.tenFieldRecord.attributionRequirements.text}`
+                          : provenance.attribution
+                            ? ` — ${provenance.attribution}`
+                            : ""}
+                      </span>
+                    ) : (
+                      provenance.attribution || "Non renseignée"
+                    )}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="6. Date de récupération">
+                    {provenance.tenFieldRecord?.retrievedAt || provenance.retrievedAt || "Non renseignée"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="7. Nom de fichier d'origine">
+                    {provenance.tenFieldRecord?.originalFilename || "Non renseigné"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="8. Emplacement local">
+                    <span className="break-all">
+                      {provenance.tenFieldRecord?.localAssetLocation || "Média distant uniquement"}
+                    </span>
+                  </Descriptions.Item>
+                  <Descriptions.Item label="9. Type de média">
+                    <Tag className="!mr-0 text-[10px]">
+                      {provenance.tenFieldRecord?.mediaType === "entity_vault"
+                        ? "Entity Vault (SVG)"
+                        : provenance.tenFieldRecord?.mediaType === "ai_reconstruction"
+                          ? "Reconstitution IA"
+                          : provenance.tenFieldRecord?.mediaType === "map"
+                            ? "Carte vectorielle"
+                            : provenance.tenFieldRecord?.mediaType === "video"
+                              ? "Vidéo"
+                              : "Image"}
+                    </Tag>
+                  </Descriptions.Item>
+                  <Descriptions.Item label="10. Usage éditorial" span={3}>
+                    {provenance.tenFieldRecord ? (
+                      <Space size={6} wrap>
+                        <Tag
+                          color={
+                            provenance.tenFieldRecord.editorialUsage.blocksExport
+                              ? "error"
+                              : "success"
+                          }
+                          className="!mr-0 text-[10px]"
+                        >
+                          {provenance.tenFieldRecord.editorialUsage.blocksExport
+                            ? "Bloque l'export certifié"
+                            : "Autorisé pour diffusion"}
+                        </Tag>
+                        <span className="text-gray-700 dark:text-gray-300">
+                          {provenance.tenFieldRecord.editorialUsage.reason}
+                        </span>
+                      </Space>
+                    ) : (
+                      provenance.rightsClassification.reason
+                    )}
                   </Descriptions.Item>
                   <Descriptions.Item label="Localisation">
                     {provenance.locationHint || "Non renseignée"}
                   </Descriptions.Item>
-                  <Descriptions.Item label="Publié le">
-                    {provenance.publishedAt || "Non renseigné"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="Capturé le">
-                    {provenance.capturedAt || "Non renseigné"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="Récupéré le">
-                    {provenance.retrievedAt || "Non renseigné"}
+                  <Descriptions.Item label="Publié / Capturé">
+                    {provenance.capturedAt || provenance.publishedAt || "Non renseigné"}
                   </Descriptions.Item>
                   <Descriptions.Item label="Format / Dimensions">
                     {provenance.dimensionsLabel || provenance.durationLabel || "Non renseigné"}

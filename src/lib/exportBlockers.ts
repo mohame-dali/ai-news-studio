@@ -24,6 +24,7 @@ export type ExportBlockerKind =
   | "approval_invalidated"
   | "unapproved_ai_media"
   | "research_blocker"
+  | "factual_unverified"
   | "media_rights";
 
 export type ExportBlockerActionTarget =
@@ -359,6 +360,34 @@ export function summarizeEditionExportBlockers(params: {
           actionLabel: "Ouvrir le dossier",
           actionTarget: "open_story",
         });
+      });
+    }
+
+    if (story.hasFactualBlocker) {
+      story.factualBlockingReasons.forEach((reason, idx) => {
+        blockers.push({
+          id: `factual-${story.storyId}-${idx}`,
+          kind: "factual_unverified",
+          severity: "blocking",
+          storyId: story.storyId,
+          storyIndex: story.index,
+          storyOrder: story.order,
+          storyTitle: story.title,
+          message: `${prefix} : ${reason}`,
+          actionLabel: "Vérifier les faits",
+          actionTarget: "open_story",
+        });
+      });
+    }
+
+    if (story.factualWarnings && story.factualWarnings.length > 0) {
+      informativeNotes.push({
+        id: `info-factual-${story.storyId}`,
+        severity: "info",
+        storyOrder: safeTabs.length > 1 ? story.order : undefined,
+        storyTitle: story.title,
+        label: `Traçabilité factuelle : ${story.factualWarnings.length} avertissement(s)`,
+        detail: story.factualWarnings.join(" · "),
       });
     }
 
