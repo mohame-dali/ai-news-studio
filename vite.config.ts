@@ -6,7 +6,16 @@ import { loadEnvFiles } from './server/env.ts';
 import { createApiMiddleware } from './server/apiRouter.ts';
 import dyadComponentTagger from '@dyad-sh/react-vite-component-tagger';
 
-function warnIfDevBindExposed(host: string | boolean | undefined, accessToken?: string): void {
+export function evaluateDevBindExposure(
+  host: string | boolean | undefined,
+  accessToken?: string | null
+): {
+  normalizedHost: string;
+  isLoopback: boolean;
+  authConfigured: boolean;
+  exposedWithoutAuth: boolean;
+  warning?: string;
+} {
   const rawHost = typeof host === 'string' ? host.trim().toLowerCase() : host === true ? '0.0.0.0' : '127.0.0.1';
   const normalizedHost =
     rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1).trim() : rawHost || '127.0.0.1';
@@ -17,12 +26,27 @@ function warnIfDevBindExposed(host: string | boolean | undefined, accessToken?: 
     normalizedHost === '::ffff:127.0.0.1' ||
     /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(normalizedHost);
   const authConfigured = typeof accessToken === 'string' && accessToken.trim().length > 0;
-  if (!isLoopback && !authConfigured) {
-    console.warn(
-      `[AI News Studio] AVERTISSEMENT SÉCURITÉ (dev) : Vite écoute sur "${normalizedHost}" ` +
-        `(non-loopback) sans STUDIO_ACCESS_TOKEN défini. Configurez STUDIO_ACCESS_TOKEN ` +
-        `ou limitez l'accès réseau lorsque vous partagez ce poste.`
-    );
+  const exposedWithoutAuth = !isLoopback && !authConfigured;
+  return {
+    normalizedHost,
+    isLoopback,
+    authConfigured,
+    exposedWithoutAuth,
+    ...(exposedWithoutAuth
+      ? {
+          warning:
+            `[AI News Studio] AVERTISSEMENT SÉCURITÉ (dev) : Vite écoute sur "${normalizedHost}" ` +
+            `(non-loopback) sans STUDIO_ACCESS_TOKEN défini. Configurez STUDIO_ACCESS_TOKEN ` +
+            `ou utilisez "npm run dev:local" (127.0.0.1) pour un accès strictement local.`,
+        }
+      : {}),
+  };
+}
+
+function warnIfDevBindExposed(host: string | boolean | undefined, accessToken?: string): void {
+  const evaluation = evaluateDevBindExposure(host, accessToken);
+  if (evaluation.exposedWithoutAuth && evaluation.warning) {
+    console.warn(evaluation.warning);
   }
 }
 
@@ -68,7 +92,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      host: '0.0.0.0',
+      host: process.env.HOST?.trim() || '0.0.0.0',
       port: 3000,
       strictPort: true,
       allowedHosts: true as const,

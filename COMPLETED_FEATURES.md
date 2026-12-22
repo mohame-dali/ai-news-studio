@@ -1,22 +1,37 @@
 # COMPLETED_FEATURES.md — AI News Studio (`videofy-news-studio`)
 
-All items with status **`COMPLETED`** through Cycle 6 (implemented and verified against the live codebase and test suites):
+All items with status **`VERIFIED`** / **`COMPLETED`** through Cycle 7 (implemented and verified against the live codebase and test suites):
 
-1. **Cycle 6 — Factual Traceability Wired into Approval Gates & Editorial UI (`C6-P0-FACT`)**
+1. **Cycle 7 — Zero-Skip Browser E2E Coverage (`C7-P0-E2E`)**
+   - Diagnosed both skipped Cycle 6 checks (`C6-2` & `C6-3`) as accessible-name selector mismatches in `scripts/e2e-playwright.mjs`: `SegmentVisualIntelligencePanel.tsx` sets explicit `aria-label` attributes (`Afficher les détails visuels et la provenance du segment 1` and `Rechercher des alternatives média pour le segment 1`) overriding visible text matching.
+   - Updated both selectors to match real accessible names, removed silent skipping, and added `C7-1` verifying the Openverse 60s degraded-mode alert inside `ReplaceMedia`: **`23/23` PASS, `0` skipped, `0` failed**.
+
+2. **Cycle 7 — Dev Server Bind-Exposure Security (`C7-P0-SEC`)**
+   - Exported `evaluateDevBindExposure()` from `vite.config.ts` (handling `127.0.0.1`, `localhost`, `::1`, `[::1]`, `::ffff:127.0.0.1`, `0.0.0.0`, `::`, LAN IPs, boolean `true`, and whitespace-only tokens), honored `HOST` env override, and added `"dev:local": "vite --host 127.0.0.1 --port 3000"` in `package.json` while keeping `"dev"` on port 3000.
+   - Confirmed zero wildcard `Access-Control-Allow-Origin` headers across `server/` and `server.ts`, and confirmed HTTP `401` enforcement across protected routes when `STUDIO_ACCESS_TOKEN` is set.
+
+3. **Cycle 7 — Openverse HTTP 429 Resilience & UI Notice (`C7-P1-OPENVERSE`)**
+   - Added `getOpenverseCooldownRemainingSec()` in `server/handlers/mediaHandler.ts`; `/api/media/openverse` and `/api/media/search` now return `degraded: true`, `cooldownRemainingSec`, and a clear French error message without fabricating media or licenses.
+   - Added `fetchMediaFromOpenverseWithStatus()` in `src/services/mediaService.ts` (preserving `fetchMediaFromOpenverse()` compatibility) and updated `ReplaceMedia.tsx` to display a `"mode dégradé"` provider tag plus `[data-testid="openverse-degraded-alert"]` explaining that Wikimedia Commons, NASA, local assets, approval, and export remain available.
+
+4. **Cycle 7 — Production Hardening Suite & Windows Script Probe Fix (`C7-P1-TEST`)**
+   - Added `src/lib/cycle7ProductionHardening.test.ts` (`4/4` pass), bringing the full unit suite to **`395/395` pass (`75` suites, `0` skipped)**.
+   - Updated `scripts/validate-windows.ps1` so `$ffprobeCmd` honors `FFPROBE_PATH` and `FFMPEG_PATH` directories instead of assuming bare `ffprobe` is on `PATH`.
+
+5. **Cycle 6 — Factual Traceability Wired into Approval Gates & Editorial UI (`C6-P0-FACT`)**
    - `src/lib/factualTraceability.ts`: upgraded naive regex claim splitting to `splitClaimsFrench` (reusing `splitFrenchSentences` so `art. 49.3`, `15 janv. 2026`, `M. Jean-Baptiste`, `U.S.A.` never split mid-claim); added `hasExplicitSceneAttribution` so story-level `"src-primary"` fallbacks no longer hide unattributed scenes; added `missingAttributionSceneIndices` and explicit missing-field flagging (`"explicitSceneAttribution"` / `"sceneAttribution"`).
    - `src/lib/editorialGate.ts`: invokes `evaluateStoryFactualTraceabilityGate(tab)` in `evaluateStoryReadiness`, exposes `hasFactualBlocker`, `factualBlockingReasons`, `factualWarnings`, and `factualEpistemicCounts`, enforces `!hasFactualBlocker` in `isReadyForExport` and `deriveEditionEditorialStatus`, and propagates blockers in `evaluateEditionGate`.
    - `src/lib/exportBlockers.ts`: added `"factual_unverified"` blocker kind emitting blocking items (`"Vérifier les faits"`) and non-blocking warning notes.
    - `src/components/EditPage/EditorialWorkspace.tsx`: enforces `factualBlocksApproval` on approval button/handler/modal alert, adds toolbar badge (`data-testid="factual-traceability-badge"`), and renders full **Traçabilité factuelle (5 catégories épistémiques)** panel (`data-testid="factual-traceability-panel"`) with per-category counts (`data-testid="epistemic-count-*"`), blockers, warnings, and per-scene source/number/date grounding.
 
-2. **Cycle 6 — 10-Field Media Provenance Wired into Editor UI (`C6-P0-MEDIA`)**
+6. **Cycle 6 — 10-Field Media Provenance Wired into Editor UI (`C6-P0-MEDIA`)**
    - `src/lib/editorialVisualControl.ts`: populated `MediaProvenanceSummary.tenFieldRecord` via `auditMediaAssetProvenance` for both `map` and non-`map` assets (clearing previously unused imports).
    - `src/components/EditPage/SegmentVisualIntelligencePanel.tsx`: displays all 10 numbered provenance fields in Section 3 (`Descriptions`) with explicit missing/unknown license styling and export-block tag.
    - `src/components/EditPage/ReplaceMedia.tsx`: displays all 10 numbered fields inside the rights & provenance card (`data-testid="media-ten-field-provenance"`) with red warning styling for missing/unknown licenses.
 
-3. **Cycle 6 — Expanded Automated & Browser E2E Verification (`C6-P1-TEST`)**
-   - `src/lib/cycle6EditorialWorkflow.test.ts`: expanded to `8/8` passing tests (full epistemic taxonomy, French abbreviation splitting & attribution, 10-field provenance + `tenFieldRecord`, replacement non-inheritance, `editorialGate`/`exportBlockers` integration, JSON persistence & post-edit invalidation, pre-Cycle-5 backward compatibility, and all 6 synthetic dataset scenarios + monotonic SRT/VTT + 10x 30-scene perf check).
-   - `scripts/e2e-playwright.mjs`: preserved all 17 existing tests (`1`–`10` + `Auth A`–`Auth H`) and added `runCycle6EditorialFlow` (`C6-1`–`C6-5`; `20 passed, 2 skipped, 0 failed`).
-   - Full suite upgraded from `383/383` (`73` suites) to **`391/391` pass (`74` suites, `0` skipped)** with **`0` oxlint errors** and **`54` baseline warnings**.
+7. **Cycle 6 — Expanded Automated & Browser E2E Verification (`C6-P1-TEST`)**
+   - `src/lib/cycle6EditorialWorkflow.test.ts`: `8/8` passing tests (full epistemic taxonomy, French abbreviation splitting & attribution, 10-field provenance + `tenFieldRecord`, replacement non-inheritance, `editorialGate`/`exportBlockers` integration, JSON persistence & post-edit invalidation, pre-Cycle-5 backward compatibility, and all 6 synthetic dataset scenarios + monotonic SRT/VTT + 10x 30-scene perf check).
+   - Baseline upgraded to **`395/395` pass (`75` suites, `0` skipped)** and **`23/23` E2E pass** in Cycle 7.
 
 4. **Editorial Factual Traceability & 5 Epistemic Categories (`C5-P0-FACT` — Cycle 5)**
    - `src/lib/factualTraceability.ts` audits all 9 provenance fields per story and per scene (`originalSourceUrl`, `publisher`, `articleTitle`, `publishedAt`, `extractedAt`, `relevantSourceText`, `claimsUsed`, `numericalValues`, `dates`) plus scene attribution (`sourceIds`, `sourceFactIds`).

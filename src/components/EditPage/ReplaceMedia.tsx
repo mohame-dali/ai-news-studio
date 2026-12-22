@@ -36,7 +36,7 @@ import {
 import {
   AiGeneratorId,
   AiProvidersStatus,
-  fetchMediaFromOpenverse,
+  fetchMediaFromOpenverseWithStatus,
   generateAiReconstruction,
   getAiProvidersStatus,
   getMediaProvidersStatus,
@@ -156,6 +156,9 @@ export const ReplaceMedia: React.FC<Props> = ({
   });
   const [isSearching, setIsSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<MediaResult[]>([]);
+  const [providerNotices, setProviderNotices] = useState<
+    Record<string, { degraded?: boolean; error?: string; cooldownRemainingSec?: number }>
+  >({});
   const [hasSearched, setHasSearched] = useState(false);
   const [inspectedCandidateKey, setInspectedCandidateKey] = useState<string | null>(null);
 
@@ -475,6 +478,7 @@ export const ReplaceMedia: React.FC<Props> = ({
         });
         results = res.items;
         mergeStatus(res.providers);
+        setProviderNotices(res.providerStatus || {});
       } else if (effectiveProviderFilter === "pixabay") {
         results = await searchPixabayMedia(cleanQuery, {
           type: mediaTypeFilter,
@@ -495,7 +499,16 @@ export const ReplaceMedia: React.FC<Props> = ({
             : raw.filter((item) => item.type === mediaTypeFilter);
       } else if (effectiveProviderFilter === "openverse") {
         if (mediaTypeFilter !== "video") {
-          results = await fetchMediaFromOpenverse(cleanQuery);
+          const ov = await fetchMediaFromOpenverseWithStatus(cleanQuery);
+          results = ov.items;
+          setProviderNotices((prev) => ({
+            ...prev,
+            openverse: {
+              degraded: ov.degraded,
+              error: ov.error,
+              cooldownRemainingSec: ov.cooldownRemainingSec,
+            },
+          }));
         }
       } else if (effectiveProviderFilter === "wikimedia") {
         const raw = await searchWikimediaMedia(cleanQuery, 12);
@@ -1359,7 +1372,11 @@ export const ReplaceMedia: React.FC<Props> = ({
                       className="text-[10px] !mr-0"
                     >
                       {PROVIDER_LABELS[prov].label}
-                      {!isAvailable ? " (clé requise)" : ""}
+                      {!isAvailable
+                        ? " (clé requise)"
+                        : prov === "openverse" && providerNotices.openverse?.degraded
+                          ? " (mode dégradé)"
+                          : ""}
                     </Tag>
                   );
                 })}
@@ -1412,6 +1429,24 @@ export const ReplaceMedia: React.FC<Props> = ({
                 ]}
               />
             </Flex>
+
+            {providerNotices.openverse?.degraded && (
+              <Alert
+                type="warning"
+                showIcon
+                className="text-xs"
+                data-testid="openverse-degraded-alert"
+                title={
+                  providerNotices.openverse.cooldownRemainingSec
+                    ? `Openverse temporairement indisponible (mode dégradé — pause de ${providerNotices.openverse.cooldownRemainingSec} s)`
+                    : "Openverse temporairement indisponible (mode dégradé — pause de 60 s)"
+                }
+                description={
+                  (providerNotices.openverse.error ? `${providerNotices.openverse.error} ` : "") +
+                  "Wikimedia Commons, NASA, vos médias locaux et la validation éditoriale / export restent pleinement disponibles."
+                }
+              />
+            )}
 
             {providerFilter === "dvids" && !PLANNED_EXTERNAL_RANKER_PROVIDERS.dvids.implemented && (
               <Alert

@@ -891,7 +891,17 @@ export async function searchUnifiedMedia(
 ): Promise<{
   items: MediaResult[];
   providers?: MediaProviderStatus;
-  providerStatus?: Record<string, { configured: boolean; ok: boolean; count: number; error?: string }>;
+  providerStatus?: Record<
+    string,
+    {
+      configured: boolean;
+      ok: boolean;
+      degraded?: boolean;
+      cooldownRemainingSec?: number;
+      count: number;
+      error?: string;
+    }
+  >;
 }> {
   if ((!query || !query.trim()) && (!options.entity || !options.entity.trim())) {
     return { items: [] };
@@ -1456,27 +1466,55 @@ export function extractKeywords(title: string, text: string = ""): string[] {
 /**
  * Searches Openverse for openly licensed images matching the given query.
  */
-export async function fetchMediaFromOpenverse(query: string): Promise<MediaResult[]> {
-  if (!query || !query.trim()) return [];
+export interface OpenverseClientSearchResult {
+  items: MediaResult[];
+  degraded: boolean;
+  error?: string;
+  cooldownRemainingSec?: number;
+}
+
+export async function fetchMediaFromOpenverseWithStatus(
+  query: string
+): Promise<OpenverseClientSearchResult> {
+  if (!query || !query.trim()) return { items: [], degraded: false };
   const cleanQuery = query.trim();
 
   try {
     const cached = await getCachedMediaSearch<MediaResult>("openverse", cleanQuery);
     if (cached && cached.length > 0) {
-      return cached;
+      return { items: cached, degraded: false };
     }
 
     const endpoint = `/api/media/openverse?query=${encodeURIComponent(cleanQuery)}`;
     const res = await fetch(endpoint);
 
     if (!res.ok) {
-      console.warn(`[MediaService] Recherche Openverse échouée (HTTP ${res.status}).`);
-      return [];
+      const msg = `Recherche Openverse échouée (HTTP ${res.status}).`;
+      console.warn(`[MediaService] ${msg}`);
+      return {
+        items: [],
+        degraded: res.status === 429 || res.status >= 500,
+        error: msg,
+      };
     }
 
     const data = await res.json();
+    if (data.degraded) {
+      return {
+        items: [],
+        degraded: true,
+        error:
+          typeof data.error === "string" && data.error.trim()
+            ? data.error.trim()
+            : "Openverse temporairement indisponible (mode dégradé 60 s).",
+        cooldownRemainingSec:
+          typeof data.cooldownRemainingSec === "number" && Number.isFinite(data.cooldownRemainingSec)
+            ? data.cooldownRemainingSec
+            : undefined,
+      };
+    }
     if (!data.success || !Array.isArray(data.items) || data.items.length === 0) {
-      return [];
+      return { items: [], degraded: false };
     }
 
     const mapped = data.items.map((item: any): MediaResult =>
@@ -1486,11 +1524,20 @@ export async function fetchMediaFromOpenverse(query: string): Promise<MediaResul
     if (mapped.length > 0) {
       await setCachedMediaSearch("openverse", cleanQuery, mapped);
     }
-    return mapped;
+    return { items: mapped, degraded: false };
   } catch (err) {
     console.warn("[MediaService] Échec de la recherche Openverse :", err);
-    return [];
+    return {
+      items: [],
+      degraded: true,
+      error: "Openverse temporairement inaccessible.",
+    };
   }
+}
+
+export async function fetchMediaFromOpenverse(query: string): Promise<MediaResult[]> {
+  const result = await fetchMediaFromOpenverseWithStatus(query);
+  return result.items;
 }
 
 const DEFAULT_AUTOMATED_PROVIDERS: MediaProviderId[] = [

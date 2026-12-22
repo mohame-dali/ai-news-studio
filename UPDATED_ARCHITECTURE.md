@@ -27,3 +27,7 @@
 ## Cycle 6 Live Production Wiring
 - **Factual Traceability Gate & UI:** `EditorialWorkspace.tsx` (`data-testid="factual-traceability-badge"` & `factual-traceability-panel`) + `editorialGate.ts` (`hasFactualBlocker`, `factualBlockingReasons`, `factualWarnings`, `factualEpistemicCounts`) + `exportBlockers.ts` (`"factual_unverified"`) → `src/lib/factualTraceability.ts` (now using `splitFrenchSentences` and explicit per-scene attribution via `hasExplicitSceneAttribution`).
 - **10-Field Media Provenance UI:** `SegmentVisualIntelligencePanel.tsx` (Section 3) + `ReplaceMedia.tsx` (`data-testid="media-ten-field-provenance"`) → `src/lib/editorialVisualControl.ts` (`MediaProvenanceSummary.tenFieldRecord`) → `src/lib/mediaProvenance.ts` (`auditMediaAssetProvenance`).
+
+## Cycle 7 Production Hardening Additions
+- **Dev & Standalone Bind Exposure:** `vite.config.ts` exports `evaluateDevBindExposure()` and honors `HOST` env override (`"dev:local"` runs strictly on `127.0.0.1:3000`); `server.ts` defaults to `127.0.0.1` and evaluates exposure identically. All protected `/api/*` routes enforce `requireStudioAccessAuth` (`Bearer`) with zero wildcard CORS headers.
+- **Openverse 429 Degraded-Mode Propagation:** `server/handlers/mediaHandler.ts` (`getOpenverseCooldownRemainingSec()`) → `/api/media/openverse` & `/api/media/search` (`degraded: true`, `cooldownRemainingSec`, `error`) → `src/services/mediaService.ts` (`fetchMediaFromOpenverseWithStatus`) → `ReplaceMedia.tsx` (`openverse-degraded-alert` & `"mode dégradé"` chip).

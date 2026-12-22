@@ -1,6 +1,6 @@
 # REMAINING_ISSUES.md — AI News Studio (`videofy-news-studio`)
 
-Separated into genuine environment/external blockers, pending product decisions (`R-11`), and low-risk deferred maintenance through Cycle 6:
+Separated into **`BLOCKED`** environment/external blockers, pending product decisions (`R-11`), **`DEFERRED`** maintenance, and **`NOT TESTED`** live external services through Cycle 7:
 
 ## Genuine Environment / External Blockers (`BLOCKED`)
 1. **`R-01` — Real Windows Host Execution (`BLOCKED`)**
@@ -29,7 +29,9 @@ Separated into genuine environment/external blockers, pending product decisions 
 ## Deferred / Low-Risk Maintenance (`PARTIAL`)
 8. **Remaining Oversized Modules (`R-12`, `PARTIAL`)**
    - `mp3ExportHandler.ts` cleanly extracted in Cycle 4 (`transcodeHandler.ts` `2,744` LOC). Remaining large modules (`mediaHandler.ts`, `articleGenerator.ts`, `editorialIntelligence.ts`, `scrapingHandler.ts`) kept intact to avoid gratuitous churn.
-9. **Baseline Oxlint Advisories (`54` warnings, `0` errors)**
-   - Same `54` pre-existing advisories (`42` React Compiler + `12` test advisories); Cycle 6 kept **`0` errors** and returned to **`54` warnings** across `197` linted files (down from `60` mid-cycle warnings).
-10. **Cycle 6 E2E Demo Selector Coverage (`C6-2` / `C6-3`, `PARTIAL`)**
-   - `C6-2` and `C6-3` in `scripts/e2e-playwright.mjs` skipped gracefully because the default demo project view did not expose a matching visible segment media-panel button at those selectors; all 17 baseline E2E tests plus `C6-1`, `C6-4`, and `C6-5` passed (`20 passed, 2 skipped, 0 failed`).
+9. **Baseline Oxlint Advisories (`54` warnings, `0` errors — `DEFERRED`)**
+   - Same `54` pre-existing advisories (`42` React Compiler + `12` test advisories); Cycle 7 kept **`0` errors** and **`54` warnings** across `198` linted files.
+10. **Cycle 6 E2E Skips (`C6-2` / `C6-3`) — RESOLVED in Cycle 7 (`VERIFIED`)**
+   - Fixed accessible-name selectors in `scripts/e2e-playwright.mjs` (both UI features already existed and rendered all 10 provenance fields). Added `C7-1` Openverse 60s degraded-mode alert verification. Suite now runs at **`23 passed, 0 skipped, 0 failed`**.
+11. **Windows Graceful Shutdown Probe Note (`scripts/validate-windows.ps1`, `NOT TESTED` on host)**
+   - Fixed `$ffprobeCmd` resolution for custom `FFMPEG_PATH` / `FFPROBE_PATH` installs. Note that PowerShell `Stop-Process -Force` terminates immediately rather than simulating POSIX `SIGTERM`; graceful signal handling should be verified interactively on Windows (`R-01`).

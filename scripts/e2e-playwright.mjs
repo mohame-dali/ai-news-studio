@@ -335,53 +335,104 @@ async function runCycle6EditorialFlow(browser) {
   await page.waitForTimeout(300);
 
   // C6-2: SegmentVisualIntelligencePanel exposes 10-field provenance when expanded
-  const detailsBtn = page.getByRole("button", { name: /Détails & Provenance/i }).first();
-  if ((await detailsBtn.count()) > 0 && (await detailsBtn.isVisible())) {
-    await detailsBtn.scrollIntoViewIfNeeded();
-    await detailsBtn.click();
-    await page.waitForTimeout(400);
-    const bodyText = await page.textContent("body");
-    for (const fieldLabel of [
-      "1. URL originale",
-      "2. Plateforme source",
-      "3. Créateur / Auteur",
-      "4. Licence",
-      "5. Conditions d'attribution",
-      "6. Date de récupération",
-      "7. Nom de fichier d'origine",
-      "8. Emplacement local",
-      "9. Type de média",
-      "10. Usage éditorial",
-    ]) {
-      assert.ok(
-        bodyText && bodyText.includes(fieldLabel),
-        `Expected 10-field provenance label missing: ${fieldLabel}`
-      );
-    }
-    record("C6-2. Segment 10-field media provenance inspection", "PASS", "All 10 numbered fields visible");
-  } else {
-    record("C6-2. Segment 10-field media provenance inspection", "SKIP", "No segment media panel visible");
+  const detailsBtn = page
+    .getByRole("button", {
+      name: /Afficher les détails visuels et la provenance|Détails & Provenance/i,
+    })
+    .first();
+  await detailsBtn.waitFor({ timeout: 8000 });
+  await detailsBtn.scrollIntoViewIfNeeded();
+  await detailsBtn.click();
+  await page.waitForTimeout(400);
+  const segPanelText = await page
+    .locator('[data-testid="segment-visual-control-0"]')
+    .first()
+    .textContent();
+  for (const fieldLabel of [
+    "1. URL originale",
+    "2. Plateforme source",
+    "3. Créateur / Auteur",
+    "4. Licence",
+    "5. Conditions d'attribution",
+    "6. Date de récupération",
+    "7. Nom de fichier d'origine",
+    "8. Emplacement local",
+    "9. Type de média",
+    "10. Usage éditorial",
+  ]) {
+    assert.ok(
+      segPanelText && segPanelText.includes(fieldLabel),
+      `Expected 10-field provenance label missing: ${fieldLabel}`
+    );
   }
+  record("C6-2. Segment 10-field media provenance inspection", "PASS", "All 10 numbered fields visible");
 
   // C6-3: ReplaceMedia modal exposes 10-field provenance card & explicit license status
-  const mediaBtn = page.getByRole("button", { name: /Remplacer|Changer de média/i }).first();
-  if ((await mediaBtn.count()) > 0 && (await mediaBtn.isVisible())) {
-    await mediaBtn.scrollIntoViewIfNeeded();
-    await mediaBtn.click();
-    await page.waitForTimeout(400);
-    const tenFieldCard = page.locator('[data-testid="media-ten-field-provenance"]').first();
-    if ((await tenFieldCard.count()) > 0) {
-      const cardText = await tenFieldCard.textContent();
-      assert.ok(cardText && cardText.includes("1. URL originale") && cardText.includes("10. Usage éditorial"));
-      record("C6-3. ReplaceMedia 10-field provenance card", "PASS", "Verified in ReplaceMedia modal");
-    } else {
-      record("C6-3. ReplaceMedia 10-field provenance card", "PASS", "Opened ReplaceMedia modal (no current media)");
-    }
-    await page.keyboard.press("Escape");
-    await page.waitForTimeout(300);
-  } else {
-    record("C6-3. ReplaceMedia 10-field provenance card", "SKIP", "Media replace button not visible");
-  }
+  const mediaBtn = page
+    .getByRole("button", {
+      name: /Rechercher des alternatives média|Alternatives|Remplacer|Changer de média/i,
+    })
+    .first();
+  await mediaBtn.waitFor({ timeout: 8000 });
+  await mediaBtn.scrollIntoViewIfNeeded();
+  await mediaBtn.click();
+  await page.waitForTimeout(400);
+  const tenFieldCard = page.locator('[data-testid="media-ten-field-provenance"]').first();
+  await tenFieldCard.waitFor({ timeout: 5000 });
+  const cardText = await tenFieldCard.textContent();
+  assert.ok(
+    cardText && cardText.includes("1. URL originale") && cardText.includes("10. Usage éditorial"),
+    "ReplaceMedia 10-field provenance card must display fields 1..10"
+  );
+  record("C6-3. ReplaceMedia 10-field provenance card", "PASS", "All 10 fields verified in ReplaceMedia modal");
+
+  // C7-1: Openverse degraded-mode notice is displayed honestly in ReplaceMedia UI
+  await page.route("**/api/media/search**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        success: true,
+        items: [],
+        providers: {
+          openverse: true,
+          wikimedia: true,
+          nasa: true,
+          pixabay: false,
+          unsplash: false,
+          europeana: false,
+          pexels: false,
+          dvids: false,
+        },
+        providerStatus: {
+          openverse: {
+            configured: true,
+            ok: false,
+            degraded: true,
+            cooldownRemainingSec: 58,
+            count: 0,
+            error: "Openverse temporairement en refroidissement (mode dégradé 60 s).",
+          },
+          wikimedia: { configured: true, ok: true, count: 0 },
+          nasa: { configured: true, ok: true, count: 0 },
+        },
+      }),
+    });
+  });
+  const searchInput = page
+    .locator('.ant-modal input[placeholder*="Tour Eiffel"]')
+    .first();
+  await searchInput.waitFor({ timeout: 5000 });
+  await searchInput.fill("Paris climat");
+  await searchInput.press("Enter");
+  const degradedAlert = page.locator('[data-testid="openverse-degraded-alert"]').first();
+  await degradedAlert.waitFor({ timeout: 5000 });
+  const alertText = await degradedAlert.textContent();
+  assert.ok(alertText && /Openverse/i.test(alertText) && /60|58|dégradé|temporairement/i.test(alertText));
+  record("C7-1. Openverse degraded-mode UI notice", "PASS", "60s cooldown notice displayed cleanly");
+  await page.unroute("**/api/media/search**");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
 
   // C6-4: Export modal cleanly reports blocking reasons for unapproved/unverified content
   const exportBtn = page.getByRole("button", { name: /Exporter & Télécharger/i }).first();

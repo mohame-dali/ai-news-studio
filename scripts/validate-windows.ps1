@@ -85,7 +85,15 @@ try {
     -Body $wavBytes `
     -OutFile $mp3Path | Out-Null
 
-  ffprobe -v error -show_format -show_streams -of json "$mp3Path" | Out-Null
+  $ffprobeCmd = if ($env:FFPROBE_PATH) {
+    $env:FFPROBE_PATH
+  } elseif ($env:FFMPEG_PATH -and (Test-Path $env:FFMPEG_PATH)) {
+    $candidate = Join-Path (Split-Path -Parent $env:FFMPEG_PATH) "ffprobe.exe"
+    if (Test-Path $candidate) { $candidate } else { "ffprobe" }
+  } else {
+    "ffprobe"
+  }
+  & $ffprobeCmd -v error -show_format -show_streams -of json "$mp3Path" | Out-Null
 
   # Verify 9:16 & 16:9 MP4 creation into accented paths with spaces
   foreach ($dims in @("540x960", "960x540")) {

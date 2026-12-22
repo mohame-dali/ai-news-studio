@@ -198,6 +198,10 @@ export function isOpenverseCooldownActive(now = Date.now()): boolean {
   return now < openverseCooldownUntil;
 }
 
+export function getOpenverseCooldownRemainingSec(now = Date.now()): number {
+  return Math.max(0, Math.ceil((openverseCooldownUntil - now) / 1000));
+}
+
 export function resetOpenverseCooldownForTesting(): void {
   openverseCooldownUntil = 0;
   openverseCooldownWarned = false;
@@ -2834,6 +2838,8 @@ export async function handleMediaRequest(
           JSON.stringify({
             success: true,
             degraded: true,
+            error: result.error || 'Openverse temporairement indisponible (mode dégradé 60 s).',
+            cooldownRemainingSec: getOpenverseCooldownRemainingSec(),
             query,
             count: 0,
             item: null,
@@ -3282,7 +3288,9 @@ export async function handleMediaRequest(
           providerStatus.openverse = {
             configured: true,
             ok: !r.degraded && r.ok,
-            ...(r.degraded ? { degraded: true } : {}),
+            ...(r.degraded
+              ? { degraded: true, cooldownRemainingSec: getOpenverseCooldownRemainingSec() }
+              : {}),
             count: r.items.length,
             ...(r.error ? { error: r.error } : {}),
           };
