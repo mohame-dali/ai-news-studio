@@ -9,6 +9,7 @@ import {
   clearStudioAccessToken,
   getStudioAccessToken,
   getStudioAuthState,
+  isSameOriginApiRequest,
   resetStudioAuthStateForTesting,
   setStudioAccessToken,
   studioFetch,
@@ -268,6 +269,7 @@ describe("Master Development Upgrades (R-02, R-03, R-05, R-06, R-08/B, R-09, R-1
       );
       assert.equal(okRes.status, 200);
       assert.equal(okRes.headers.get("content-type"), "audio/mpeg");
+      assert.equal(okRes.headers.get("cache-control"), "no-store");
 
       const mp3Bytes = Buffer.from(await okRes.arrayBuffer());
       assert.ok(mp3Bytes.length > 4000, `Expected real MP3 bytes, got ${mp3Bytes.length}`);
@@ -290,11 +292,51 @@ describe("Master Development Upgrades (R-02, R-03, R-05, R-06, R-08/B, R-09, R-1
       assert.equal(stream.channels, 2);
       const duration = Number(probeJson.format.duration);
       assert.ok(duration >= 0.9 && duration <= 1.3, `Unexpected MP3 duration: ${duration}`);
+
+      // 4. Corrupt payload with RIFF/WAVE magic header -> clean 500 error & zero temp dir leak
+      const beforeTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("ainews-mp3-"));
+      const corruptHeader = Buffer.alloc(64);
+      corruptHeader.write("RIFF", 0, "ascii");
+      corruptHeader.writeUInt32LE(56, 4);
+      corruptHeader.write("WAVE", 8, "ascii");
+      const corruptRes = await fetch(`http://127.0.0.1:${addr.port}/api/transcode/audio-mp3`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer mp3-test-secret",
+          "Content-Type": "audio/wav",
+        },
+        body: new Uint8Array(corruptHeader),
+      });
+      assert.ok(corruptRes.status >= 400 && corruptRes.status < 600);
+      const afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("ainews-mp3-"));
+      assert.equal(afterTmp.length, beforeTmp.length, "Temp directory must be cleaned up on FFmpeg failure");
     } finally {
       if (prevToken === undefined) delete process.env.STUDIO_ACCESS_TOKEN;
       else process.env.STUDIO_ACCESS_TOKEN = prevToken;
       fs.rmSync(tmpDir, { recursive: true, force: true });
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("Cycle 2 regressions: auth dot-segment guard, ECB default visibility, AntD v6 & modal title polish", () => {
+    assert.equal(isSameOriginApiRequest("/api/tts/voices"), true);
+    assert.equal(isSameOriginApiRequest("/api/foo/../../other"), false);
+    assert.equal(isSameOriginApiRequest("//evil.com/api/tts/voices"), false);
+
+    const sceneSrc = fs.readFileSync("src/components/EditPage/SceneConfigPanel.tsx", "utf8");
+    assert.match(
+      sceneSrc,
+      /\(selectedType === "none" \|\|\s*selectedType === "d3-chart" \|\|\s*selectedType === "big-number"\)/
+    );
+
+    const authModalSrc = fs.readFileSync("src/components/Auth/StudioAuthModal.tsx", "utf8");
+    assert.doesNotMatch(authModalSrc, /`STUDIO_ACCESS_TOKEN`\)/);
+
+    const uiLabSrc = fs.readFileSync("src/components/UiLab/UiLabPage.tsx", "utf8");
+    assert.doesNotMatch(uiLabSrc, /<Space[^>]*direction="vertical"/);
+
+    const dockerfileSrc = fs.readFileSync("Dockerfile", "utf8");
+    assert.match(dockerfileSrc, /bun\.lock/);
+    assert.match(dockerfileSrc, /bun install --frozen-lockfile/);
   });
 });

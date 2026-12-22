@@ -1976,6 +1976,7 @@ export async function handleTranscodeRequest(
       res.statusCode = 200;
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', mp3Buffer.length);
+      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Disposition', 'attachment; filename="narration.mp3"');
       res.end(mp3Buffer);

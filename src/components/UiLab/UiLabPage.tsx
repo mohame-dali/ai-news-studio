@@ -686,7 +686,7 @@ export const UiLabPage: FC<UiLabPageProps> = ({ onNavigateHome }) => {
                 </Col>
                 <Col xs={24} lg={10}>
                   <Card size="small" title="Contrôles de scrubber déterministe">
-                    <Space direction="vertical" className="w-full" size="middle">
+                    <Space orientation="vertical" className="w-full" size="middle">
                       <div>
                         <Text strong className="text-xs block mb-1">
                           Preset broadcast
@@ -765,7 +765,7 @@ export const UiLabPage: FC<UiLabPageProps> = ({ onNavigateHome }) => {
               <Row gutter={[16, 16]}>
                 <Col xs={24} lg={10}>
                   <Card size="small" title="Jeux d'essai hors ligne (renderFrameAtTime)">
-                    <Space direction="vertical" className="w-full" size="middle">
+                    <Space orientation="vertical" className="w-full" size="middle">
                       <Radio.Group
                         value={selectedFixtureId}
                         onChange={(e) => setSelectedFixtureId(e.target.value)}

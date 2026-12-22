@@ -1390,7 +1390,9 @@ export const SceneConfigPanel: FC<SceneConfigPanelProps> = ({
                 </div>
               )}
 
-              {(value?.type === "d3-chart" || value?.type === "big-number") && (
+              {(selectedType === "none" ||
+                selectedType === "d3-chart" ||
+                selectedType === "big-number") && (
                 <div className="p-2.5 rounded-md border border-indigo-200 dark:border-indigo-900 bg-indigo-50/60 dark:bg-indigo-950/30 space-y-2">
                   <Flex justify="space-between" align="center" wrap="wrap" gap={6}>
                     <span className="text-[11px] font-semibold text-indigo-800 dark:text-indigo-200 flex items-center gap-1.5">

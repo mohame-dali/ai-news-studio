@@ -85,7 +85,7 @@ export const StudioAuthModal: React.FC = () => {
         title={
           <Space>
             <LockOutlined className="text-blue-600" />
-            <span>Authentification Studio (`STUDIO_ACCESS_TOKEN`)</span>
+            <span>Authentification Studio (STUDIO_ACCESS_TOKEN)</span>
           </Space>
         }
         onCancel={closeStudioAuthModal}

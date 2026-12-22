@@ -9,7 +9,9 @@
     "start:studio": "vite --host 0.0.0.0 --port 3000",
     "build": "tsc && vite build",
     "lint": "tsc --noEmit",
+    "lint:oxlint": "oxlint src server server.ts",
     "test": "npx tsx --test src/lib/*.test.ts",
+    "test:e2e": "node scripts/e2e-playwright.mjs",
     "check:env": "node scripts/check-environment.js",
     "smoke": "node scripts/smoke-production.mjs",
     "smoke:live": "node scripts/smoke-production.mjs --live",
@@ -42,15 +44,16 @@
     "zustand": "^5.0.16"
   },
   "devDependencies": {
+    "@dyad-sh/react-vite-component-tagger": "^0.9.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
+    "oxlint": "^1.99.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2",
-    "vite": "^8.3.5",
-    "@dyad-sh/react-vite-component-tagger": "^0.9.0"
+    "vite": "^8.3.5"
   }
 }

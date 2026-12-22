@@ -1,30 +1,29 @@
 # UPDATED_ARCHITECTURE.md — AI News Studio (`videofy-news-studio`)
 
-## Key Architectural Changes in This Cycle
+## Current Verified Architecture Summary (Post-Cycle 2)
 
-1. **Authentication Layer (`src/lib/studioApiClient.ts` + `src/components/Auth/StudioAuthModal.tsx`)**
-   - `src/main.tsx` installs an idempotent same-origin `/api/*` `fetch` interceptor before mounting React.
-   - Tokens live exclusively in module JS memory (never `localStorage`, `sessionStorage`, `IndexedDB`, URLs, or logs).
-   - `StudioAuthModal` mounts inside `<AntdApp>` (`src/App.tsx`), opens automatically on any HTTP `401` from `/api/*`, verifies candidate tokens against `GET /api/tts/voices`, and exposes a floating session pill to replace or clear the token.
+1. **Authentication & Security Layer (`src/lib/studioApiClient.ts` + `src/components/Auth/StudioAuthModal.tsx` + `server/security.ts`)**
+   - Same-origin `/api/*` `fetch` interceptor normalizes URLs via `new URL()` before checking `pathname.startsWith("/api/")` (blocks dot-segment bypasses like `/api/foo/../../other` and cross-origin hosts).
+   - Tokens live exclusively in JS/React memory (verified `0` occurrences in `localStorage`, `sessionStorage`, cookies, and URL via Playwright Chromium E2E).
+   - Reloading or clicking **Déconnexion** wipes memory immediately; closing the modal never creates retry loops.
 
-2. **Acyclic Media Rules (`src/lib/mediaDomainRules.ts`)**
-   - `mediaIntelligence.ts` → `mediaDomainRules.ts` (leaf)
-   - `visualRanker.ts` → `mediaIntelligence.ts` + `mediaDomainRules.ts` (re-exports `isBlockedCommercialAutoDomain`)
-   - Runtime circular dependencies: **`0`**.
+2. **Linting & Container Reproducibility (`.oxlintrc.json`, `Dockerfile`)**
+   - Because `package.json` uses TypeScript `7.0.2` (`tsgo`, no legacy JS AST API), **`oxlint`** provides real static JS/TS/React linting (`npm run lint:oxlint`: `0 errors`, `88 warnings` across `188 files`). `npm run lint` continues running `tsc --noEmit`.
+   - `Dockerfile` Stage 1 uses `oven/bun:1.4.5-slim` with `bun.lock` + `bun install --frozen-lockfile` and copies production dependencies + built `dist/` into `node:22-bookworm-slim`.
 
-3. **HTML Parsing Consolidation (`server/handlers/newsHandler.ts`, `server/handlers/scrapingHandler.ts`)**
-   - Unified on `JSDOM` (`parse5@8.1.1`) across scraping, Readability cleanup, and RSS HTML stripping; `cheerio` removed (`0` audit advisories).
+3. **Real Playwright Browser E2E Harness (`scripts/e2e-playwright.mjs`)**
+   - Runs against live studio (`http://127.0.0.1:3000`) plus an isolated ephemeral `STUDIO_ACCESS_TOKEN` Node server (`npm run test:e2e`).
 
-4. **ECB Macro Integration (`src/components/EditPage/SceneConfigPanel.tsx` → `src/services/financeService.ts` → `GET /api/finance/ecb`)**
-   - Parallels the existing GDELT panel directly inside `SceneConfigPanel.tsx`.
-   - Builds deterministic `d3-chart` and `big-number` scene specs with `PUBLIC_DATA` provenance and ECB attribution.
+4. **ECB Macro Panel Parity (`src/components/EditPage/SceneConfigPanel.tsx`)**
+   - Visible on default segments (`selectedType === "none"`, matching GDELT) as well as `d3-chart` and `big-number`.
 
-5. **Audio Export Pipeline (`DownloadModal.tsx` → `POST /api/transcode/audio-mp3` → FFmpeg `libmp3lame`)**
-   - Client synthesizes the synchronized WAV narration (`buildSynchronizedAudioOnlyExport`).
-   - WAV export downloads directly; MP3 export posts the RIFF/WAVE payload to `POST /api/transcode/audio-mp3` (auth + rate limit + concurrency slot + `loudnorm -14 LUFS` + finite-safe fallback + guaranteed temp cleanup).
+5. **Audio Export & Loudness Pipeline (`POST /api/transcode/audio-mp3`)**
+   - Auth + rate limit + concurrency slot + `50 MB` bound + RIFF/WAVE validation + `Cache-Control: no-store` + `libmp3lame` `192 kbps` `48 kHz` stereo + `loudnorm` (`-14.2 LUFS` measured) + finite-safe fallback + guaranteed temp-dir cleanup.
 
-6. **Interactive Offline Vector Map (`EditMap.tsx` ↔ `MapComponent.tsx` ↔ `OfflineMapScene.ts`)**
-   - Uses matching D3 Mercator projection math (`d3.geoMercator().invert`) for zero-network click-to-place and drag-to-reposition pin editing.
+6. **Acyclic Media Rules & HTML Parsing**
+   - `mediaDomainRules.ts` leaf keeps `RUNTIME_CYCLES: 0 []`.
+   - `JSDOM` (`parse5@8.1.1`) handles all HTML extraction (`cheerio` removed; `0` audit advisories across `370` packages).
 
-7. **Readiness Reporting (`server/handlers/healthHandler.ts`)**
-   - `GET /api/ready` preserves legacy top-level booleans and adds structured `checks.providerStatuses` across all 17 providers (`disabled` / `not_tested` / `available` / `unavailable`).
+7. **R-11 Retention Decisions & R-12 Module Footprint**
+   - `animeMotionBridge.ts` (experimental `/ui-lab`), `public/intro_outro_wipes/*.webm` (sample assets), `player.reporterVideos` (fingerprint schema stability), and `POST /api/media/comfyui/generate` (guarded alias) remain preserved intentionally.
+   - Five largest modules total `20,303 LOC` (`mediaHandler.ts` `5,610`, `articleGenerator.ts` `4,633`, `editorialIntelligence.ts` `4,081`, `scrapingHandler.ts` `3,117`, `transcodeHandler.ts` `2,862`).

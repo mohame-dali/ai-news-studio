@@ -1,31 +1,13 @@
 # COMPLETED_FEATURES.md — AI News Studio (`videofy-news-studio`)
 
-Verified features implemented and upgraded in this development cycle:
+Verified features marked `COMPLETED AND VERIFIED` across Cycles 1 & 2:
 
-1. **Zero-Vulnerability HTML Parsing (`R-02`)**
-   - Removed `cheerio` (`parse5@7.3.0` + `css-what@6.2.2` advisories).
-   - Replaced all HTML parsing sites in `server/handlers/newsHandler.ts` and `server/handlers/scrapingHandler.ts` with `JSDOM` (`parse5@8.1.1`), eliminating double parsing in `/api/scrape-url`.
-2. **In-Memory Bearer Authentication Workflow (`R-03`)**
-   - Centralized `studioApiClient.ts` (`studioFetch`, `verifyAndSetStudioAccessToken`, `clearStudioAccessToken`, `installStudioAuthFetchInterceptor`).
-   - Attaches `Authorization: Bearer <token>` strictly to same-origin `/api/*` requests when set.
-   - Detects HTTP `401`, opens `StudioAuthModal`, allows token entry/replacement/logout, and keeps tokens strictly in React/JS memory.
-3. **Acyclic Media Rules Module (`R-05`)**
-   - Extracted `BLOCKED_COMMERCIAL_AUTO_DOMAINS` and `isBlockedCommercialAutoDomain` into `src/lib/mediaDomainRules.ts`.
-   - Verified `0` runtime circular dependencies across non-test `src/` and `server/`.
-4. **ECB Data Portal Integration (`R-06`)**
-   - Marked `PLANNED_EXTERNAL_RANKER_PROVIDERS.ecb.implemented = true`.
-   - Added live ECB Data Portal selector (`EXR`, `FM`, `ICP` → `d3-chart` or `big-number`) in `SceneConfigPanel.tsx` with official source attribution and graceful degraded-mode warnings.
-5. **Structured Visual Configuration Controls (`R-08`)**
-   - Added collapsible GUI sections in `EditConfig.tsx` for branding colors (safe fallback defaults), channel logo URL, background music volume slider, `segment_pause`, `sync_silence`, and default export options (`.wav` / `.mp3` / `9:16` / `16:9`), preserving approval revalidation and raw JSON editing.
-6. **Interactive Offline Vector Map Editor (`R-08B`)**
-   - Implemented click-to-place & pointer-drag marker repositioning on `MapComponent.tsx` using exact D3 Mercator projection inversion matching `OfflineMapScene.ts`.
-   - Wired live coordinate updates and quick institutional city presets into `EditMap.tsx`.
-7. **Complete `/api/ready` Provider Status Reporting (`R-09`)**
-   - Reports all 17 providers with explicit `configured` and `status` (`disabled`, `not_tested`, `available`, `unavailable`).
-   - Requires complete credential pairs for Cloudflare and Azure MAI before reporting `aiImageConfigured: true`.
-8. **Real FFmpeg MP3 Audio Export (`R-10C`)**
-   - Added `POST /api/transcode/audio-mp3` with Bearer auth, per-IP rate limiting, `50 MB` limit, RIFF/WAVE magic validation, `libmp3lame` `192 kbps` `48 kHz` stereo encoding, `loudnorm -14 LUFS` + finite-safe fallback, and guaranteed temp directory cleanup.
-   - Wired `"Piste audio MP3"` and `"draft-audio-mp3"` into `DownloadModal.tsx`, preserving WAV export.
-9. **Environment Diagnostic & Documentation Hygiene (`R-07`, partial)**
-   - Updated `scripts/check-environment.js` from stale Piper TTS check to Edge TTS / Kokoro-82M.
-   - Updated `README.md` to accurately reflect offline interactive maps, WAV + MP3 export, and Edge TTS / Kokoro-82M.
+1. **Zero-Vulnerability HTML Parsing (`R-02`)** — `cheerio` removed; `JSDOM` (`parse5@8.1.1`) active across `newsHandler.ts` and `scrapingHandler.ts`. `bun audit`: `0` vulnerabilities (`370` packages checked).
+2. **In-Memory Bearer Authentication (`R-03`)** — `studioApiClient.ts` + `StudioAuthModal.tsx` with dot-segment URL normalization (`/api/foo/../../other` blocked), zero browser persistence, cross-origin header stripping, reload wipe, logout wipe, and zero retry loops verified in **real Playwright Chromium**.
+3. **Real Playwright Browser E2E Suite (`R-04`)** — `scripts/e2e-playwright.mjs` (`npm run test:e2e`) passing **`17/17` (`0` skipped, `0` failed)** against live studio + isolated `STUDIO_ACCESS_TOKEN` server.
+4. **Acyclic Media Rules (`R-05`)** — `src/lib/mediaDomainRules.ts` eliminates `mediaIntelligence.ts` ↔ `visualRanker.ts` cycle (`RUNTIME_CYCLES: 0 []`).
+5. **ECB Data Portal Integration (`R-06`)** — `ecb.implemented = true`; `SceneConfigPanel.tsx` exposes ECB panel on default segments (`selectedType === "none"`, matching GDELT) and was verified in real Chromium E2E clicking `Charger BCE` (fixture).
+6. **Structured Configuration Editor (`R-08`)** — `EditConfig.tsx` branding colors (safe fallback defaults), logo URL, background music volume, `segment_pause`, `sync_silence`, and export defaults verified in Chromium E2E.
+7. **Interactive Offline Vector Map (`R-08B`)** — D3 Mercator click/drag pin repositioning + institutional presets in `MapComponent.tsx` / `EditMap.tsx`.
+8. **Complete `/api/ready` Reporting (`R-09`)** — All `17` providers reported with explicit `configured`/`status` and strict credential-pair checks (verified by `npm run smoke` & unit tests).
+9. **Real FFmpeg MP3 Audio Export (`R-10C`)** — `POST /api/transcode/audio-mp3` with Bearer auth, rate limiting, `50 MB` cap, RIFF/WAVE magic check, `Cache-Control: no-store`, `libmp3lame` `192 kbps` `48 kHz` stereo, `-14.2 LUFS` measured loudness, clean corrupt-WAV rejection, and guaranteed temp-dir cleanup (verified by unit tests, `ffprobe`, `ebur128`, and Chromium browser fetch).

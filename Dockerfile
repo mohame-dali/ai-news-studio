@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 
 # ==============================================================================
-# Stage 1: Build frontend assets and prune production dependencies
+# Stage 1: Build frontend assets and install frozen production dependencies
 # ==============================================================================
-FROM node:22-bookworm-slim AS builder
+FROM oven/bun:1.4.5-slim AS builder
 
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY tsconfig.json vite.config.ts index.html ./
 COPY public ./public
@@ -17,7 +17,9 @@ COPY server ./server
 COPY server.ts ./
 COPY plugins ./plugins
 
-RUN npm run build && npm prune --omit=dev
+RUN bun run build \
+    && rm -rf node_modules \
+    && bun install --frozen-lockfile --production
 
 # ==============================================================================
 # Stage 2: Minimal non-root production runtime with FFmpeg/FFprobe

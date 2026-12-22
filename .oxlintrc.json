@@ -1,0 +1,11 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["react", "typescript", "unicorn"],
+  "ignorePatterns": ["dist/**", "node_modules/**", "api/**", "tests/**", "plugins/**"],
+  "rules": {
+    "no-unused-vars": "warn",
+    "no-control-regex": "off",
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "warn"
+  }
+}

@@ -112,8 +112,6 @@ export function isSameOriginApiRequest(input: RequestInfo | URL): boolean {
         : input.url;
 
   if (!rawUrl) return false;
-  if (rawUrl.startsWith("/api/")) return true;
-
   if (typeof window !== "undefined" && window.location?.origin) {
     try {
       const parsed = new URL(rawUrl, window.location.origin);
@@ -122,7 +120,14 @@ export function isSameOriginApiRequest(input: RequestInfo | URL): boolean {
       return false;
     }
   }
-  return false;
+
+  // Non-browser fallback (Node tests without window.location)
+  try {
+    const parsed = new URL(rawUrl, "http://localhost");
+    return parsed.origin === "http://localhost" && parsed.pathname.startsWith("/api/");
+  } catch {
+    return false;
+  }
 }
 
 function mergeAuthorizationHeader(
