@@ -596,11 +596,13 @@ async function runExportModalUiFlow(browser) {
     "Intelligence artificielle souveraine : le consortium public double ses capacités de calcul",
   ];
   const viewports = [
-    { label: "1920x1080", width: 1920, height: 1080 },
-    { label: "1366x768", width: 1366, height: 768 },
-    { label: "1280x720", width: 1280, height: 720 },
-    { label: "1024x768", width: 1024, height: 768 },
+    { label: "375x812", width: 375, height: 812 },
     { label: "390x844", width: 390, height: 844 },
+    { label: "430x932", width: 430, height: 932 },
+    { label: "768x1024", width: 768, height: 1024 },
+    { label: "1024x768", width: 1024, height: 768 },
+    { label: "1366x768", width: 1366, height: 768 },
+    { label: "1920x1080", width: 1920, height: 1080 },
   ];
 
   const seedFiveSubjects = async (page) => {
@@ -704,6 +706,7 @@ async function runExportModalUiFlow(browser) {
         innerH: window.innerHeight,
         innerW: window.innerWidth,
         modalHorizOverflow: body.scrollWidth > body.clientWidth + 1,
+        pageHorizOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
         bodyOverflowY: bodyCs.overflowY,
         bodyScrolls: body.scrollHeight > body.clientHeight + 1,
         nestedScroll,
@@ -730,6 +733,7 @@ async function runExportModalUiFlow(browser) {
     assert.ok(m.bottom <= m.innerH + 1, `[${vp.label}] modal bottom overflows viewport`);
     assert.ok(m.right <= m.innerW + 1, `[${vp.label}] modal right overflows viewport`);
     assert.equal(m.modalHorizOverflow, false, `[${vp.label}] modal body must not overflow horizontally`);
+    assert.equal(m.pageHorizOverflow, false, `[${vp.label}] document must not overflow horizontally`);
     assert.equal(m.bodyOverflowY, "auto", `[${vp.label}] modal body must have overflow-y: auto`);
     assert.equal(m.nestedScroll, 0, `[${vp.label}] modal must not contain nested scrollbars`);
     assert.equal(m.scrollLocked, true, `[${vp.label}] background scroll must be locked`);
@@ -777,7 +781,7 @@ async function runExportModalUiFlow(browser) {
 
     await context.close();
   }
-  record("EM-1. Export modal viewport fit & pinned footer (5 viewports)", "PASS", "1920x1080, 1366x768, 1280x720, 1024x768, 390x844");
+  record("EM-1. Export modal & editor viewport fit (7 viewports)", "PASS", "375x812, 390x844, 430x932, 768x1024, 1024x768, 1366x768, 1920x1080 (0 horiz overflow)");
   record("EM-2. Export modal body scroll, lock, Escape & zero nesting", "PASS", "overflow-y: auto, scroll locked, Escape closes cleanly");
   record("EM-3. 5 compact grouped rows, editable filename, certified blocked", "PASS", "5 rows shown, expandable details, filename editable, JSON enabled");
 

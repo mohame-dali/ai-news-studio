@@ -1,7 +1,23 @@
 # DEVELOPMENT_REPORT.md — AI News Studio (`videofy-news-studio`)
 
-**Date:** 2026-12-22 (Cycle 7 — Production Hardening, Windows Validation & Editorial Acceptance)  
+**Date:** 2026-12-22 (Cycle 9 — Responsive Editor Hardening & Certified Production Export Verification)  
 **Environment:** Linux `4.19.0-gvisor` x64 · Node.js `v22.24.0` · Bun `1.4.5` · FFmpeg `4.4.2` · Playwright Chromium `1247` · TypeScript `7.0.2` (`tsgo`)
+
+## Cycle 8 → Cycle 9 Comparison
+
+| Metric / Area | Cycle 8 Baseline | Cycle 9 Verified State |
+|---|---|---|
+| Mobile Horizontal Overflow (`390×844`) | `pageHorizOverflow: true` (`+110 px`) | **`0 px` across all 7 viewports (`375×812`..`1920×1080`)** |
+| Export Modal Layout & Grouping | Viewport-bounded, `5` compact grouped rows | **VERIFIED across 7 viewports** (`fitsH: true`, pinned header/footer, `0` nested scroll) |
+| Certified Production MP4 (`POST /api/transcode`) | Not verified (Draft route only) | **VERIFIED server-side (`1080×1920` & `1920×1080`, `h264/aac`, `48 kHz`, `-14.0 LUFS`, `0` leaked tmp dirs, HTTP `403` without auth)** |
+| Unit Tests (`npx tsx --test src/lib/*.test.ts`) | `399` tests / `76` suites (`399` pass) | **`402` tests / `76` suites (`402` pass, `0` fail, `0` skipped)** |
+| Playwright E2E (`npm run test:e2e`) | `27` pass (`5` viewports), `0` skip | **`27` pass (`7` viewports + `0 px` horiz overflow assertion), `0` skip, `0` fail** |
+| TypeScript (`tsc --noEmit`) | `0` errors | **`0` errors (`exit 0`)** |
+| Oxlint (`oxlint src server server.ts --quiet`) | `0` errors, `54` warnings (`199` files) | **`0` errors, `54` warnings (`199` files)** |
+| Production Build (`npm run build`) | `3,713` modules (`1.78 s`) | **`3,713` modules (`1.79 s`)** |
+| Smoke (`npm run smoke`) | PASS (`-14.0 LUFS`) | **PASS (`-14.0 LUFS`, SSRF `403`)** |
+| Dependency Audit (`bun audit`) | `0` vulnerabilities | **`0` vulnerabilities (`370` packages)** |
+| Windows Host (`R-01`) / Docker | `BLOCKED` | **`BLOCKED` (separate infra tasks)** |
 
 ## Cycle 6 → Cycle 7 Comparison
 

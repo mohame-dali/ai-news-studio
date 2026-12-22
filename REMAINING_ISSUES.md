@@ -1,6 +1,9 @@
 # REMAINING_ISSUES.md — AI News Studio (`videofy-news-studio`)
 
-Separated into **`BLOCKED`** environment/external blockers, pending product decisions (`R-11`), **`DEFERRED`** maintenance, and **`NOT TESTED`** live external services through Cycle 7:
+Separated into **`BLOCKED`** environment/external blockers, pending product decisions (`R-11`), **`DEFERRED`** maintenance, and **`NOT TESTED`** live external services through Cycle 9:
+
+- **Resolved in Cycle 8–9 (`VERIFIED`):** Export modal viewport overflow (fixed across all viewports), 5-subject compact grouping, editor mobile horizontal overflow (`+110 px` → `0 px` across `375×812`..`1920×1080`), and server-side certified MP4 transcode (`1080×1920` & `1920×1080` at `-14.0 LUFS`).
+- **Remaining Scope (`NOT TESTED` / `BLOCKED`):** Full browser-side Canvas capture + live Edge TTS certified multi-story export with rendered subtitle overlays remains **`NOT TESTED`** end-to-end in offline headless mode (server-side certified authorization + FFmpeg `1080×1920` & `1920×1080` transcode is **`VERIFIED`** with synthetic frames/WAV).
 
 ## Genuine Environment / External Blockers (`BLOCKED`)
 1. **`R-01` — Real Windows Host Execution (`BLOCKED`)**

@@ -11,6 +11,7 @@ import { validateExportExecution } from "./editorialGate.ts";
 import {
   issueExportAuthorization,
   resetSecurityStateForTesting,
+  verifyAndConsumeExportAuthorization,
 } from "../../server/security.ts";
 
 function buildFiveSubjects(approvedIndices: number[] = []): Tab[] {
@@ -173,6 +174,107 @@ describe("Cycle 8 — 5-Subject Editorial Approval Regression & Server Enforceme
     assert.equal(auth.ok, false);
     if (!auth.ok) {
       assert.equal(auth.statusCode, 403);
+    }
+  });
+
+  it("5. Changing source attribution after approval invalidates approval and blocks server auth", () => {
+    resetSecurityStateForTesting();
+    const tabs = buildFiveSubjects([0, 1, 2, 3, 4]);
+    const mutated = structuredClone(tabs);
+    const story = mutated[1];
+    story.manuscript.meta = {
+      ...story.manuscript.meta,
+      sourceName: "Source Modifiée Sans Revalidation",
+      source: "Source Modifiée Sans Revalidation",
+    };
+    if (story.originalArticle) {
+      story.originalArticle = {
+        ...story.originalArticle,
+        sourceName: "Source Modifiée Sans Revalidation",
+        url: "https://example.org/changed-source",
+      };
+    }
+
+    const revalidated = revalidateApprovedTabs(mutated);
+    assert.ok(revalidated.invalidatedStories.some((s) => s.index === 1));
+    assert.equal(summarizeEditionExportBlockers({ tabs: revalidated.tabs }).canExportCertified, false);
+
+    const auth = issueExportAuthorization({ generationId: "cycle9-attribution-changed", tabs: mutated });
+    assert.equal(auth.ok, false);
+    if (!auth.ok) assert.equal(auth.statusCode, 403);
+  });
+
+  it("6. Replacing licensed media or changing media provenance invalidates export rights", () => {
+    resetSecurityStateForTesting();
+    const tabs = buildFiveSubjects([0, 1, 2, 3, 4]);
+
+    // 6a. Replace licensed media with uncertified asset
+    const replaced = structuredClone(tabs);
+    const segA = replaced[0].manuscript.segments[0];
+    segA.mainMedia = {
+      type: "image",
+      url: "https://example.org/unlicensed-replacement.jpg",
+      source: "Source Externe Inconnue",
+      author: "",
+      license: "",
+      licenseValidated: false,
+    };
+    segA.licenseValidated = false;
+    assert.equal(summarizeEditionExportBlockers({ tabs: replaced }).canExportCertified, false);
+    const authReplaced = issueExportAuthorization({ generationId: "cycle9-media-replaced", tabs: replaced });
+    assert.equal(authReplaced.ok, false);
+    if (!authReplaced.ok) assert.equal(authReplaced.statusCode, 403);
+
+    // 6b. Mutate media provenance (missing license / restrictive NC license)
+    const provMutated = structuredClone(tabs);
+    const segB = provMutated[3].manuscript.segments[0];
+    if (segB.mainMedia && "license" in segB.mainMedia) {
+      segB.mainMedia.license = "CC BY-NC 4.0";
+      segB.mainMedia.editorialUseAllowed = false;
+    }
+    const authProv = issueExportAuthorization({ generationId: "cycle9-provenance-changed", tabs: provMutated });
+    assert.equal(authProv.ok, false);
+    if (!authProv.ok) assert.equal(authProv.statusCode, 403);
+  });
+
+  it("7. Stale approval fingerprint & direct unauthorized transcode tokens are rejected", () => {
+    resetSecurityStateForTesting();
+    const tabs = buildFiveSubjects([0, 1, 2, 3, 4]);
+
+    // Issue valid authorization for original approved state
+    const validAuth = issueExportAuthorization({ generationId: "cycle9-stale-check", tabs });
+    assert.equal(validAuth.ok, true);
+
+    // Stale approval fingerprint in tab rejected (both canonical approval record and legacy mirror)
+    const staleTabs = structuredClone(tabs);
+    staleTabs[0].approvedFingerprint = "0000000000000000";
+    if (staleTabs[0].approval) {
+      staleTabs[0].approval.approvalFingerprint = "0000000000000000";
+    }
+    const staleAuth = issueExportAuthorization({ generationId: "cycle9-stale-tab", tabs: staleTabs });
+    assert.equal(staleAuth.ok, false);
+    if (!staleAuth.ok) assert.equal(staleAuth.statusCode, 403);
+
+    // Direct API consumption without authorization header rejected
+    const noHeader = verifyAndConsumeExportAuthorization(undefined, {
+      generationId: "cycle9-stale-check",
+      approvalFingerprint: validAuth.ok ? validAuth.authorization.approvalFingerprint : "",
+      mediaRightsFingerprint: validAuth.ok ? validAuth.authorization.mediaRightsFingerprint : "",
+      aiReviewFingerprint: validAuth.ok ? validAuth.authorization.aiReviewFingerprint : "",
+      nonce: validAuth.ok ? validAuth.authorization.nonce : "",
+    });
+    assert.equal(noHeader.ok, false);
+
+    // Mismatched fingerprint on valid token rejected (prevents exporting modified state with old token)
+    if (validAuth.ok) {
+      const tampered = verifyAndConsumeExportAuthorization(JSON.stringify(validAuth.authorization), {
+        generationId: "cycle9-stale-check",
+        approvalFingerprint: "deadbeefdeadbeef",
+        mediaRightsFingerprint: validAuth.authorization.mediaRightsFingerprint,
+        aiReviewFingerprint: validAuth.authorization.aiReviewFingerprint,
+        nonce: validAuth.authorization.nonce,
+      });
+      assert.equal(tampered.ok, false);
     }
   });
 });

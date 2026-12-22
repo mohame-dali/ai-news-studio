@@ -407,19 +407,21 @@ export const Segment: FC<SegmentProps> = ({
         className="w-full shadow-xs hover:shadow-md transition-shadow"
         styles={{ body: { paddingBottom: 12, paddingTop: 16 } }}
       >
-        <Flex align="start" gap="middle" justify="space-between">
-          {/* Drag Handle */}
-          <div
-            className="cursor-move p-2 mt-2 text-gray-400 hover:text-gray-700 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
-            {...attributes}
-            {...listeners}
-            title={fr.editor.dragHandleTooltip}
-          >
-            <Bars3Icon className="w-5 h-5" aria-hidden="true" />
-          </div>
+        <Flex align="start" gap="middle" justify="space-between" className="flex-col sm:flex-row min-w-0">
+          {/* Drag Handle + Media Thumbnail header row on mobile */}
+          <div className="flex items-start gap-2 w-full sm:w-auto shrink-0">
+            {/* Drag Handle */}
+            <div
+              className="cursor-move p-2 mt-2 text-gray-400 hover:text-gray-700 flex items-center justify-center rounded hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0"
+              {...attributes}
+              {...listeners}
+              title={fr.editor.dragHandleTooltip}
+            >
+              <Bars3Icon className="w-5 h-5" aria-hidden="true" />
+            </div>
 
-          {/* Media Thumbnail & Picker */}
-          <div className="w-[140px] sm:w-[170px] shrink-0">
+            {/* Media Thumbnail & Picker */}
+            <div className="flex-1 min-w-0 max-w-[200px] sm:flex-none sm:w-[170px] shrink-0">
             <Form.Item name={[position, "id"]} hidden>
               <HiddenFormField />
             </Form.Item>
@@ -562,10 +564,11 @@ export const Segment: FC<SegmentProps> = ({
                 }
               }}
             />
+            </div>
           </div>
 
           {/* Content & Settings */}
-          <Flex vertical flex="auto" className="min-w-0">
+          <Flex vertical flex="auto" className="min-w-0 w-full">
             <Form.Item className="mb-2">
               <Form.Item noStyle name={[position, "text"]}>
                 <Input.TextArea
@@ -778,7 +781,7 @@ export const Segment: FC<SegmentProps> = ({
                       loading={brollLoading}
                       icon={<SearchOutlined />}
                       onClick={() => void handleManualBrollSearch()}
-                      className="text-[11px]"
+                      className="text-[11px] !h-auto !py-1 !whitespace-normal leading-tight"
                     >
                       Rechercher des extraits vidéo (B-Roll)
                     </Button>
@@ -959,6 +962,8 @@ export const Segment: FC<SegmentProps> = ({
             <Flex
               justify="space-between"
               align="center"
+              wrap="wrap"
+              gap="small"
               className="mt-2 pt-2 border-t border-gray-100 dark:border-gray-800"
             >
               <AudioRecorder

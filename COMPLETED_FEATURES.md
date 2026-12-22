@@ -1,8 +1,19 @@
 # COMPLETED_FEATURES.md — AI News Studio (`videofy-news-studio`)
 
-All items with status **`VERIFIED`** / **`COMPLETED`** through Cycle 7 (implemented and verified against the live codebase and test suites):
+All items with status **`VERIFIED`** / **`COMPLETED`** through Cycle 9 (implemented and verified against the live codebase and test suites):
 
-1. **Cycle 7 — Zero-Skip Browser E2E Coverage (`C7-P0-E2E`)**
+1. **Cycle 9 — Responsive Editor Hardening (`0 px` Overflow Across 7 Viewports) (`VERIFIED`)**
+   - Removed the `+110 px` mobile horizontal overflow at `390×844` without global `overflow-hidden`: wrapped `EditPage.tsx` top navbar (`wrap="wrap" gap="small"`), stacked `Segment.tsx` drag handle + media thumbnail above content on `< 640px` (`flex-col sm:flex-row min-w-0`), wrapped `Segment.tsx` B-Roll button & `AudioRecorder`/action footer, and changed `EditorialWorkspace.tsx` angle text to `max-w-full sm:max-w-[440px]`.
+   - Verified `0 px` document horizontal overflow across `375×812`, `390×844`, `430×932`, `768×1024`, `1024×768`, `1366×768`, and `1920×1080` in real Chromium (`EM-1`).
+
+2. **Cycle 9 — Certified Production MP4 Export Verification & Approval Integrity (`VERIFIED` server path)**
+   - Verified real certified production path (`POST /api/export/authorize` → `POST /api/transcode` with `isDraft: false`, synthetic 5/5 approved edition, JPEG frames & 48 kHz WAV): **Vertical `1080×1920`** (`h264/aac`, `2.000s`, `-14.0 LUFS`, `50,530 B`) and **Horizontal `1920×1080`** (`h264/aac`, `2.000s`, `-14.0 LUFS`, `50,522 B`), `0` leaked `/tmp/ainews-transcode-*` directories, and HTTP `403` on unauthorized direct `POST /api/transcode`.
+   - Expanded `src/lib/cycle8ExportModalRegression.test.ts` to `7/7` tests covering `0/5`, `3/5`, `5/5`, post-approval edit, source attribution mutation, media replacement, provenance change, stale canonical/legacy approval fingerprint, and unauthorized/tampered token consumption.
+
+3. **Cycle 8 — Export & Download Modal Viewport Repair & Per-Subject Compaction (`VERIFIED`)**
+   - Fixed `.export-download-modal` CSS (`max-height: calc(100dvh - 32px)`, flex-column container, pinned header/footer, single scrollable `.ant-modal-body`, locked wrapper scroll) and grouped blockers into **5 compact rows** with expandable secondary lock details and editable filename input.
+
+4. **Cycle 7 — Zero-Skip Browser E2E Coverage (`C7-P0-E2E`)**
    - Diagnosed both skipped Cycle 6 checks (`C6-2` & `C6-3`) as accessible-name selector mismatches in `scripts/e2e-playwright.mjs`: `SegmentVisualIntelligencePanel.tsx` sets explicit `aria-label` attributes (`Afficher les détails visuels et la provenance du segment 1` and `Rechercher des alternatives média pour le segment 1`) overriding visible text matching.
    - Updated both selectors to match real accessible names, removed silent skipping, and added `C7-1` verifying the Openverse 60s degraded-mode alert inside `ReplaceMedia`: **`23/23` PASS, `0` skipped, `0` failed**.
 

@@ -951,7 +951,7 @@ export const EditorialWorkspace: FC<Props> = ({
           <Flex justify="space-between" align="center" wrap="wrap" gap="small">
             <Flex align="center" gap={6} wrap="wrap" className="min-w-0 flex-1">
               <BulbOutlined className="text-indigo-600 shrink-0" />
-              <Text strong className="text-xs text-indigo-950 dark:text-indigo-200 truncate max-w-[440px]">
+              <Text strong className="text-xs text-indigo-950 dark:text-indigo-200 truncate max-w-full sm:max-w-[440px]">
                 Angle : {editorialIntelligence.reasoning.narrativePlan.recommendedAngle}
               </Text>
               <Tag

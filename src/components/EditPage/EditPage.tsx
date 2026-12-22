@@ -1241,9 +1241,11 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
         <Flex
           justify="space-between"
           align="center"
+          wrap="wrap"
+          gap="small"
           className="py-2.5 mb-4 border-b border-gray-200 dark:border-gray-800"
         >
-          <Flex align="center" gap="middle">
+          <Flex align="center" gap="small" wrap="wrap" className="min-w-0">
             <Button
               type="text"
               icon={<ArrowLeftOutlined />}
