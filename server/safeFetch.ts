@@ -639,7 +639,7 @@ export async function safeFetchUrl(
   let currentUrl = rawUrl;
   let currentMethod: string = options.method || 'GET';
   let currentBody = options.body;
-  let currentHeaders = { ...(options.headers || {}) };
+  let currentHeaders = { ...options.headers };
   let redirects = 0;
   let mustStayHttps = false;
   const visitedHopKeys = new Set<string>();

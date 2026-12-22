@@ -214,15 +214,14 @@ export async function handleHealthRequest(
                 process.env.COMFYUI_BASE_URL?.trim() ||
                 process.env.COMFYUI_URL?.trim()
             ),
-            status: Boolean(
+            status:
               (process.env.CLOUDFLARE_ACCOUNT_ID?.trim() &&
                 process.env.CLOUDFLARE_API_TOKEN?.trim()) ||
-                (process.env.AZURE_MAI_API_KEY?.trim() &&
-                  process.env.AZURE_MAI_ENDPOINT?.trim()) ||
-                process.env.POLLINATIONS_API_KEY?.trim() ||
-                process.env.COMFYUI_BASE_URL?.trim() ||
-                process.env.COMFYUI_URL?.trim()
-            )
+              (process.env.AZURE_MAI_API_KEY?.trim() &&
+                process.env.AZURE_MAI_ENDPOINT?.trim()) ||
+              process.env.POLLINATIONS_API_KEY?.trim() ||
+              process.env.COMFYUI_BASE_URL?.trim() ||
+              process.env.COMFYUI_URL?.trim()
               ? 'not_tested'
               : 'disabled',
             providers: {

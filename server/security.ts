@@ -246,9 +246,20 @@ export function releaseTranscodeSlot(): void {
 }
 
 export async function readBoundedBuffer(
-  req: AsyncIterable<Buffer | string>,
+  req: AsyncIterable<Buffer | string> & { headers?: IncomingMessage['headers'] },
   maxBytes: number
 ): Promise<Buffer> {
+  const rawContentLength = req.headers?.['content-length'];
+  const headerLenStr = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+  if (typeof headerLenStr === 'string' && /^\d+$/.test(headerLenStr.trim())) {
+    const declaredBytes = Number(headerLenStr.trim());
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      throw new PayloadTooLargeError(
+        `Charge utile trop volumineuse (maximum autorisé : ${Math.round(maxBytes / 1024)} Ko).`
+      );
+    }
+  }
+
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 

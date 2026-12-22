@@ -91,7 +91,7 @@ import AudioRecorder from "../AudioRecorder/AudioRecorder";
 
 const LazyYouTubeResearchModal = lazy(() => import("./YouTubeResearchModal"));
 
-const { Title, Text, Paragraph } = Typography;
+const { Text, Paragraph } = Typography;
 
 interface Props {
   tab: Tab;

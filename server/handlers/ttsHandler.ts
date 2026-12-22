@@ -730,7 +730,7 @@ export function createEdgeTtsIpv4Agent(
     }
     const cb = callback!;
     const merged: dns.LookupOptions = {
-      ...(lookupOptions || {}),
+      ...lookupOptions,
       family: 4,
     };
     return dns.lookup(hostname, merged, cb);

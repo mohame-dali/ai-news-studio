@@ -577,7 +577,7 @@ function cleanSpokenLine(raw: string, maxWords = 14): string {
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/^(?:voici\s+les\s+\d+\s+informations?[^:]*[:\-]\s*|bonjour(?:\s+à\s+tous)?[.,!\s-]*|bienvenue[.,!\s-]*|dans\s+cette\s+vidéo[.,!\s-]*)/i, "")
+    .replace(/^(?:voici\s+les\s+\d+\s+informations?[^:]*[:-]\s*|bonjour(?:\s+à\s+tous)?[.,!\s-]*|bienvenue[.,!\s-]*|dans\s+cette\s+vidéo[.,!\s-]*)/i, "")
     .replace(/\b(?:en effet|par ailleurs|il est à noter que|à cet égard|de surcroît)\b[,:\s]*/gi, " ")
     .replace(/^[,;:\-–—\s]+/, "")
     .replace(/\s+([.,])/g, "$1")

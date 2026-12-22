@@ -422,9 +422,9 @@ export function analyzeClusterIndependence(
 
     const combinedEntryText = entry.title || "";
     const wire = detectWireSyndication(combinedEntryText);
-    const isVerbatim =
-      nonAggregatorTexts.length > 0 &&
-      nonAggregatorTexts.some((prev) => isNearVerbatimDuplicate(prev, combinedEntryText));
+    const isVerbatim = nonAggregatorTexts.some((prev) =>
+      isNearVerbatimDuplicate(prev, combinedEntryText)
+    );
 
     if (entry.isSyndicated || wire.isWireEcho || isVerbatim) {
       if (independentPublishersSet.size > 0 && !independentPublishersSet.has(canonical)) {

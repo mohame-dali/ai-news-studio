@@ -201,7 +201,7 @@ export const EditConfig: FC = () => {
       people: {
         ...config.config.people,
         default: {
-          ...(config.config.people?.default || {}),
+          ...config.config.people?.default,
           voice: nextVoice,
         },
       },

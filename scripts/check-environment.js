@@ -4,7 +4,7 @@
  * AI News Studio — Diagnostic d'Environnement & Vérification Prérequis (Windows / Mac / Linux)
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -30,9 +30,14 @@ if (nodeMajor >= 20) {
 }
 
 // 2. Détection de FFmpeg
+const ffmpegBin = process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
 try {
-  const ffmpegOutput = execSync('ffmpeg -version', { stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).toString();
-  const firstLine = ffmpegOutput.split('\n')[0];
+  const ffmpegOutput = execFileSync(ffmpegBin, ['-version'], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 3000,
+    windowsHide: true,
+  }).toString();
+  const firstLine = ffmpegOutput.split(/\r?\n/)[0];
   checks.push({ name: 'FFmpeg (Moteur de rendu vidéo)', status: 'PASS', details: firstLine.slice(0, 50) });
 } catch {
   checks.push({

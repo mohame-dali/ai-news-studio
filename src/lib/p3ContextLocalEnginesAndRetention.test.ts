@@ -48,6 +48,7 @@ import {
   parseWavDurationSeconds,
   probeKokoroAvailability,
   resetTtsCacheForTesting,
+  shutdownKokoroWorkerForTesting,
   synthesizeSpeechServer,
 } from "../../server/handlers/ttsHandler.ts";
 
@@ -82,6 +83,8 @@ function makeServer(cwd: string): Promise<{ server: http.Server; baseUrl: string
 }
 
 function closeServer(server: http.Server): Promise<void> {
+  server.closeIdleConnections?.();
+  server.closeAllConnections?.();
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
@@ -201,7 +204,8 @@ function makeSegment(overrides: Partial<SegmentType> = {}): SegmentType {
   };
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await shutdownKokoroWorkerForTesting();
   globalThis.fetch = originalFetch;
   clearClientTtsCaches();
   resetGdeltCacheForTesting();

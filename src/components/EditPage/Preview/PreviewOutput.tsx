@@ -173,7 +173,7 @@ export const PreviewOutput: React.FC<Props> = ({
 
   const playerConfig = useMemo(
     () => ({
-      ...(config?.player || {}),
+      ...config?.player,
       assetBaseUrl: typeof window !== "undefined" ? window.location.origin : "",
     }),
     [config?.player]

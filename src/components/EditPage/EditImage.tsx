@@ -12,7 +12,6 @@ import ReactCrop, { Crop, PixelCrop } from "react-image-crop";
 import "react-image-crop/dist/ReactCrop.css";
 import {
   ClearOutlined,
-  DeleteOutlined,
   EyeInvisibleOutlined,
   ScissorOutlined,
   UploadOutlined,

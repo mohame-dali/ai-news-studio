@@ -9,6 +9,7 @@ import {
   clearStudioAccessToken,
   getStudioAccessToken,
   getStudioAuthState,
+  installStudioAuthFetchInterceptor,
   isSameOriginApiRequest,
   resetStudioAuthStateForTesting,
   setStudioAccessToken,
@@ -218,6 +219,8 @@ describe("Master Development Upgrades (R-02, R-03, R-05, R-06, R-08/B, R-09, R-1
       else process.env.CLOUDFLARE_API_TOKEN = prevKey;
       if (prevAcct === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
       else process.env.CLOUDFLARE_ACCOUNT_ID = prevAcct;
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -314,6 +317,8 @@ describe("Master Development Upgrades (R-02, R-03, R-05, R-06, R-08/B, R-09, R-1
       if (prevToken === undefined) delete process.env.STUDIO_ACCESS_TOKEN;
       else process.env.STUDIO_ACCESS_TOKEN = prevToken;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -338,5 +343,44 @@ describe("Master Development Upgrades (R-02, R-03, R-05, R-06, R-08/B, R-09, R-1
     const dockerfileSrc = fs.readFileSync("Dockerfile", "utf8");
     assert.match(dockerfileSrc, /bun\.lock/);
     assert.match(dockerfileSrc, /bun install --frozen-lockfile/);
+  });
+
+  it("installStudioAuthFetchInterceptor handles getter-only configurable and non-configurable window.fetch without throwing", () => {
+    const mockFetch = (async () => new Response("ok")) as typeof globalThis.fetch;
+
+    // 1. Getter-only configurable descriptor (e.g., instrumented preview iframe)
+    const configurableHost: { fetch?: typeof globalThis.fetch } = {};
+    Object.defineProperty(configurableHost, "fetch", {
+      get: () => mockFetch,
+      configurable: true,
+      enumerable: true,
+    });
+    assert.equal(installStudioAuthFetchInterceptor(configurableHost), true);
+    assert.notEqual(configurableHost.fetch, mockFetch);
+
+    // 2. Getter-only non-configurable descriptor (must degrade gracefully, never throw)
+    const lockedHost: { fetch?: typeof globalThis.fetch } = {};
+    Object.defineProperty(lockedHost, "fetch", {
+      get: () => mockFetch,
+      configurable: false,
+      enumerable: true,
+    });
+    assert.doesNotThrow(() => {
+      assert.equal(installStudioAuthFetchInterceptor(lockedHost), false);
+    });
+    assert.equal(lockedHost.fetch, mockFetch);
+
+    // 3. Prototype getter-only descriptor (window.fetch defined on Window.prototype)
+    const proto = {};
+    Object.defineProperty(proto, "fetch", {
+      get: () => mockFetch,
+      configurable: true,
+      enumerable: true,
+    });
+    const protoHost = Object.create(proto) as { fetch?: typeof globalThis.fetch };
+    assert.doesNotThrow(() => {
+      assert.equal(installStudioAuthFetchInterceptor(protoHost), true);
+    });
+    assert.notEqual(protoHost.fetch, mockFetch);
   });
 });

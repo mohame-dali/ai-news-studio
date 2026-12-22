@@ -319,7 +319,7 @@ export function composeNaturalSpokenBeat(
   }
 
   let output = sentences.join(" ").trim();
-  if (options.ensureQuestion && output && !/\?$/.test(output)) {
+  if (options.ensureQuestion && output && !output.endsWith("?")) {
     output = `${output.replace(/[.!]+$/, "")} ?`;
   }
   return output;
@@ -375,7 +375,7 @@ function extractKineticKeywords(text: string): string[] {
   const seen = new Set<string>();
 
   rawWords.forEach((raw, idx) => {
-    const stripped = raw.replace(/^[«»"'(\[]+|[.,!?;:»"')\]…]+$/g, "").trim();
+    const stripped = raw.replace(/^[«»"'([]+|[.,!?;:»"')\]…]+$/g, "").trim();
     if (!stripped) return;
     const norm = normalizeText(stripped).replace(/[^a-z0-9]/g, "");
     if (!norm || seen.has(norm)) return;
@@ -402,7 +402,7 @@ function extractKineticKeywords(text: string): string[] {
 
   if (candidates.length === 0) {
     const fallback = rawWords
-      .map((w) => w.replace(/^[«»"'(\[]+|[.,!?;:»"')\]…]+$/g, "").trim())
+      .map((w) => w.replace(/^[«»"'([]+|[.,!?;:»"')\]…]+$/g, "").trim())
       .filter((w) => w.length >= 3)
       .slice(0, 2);
     return fallback;
@@ -423,7 +423,7 @@ function extractPressHighlightWords(headline: string): string[] {
   const seen = new Set<string>();
 
   words.forEach((raw, idx) => {
-    const clean = raw.replace(/^[«»"'(\[]+|[.,!?;:»"')\]…]+$/g, "").trim();
+    const clean = raw.replace(/^[«»"'([]+|[.,!?;:»"')\]…]+$/g, "").trim();
     if (!clean) return;
     const norm = normalizeText(clean).replace(/[^a-z0-9]/g, "");
     if (!norm || seen.has(norm)) return;

@@ -12,14 +12,12 @@ import {
   type EditionAudioCue,
   type ManuscriptAudioTimelineResult,
   getTabCustomAudioLookupKey,
-  parsePronunciationText,
   syncManuscriptAudioTimeline,
 } from "@/lib/manuscriptProcessor";
 import { getRenderedMedia, isVectorOrDataScene } from "@/lib/renderedMedia";
 import {
   buildEstimatedAudioAlignment,
   rescaleSegmentAudioAlignment,
-  wordCuesToTimedWords,
 } from "@/lib/wordHighlight";
 import {
   alignTimedWordsToDisplay,
@@ -127,7 +125,7 @@ export async function runWithConcurrencyLimit<T, R>(
   if (items.length === 0) return [];
   const safeLimit = Math.max(1, Math.floor(limit));
   const workerCount = Math.min(safeLimit, items.length);
-  const results = new Array<R>(items.length);
+  const results = Array.from<R>({ length: items.length });
   let nextIndex = 0;
   let failed = false;
   let firstError: unknown = null;

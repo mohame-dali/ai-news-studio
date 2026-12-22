@@ -580,7 +580,7 @@ function deriveLocalMetricLabel(
 
   // Prefer explicit geographic/entity/year cue immediately after ("6,1 % en Allemagne", "12 Md€ pour la défense")
   const afterClauseMatch = after.match(
-    /^\s*(?:en|à|au|aux|pour|dans|chez|sur)\s+([A-ZÀ-ÖØ-Þa-zà-öø-ÿ0-9'’\-\s]{2,28}?)(?=[,.;:!?\)]|\s+(?:et|contre|tandis|alors|face)\b|$)/i
+    /^\s*(?:en|à|au|aux|pour|dans|chez|sur)\s+([A-ZÀ-ÖØ-Þa-zà-öø-ÿ0-9'’\-\s]{2,28}?)(?=[,.;:!?)]|\s+(?:et|contre|tandis|alors|face)\b|$)/i
   );
   if (afterClauseMatch?.[1]) {
     const candidate = cleanMetricLabel(afterClauseMatch[1]);

@@ -252,13 +252,70 @@ export async function verifyAndSetStudioAccessToken(
 /**
  * Installs a single, idempotent same-origin `/api/*` interceptor on `window.fetch`
  * so all existing modules automatically attach the in-memory Bearer token and handle 401s.
+ *
+ * Handles sandboxed/instrumented environments where `window.fetch` is getter-only:
+ * uses `Object.defineProperty` when configurable, and degrades gracefully without
+ * crashing startup if `fetch` cannot be overridden.
  */
-export function installStudioAuthFetchInterceptor(): void {
-  if (typeof window === "undefined" || interceptorInstalled || typeof window.fetch !== "function") {
-    return;
+export function installStudioAuthFetchInterceptor(
+  target?: { fetch?: typeof globalThis.fetch }
+): boolean {
+  const host = target ?? (typeof window !== "undefined" ? window : undefined);
+  if (!host || (!target && interceptorInstalled) || typeof host.fetch !== "function") {
+    return false;
   }
-  baseFetchImpl = window.fetch.bind(window);
-  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
-    studioFetch(input, init, baseFetchImpl!)) as typeof window.fetch;
-  interceptorInstalled = true;
+
+  const originalFetch = host.fetch.bind(host);
+  const wrappedFetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+    studioFetch(input, init, originalFetch)) as typeof globalThis.fetch;
+
+  const descriptor = Object.getOwnPropertyDescriptor(host, "fetch");
+  let installed = false;
+
+  try {
+    if (!descriptor || descriptor.writable || typeof descriptor.set === "function") {
+      host.fetch = wrappedFetch;
+      installed = true;
+    } else if (descriptor.configurable) {
+      Object.defineProperty(host, "fetch", {
+        value: wrappedFetch,
+        configurable: true,
+        writable: true,
+        enumerable: descriptor.enumerable ?? true,
+      });
+      installed = true;
+    } else if (typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn(
+        "[StudioAuth] Impossible de remplacer window.fetch (propriété en lecture seule non configurable)."
+      );
+    }
+  } catch (err) {
+    // Fallback: if direct assignment fails (e.g., proxy/prototype getter), try defineProperty once.
+    try {
+      if (!descriptor || descriptor.configurable) {
+        Object.defineProperty(host, "fetch", {
+          value: wrappedFetch,
+          configurable: true,
+          writable: true,
+          enumerable: descriptor?.enumerable ?? true,
+        });
+        installed = true;
+      } else if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn("[StudioAuth] Remplacement de window.fetch ignoré :", err);
+      }
+    } catch (defineErr) {
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn("[StudioAuth] Remplacement de window.fetch ignoré :", defineErr);
+      }
+    }
+  }
+
+  if (!target) {
+    baseFetchImpl = originalFetch;
+    if (installed) {
+      interceptorInstalled = true;
+    }
+  }
+
+  return installed;
 }

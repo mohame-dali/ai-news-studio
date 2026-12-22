@@ -365,7 +365,7 @@ export function trimFrenchSentenceSafely(
       const firstWords = selected[0].split(/\s+/).filter(Boolean).length;
       if (firstWords <= hardLimit) {
         let joined = selected.join(" ");
-        if (options.ensureQuestion && !/\?$/.test(joined)) {
+        if (options.ensureQuestion && !joined.endsWith("?")) {
           joined = `${joined.replace(/[.!…]+$/, "")} ?`;
         }
         return joined;
@@ -376,7 +376,7 @@ export function trimFrenchSentenceSafely(
   const single = ensureFrenchSentenceTerminal(sentences[0] || cleaned);
   const words = single.split(/\s+/).filter(Boolean);
   if (words.length <= hardLimit) {
-    if (options.ensureQuestion && !/\?$/.test(single)) {
+    if (options.ensureQuestion && !single.endsWith("?")) {
       return `${single.replace(/[.!…]+$/, "")} ?`;
     }
     return single;
@@ -405,14 +405,14 @@ export function trimFrenchSentenceSafely(
   }
 
   if (bestClause) {
-    if (options.ensureQuestion && !/\?$/.test(bestClause)) {
+    if (options.ensureQuestion && !bestClause.endsWith("?")) {
       return `${bestClause.replace(/[.!…]+$/, "")} ?`;
     }
     return bestClause;
   }
 
   // Keep the complete grammatical sentence rather than cutting mid-phrase
-  if (options.ensureQuestion && !/\?$/.test(single)) {
+  if (options.ensureQuestion && !single.endsWith("?")) {
     return `${single.replace(/[.!…]+$/, "")} ?`;
   }
   return single;

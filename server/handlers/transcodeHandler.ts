@@ -1973,6 +1973,14 @@ export async function handleTranscodeRequest(
         return true;
       }
 
+      // Clean up temp directory before flushing the HTTP response so no directory
+      // lingers briefly after the caller observes HTTP 200.
+      try {
+        await fs.promises.rm(tempDir, { recursive: true, force: true });
+      } catch {
+        // Retry in finally
+      }
+
       res.statusCode = 200;
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', mp3Buffer.length);
@@ -1982,6 +1990,11 @@ export async function handleTranscodeRequest(
       res.end(mp3Buffer);
       return true;
     } catch (err) {
+      try {
+        await fs.promises.rm(tempDir, { recursive: true, force: true });
+      } catch {
+        // Retry in finally
+      }
       sendJsonError(
         res,
         500,

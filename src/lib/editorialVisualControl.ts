@@ -663,7 +663,7 @@ export function acceptSegmentVisualRecommendation(
         }
       : {}),
     visualControl: {
-      ...(segment.visualControl || {}),
+      ...segment.visualControl,
       recommendationStatus: "accepted",
       rejectionReason: undefined,
       updatedAt: new Date().toISOString(),
@@ -697,7 +697,7 @@ export function rejectSegmentVisualRecommendation(
     ...segment,
     visualRequirement: segment.visualRequirement || req,
     visualControl: {
-      ...(segment.visualControl || {}),
+      ...segment.visualControl,
       recommendationStatus: "rejected",
       rejectionReason: reason?.trim() || "Recommandation écartée par la rédaction.",
       updatedAt: new Date().toISOString(),
@@ -727,7 +727,7 @@ export function retainCurrentSegmentMedia(
     ...segment,
     visualRequirement: segment.visualRequirement || req,
     visualControl: {
-      ...(segment.visualControl || {}),
+      ...segment.visualControl,
       recommendationStatus: "manual_override",
       manualMediaProtected: true,
       retainedMediaUrl: mediaUrl,
@@ -753,7 +753,7 @@ export function retainManualSegmentScene(
     ...segment,
     visualRequirement: segment.visualRequirement || req,
     visualControl: {
-      ...(segment.visualControl || {}),
+      ...segment.visualControl,
       recommendationStatus: "manual_override",
       manualSceneProtected: true,
       retainedSceneType: sceneType,
@@ -844,7 +844,7 @@ export function applyValidatedReplacementMediaToSegment(
   const nextSegment: SegmentType = {
     ...replaced,
     visualControl: {
-      ...(segment.visualControl || {}),
+      ...segment.visualControl,
       recommendationStatus: "manual_override",
       manualMediaProtected: Boolean(nextMedia),
       retainedMediaUrl: mediaUrl,

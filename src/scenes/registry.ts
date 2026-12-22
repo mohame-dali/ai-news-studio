@@ -35,7 +35,6 @@ import type {
   ActuDirectSceneSpec,
   BigNumberSceneSpec,
   KineticTypeSceneSpec,
-  OfflineMapSceneSpec,
   QuoteSceneSpec,
   SceneGeometryCache,
   SceneRenderContext,

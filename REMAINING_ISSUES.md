@@ -1,30 +1,35 @@
 # REMAINING_ISSUES.md — AI News Studio (`videofy-news-studio`)
 
-Exact status and blocker analysis for every open item:
+Separated into genuine environment/external blockers, pending product decisions, and low-risk deferred maintenance:
 
-1. **`R-01` — Windows Host Re-Verification — `BLOCKED`**
-   - `D:\AI-News-Studio\videofy_minimal` (`Node v25.4.0`, `FFmpeg 8.1.1`, `.cmd`/`.bat` Kokoro wrapper) cannot run in this Linux container.
-   - Next step on Windows: run `npx tsx --test src/lib/*.test.ts` and `npm run smoke`.
-2. **`R-07` (partial) — ESLint (`typescript-eslint`) & `docker build` — `PARTIALLY COMPLETED`**
-   - **`eslint.config.js`:** Cannot run with `typescript@7.0.2` (`tsgo`) because `node_modules/typescript` exposes only `version` and `versionMajorMinor` (no JS AST compiler API) and `typescript-eslint@8.77.0` caps `typescript < 6.1.0`. Replaced practical static linting with **`oxlint`** (`.oxlintrc.json`, `npm run lint:oxlint`: `0 errors`, `88 warnings` across `188 files`).
-   - **`Dockerfile`:** Updated Stage 1 to `oven/bun:1.4.5-slim` + `bun.lock` + `bun install --frozen-lockfile`. Cannot execute `docker build` because Docker is not installed in this container.
-3. **`R-10` — DVIDS Live Connector — `BLOCKED`**
-   - Existing implementation is intentional ranking slot + attribution/disclaimer + disabled UI badge + contract test enforcing `dvids.implemented === false`.
-   - Missing: `DVIDS_API_KEY`, server connector route, host allowlist (`api.dvidshub.net` / `dvidshub.net`), live verification.
-4. **`R-10B` — Institutional Entity Vault Expansion — `NOT STARTED`**
-   - All `8` existing SVGs in `public/assets/entities/manifest.json` pass XML/security checks (`1200x800`, zero `<script>`/`onload=`).
-   - Additional French/European institutions (e.g., Sénat, Cour européenne de justice, Conseil constitutionnel, Bercy, Quai d'Orsay) require verified source provenance & licenses before adding.
-5. **`R-11` — Disconnected Rendering Features — `PARTIALLY COMPLETED`**
-   - `src/scenes/animeMotionBridge.ts`: Tested (`autoplay: false`, zero `Math.random()`), used only in `/ui-lab` → **Retain as experimental**.
-   - `public/intro_outro_wipes/*.webm` (+ `wipes/wipe-*.webm`): Listed as sample assets in `EditConfig.tsx`, unused by renderer/FFmpeg → **Retain pending product decision** (FFmpeg concat vs archive; avoid live `.webm` in frame-by-frame canvas seek).
-   - `player.reporterVideos`: Part of Zod schema & `scriptFingerprint.ts:449` → **Retain for project/fingerprint compatibility**.
-   - `POST /api/media/comfyui/generate`: Auth/rate-limited alias of `/api/media/ai-generate` (`provider: "comfyui"`), covered by tests → **Retain for backwards compatibility**.
-6. **`R-12` — Oversized Modules — `PARTIALLY COMPLETED`**
-   - Exact LOC: `mediaHandler.ts` (`5,610`), `articleGenerator.ts` (`4,633`), `editorialIntelligence.ts` (`4,081`), `scrapingHandler.ts` (`3,117`), `transcodeHandler.ts` (`2,862`) — `20,303 LOC` total. Defer large splits until dedicated modularization sprints with full Playwright visual diffs.
-7. **Python API Suite (`tests/*.py`) — `BLOCKED`**
-   - Container Python `3.11.2` lacks `pip`, `pytest`, `fastapi`, `pydantic`, `httpx`, `uvicorn`, and `yaml`. Cannot run `tests/*.py` here.
-8. **External Live Services & Minor UI Warnings — `IMPLEMENTED BUT NOT VERIFIED`**
-   - Live Ollama, Kokoro-82M, Edge TTS outbound synthesis, FreeNewsApi, WorldNews, Mediastack, YouTube, Unsplash, Pixabay, Pexels, Europeana, and AI image providers require live hosts/credentials.
-   - `4` minor AntD v6/React console warnings remain during the Playwright E2E walkthrough (e.g., `useForm is not connected to any Form element`).
-9. **Node 22 Parallel Test Flake Note**
-   - `src/lib/p3ContextLocalEnginesAndRetention.test.ts` experienced `4` `cancelled` tests (`Promise resolution is still pending`) once during parallel full-suite execution (`365 pass, 0 fail, 4 cancelled`), then passed **`5/5`** immediately when re-run in isolation (`0 fail, 0 cancelled`).
+## Genuine Environment / External Blockers (`BLOCKED`)
+1. **`R-01` — Real Windows Host Execution (`BLOCKED`)**
+   - `D:\AI-News-Studio\videofy_minimal` (`Node v25.4.0`, `FFmpeg 8.1.1`) unavailable here.
+   - Reproducible Windows checklist: run `npm run check:env`, `npx tsx --test src/lib/*.test.ts`, `npm run smoke`, `npm run test:e2e`, and real MP3/MP4 exports with accented French filenames (`C:\Vidéos\Édition spéciale\...`).
+2. **Docker Build (`P1-DOCKER`, `PARTIAL` / `docker build` `BLOCKED`)**
+   - `bun install --frozen-lockfile --dry-run` passes; `.dockerignore` excludes `.cache`; zero static devDependencies in `server.ts`/`server/`. Docker daemon unavailable to run `docker build`.
+3. **Python FastAPI Legacy Tests (`P1-PY`, `BLOCKED`)**
+   - Active Node.js studio does **not** use `api/` or `pyproject.toml` (only optional `server/scripts/kokoro_worker.py` via `KOKORO_PYTHON_PATH`).
+   - `pyproject.toml` targets Python `>=3.12,<3.13`; container provides Python `3.11.2` without `pip`, `pytest`, or FastAPI deps.
+4. **`R-10` — DVIDS Live Connector (`BLOCKED`)**
+   - No `DVIDS_API_KEY`; contract tests intentionally enforce `dvids.implemented === false`.
+5. **External Keyed / Local AI Services (`BLOCKED` / unverified live)**
+   - Live Ollama, Kokoro-82M, Edge TTS outbound synthesis, FreeNewsApi, WorldNews, Mediastack, YouTube, Unsplash, Pixabay, Pexels, Europeana, and AI image providers require live hosts/keys.
+
+## Pending Product Decisions (`PENDING APPROVAL`)
+6. **`R-11` — Technical Inventory of Disconnected / Legacy Features**
+
+| Feature | Location | Connected to UI? | Used in Render? | Key Dependencies | Value | Risk (Integrate / Remove) |
+|---|---|---|---|---|---|---|
+| `animeMotionBridge` | `src/scenes/animeMotionBridge.ts` | `/ui-lab` only | No | `animejs` v5 | Seekable (`autoplay: false`) motion presets | Low risk to keep experimental; integrate only behind flag preserving `P0-C`. |
+| Intro/Outro `.webm` wipes | `public/intro_outro_wipes/*.webm` | Sample list in `EditConfig.tsx` | No | WebM decoder / FFmpeg | Branded transitions | Live `<video>` canvas seek risks timing drift; prefer FFmpeg concat if approved. |
+| `player.reporterVideos` | `src/types/index.ts`, `scriptFingerprint.ts:449` | No | No | Zod schema, fingerprint hash | Picture-in-picture host clips | Removing breaks saved project fingerprint compatibility; keep schema field. |
+| `POST /api/media/comfyui/generate` | `server/handlers/mediaHandler.ts:3479` | Alias only (`ai-generate` used in UI) | Indirect | Local ComfyUI | Backwards-compatible API | Auth/rate-limited and tested; safe to retain as deprecated alias. |
+
+## Deferred / Not Started
+7. **`R-10B` — Institutional Entity Vault Expansion (`NOT STARTED`)**
+   - `8/8` existing SVGs verified valid XML (`1200x800`, zero `<script>`/`onload=`). New institutional assets require verified provenance/licensing.
+8. **`R-12` — Oversized Modules (`PARTIAL`)**
+   - `mediaHandler.ts` (`5,610 LOC`), `articleGenerator.ts` (`4,633`), `editorialIntelligence.ts` (`4,081`), `scrapingHandler.ts` (`3,117`), `transcodeHandler.ts` (`2,862`). Incremental splits deferred to avoid unmotivated churn.
+9. **Remaining Oxlint Warnings (`54` warnings, `0` errors)**
+   - `42` React Compiler advisory rules (`20` `set-state-in-effect`, `13` `exhaustive-deps`, `5` `refs`, `3` `purity`, `1` `preserve-manual-memoization`) + `12` test-only unused-var/spread/array warnings. None indicate runtime defects; retained to avoid broad behavioral rewrites.

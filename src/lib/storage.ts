@@ -27,7 +27,6 @@ import {
   ensureUniqueTabStoryIds,
   extractApprovalProductionContext,
   getTabStoryId,
-  isTabApprovalValid,
   revalidateApprovedTabs,
 } from "./scriptFingerprint";
 import {
@@ -1320,7 +1319,7 @@ export function updateSavedProject(
       people: {
         ...nextConfig.people,
         default: {
-          ...(nextConfig.people?.default || {}),
+          ...nextConfig.people?.default,
           voice: updates.voice,
         },
       },
@@ -1349,7 +1348,7 @@ export function updateSavedProject(
 
   const nextProject: ProjectOption = {
     ...existing.project,
-    ...(updates.project || {}),
+    ...updates.project,
     id: existing.project?.id || projectId,
     ...(trimmedTitle && !isBuiltInPresetProject(projectId) ? { name: trimmedTitle } : {}),
   };

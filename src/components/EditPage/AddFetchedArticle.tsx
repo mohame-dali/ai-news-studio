@@ -1,10 +1,9 @@
 import React, { FC, useState } from "react";
-import { FetcherOption, Tab } from "@/types";
+import { Tab } from "@/types";
 import { defaultFetchers } from "@/lib/constants";
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
 import { useGlobalState } from "@/state/globalState";
 import { Button, Form, Input, Modal, Select, Typography, message } from "antd";
-import { LoadingOutlined } from "@ant-design/icons";
 import { fr } from "@/lib/i18n";
 
 interface Props {

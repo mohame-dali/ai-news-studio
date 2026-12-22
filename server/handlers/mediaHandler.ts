@@ -3586,7 +3586,7 @@ function sendCachedMediaError(
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.end(JSON.stringify({ success: false, error, ...(extra || {}) }));
+  res.end(JSON.stringify({ success: false, error, ...extra }));
 }
 
 function isPathWithinBaseDir(baseDir: string, candidatePath: string): boolean {

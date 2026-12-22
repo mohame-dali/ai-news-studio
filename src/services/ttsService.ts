@@ -29,7 +29,6 @@ import {
   type EditionAudioTimelineResult,
   getTabCustomAudioLookupKey,
   invalidateSegmentAudioDuration,
-  parsePronunciationText,
   syncEditionAudioTimeline,
   syncManuscriptAudioTimeline,
   updateSegmentNarrationText,

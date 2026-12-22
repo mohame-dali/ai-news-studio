@@ -1,29 +1,25 @@
 # UPDATED_ARCHITECTURE.md — AI News Studio (`videofy-news-studio`)
 
-## Current Verified Architecture Summary (Post-Cycle 2)
+## Key Cycle 3 Architectural & Reliability Updates
 
-1. **Authentication & Security Layer (`src/lib/studioApiClient.ts` + `src/components/Auth/StudioAuthModal.tsx` + `server/security.ts`)**
-   - Same-origin `/api/*` `fetch` interceptor normalizes URLs via `new URL()` before checking `pathname.startsWith("/api/")` (blocks dot-segment bypasses like `/api/foo/../../other` and cross-origin hosts).
-   - Tokens live exclusively in JS/React memory (verified `0` occurrences in `localStorage`, `sessionStorage`, cookies, and URL via Playwright Chromium E2E).
-   - Reloading or clicking **Déconnexion** wipes memory immediately; closing the modal never creates retry loops.
+1. **Bounded Request Fast-Fail (`server/security.ts`)**
+   - `readBoundedBuffer()` now checks `headers['content-length']` prior to reading the socket stream, returning `PayloadTooLargeError` (`HTTP 413`) in `<15 ms` for oversized declared uploads (protecting MP3 `50 MB`, video `150 MB`, and Ollama `1 MB` limits from slow socket timeouts).
 
-2. **Linting & Container Reproducibility (`.oxlintrc.json`, `Dockerfile`)**
-   - Because `package.json` uses TypeScript `7.0.2` (`tsgo`, no legacy JS AST API), **`oxlint`** provides real static JS/TS/React linting (`npm run lint:oxlint`: `0 errors`, `88 warnings` across `188 files`). `npm run lint` continues running `tsc --noEmit`.
-   - `Dockerfile` Stage 1 uses `oven/bun:1.4.5-slim` with `bun.lock` + `bun install --frozen-lockfile` and copies production dependencies + built `dist/` into `node:22-bookworm-slim`.
+2. **Immediate Temp-Directory Cleanup (`server/handlers/transcodeHandler.ts`)**
+   - `POST /api/transcode/audio-mp3` removes its `ainews-mp3-*` temp directory **before** sending the HTTP `200`/`500` response (with an idempotent fallback in `finally`), eliminating post-response cleanup lag (`IMMEDIATE_TMP_LEAK: 0`).
 
-3. **Real Playwright Browser E2E Harness (`scripts/e2e-playwright.mjs`)**
-   - Runs against live studio (`http://127.0.0.1:3000`) plus an isolated ephemeral `STUDIO_ACCESS_TOKEN` Node server (`npm run test:e2e`).
+3. **Sandbox-Safe Auth Interceptor (`src/lib/studioApiClient.ts`)**
+   - `installStudioAuthFetchInterceptor()` inspects property descriptors on `window` and handles getter-only own and prototype `fetch` properties via `Object.defineProperty`, degrading gracefully with a warning if non-configurable.
 
-4. **ECB Macro Panel Parity (`src/components/EditPage/SceneConfigPanel.tsx`)**
-   - Visible on default segments (`selectedType === "none"`, matching GDELT) as well as `d3-chart` and `big-number`.
+4. **Cross-Platform Environment Diagnostics (`scripts/check-environment.js`)**
+   - Uses `execFileSync` (no shell parsing, safe for Windows paths with spaces), honors `process.env.FFMPEG_PATH`, and splits output on `/\r?\n/`.
 
-5. **Audio Export & Loudness Pipeline (`POST /api/transcode/audio-mp3`)**
-   - Auth + rate limit + concurrency slot + `50 MB` bound + RIFF/WAVE validation + `Cache-Control: no-store` + `libmp3lame` `192 kbps` `48 kHz` stereo + `loudnorm` (`-14.2 LUFS` measured) + finite-safe fallback + guaranteed temp-dir cleanup.
+5. **Python & Docker Boundaries**
+   - Active Node.js production runtime (`server.ts`, `server/`, `src/`) has **zero** dependency on `api/` (FastAPI) or devDependencies. Only optional `server/scripts/kokoro_worker.py` uses Python when `KOKORO_PYTHON_PATH` is explicitly configured.
+   - `.dockerignore` now excludes `.cache`; `Dockerfile` Stage 1 builds reproducibly from `bun.lock` (`oven/bun:1.4.5-slim --frozen-lockfile`).
 
-6. **Acyclic Media Rules & HTML Parsing**
-   - `mediaDomainRules.ts` leaf keeps `RUNTIME_CYCLES: 0 []`.
-   - `JSDOM` (`parse5@8.1.1`) handles all HTML extraction (`cheerio` removed; `0` audit advisories across `370` packages).
-
-7. **R-11 Retention Decisions & R-12 Module Footprint**
-   - `animeMotionBridge.ts` (experimental `/ui-lab`), `public/intro_outro_wipes/*.webm` (sample assets), `player.reporterVideos` (fingerprint schema stability), and `POST /api/media/comfyui/generate` (guarded alias) remain preserved intentionally.
-   - Five largest modules total `20,303 LOC` (`mediaHandler.ts` `5,610`, `articleGenerator.ts` `4,633`, `editorialIntelligence.ts` `4,081`, `scrapingHandler.ts` `3,117`, `transcodeHandler.ts` `2,862`).
+6. **R-12 Safe Incremental Refactoring Candidates (Not Executed in Cycle 3)**
+   - `transcodeHandler.ts` (`2,862 LOC`): isolate MP3 export handler (`mp3ExportHandler.ts`) and FFmpeg path/arg builders.
+   - `scrapingHandler.ts` (`3,117 LOC`): split RSS feed manager from article Readability extraction and GDELT caching.
+   - `mediaHandler.ts` (`5,610 LOC`): split provider adapters (Pexels/Unsplash/Pixabay/NASA/Europeana/Openverse/Wikimedia) from AI generation endpoints.
+   - `articleGenerator.ts` (`4,633 LOC`) & `editorialIntelligence.ts` (`4,081 LOC`): isolate deterministic claim extraction and French scoring heuristics once dedicated golden fixtures exist.
