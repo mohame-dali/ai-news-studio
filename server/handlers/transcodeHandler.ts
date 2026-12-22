@@ -9,6 +9,7 @@ import {
   type ExportAuthorization,
   type ExportFrameBundleMetadata,
 } from '../../src/lib/exportAuthorization.ts';
+import { MP3_EXPORT_ROUTE, handleAudioMp3Export } from './mp3ExportHandler.ts';
 import {
   BadJsonBodyError,
   PayloadTooLargeError,
@@ -17,7 +18,6 @@ import {
   enforcePerIpRateLimit,
   getConfiguredHourlyQuota,
   parseExportAuthorizationHeader,
-  readBoundedBuffer,
   readBoundedJsonBody,
   releaseTranscodeSlot,
   requireStudioAccessAuth,
@@ -1841,7 +1841,7 @@ export async function handleTranscodeRequest(
   const isDraftBatchFinalize = url.pathname === '/api/transcode/draft/batch/finalize';
   const isDraftBatchAbort = url.pathname === '/api/transcode/draft/batch/abort';
 
-  const isAudioMp3 = url.pathname === '/api/transcode/audio-mp3';
+  const isAudioMp3 = url.pathname === MP3_EXPORT_ROUTE;
 
   if (
     !isAudioMp3 &&
@@ -1869,146 +1869,14 @@ export async function handleTranscodeRequest(
   }
 
   if (isAudioMp3) {
-    const hourlyQuota = getConfiguredHourlyQuota('TRANSCODE_RATE_LIMIT_PER_HOUR', 30);
-    if (!enforcePerIpRateLimit(req, res, 'transcode-mp3', hourlyQuota)) {
-      return true;
-    }
-
-    let wavBuffer: Buffer;
-    try {
-      wavBuffer = await readBoundedBuffer(req, 50 * 1024 * 1024);
-    } catch (err) {
-      if (err instanceof PayloadTooLargeError) {
-        sendJsonError(res, err.statusCode, err.message);
-        return true;
-      }
-      sendJsonError(res, 400, 'Lecture du flux audio WAV invalide.');
-      return true;
-    }
-
-    if (
-      wavBuffer.length < 44 ||
-      wavBuffer.subarray(0, 4).toString('ascii') !== 'RIFF' ||
-      wavBuffer.subarray(8, 12).toString('ascii') !== 'WAVE'
-    ) {
-      sendJsonError(res, 400, 'Fichier audio invalide : format RIFF/WAVE requis pour la conversion MP3.');
-      return true;
-    }
-
-    if (!acquireTranscodeSlot()) {
-      sendJsonError(
-        res,
-        429,
-        'Capacité de transcodage temporairement saturée. Réessayez dans quelques instants.',
-        { 'Retry-After': '5' }
-      );
-      return true;
-    }
-
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ainews-mp3-'));
-    const inputPath = path.join(tempDir, 'input.wav');
-    const outputPath = path.join(tempDir, 'output.mp3');
-    try {
-      await fs.promises.writeFile(inputPath, wavBuffer);
-      const ffmpegPath = process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
-      const ffmpegTimeoutMs = getConfiguredHourlyQuota('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS);
-      const rawBitrate = Number(url.searchParams.get('bitrateKbps') || '192');
-      const bitrateKbps = [128, 160, 192, 256, 320].includes(rawBitrate) ? rawBitrate : 192;
-
-      const buildArgs = (filter: string) => [
-        '-y',
-        '-i',
-        normalizeFfmpegPath(inputPath),
-        '-vn',
-        '-af',
-        filter,
-        '-ar',
-        '48000',
-        '-ac',
-        '2',
-        '-c:a',
-        'libmp3lame',
-        '-b:a',
-        `${bitrateKbps}k`,
-        normalizeFfmpegPath(outputPath),
-      ];
-
-      let result = await activeCommandRunner(ffmpegPath, buildArgs(EXPORT_LOUDNORM_FILTER), {
-        timeoutMs: ffmpegTimeoutMs,
-        sigkillDelayMs: DEFAULT_SIGKILL_DELAY_MS,
-      });
-
-      if (
-        !result.timedOut &&
-        result.code !== 0 &&
-        /(?:near\)\s*NaN|NaN\/[+-]?Inf|Invalid argument)/i.test(result.stderr || '')
-      ) {
-        result = await activeCommandRunner(
-          ffmpegPath,
-          buildArgs('aformat=sample_rates=48000:channel_layouts=stereo'),
-          {
-            timeoutMs: ffmpegTimeoutMs,
-            sigkillDelayMs: DEFAULT_SIGKILL_DELAY_MS,
-          }
-        );
-      }
-
-      if (result.timedOut || result.signal === 'SIGTERM' || result.signal === 'SIGKILL') {
-        sendJsonError(res, 504, 'Délai dépassé lors de la conversion MP3.');
-        return true;
-      }
-
-      if (result.code !== 0 || !fs.existsSync(outputPath)) {
-        sendJsonError(
-          res,
-          500,
-          `Échec de l’encodage MP3 FFmpeg (code ${result.code}): ${formatFfmpegFailureStderr(result.stderr)}`
-        );
-        return true;
-      }
-
-      const mp3Buffer = await fs.promises.readFile(outputPath);
-      if (mp3Buffer.length === 0) {
-        sendJsonError(res, 500, 'Fichier MP3 généré vide.');
-        return true;
-      }
-
-      // Clean up temp directory before flushing the HTTP response so no directory
-      // lingers briefly after the caller observes HTTP 200.
-      try {
-        await fs.promises.rm(tempDir, { recursive: true, force: true });
-      } catch {
-        // Retry in finally
-      }
-
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'audio/mpeg');
-      res.setHeader('Content-Length', mp3Buffer.length);
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Disposition', 'attachment; filename="narration.mp3"');
-      res.end(mp3Buffer);
-      return true;
-    } catch (err) {
-      try {
-        await fs.promises.rm(tempDir, { recursive: true, force: true });
-      } catch {
-        // Retry in finally
-      }
-      sendJsonError(
-        res,
-        500,
-        err instanceof Error ? `Erreur d’encodage MP3 : ${err.message}` : 'Erreur d’encodage MP3.'
-      );
-      return true;
-    } finally {
-      releaseTranscodeSlot();
-      try {
-        await fs.promises.rm(tempDir, { recursive: true, force: true });
-      } catch {
-        // Ignore cleanup failure
-      }
-    }
+    return handleAudioMp3Export(req, res, url, {
+      runCommand: activeCommandRunner,
+      ffmpegTimeoutMs: getConfiguredHourlyQuota('FFMPEG_TIMEOUT_MS', DEFAULT_FFMPEG_TIMEOUT_MS),
+      sigkillDelayMs: DEFAULT_SIGKILL_DELAY_MS,
+      loudnormFilter: EXPORT_LOUDNORM_FILTER,
+      normalizeFfmpegPath,
+      formatFfmpegFailureStderr,
+    });
   }
 
   await pruneExpiredBatchSessions();

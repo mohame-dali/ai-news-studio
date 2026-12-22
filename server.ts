@@ -5,6 +5,7 @@ import path from 'node:path';
 import { URL, pathToFileURL } from 'node:url';
 import { loadEnvFiles } from './server/env.ts';
 import { handleApiRequest } from './server/apiRouter.ts';
+import { shutdownKokoroWorkerForTesting } from './server/handlers/ttsHandler.ts';
 import { ensureOllamaRunning } from './server/lib/ollamaProcessManager.ts';
 
 const MIME_TYPES: Record<string, string> = {
@@ -274,13 +275,66 @@ export function evaluateBindExposure(
   };
 }
 
+export function resolveListenPort(rawPort?: string | null): number {
+  const trimmed = typeof rawPort === 'string' ? rawPort.trim() : '';
+  if (!trimmed) return 3000;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    return 3000;
+  }
+  return parsed;
+}
+
+export function createGracefulShutdownHandler(
+  server: http.Server,
+  options: {
+    forceTimeoutMs?: number;
+    onBeforeExit?: () => Promise<void>;
+    exitFn?: (code: number) => void;
+    logFn?: (msg: string) => void;
+  } = {}
+): (signal: string) => Promise<void> {
+  let shuttingDown = false;
+  const forceTimeoutMs = options.forceTimeoutMs ?? 5_000;
+  const exitFn = options.exitFn ?? ((code: number) => process.exit(code));
+  const logFn = options.logFn ?? ((msg: string) => console.log(msg));
+
+  return async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logFn(`[AI News Studio] Arrêt gracieux suite au signal ${signal}...`);
+
+    const forceTimer = setTimeout(() => {
+      server.closeAllConnections?.();
+      exitFn(0);
+    }, forceTimeoutMs);
+    if (typeof forceTimer.unref === 'function') {
+      forceTimer.unref();
+    }
+
+    try {
+      await options.onBeforeExit?.();
+    } catch {
+      // Best-effort worker cleanup before closing HTTP server
+    }
+
+    server.closeIdleConnections?.();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+
+    clearTimeout(forceTimer);
+    exitFn(0);
+  };
+}
+
 const isEntrypoint =
   typeof process.argv[1] === 'string' &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
   loadEnvFiles();
-  const port = Number(process.env.PORT) || 3000;
+  const port = resolveListenPort(process.env.PORT);
   const rawHost = process.env.HOST?.trim();
   const host = rawHost || '127.0.0.1';
   const exposure = evaluateBindExposure(host, process.env.STUDIO_ACCESS_TOKEN);
@@ -290,6 +344,12 @@ if (isEntrypoint) {
     console.warn(exposure.warning);
   }
   const server = createAppServer();
+  const handleShutdown = createGracefulShutdownHandler(server, {
+    onBeforeExit: () => shutdownKokoroWorkerForTesting(),
+  });
+  process.once('SIGTERM', () => void handleShutdown('SIGTERM'));
+  process.once('SIGINT', () => void handleShutdown('SIGINT'));
+
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
       console.error(

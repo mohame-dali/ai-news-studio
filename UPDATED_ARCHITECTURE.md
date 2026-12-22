@@ -1,25 +1,23 @@
 # UPDATED_ARCHITECTURE.md — AI News Studio (`videofy-news-studio`)
 
-## Key Cycle 3 Architectural & Reliability Updates
+## Cycle 4 Architectural, Operational & Modularity Updates
 
-1. **Bounded Request Fast-Fail (`server/security.ts`)**
-   - `readBoundedBuffer()` now checks `headers['content-length']` prior to reading the socket stream, returning `PayloadTooLargeError` (`HTTP 413`) in `<15 ms` for oversized declared uploads (protecting MP3 `50 MB`, video `150 MB`, and Ollama `1 MB` limits from slow socket timeouts).
+1. **Leaf Audio Transcode Handler (`R-12` First Extraction — `server/handlers/mp3ExportHandler.ts`)**
+   - Extracted `POST /api/transcode/audio-mp3` (`231` LOC) cleanly from `server/handlers/transcodeHandler.ts` (`2,862` → `2,744` LOC).
+   - Exports validated pure helpers (`resolveMp3BitrateKbps`, `isRiffWaveBuffer`, `buildMp3FfmpegArgs`) alongside `handleAudioMp3Export(req, res, url, deps)`.
+   - Dependency direction is strictly one-way (`transcodeHandler.ts` → `mp3ExportHandler.ts`), introducing **`0` runtime circular dependencies** while preserving injected `activeCommandRunner` testing hooks, `-14 LUFS` `loudnorm`, NaN/Inf stereo fallback, `504` timeout cleanup, and pre-response `tempDir` removal.
 
-2. **Immediate Temp-Directory Cleanup (`server/handlers/transcodeHandler.ts`)**
-   - `POST /api/transcode/audio-mp3` removes its `ainews-mp3-*` temp directory **before** sending the HTTP `200`/`500` response (with an idempotent fallback in `finally`), eliminating post-response cleanup lag (`IMMEDIATE_TMP_LEAK: 0`).
+2. **Operational Server Lifecycle & Port Validation (`server.ts`)**
+   - `resolveListenPort(rawPort)` constrains `PORT` to valid integer bounds (`1..65535`, falling back to `3000`).
+   - `createGracefulShutdownHandler(server, options)` guards against duplicate signals, logs graceful shutdown, awaits `shutdownKokoroWorkerForTesting()`, closes idle HTTP keep-alive sockets (`closeIdleConnections?.()`), closes the listening HTTP server cleanly, and arms an unref'd `5,000 ms` fallback timer (`closeAllConnections?.()`).
+   - Wired via `process.once('SIGTERM', ...)` and `process.once('SIGINT', ...)` when running `server.ts` as entrypoint (including inside Docker containers).
 
-3. **Sandbox-Safe Auth Interceptor (`src/lib/studioApiClient.ts`)**
-   - `installStudioAuthFetchInterceptor()` inspects property descriptors on `window` and handles getter-only own and prototype `fetch` properties via `Object.defineProperty`, degrading gracefully with a warning if non-configurable.
+3. **Docker Runtime & Cross-Platform Validation Boundaries**
+   - Confirmed Stage 2 of `Dockerfile` (`node:22-bookworm-slim` + `CMD ["node", "server.ts"]`) requires zero `devDependencies` (`vite`, `typescript`, `tailwindcss`, `oxlint` remain Stage 1-only) while intentionally retaining `src/` for pure shared modules (`src/lib/exportAuthorization.ts`, `editorialGate.ts`, `renderedMedia.ts`, `scriptFingerprint.ts`, `sourceIntelligence.ts`, `src/types/index.ts`).
+   - Added `scripts/validate-windows.ps1` (`118` LOC) to codify reproducible Windows 11 (`Node v25.4.0` + `FFmpeg 8.1.1`) build, audit, unit/E2E, server health/readiness, accented-path FFmpeg export, and clean termination checks.
 
-4. **Cross-Platform Environment Diagnostics (`scripts/check-environment.js`)**
-   - Uses `execFileSync` (no shell parsing, safe for Windows paths with spaces), honors `process.env.FFMPEG_PATH`, and splits output on `/\r?\n/`.
-
-5. **Python & Docker Boundaries**
-   - Active Node.js production runtime (`server.ts`, `server/`, `src/`) has **zero** dependency on `api/` (FastAPI) or devDependencies. Only optional `server/scripts/kokoro_worker.py` uses Python when `KOKORO_PYTHON_PATH` is explicitly configured.
-   - `.dockerignore` now excludes `.cache`; `Dockerfile` Stage 1 builds reproducibly from `bun.lock` (`oven/bun:1.4.5-slim --frozen-lockfile`).
-
-6. **R-12 Safe Incremental Refactoring Candidates (Not Executed in Cycle 3)**
-   - `transcodeHandler.ts` (`2,862 LOC`): isolate MP3 export handler (`mp3ExportHandler.ts`) and FFmpeg path/arg builders.
-   - `scrapingHandler.ts` (`3,117 LOC`): split RSS feed manager from article Readability extraction and GDELT caching.
-   - `mediaHandler.ts` (`5,610 LOC`): split provider adapters (Pexels/Unsplash/Pixabay/NASA/Europeana/Openverse/Wikimedia) from AI generation endpoints.
-   - `articleGenerator.ts` (`4,633 LOC`) & `editorialIntelligence.ts` (`4,081 LOC`): isolate deterministic claim extraction and French scoring heuristics once dedicated golden fixtures exist.
+4. **Remaining `R-12` Refactoring Candidates (Deferred Until Justified)**
+   - `transcodeHandler.ts` (`2,744` LOC): ANFS binary parser / batch session store remain well-isolated; keep cohesive until batch/concat evolves.
+   - `scrapingHandler.ts` (`3,117` LOC): split RSS feed manager from Readability extraction and GDELT caching only with dedicated mock/replay coverage.
+   - `mediaHandler.ts` (`5,610` LOC): split stock provider adapters from AI image generation routes.
+   - `articleGenerator.ts` (`4,633` LOC) & `editorialIntelligence.ts` (`4,081` LOC): split only after golden editorial fixtures cover all French heuristics.
