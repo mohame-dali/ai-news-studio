@@ -160,9 +160,9 @@ export const EditionTray: FC<Props> = ({
           <Typography.Text strong className="text-xs block mb-1">
             Format de diffusion
           </Typography.Text>
-          <Select<EditionBroadcastStyle>
+          <Select
             value={broadcastStyle}
-            onChange={(val) => onBroadcastStyleChange?.(val)}
+            onChange={(val: EditionBroadcastStyle) => onBroadcastStyleChange?.(val)}
             disabled={generating}
             className="w-full"
             aria-label="Format de diffusion de l'édition"

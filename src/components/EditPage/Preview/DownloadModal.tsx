@@ -1237,7 +1237,7 @@ export const DownloadModal: FC<Props> = ({
         />
       )}
 
-      <Form<FormType>
+      <Form
         form={downloadForm}
         onFinish={handleDownload}
         layout="vertical"
