@@ -260,62 +260,50 @@ export async function verifyAndSetStudioAccessToken(
 export function installStudioAuthFetchInterceptor(
   target?: { fetch?: typeof globalThis.fetch }
 ): boolean {
-  const host = target ?? (typeof window !== "undefined" ? window : undefined);
-  if (!host || (!target && interceptorInstalled) || typeof host.fetch !== "function") {
-    return false;
-  }
-
-  const originalFetch = host.fetch.bind(host);
-  const wrappedFetch = ((input: RequestInfo | URL, init?: RequestInit) =>
-    studioFetch(input, init, originalFetch)) as typeof globalThis.fetch;
-
-  const descriptor = Object.getOwnPropertyDescriptor(host, "fetch");
-  let installed = false;
-
   try {
-    if (!descriptor || descriptor.writable || typeof descriptor.set === "function") {
-      host.fetch = wrappedFetch;
-      installed = true;
-    } else if (descriptor.configurable) {
+    const host = target ?? (typeof window !== "undefined" ? window : undefined);
+    if (!host || (!target && interceptorInstalled) || typeof host.fetch !== "function") {
+      return false;
+    }
+
+    const originalFetch = host.fetch.bind(host);
+    const wrappedFetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      studioFetch(input, init, originalFetch)) as typeof globalThis.fetch;
+
+    let installed = false;
+
+    try {
       Object.defineProperty(host, "fetch", {
         value: wrappedFetch,
         configurable: true,
         writable: true,
-        enumerable: descriptor.enumerable ?? true,
+        enumerable: true,
       });
       installed = true;
-    } else if (typeof console !== "undefined" && typeof console.warn === "function") {
-      console.warn(
-        "[StudioAuth] Impossible de remplacer window.fetch (propriété en lecture seule non configurable)."
-      );
-    }
-  } catch (err) {
-    // Fallback: if direct assignment fails (e.g., proxy/prototype getter), try defineProperty once.
-    try {
-      if (!descriptor || descriptor.configurable) {
-        Object.defineProperty(host, "fetch", {
-          value: wrappedFetch,
-          configurable: true,
-          writable: true,
-          enumerable: descriptor?.enumerable ?? true,
-        });
+    } catch {
+      try {
+        host.fetch = wrappedFetch;
         installed = true;
-      } else if (typeof console !== "undefined" && typeof console.warn === "function") {
-        console.warn("[StudioAuth] Remplacement de window.fetch ignoré :", err);
-      }
-    } catch (defineErr) {
-      if (typeof console !== "undefined" && typeof console.warn === "function") {
-        console.warn("[StudioAuth] Remplacement de window.fetch ignoré :", defineErr);
+      } catch (assignErr) {
+        if (typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn("[StudioAuth] Remplacement de window.fetch ignoré (lecture seule) :", assignErr);
+        }
       }
     }
-  }
 
-  if (!target) {
-    baseFetchImpl = originalFetch;
-    if (installed) {
-      interceptorInstalled = true;
+    if (!target) {
+      baseFetchImpl = originalFetch;
+      if (installed) {
+        interceptorInstalled = true;
+      }
     }
-  }
 
-  return installed;
+    return installed;
+  } catch (err) {
+    if (typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn("[StudioAuth] Erreur lors de l'installation de l'intercepteur fetch :", err);
+    }
+    return false;
+  }
 }
+
