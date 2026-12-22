@@ -1453,14 +1453,78 @@ export async function concatMp4SegmentsWithLoudnorm(params: {
     normalizeFfmpegPath(params.outputPath),
   ];
 
+  const isLoudnormNanFailure = (stderr: string): boolean =>
+    /(?:near\)\s*NaN|NaN\/[+-]?Inf|Qavg:\s*nan|Error encoding a frame:\s*Invalid argument)/i.test(
+      stderr
+    );
+
   console.log(
     `[FFmpeg Batch Concat] Assembling ${params.segmentPaths.length} segments with ${EXPORT_LOUDNORM_FILTER}`
   );
-  const ffmpegResult = await activeCommandRunner(ffmpegPath, ffmpegArgs, {
+  let ffmpegResult = await activeCommandRunner(ffmpegPath, ffmpegArgs, {
     timeoutMs: ffmpegTimeoutMs,
     sigkillDelayMs,
     abortSignal: params.abortSignal,
   });
+
+  if (
+    !ffmpegResult.timedOut &&
+    ffmpegResult.signal !== 'SIGTERM' &&
+    ffmpegResult.signal !== 'SIGKILL' &&
+    ffmpegResult.code !== 0 &&
+    isLoudnormNanFailure(ffmpegResult.stderr)
+  ) {
+    // Newer Windows FFmpeg builds (7.x/8.x) can emit NaN/+-Inf from single-pass loudnorm
+    // on pure/near-silent concatenated segments, causing native AAC EINVAL (-22) / Qavg: nan.
+    let isNearSilent = false;
+    try {
+      const volumeProbe = await activeCommandRunner(
+        ffmpegPath,
+        [
+          '-nostats',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          normalizeFfmpegPath(params.concatFilePath),
+          '-vn',
+          '-af',
+          'volumedetect',
+          '-f',
+          'null',
+          '-',
+        ],
+        {
+          timeoutMs: Math.min(ffmpegTimeoutMs, 30_000),
+          sigkillDelayMs,
+          abortSignal: params.abortSignal,
+        }
+      );
+      const maxVolMatch = /max_volume:\s*(-?inf|-?\d+(?:\.\d+)?)\s*dB/i.exec(volumeProbe.stderr);
+      if (maxVolMatch) {
+        const rawMax = maxVolMatch[1].toLowerCase();
+        isNearSilent = rawMax === '-inf' || Number(rawMax) <= -70;
+      }
+    } catch {
+      // Proceed with finite-safe limiter fallback if volumedetect probe fails
+    }
+
+    const fallbackFilter = isNearSilent
+      ? 'aformat=sample_rates=48000:channel_layouts=stereo'
+      : 'aformat=sample_rates=48000:channel_layouts=stereo,alimiter=limit=0.841';
+    const fallbackArgs = ffmpegArgs.map((arg, idx) =>
+      idx > 0 && ffmpegArgs[idx - 1] === '-af' ? fallbackFilter : arg
+    );
+    console.warn(
+      `[FFmpeg Batch Concat] loudnorm NaN/+-Inf detected; retrying with finite-safe filter: ${fallbackFilter}`
+    );
+    ffmpegResult = await activeCommandRunner(ffmpegPath, fallbackArgs, {
+      timeoutMs: ffmpegTimeoutMs,
+      sigkillDelayMs,
+      abortSignal: params.abortSignal,
+    });
+  }
 
   if (
     ffmpegResult.timedOut ||

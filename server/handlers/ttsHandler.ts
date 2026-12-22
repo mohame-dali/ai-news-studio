@@ -1381,14 +1381,32 @@ export function runKokoroPythonSubprocess(
     let command = pythonPath;
     let args = ['-c', KOKORO_PYTHON_SCRIPT];
 
+    let useVerbatimArgs = false;
     if (isWindowsBatch) {
+      if (/["&|<>^%\r\n]/.test(pythonPath)) {
+        reject(
+          new KokoroSubprocessError(
+            'Sous-processus Kokoro refusé : caractères non autorisés dans le chemin batch.',
+            {
+              code: null,
+              exitCode: null,
+              signal: null,
+              killed: false,
+              stderrTail: '',
+              kind: 'crash',
+            }
+          )
+        );
+        return;
+      }
       tempPyScriptPath = path.join(
         os.tmpdir(),
         `kokoro-tts-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.py`
       );
       fs.writeFileSync(tempPyScriptPath, KOKORO_PYTHON_SCRIPT, 'utf8');
       command = process.env.ComSpec || 'cmd.exe';
-      args = ['/d', '/c', pythonPath, tempPyScriptPath];
+      args = ['/d', '/s', '/c', `""${pythonPath}" "${tempPyScriptPath}""`];
+      useVerbatimArgs = true;
     }
 
     const cleanupTempScript = () => {
@@ -1407,6 +1425,7 @@ export function runKokoroPythonSubprocess(
       args,
       {
         shell: false,
+        windowsVerbatimArguments: useVerbatimArgs,
         timeout: timeoutMs,
         maxBuffer: 25 * 1024 * 1024,
         env: buildKokoroWorkerEnv(),

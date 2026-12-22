@@ -57,11 +57,14 @@ describe("LOT-A — Baseline & Config", () => {
     let savedTtsUrl: string | undefined;
     let savedBaseUrl: string | undefined;
     let savedPythonPath: string | undefined;
+    let savedSkipDotenv: string | undefined;
 
     beforeEach(() => {
       savedTtsUrl = process.env.KOKORO_TTS_URL;
       savedBaseUrl = process.env.KOKORO_BASE_URL;
       savedPythonPath = process.env.KOKORO_PYTHON_PATH;
+      savedSkipDotenv = process.env.STUDIO_SKIP_DOTENV;
+      process.env.STUDIO_SKIP_DOTENV = "1";
       delete process.env.KOKORO_TTS_URL;
       delete process.env.KOKORO_BASE_URL;
       delete process.env.KOKORO_PYTHON_PATH;
@@ -74,6 +77,8 @@ describe("LOT-A — Baseline & Config", () => {
       else process.env.KOKORO_BASE_URL = savedBaseUrl;
       if (savedPythonPath === undefined) delete process.env.KOKORO_PYTHON_PATH;
       else process.env.KOKORO_PYTHON_PATH = savedPythonPath;
+      if (savedSkipDotenv === undefined) delete process.env.STUDIO_SKIP_DOTENV;
+      else process.env.STUDIO_SKIP_DOTENV = savedSkipDotenv;
     });
 
     it("prioritizes KOKORO_TTS_URL over legacy KOKORO_BASE_URL and ignores whitespace", () => {

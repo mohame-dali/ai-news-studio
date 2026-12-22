@@ -5,11 +5,15 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const configPath = path.join(root, 'src', 'config', 'ollamaConfig.ts');
-const configSource = readFileSync(configPath, 'utf8');
-const modelMatch = configSource.match(/export const DEFAULT_MODEL = runtimeEnv\.OLLAMA_MODEL \|\| "([^"]+)"/u);
-const hostMatch = configSource.match(/runtimeEnv\.OLLAMA_HOST \|\| "(http:\/\/[^"]+)"/u);
+const configSource = readFileSync(configPath, 'utf8').replace(/\r\n/g, '\n');
+const modelMatch =
+  configSource.match(/export const FALLBACK_OLLAMA_MODEL\s*=\s*["']([^"']+)["']/u) ||
+  configSource.match(/export const DEFAULT_MODEL\s*=\s*runtimeEnv\.OLLAMA_MODEL\s*\|\|\s*["']([^"']+)["']/u);
+const hostMatch =
+  configSource.match(/export const OLLAMA_URL\s*=\s*\([\s\S]*?["'](https?:\/\/[^"']+)["']/u) ||
+  configSource.match(/runtimeEnv\.OLLAMA_HOST\s*\|\|\s*["'](https?:\/\/[^"']+)["']/u);
 if (!modelMatch || !hostMatch) {
-  throw new Error('Impossible de lire DEFAULT_MODEL / OLLAMA_URL dans src/config/ollamaConfig.ts.');
+  throw new Error('Impossible de lire FALLBACK_OLLAMA_MODEL / OLLAMA_URL dans src/config/ollamaConfig.ts.');
 }
 
 const modelName = process.env.OLLAMA_MODEL || modelMatch[1];
