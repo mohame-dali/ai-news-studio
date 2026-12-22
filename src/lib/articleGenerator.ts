@@ -1643,20 +1643,36 @@ export async function generateManuscriptFromInput(
       VIGILANCE: "OUTRO",
     };
 
+    const resolveFactSourceIds = (factIds: string[] = []): string[] => {
+      const resolved = new Set<string>();
+      for (const fid of factIds) {
+        const matched = normalizedFacts.find((f) => f.id === fid);
+        if (matched?.sourceId) resolved.add(matched.sourceId);
+      }
+      if (resolved.size === 0 && traceableDossier.sources[0]?.sourceId) {
+        resolved.add(traceableDossier.sources[0].sourceId);
+      }
+      return Array.from(resolved);
+    };
+
     const sentences = hrResult.beats.map((b) => b.text);
-    const draftHrSegments: SegmentType[] = hrResult.beats.map((beat, index) => ({
-      id: `${storyNumber || 1}-${broadcastStyle.toLowerCase()}-${index + 1}`,
-      type: "segment",
-      mood: index === 0 ? "dramatic" : "neutral",
-      style: "bottom",
-      cameraMovement: index % 2 === 0 ? "zoom-in" : "pan-right",
-      text: beat.text,
-      texts: [{ type: "text", line_id: index + 1, text: beat.text }],
-      category: broadcastCategory,
-      slotType: hrRoleToSlotType[beat.role] || "QUOI",
-      narrativeRole: beat.role,
-      sourceFactIds: beat.factIds,
-    }));
+    const draftHrSegments: SegmentType[] = hrResult.beats.map((beat, index) => {
+      const segSourceIds = resolveFactSourceIds(beat.factIds);
+      return {
+        id: `${storyNumber || 1}-${broadcastStyle.toLowerCase()}-${index + 1}`,
+        type: "segment",
+        mood: index === 0 ? "dramatic" : "neutral",
+        style: "bottom",
+        cameraMovement: index % 2 === 0 ? "zoom-in" : "pan-right",
+        text: beat.text,
+        texts: [{ type: "text", line_id: index + 1, text: beat.text }],
+        category: broadcastCategory,
+        slotType: hrRoleToSlotType[beat.role] || "QUOI",
+        narrativeRole: beat.role,
+        sourceFactIds: beat.factIds,
+        ...(segSourceIds.length > 0 ? { sourceIds: segSourceIds } : {}),
+      };
+    });
 
     const preliminaryHrPlan = buildStoryVisualPlan({
       segments: draftHrSegments,
@@ -1846,6 +1862,9 @@ export async function generateManuscriptFromInput(
         slotLabel: makeSlotLabel(storyNumber, broadcastCategory, beat.label),
         narrativeRole: beat.role,
         sourceFactIds: beat.factIds,
+        ...(resolveFactSourceIds(beat.factIds).length > 0
+          ? { sourceIds: resolveFactSourceIds(beat.factIds) }
+          : {}),
         directorCue,
         start,
         end,
@@ -1917,7 +1936,7 @@ export async function generateManuscriptFromInput(
 
     const sourceMetadata: TabSourceMetadata = {
       facts: normalizedFacts,
-      extractedAt: new Date().toISOString(),
+      extractedAt: sourceArticle.importedAt,
       sourceTitle: title,
       scriptQuality,
       editorialIntelligence,
@@ -2606,6 +2625,17 @@ export async function generateManuscriptFromInput(
         slotLabel: slot.slotLabel,
         narrativeRole: slot.narrativeRole,
         sourceFactIds: slot.factIds,
+        ...(() => {
+          const ids = new Set(
+            (slot.factIds || [])
+              .map((fid) => normalizedFacts.find((f) => f.id === fid)?.sourceId)
+              .filter((sid): sid is string => Boolean(sid))
+          );
+          if (ids.size > 0) return { sourceIds: Array.from(ids) };
+          return traceableDossier.sources[0]?.sourceId
+            ? { sourceIds: [traceableDossier.sources[0].sourceId] }
+            : {};
+        })(),
         directorCue: slot.directorCue,
         ...(index === 0 && synthesized.hookVariants.length > 0
           ? { hookVariants: synthesized.hookVariants }
@@ -2674,7 +2704,7 @@ export async function generateManuscriptFromInput(
 
     const sourceMetadata: TabSourceMetadata = {
       facts: normalizedFacts,
-      extractedAt: new Date().toISOString(),
+      extractedAt: sourceArticle.importedAt,
       sourceTitle: title,
       scriptQuality,
       editorialIntelligence,
@@ -3185,6 +3215,17 @@ export async function generateManuscriptFromInput(
       slotLabel: makeSlotLabel(storyNumber, broadcastCategory, beat.slotName),
       narrativeRole: beat.role,
       sourceFactIds: beat.factIds,
+      ...(() => {
+        const ids = new Set(
+          (beat.factIds || [])
+            .map((fid) => normalizedFacts.find((f) => f.id === fid)?.sourceId)
+            .filter((sid): sid is string => Boolean(sid))
+        );
+        if (ids.size > 0) return { sourceIds: Array.from(ids) };
+        return traceableDossier.sources[0]?.sourceId
+          ? { sourceIds: [traceableDossier.sources[0].sourceId] }
+          : {};
+      })(),
       directorCue: beatDirectorCue,
       ...(index === 0 && mergedHookVariants.length > 0 ? { hookVariants: mergedHookVariants } : {}),
       start,
@@ -3251,7 +3292,7 @@ export async function generateManuscriptFromInput(
 
   const sourceMetadata: TabSourceMetadata = {
     facts: normalizedFacts,
-    extractedAt: new Date().toISOString(),
+    extractedAt: sourceArticle.importedAt,
     sourceTitle: title,
     scriptQuality,
     editorialIntelligence,
@@ -4211,6 +4252,17 @@ export async function generateScriptFromCombinedResearch(
       slotLabel: beat.slotLabel,
       narrativeRole: beat.narrativeRole,
       sourceFactIds: beat.factIds,
+      ...(() => {
+        const ids = new Set(
+          (beat.factIds || [])
+            .map((fid) => combinedFacts.find((f) => f.id === fid)?.sourceId)
+            .filter((sid): sid is string => Boolean(sid))
+        );
+        if (ids.size > 0) return { sourceIds: Array.from(ids) };
+        return traceableDossier.sources[0]?.sourceId
+          ? { sourceIds: [traceableDossier.sources[0].sourceId] }
+          : {};
+      })(),
       directorCue: beat.directorCue,
       ...(index === 0 && combinedHookVariants.length > 0
         ? { hookVariants: combinedHookVariants }
@@ -4327,8 +4379,17 @@ export async function generateScriptFromCombinedResearch(
     sourceMetadata: {
       ...tab.sourceMetadata,
       facts: combinedFacts,
-      extractedAt: tab.sourceMetadata?.extractedAt || generatedAt,
+      extractedAt: tab.sourceMetadata?.extractedAt || tab.originalArticle?.importedAt || generatedAt,
       sourceTitle: tab.sourceMetadata?.sourceTitle || title,
+      ...(tab.sourceMetadata?.sourceUrl || tab.originalArticle?.url || tab.articleUrl
+        ? { sourceUrl: tab.sourceMetadata?.sourceUrl || tab.originalArticle?.url || tab.articleUrl }
+        : {}),
+      ...(tab.sourceMetadata?.canonicalPublisher || tab.originalArticle?.canonicalPublisher
+        ? { canonicalPublisher: tab.sourceMetadata?.canonicalPublisher || tab.originalArticle?.canonicalPublisher }
+        : {}),
+      ...(tab.sourceMetadata?.accessStatus || tab.originalArticle?.accessStatus
+        ? { accessStatus: tab.sourceMetadata?.accessStatus || tab.originalArticle?.accessStatus }
+        : {}),
       scriptQuality,
       editorialIntelligence,
     },

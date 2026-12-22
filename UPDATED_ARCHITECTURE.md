@@ -1,23 +1,25 @@
 # UPDATED_ARCHITECTURE.md — AI News Studio (`videofy-news-studio`)
 
-## Cycle 4 Architectural, Operational & Modularity Updates
+## Cycle 5 End-to-End Production Workflow Map (13 Steps)
 
-1. **Leaf Audio Transcode Handler (`R-12` First Extraction — `server/handlers/mp3ExportHandler.ts`)**
-   - Extracted `POST /api/transcode/audio-mp3` (`231` LOC) cleanly from `server/handlers/transcodeHandler.ts` (`2,862` → `2,744` LOC).
-   - Exports validated pure helpers (`resolveMp3BitrateKbps`, `isRiffWaveBuffer`, `buildMp3FfmpegArgs`) alongside `handleAudioMp3Export(req, res, url, deps)`.
-   - Dependency direction is strictly one-way (`transcodeHandler.ts` → `mp3ExportHandler.ts`), introducing **`0` runtime circular dependencies** while preserving injected `activeCommandRunner` testing hooks, `-14 LUFS` `loudnorm`, NaN/Inf stereo fallback, `504` timeout cleanup, and pre-response `tempDir` removal.
+| # | Production Step | Primary UI | Backend Handler | Data Model / Persistence | Validation & Failure Handling | Verification Coverage |
+|---|---|---|---|---|---|---|
+| 1 | Story Ingestion | `StartPage.tsx`, `NewsroomQueue.tsx`, `AddFetchedArticle.tsx` | `scrapingHandler.ts`, `freenewsHandler.ts` | `NewsGroupItem`, `ArticleSourceData` (`IndexedDB` + `localStorage`) | SSRF DNS/IP check, bounded reads, 5-redirect guard (`safeFetch.ts`) | `p02ServerSecurityHardening.test.ts`, `p1aSourceIntelligence.test.ts`, `smoke` |
+| 2 | Source Extraction | `NewsroomQueue.tsx`, `AddFetchedArticle.tsx` | `scrapingHandler.ts` (`Readability`, `JSDOM`, `JSON-LD`) | `ArticleSourceData` (`url`, `publisher`, `pubdate`, `importedAt`) | Paywall/RSS fallback markers; explicit error on empty body | `lot1AuditFixes.test.ts`, `p1aSourceIntelligence.test.ts` |
+| 3 | Article & Metadata Processing | `StartPage.tsx`, `EditPage.tsx` | `ollamaProxyHandler.ts` / deterministic fallback | `PersistedExtractedFact[]`, `TabSourceMetadata`, `TraceableResearchDossier` | Fact-claim grounding, no fabricated filler, `extractedAt === importedAt` | `p31EditorialIntelligence.test.ts`, `cycle5EditorialPipeline.test.ts` |
+| 4 | Media Discovery | `ReplaceMedia.tsx`, `articleGenerator.ts` | `mediaHandler.ts` (Wikimedia, Openverse, NASA, Europeana, Pexels, Unsplash, Pixabay) | `NormalizedMediaItem[]` | HTTPS URL validation, Openverse `'Unknown'` on missing license, DVIDS disabled | `p33b2MediaIntelligence.test.ts`, `cycle5EditorialPipeline.test.ts` |
+| 5 | Media Selection & Replacement | `ReplaceMedia.tsx`, `renderedMedia.ts` | `mediaHandler.ts` (`/api/media/cache`) | `SegmentType.mainMedia`, `rightsAuditHistory`, `mediaProvenance.ts` (10 fields) | P0-A rights gate, edition deduplication, replacement approval invalidation | `p0aMediaRightsAndBranding.test.ts`, `p33b3EditorialVisualControl.test.ts`, `cycle5EditorialPipeline.test.ts` |
+| 6 | Entity Vault | `articleGenerator.ts`, `mediaService.ts` | `mediaHandler.ts` (local Entity Vault lookup) | `public/assets/entities/manifest.json` (`8` SVGs), `entityVaultProvenance.ts` | Zod schema, SVG XSS/SSRF validation, `unverified_candidate` hard gate | `cycle5EditorialPipeline.test.ts` |
+| 7 | Scene Generation | `EditPage.tsx`, `visualDirector.ts`, `renderSpec.ts` | None (pure browser/shared TS + ECB API proxy) | `NewsSceneSpec` (`big-number`, `quote`, `d3-chart`, `offline-map`, `whiteboard`) | Zero `Math.random()`, deterministic `time`, ECB `implemented: true` panel | `p0cRenderParity.test.ts`, `p35AdaptiveVisualRouting.test.ts`, E2E #5 |
+| 8 | Script Generation | `StartPage.tsx`, `EditPage.tsx`, `YouTubeResearchModal.tsx` | `ollamaProxyHandler.ts` (optional) | `ManuscriptType`, `SegmentType[]` (`sourceFactIds`, `sourceIds`) | `editorialGate.ts` blocks unresolved YouTube dossiers without press sources | `p1gResearchAndAiMediaWorkflow.test.ts`, `p32HybridEditorialFormat.test.ts` |
+| 9 | Narration & TTS | `EditPage.tsx`, `ttsService.ts`, `audioEngine.ts` | `ttsHandler.ts` (Edge TTS, Kokoro-82M) + `mp3ExportHandler.ts` | `SegmentAudioAlignment`, `wordTimings` | French abbreviation protection (`frenchSentenceUtils.ts`), `[phonetic]` parsing, circuit breaker | `lot3MultiStoryExportAndFormats.test.ts`, `p1PersistenceAndAudio.test.ts`, `cycle5EditorialPipeline.test.ts` |
+| 10 | Subtitle & Caption Generation | `PreviewPlayer.tsx`, `renderFrameAtTime.ts` | Client Canvas + `subtitleSidecar.ts` | `CaptionCue[]`, `SubtitleSidecarCue[]` (`.srt`/`.vtt`) | `[phonetic]` stripping, `rescaleSegmentAudioAlignment`, monotonic cues | `p0bAudioDurationSync.test.ts`, `cycle5EditorialPipeline.test.ts` |
+| 11 | Editorial Approval Gates | `EditPage.tsx`, `DownloadModal.tsx` | `exportAuthHandler.ts` (HMAC nonce/signature) | `EditorialApprovalRecord` (`approvalFingerprint`, `mediaRightsFingerprint`, `aiReviewFingerprint`) | Synchronized 3-way fingerprint verification, blocks missing/rejected licenses & unreviewed AI | `p0aMediaRightsAndBranding.test.ts`, `cycle3SecurityRegressions.test.ts` |
+| 12 | Export Authorization | `DownloadModal.tsx`, `exportAuthorization.ts` | `exportAuthHandler.ts` | Signed short-lived export token (HMAC-SHA256) | Rejects tampered payloads, expired timestamps, or replayed nonces | `p02ServerSecurityHardening.test.ts`, `lotCDraftWatermarkAndPersistence.test.ts` |
+| 13 | Video / Audio Rendering & Export | `DownloadModal.tsx`, `renderFrameAtTime.ts` | `transcodeHandler.ts` (`ANFS` / batch MP4), `mp3ExportHandler.ts` | `H.264/AAC` MP4 (`9:16`, `16:9`), `48 kHz` MP3 | `<=1,800` frames, `120 s` `SIGTERM->SIGKILL`, `-14 LUFS`, guaranteed temp cleanup | `lotEDraftBatchingAndSanitization.test.ts`, `cycle4ReadinessAndExtraction.test.ts`, E2E #6/#8 |
 
-2. **Operational Server Lifecycle & Port Validation (`server.ts`)**
-   - `resolveListenPort(rawPort)` constrains `PORT` to valid integer bounds (`1..65535`, falling back to `3000`).
-   - `createGracefulShutdownHandler(server, options)` guards against duplicate signals, logs graceful shutdown, awaits `shutdownKokoroWorkerForTesting()`, closes idle HTTP keep-alive sockets (`closeIdleConnections?.()`), closes the listening HTTP server cleanly, and arms an unref'd `5,000 ms` fallback timer (`closeAllConnections?.()`).
-   - Wired via `process.once('SIGTERM', ...)` and `process.once('SIGINT', ...)` when running `server.ts` as entrypoint (including inside Docker containers).
-
-3. **Docker Runtime & Cross-Platform Validation Boundaries**
-   - Confirmed Stage 2 of `Dockerfile` (`node:22-bookworm-slim` + `CMD ["node", "server.ts"]`) requires zero `devDependencies` (`vite`, `typescript`, `tailwindcss`, `oxlint` remain Stage 1-only) while intentionally retaining `src/` for pure shared modules (`src/lib/exportAuthorization.ts`, `editorialGate.ts`, `renderedMedia.ts`, `scriptFingerprint.ts`, `sourceIntelligence.ts`, `src/types/index.ts`).
-   - Added `scripts/validate-windows.ps1` (`118` LOC) to codify reproducible Windows 11 (`Node v25.4.0` + `FFmpeg 8.1.1`) build, audit, unit/E2E, server health/readiness, accented-path FFmpeg export, and clean termination checks.
-
-4. **Remaining `R-12` Refactoring Candidates (Deferred Until Justified)**
-   - `transcodeHandler.ts` (`2,744` LOC): ANFS binary parser / batch session store remain well-isolated; keep cohesive until batch/concat evolves.
-   - `scrapingHandler.ts` (`3,117` LOC): split RSS feed manager from Readability extraction and GDELT caching only with dedicated mock/replay coverage.
-   - `mediaHandler.ts` (`5,610` LOC): split stock provider adapters from AI image generation routes.
-   - `articleGenerator.ts` (`4,633` LOC) & `editorialIntelligence.ts` (`4,081` LOC): split only after golden editorial fixtures cover all French heuristics.
+## Cycle 5 Architectural Additions (Browser-Safe `src/lib/*`)
+- **`src/lib/factualTraceability.ts`:** Pure TypeScript story & scene provenance inspector covering 9 provenance fields and the 5-way epistemic taxonomy (`explicit_source_fact`, `source_derived_summary`, `editorial_interpretation`, `generated_or_inferred`, `unverified`). Strictly guards against numeric/date drift and prevents speculative claims from being promoted to explicit facts.
+- **`src/lib/mediaProvenance.ts`:** Audits all 10 required media provenance fields across providers, local caches, AI sidecars, Entity Vault SVGs, and replacement transitions using `classifyMediaLicenseRights` and `evaluateSegmentMediaRights`.
+- **`src/lib/entityVaultProvenance.ts`:** Enforces Zod validation, explicit reuse conditions, XSS/SSRF SVG scanning, and an isolated `UNVERIFIED_ENTITY_CANDIDATES` staging gate (`R-10B`).
+- **`src/lib/cycle5EditorialDataset.fixture.ts`:** Deterministic, synthetic French multi-category (`6` themes) test dataset exercising short/long formats, complete/incomplete provenance, French abbreviations/acronyms, and `9:16` / `16:9` aspect targets.

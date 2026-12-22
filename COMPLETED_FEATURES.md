@@ -1,18 +1,27 @@
 # COMPLETED_FEATURES.md — AI News Studio (`videofy-news-studio`)
 
-All items with status **`COMPLETED`** (implemented and verified with real executions through Cycle 4):
+All items with status **`COMPLETED`** through Cycle 5 (implemented and verified against the live codebase and test suites):
 
-1. **Test Reliability & Clean Teardown (`P0-TEST`)** — Fixed HTTP keep-alive and Kokoro worker teardown races in `p3ContextLocalEnginesAndRetention.test.ts` and `masterDevUpgrades.test.ts`. Verified across Cycle 3 & Cycle 4 (`377/377`, `0` fail, `0` cancelled, `0` skipped).
-2. **Oxlint Static Quality (`P1-LINT`)** — Reduced warnings **`88` → `54` (`-38.6%`)** with **`0 errors`** across `191 files` (including new Cycle 4 files with zero added warnings).
-3. **Security Fast-Fail & Regression Suite (`P1-SEC`)** — `readBoundedBuffer()` rejects declared oversized payloads (`>50 MB`) with `HTTP 413`, enforces per-IP rate limits (`429`), zero secret leakage, HMAC signature/expiry/nonce-replay prevention, and immediate MP3 temp-dir cleanup (`0` leaks).
-4. **Operational Readiness & Graceful Shutdown (`P1-OPS` — Cycle 4)** — Added `resolveListenPort()` (`1..65535` integer bounds) and idempotent `createGracefulShutdownHandler()` wired to `SIGTERM`/`SIGINT` in `server.ts` (closes idle HTTP connections, drains requests, shuts down Kokoro worker cleanly, exits `0` in `13.22 ms`).
-5. **First Safe `R-12` Module Extraction (`mp3ExportHandler.ts` — Cycle 4)** — Extracted `POST /api/transcode/audio-mp3` into a zero-cycle leaf module (`server/handlers/mp3ExportHandler.ts`, `231` LOC), preserving bitrate allowlist (`192 kbps` default), RIFF/WAVE header validation, `-14 LUFS` loudnorm + NaN/Inf stereo fallback, `504` timeout, `Cache-Control: no-store`, and temp cleanup.
-6. **Measured Performance & Concurrency Limits (`P2-PERF` — Cycle 4)** — Benchmarked cold server boot (`1,974 ms`), 50-segment timeline sync (`4.5 ms` for `225 s`), real `9:16` (`1080x1920`, `871 ms`, `-13.9 LUFS`) and `16:9` (`1920x1080`, `828 ms`, `-13.9 LUFS`) FFmpeg muxing, and `TRANSCODE_MAX_CONCURRENT=2` slot saturation (`[200, 200, 429, 429]`).
-7. **Zero-Vulnerability HTML Parsing (`R-02`)** — `JSDOM` (`parse5@8.1.1`), `cheerio` removed. `bun audit`: `0` advisories (`370` packages).
-8. **In-Memory Bearer Auth + Sandbox-Safe Interceptor (`R-03`)** — Handles getter-only own & prototype `window.fetch` descriptors without crashing preview iframes; dot-segment path normalization; cross-origin stripping; reload/logout wipe verified in Chromium (`Auth A`–`Auth H`).
-9. **Playwright Chromium E2E (`R-04`)** — `scripts/e2e-playwright.mjs` (`npm run test:e2e`): **`17/17` pass**.
-10. **Acyclic Media Rules (`R-05`)** — `src/lib/mediaDomainRules.ts`; zero cycles across all server modules (`0` new cycles from Cycle 4 extraction).
-11. **ECB Data Portal Integration (`R-06`)** — Visible on default segments (`selectedType === "none"`); verified clicking `Charger BCE` (fixture) in Chromium.
-12. **Structured `EditConfig` (`R-08`) & Interactive Offline Map (`R-08B`)** — Verified branding/audio/export controls and exact D3 Mercator click/drag pin editing.
-13. **`/api/ready` 17-Provider Reporting (`R-09`)** — Verified `200` with explicit credential-pair checks.
-14. **Real FFmpeg MP3 Export (`R-10C`)** — `POST /api/transcode/audio-mp3`: `200 audio/mpeg`, `Cache-Control: no-store`, `48 kHz` stereo, `-14.2 LUFS`, `0` leftover temp dirs.
+1. **Editorial Factual Traceability & 5 Epistemic Categories (`C5-P0-FACT` — Cycle 5)**
+   - `src/lib/factualTraceability.ts` audits all 9 provenance fields per story and per scene (`originalSourceUrl`, `publisher`, `articleTitle`, `publishedAt`, `extractedAt`, `relevantSourceText`, `claimsUsed`, `numericalValues`, `dates`) plus scene attribution (`sourceIds`, `sourceFactIds`).
+   - Enforces explicit 5-way epistemic distinction (`explicit_source_fact`, `source_derived_summary`, `editorial_interpretation`, `generated_or_inferred`, `unverified`) without promoting `hypothesis`/`correlation` or ungrounded figures/dates to confirmed facts.
+   - `src/lib/articleGenerator.ts` aligns `sourceMetadata.extractedAt === sourceArticle.importedAt`, propagates `sourceIds` across `TOP_5_24H`, `ONE_MINUTE_BRIEF`, `LE_JOUR_EN_CLAIR`, `STANDARD`, and combined research flows, and preserves `sourceUrl`/`canonicalPublisher` in `generateScriptFromCombinedResearch`.
+
+2. **Openverse License Bug Fix & 10-Field Media Provenance Audit (`C5-P0-MEDIA` — Cycle 5)**
+   - Fixed `server/handlers/mediaHandler.ts` so Openverse results missing `license` emit `license: 'Unknown'`, empty `licenseUrl`, `editorialUseAllowed: false`, and `'Licence non renseignée'` attribution instead of fabricating `'CC BY'`; guarded Entity Vault fallback similarly.
+   - Added `src/lib/mediaProvenance.ts` auditing all 10 required fields (`originalUrl`, `sourcePlatform`, `creator`, `license`, `attributionRequirements`, `retrievedAt`, `originalFilename`, `localAssetLocation`, `mediaType`, `editorialUsage`) across Wikimedia, Openverse, NASA, Entity Vault, AI reconstructions, and replacements (`auditMediaReplacementTransition`) while enforcing P0-A export blocks.
+
+3. **Entity Vault Provenance & SVG Security Framework (`C5-P1-VAULT` / `R-10B` Framework — Cycle 5)**
+   - Added `src/lib/entityVaultProvenance.ts`: Zod schemas for verified records and reuse conditions, `validateEntityVaultSvgSecurity()` (blocking `<script>`, `on*=`, `javascript:`, `<foreignObject>`, `<iframe>/<embed>/<object>`, and external `http(s)` href/CSS URLs), and `UNVERIFIED_ENTITY_CANDIDATES` staging registry with `assertCandidateEligibleForVaultIntegration()`.
+   - Re-verified all `8/8` existing SVG assets and `public/assets/entities/manifest.json` (`100%` pass).
+
+4. **French Narration, Abbreviations & Subtitle Hardening (`C5-P1-FR` — Cycle 5)**
+   - Updated `src/lib/frenchSentenceUtils.ts` (`splitFrenchSentences` and `endsWithDanglingFrenchWord`) to protect abbreviated French months (`janv.`–`déc.`), legal citations (`art. 49.3`, `al.`), editorial abbreviations (`approx.`, `hab.`, `éd.`), and multi-dot acronyms (`U.S.A.`).
+   - Verified inline `[phonetic]` parsing, TTS word alignment, duration rescaling (`rescaleSegmentAudioAlignment`), `-14.0 LUFS` audio normalization, and monotonic `.srt`/`.vtt` cue serialization.
+
+5. **Reusable French Production Dataset & Cycle 5 Acceptance Suite (`C5-P2-DATA` — Cycle 5)**
+   - Added synthetic French production dataset `src/lib/cycle5EditorialDataset.fixture.ts` spanning all 6 categories (`france`, `economie`, `international`, `technologie`, `societe`, `europe`), short/long scripts, `9:16` & `16:9` targets, complete vs incomplete provenance, and tricky French narration.
+   - Added `src/lib/cycle5EditorialPipeline.test.ts` (`6/6` subtests pass); full unit suite upgraded from `377/377` to **`383/383` pass** (`73` suites) with `0` new lint warnings (`54` baseline).
+
+6. **Cycle 1–4 Baseline Features (Re-Verified in Cycle 5)**
+   - `P0-TEST` clean HTTP/Kokoro test teardown (`383/383`); `P1-LINT` (`0` errors, `54` warnings); `P1-SEC` bounded uploads/HMAC/SSRF guards; `P1-OPS` port validation & graceful `SIGTERM`/`SIGINT`; `R-12` leaf `mp3ExportHandler.ts`; `P2-PERF` measured transcode & slot throttling; `R-02` `JSDOM`; `R-03` sandbox-safe memory auth (`Auth A–H`); `R-04` `17/17` Chromium E2E; `R-05` acyclic media domain rules; `R-06` ECB Data Portal integration; `R-08`/`R-08B` `EditConfig` & interactive map; `R-09` 17-provider `/api/ready` (`dvids.implemented: false`); `R-10C` real FFmpeg MP3 & `9:16`/`16:9` MP4 exports (`-14.0 LUFS`, `0` `/tmp/ainews-*` leaks).

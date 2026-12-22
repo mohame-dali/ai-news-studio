@@ -202,7 +202,8 @@ export async function handleHealthRequest(
           ecb: { configured: true, status: 'not_tested' },
           dvids: {
             configured: Boolean(process.env.DVIDS_API_KEY?.trim()),
-            status: process.env.DVIDS_API_KEY?.trim() ? 'not_tested' : 'disabled',
+            implemented: false,
+            status: 'disabled',
           },
           aiImage: {
             configured: Boolean(

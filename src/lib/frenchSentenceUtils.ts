@@ -191,7 +191,7 @@ export function endsWithDanglingFrenchWord(text: string): boolean {
   if (!withoutEndPunct) return true;
   if (/[,;:\-–—(«]$/.test(withoutEndPunct)) return true;
   if (/(?:^|[\s(])[dljmntscqu]['’]$/i.test(withoutEndPunct)) return true;
-  if (/\b(?:M|Mme|MM|Dr|Pr|St)$/i.test(withoutEndPunct)) return true;
+  if (/\b(?:M|Mme|MM|Mlle|Mgr|Dr|Pr|St|art|al|approx|hab|éd|ed|janv|févr|fevr|avr|juill|sept|oct|nov|déc|dec)$/i.test(withoutEndPunct)) return true;
   if (
     /\b(?:a\s+partir\s+du|des\s+le|depuis\s+le|jusqu['’]au|au|du|le)\s+\d{1,2}(?:er|ere|ème|eme|e)?$/i.test(
       normalizeSentenceForCheck(withoutEndPunct)
@@ -251,10 +251,15 @@ function mergeWithFollowingSentence(intro: string, nextSentence: string): string
 export function splitFrenchSentences(raw: string): string[] {
   const normalized = (raw || "").replace(/\s+/g, " ").trim();
   if (!normalized) return [];
-  // Protect common French title/abbreviation/ordinal dots before splitting
+  // Protect common French title/month/editorial abbreviation/ordinal dots and multi-dot acronyms before splitting
   const protectedText = normalized
-    .replace(/\b(M|Mme|MM|Dr|Pr|St|etc|env|av|apr|cf|vol|fig|p)\.\s+/gi, "$1\u0000 ")
-    .replace(/\b(\d{1,2}(?:er|ère|ere|ème|eme|e))\.\s+(?=(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|août|aout|septembre|octobre|novembre|décembre|decembre)\b)/gi, "$1\u0000 ")
+    .replace(
+      /\b(M|Mme|MM|Mlle|Mgr|Dr|Pr|St|etc|env|av|apr|cf|vol|fig|p|art|al|approx|hab|éd|ed|janv|févr|fevr|avr|juill|sept|oct|nov|déc|dec)\.\s+/gi,
+      "$1\u0000 "
+    )
+    .replace(/\b([A-ZÀ-ÖØ-Þ])\.(?=[A-ZÀ-ÖØ-Þ]\.)/g, "$1\u0000")
+    .replace(/\b([A-ZÀ-ÖØ-Þ](?:\u0000[A-ZÀ-ÖØ-Þ])+)\.\s+/g, "$1\u0000 ")
+    .replace(/\b(\d{1,2}(?:er|ère|ere|ème|eme|e))\.\s+(?=(?:janvier|février|fevrier|janv|févr|fevr|mars|avril|avr|mai|juin|juillet|juill|août|aout|septembre|sept|octobre|oct|novembre|nov|décembre|decembre|déc|dec)\b)/gi, "$1\u0000 ")
     .replace(/\b([A-Z]\.)\s+(?=[A-Z])/g, "$1\u0000 ");
 
   // Split only at sentence-ending punctuation outside quotes/guillemets/parentheses

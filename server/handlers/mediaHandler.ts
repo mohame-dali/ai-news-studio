@@ -738,8 +738,18 @@ export async function searchOpenverseServer(
     .filter((item) => typeof item.url === 'string' && /^https?:\/\//i.test(item.url))
     .map((item): NormalizedMediaItem => {
       const author = item.creator?.trim() || 'Créateur non indiqué';
-      const license = item.license?.trim().toUpperCase() || 'CC BY';
-      const licenseUrl = item.license_url || 'https://creativecommons.org/licenses/';
+      const rawLicense = item.license?.trim();
+      const hasExplicitLicense = Boolean(rawLicense);
+      const license = hasExplicitLicense ? rawLicense!.toUpperCase() : 'Unknown';
+      const licenseUrl = hasExplicitLicense
+        ? item.license_url?.trim() || 'https://creativecommons.org/licenses/'
+        : '';
+      const hasRestrictedCommercial =
+        hasExplicitLicense &&
+        /\b(?:nc|non-?commercial|in copyright|all rights reserved|tous droits reserves|restricted)\b|(?:^|[\s-])(?:by-nc|cc-by-nc|by-nc-sa|by-nc-nd)\b/i.test(
+          license
+        );
+      const editorialUseAllowed = hasExplicitLicense && !hasRestrictedCommercial;
       const mediaId = String(item.id || item.url!);
       const sourceUrl =
         (typeof item.foreign_landing_url === 'string' && /^https?:\/\//i.test(item.foreign_landing_url)
@@ -769,9 +779,11 @@ export async function searchOpenverseServer(
         authorUrl: item.creator_url,
         license,
         licenseUrl,
-        attribution: `Photo : ${author} / ${license} / Openverse`,
+        attribution: hasExplicitLicense
+          ? `Photo : ${author} / ${license} / Openverse`
+          : `Photo : ${author} / Licence non renseignée / Openverse`,
         sourceUrl,
-        editorialUseAllowed: true,
+        editorialUseAllowed,
         width: item.width,
         height: item.height,
         title: item.title,
@@ -1835,7 +1847,8 @@ export function lookupLocalEntityVaultServer(
       );
       if (!isHit) continue;
       const provider: MediaProviderId = entry.provider || 'wikimedia';
-      const license = entry.license || 'Public Domain';
+      const rawEntryLicense = entry.license?.trim();
+      const license = rawEntryLicense || 'Unknown';
       const author = entry.author || 'Archives institutionnelles';
       const source = entry.source || 'Wikimedia Commons';
       matched.push({
@@ -1850,10 +1863,12 @@ export function lookupLocalEntityVaultServer(
         thumbnail: entry.thumbnail || entry.url,
         author,
         license,
-        licenseUrl: entry.licenseUrl || 'https://creativecommons.org/publicdomain/zero/1.0/',
+        licenseUrl: rawEntryLicense
+          ? entry.licenseUrl || 'https://creativecommons.org/publicdomain/zero/1.0/'
+          : '',
         attribution: entry.attribution || `${source} • ${author} • ${license}`,
         sourceUrl: entry.sourceUrl || entry.url,
-        editorialUseAllowed: true,
+        editorialUseAllowed: Boolean(rawEntryLicense),
         width: entry.width || 1200,
         height: entry.height || 800,
         source,
