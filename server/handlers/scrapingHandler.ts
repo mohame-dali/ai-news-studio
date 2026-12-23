@@ -1123,7 +1123,7 @@ async function extractArticleWithWorldNews(targetUrl: string): Promise<{
   try {
     const response = await fetchWorldNewsRateLimited(endpoint.toString(), apiKey, 15000);
     if (!response.ok) {
-      console.warn(`[WorldNews Extract] HTTP ${response.status} for ${targetUrl}`);
+      console.warn(`[WorldNews Extract] HTTP ${response.status} for ${redactUrlForLog(targetUrl)}`);
       return { ok: false };
     }
     const data = (await response.json()) as Record<string, any>;
@@ -1998,9 +1998,111 @@ export async function fetchFeedLimited(
   return res.text();
 }
 
+const SCRAPE_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_SCRAPE_NEGATIVE_CACHE_ENTRIES = 256;
+
+interface CachedScrapePaywallOutcome {
+  status: number;
+  payload: Record<string, unknown>;
+  expiresAt: number;
+}
+
+interface ScrapeFetchOutcome {
+  kind: 'response';
+  status: number;
+  body: string;
+  currentUrl: string;
+  statusText: string;
+  ok: boolean;
+}
+
+interface ScrapingHandlerDeps {
+  fetchUrlFn?: typeof fetchWithValidatedRedirects;
+  nowFn?: () => number;
+  canUseWorldNewsExtractFn?: () => boolean;
+  worldNewsExtractFn?: typeof extractArticleWithWorldNews;
+}
+
+const scrapeNegativeCache = new Map<string, CachedScrapePaywallOutcome>();
+const inFlightScrapes = new Map<string, Promise<ScrapeFetchOutcome>>();
+
+export function resetScrapingCachesForTesting(): void {
+  scrapeNegativeCache.clear();
+  inFlightScrapes.clear();
+}
+
+export function getScrapingCacheStatsForTesting(): {
+  negativeCacheSize: number;
+  inFlightCount: number;
+} {
+  return {
+    negativeCacheSize: scrapeNegativeCache.size,
+    inFlightCount: inFlightScrapes.size,
+  };
+}
+
+function redactUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}${parsed.search ? '?[redacted]' : ''}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+function normalizeScrapeUrlKey(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  parsed.hash = '';
+  const cleanParams = new URLSearchParams(parsed.searchParams);
+  cleanParams.sort();
+  parsed.search = cleanParams.toString();
+  if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+  }
+  return parsed.toString();
+}
+
+function getCachedNegativeScrape(
+  cacheKey: string,
+  nowMs: number
+): CachedScrapePaywallOutcome | null {
+  const entry = scrapeNegativeCache.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= nowMs) {
+    scrapeNegativeCache.delete(cacheKey);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedNegativeScrape(
+  cacheKey: string,
+  status: number,
+  payload: Record<string, unknown>,
+  nowMs: number
+): void {
+  for (const [k, v] of scrapeNegativeCache.entries()) {
+    if (v.expiresAt <= nowMs) {
+      scrapeNegativeCache.delete(k);
+    }
+  }
+  if (scrapeNegativeCache.size >= MAX_SCRAPE_NEGATIVE_CACHE_ENTRIES) {
+    const oldestKey = scrapeNegativeCache.keys().next().value;
+    if (typeof oldestKey === 'string') {
+      scrapeNegativeCache.delete(oldestKey);
+    }
+  }
+  scrapeNegativeCache.set(cacheKey, {
+    status,
+    payload,
+    expiresAt: nowMs + SCRAPE_NEGATIVE_CACHE_TTL_MS,
+  });
+}
+
 export async function handleScrapingRequest(
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  deps?: ScrapingHandlerDeps
 ): Promise<boolean> {
   if (!req.url) return false;
   const fullUrl = new URL(req.url, 'http://127.0.0.1:3000');
@@ -2026,38 +2128,72 @@ export async function handleScrapingRequest(
 
     try {
       const parsedTarget = new URL(targetUrl);
-      console.log('[Scraper] Fetching:', targetUrl);
+      const cacheKey = normalizeScrapeUrlKey(targetUrl);
+      const nowMs = deps?.nowFn ? deps.nowFn() : Date.now();
+      const safeLogUrl = redactUrlForLog(targetUrl);
 
-      const response = await fetchWithValidatedRedirects(targetUrl, {
-        maxBytes: 5 * 1024 * 1024,
-        timeoutMs: 15000,
-        maxRedirects: 5,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          Accept:
-            'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-          'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
-          'sec-ch-ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-          'sec-ch-ua-mobile': '?0',
-          'sec-ch-ua-platform': '"Windows"',
-          'sec-fetch-dest': 'document',
-          'sec-fetch-mode': 'navigate',
-          'sec-fetch-site': 'none',
-          'sec-fetch-user': '?1',
-          'upgrade-insecure-requests': '1',
-          'Cache-Control': 'no-cache',
-        },
-      });
-      const currentUrl = response.url;
+      const cachedNegative = getCachedNegativeScrape(cacheKey, nowMs);
+      if (cachedNegative) {
+        res.statusCode = cachedNegative.status;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ...cachedNegative.payload, cached: true }));
+        return true;
+      }
+
+      const fetchUrlFn = deps?.fetchUrlFn || fetchWithValidatedRedirects;
+      let scrapePromise = inFlightScrapes.get(cacheKey);
+      if (!scrapePromise) {
+        console.log('[Scraper] Fetching:', safeLogUrl);
+        scrapePromise = fetchUrlFn(targetUrl, {
+          maxBytes: 5 * 1024 * 1024,
+          timeoutMs: 15000,
+          maxRedirects: 5,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
+            'sec-ch-ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+            'sec-ch-ua-mobile': '?0',
+            'sec-ch-ua-platform': '"Windows"',
+            'sec-fetch-dest': 'document',
+            'sec-fetch-mode': 'navigate',
+            'sec-fetch-site': 'none',
+            'sec-fetch-user': '?1',
+            'upgrade-insecure-requests': '1',
+            'Cache-Control': 'no-cache',
+          },
+        }).then((resp): ScrapeFetchOutcome => ({
+          kind: 'response',
+          status: resp.status,
+          body: resp.ok ? resp.text() : '',
+          currentUrl: resp.url,
+          statusText: resp.statusText,
+          ok: resp.ok,
+        }));
+        inFlightScrapes.set(cacheKey, scrapePromise);
+        scrapePromise.finally(() => {
+          if (inFlightScrapes.get(cacheKey) === scrapePromise) {
+            inFlightScrapes.delete(cacheKey);
+          }
+        }).catch(() => undefined);
+      }
+
+      const response = await scrapePromise;
+      const currentUrl = response.currentUrl;
 
       if (!response.ok) {
         if ([402, 403, 451].includes(response.status)) {
-          if (canUseWorldNewsExtract()) {
+          const canFallback = deps?.canUseWorldNewsExtractFn
+            ? deps.canUseWorldNewsExtractFn()
+            : canUseWorldNewsExtract();
+          const extractFn = deps?.worldNewsExtractFn || extractArticleWithWorldNews;
+          if (canFallback) {
             console.log(
-              `[Scraper] HTTP ${response.status} on ${targetUrl} — attempting World News /extract-news fallback`
+              `[Scraper] HTTP ${response.status} on ${safeLogUrl} — attempting World News /extract-news fallback`
             );
-            const wnExtract = await extractArticleWithWorldNews(targetUrl);
+            const wnExtract = await extractFn(targetUrl);
             if (wnExtract.ok && wnExtract.text && wnExtract.text.length >= 200) {
               const wnParagraphs = wnExtract.text.split(/\n\s*\n/).filter(Boolean);
               const wnPublisher = wnExtract.publisher || parsedTarget.hostname.replace(/^www\./, '');
@@ -2091,23 +2227,28 @@ export async function handleScrapingRequest(
             }
           }
 
-          res.statusCode = response.status;
-          res.setHeader('Content-Type', 'application/json');
           const paywallReason = `Accès restreint par l'éditeur (HTTP ${response.status}). Aucun contournement effectué.`;
           const message = `Source protégée ou paywall (HTTP ${response.status}).`;
-          res.end(
-            JSON.stringify({
-              ok: false,
-              success: false,
-              errorCode: 'PAYWALL_BLOCKED',
-              accessStatus: 'paywalled',
-              isPaywalled: true,
-              paywallReason,
-              status: response.status,
-              message,
-              error: message,
-            })
+          const paywallPayload: Record<string, unknown> = {
+            ok: false,
+            success: false,
+            errorCode: 'PAYWALL_BLOCKED',
+            accessStatus: 'paywalled',
+            isPaywalled: true,
+            paywallReason,
+            status: response.status,
+            message,
+            error: message,
+          };
+          setCachedNegativeScrape(
+            cacheKey,
+            response.status,
+            paywallPayload,
+            deps?.nowFn ? deps.nowFn() : Date.now()
           );
+          res.statusCode = response.status;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify(paywallPayload));
           return true;
         }
         res.statusCode = response.status >= 400 && response.status < 600 ? response.status : 502;
@@ -2125,7 +2266,7 @@ export async function handleScrapingRequest(
         return true;
       }
 
-      const html = response.text();
+      const html = response.body;
       const pageDom = new JSDOM(html, { url: targetUrl });
       const pageDoc = pageDom.window.document;
       const getAttr = (sel: string, attr: string): string | undefined =>
@@ -2472,7 +2613,7 @@ export async function handleScrapingRequest(
       );
     } catch (err: unknown) {
       if (err instanceof SafeFetchError) {
-        console.warn(`[SSRF Blocked] ${err.code}: ${targetUrl}`);
+        console.warn(`[SSRF Blocked] ${err.code}: ${redactUrlForLog(targetUrl)}`);
         sendJsonError(res, err.statusCode, err.message);
         return true;
       }
@@ -2502,7 +2643,7 @@ export async function handleScrapingRequest(
     }
 
     try {
-      console.log('[Scraper] Fetching RSS:', rssUrl);
+      console.log('[Scraper] Fetching RSS:', redactUrlForLog(rssUrl));
       const xmlText = await fetchFeedLimited(rssUrl, 2 * 1024 * 1024, 15000);
       const parser = new Parser();
       const feed = await parser.parseString(xmlText);

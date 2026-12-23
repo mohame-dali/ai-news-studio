@@ -1335,6 +1335,7 @@ export async function probeKokoroAvailability(options: {
         try {
           const res = await fetchFn(probeUrl, {
             method: 'GET',
+            redirect: 'manual',
             signal: AbortSignal.timeout(1200),
           });
           if (res.ok || res.status === 405) {
@@ -1957,6 +1958,47 @@ export async function runKokoroWorkerRequest(
   }
 }
 
+const MAX_KOKORO_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+async function readBoundedTtsBuffer(res: Response, maxBytes: number): Promise<Buffer> {
+  const contentLength = res.headers?.get('content-length');
+  if (contentLength && /^\d+$/.test(contentLength.trim())) {
+    if (Number(contentLength.trim()) > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`Réponse Kokoro trop volumineuse (> ${maxBytes} octets).`);
+    }
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw new Error(`Réponse Kokoro trop volumineuse (> ${maxBytes} octets).`);
+    }
+    return Buffer.from(ab);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`Réponse Kokoro trop volumineuse (> ${maxBytes} octets).`);
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(
+      chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
+      totalBytes
+    );
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function synthesizeWithKokoro(
   cleanText: string,
   requestedVoice: string,
@@ -1987,6 +2029,7 @@ async function synthesizeWithKokoro(
 
       const response = await fetchFn(endpoint, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'audio/wav, application/json',
@@ -2002,16 +2045,20 @@ async function synthesizeWithKokoro(
         signal: AbortSignal.timeout(25000),
       });
 
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(`Redirection Kokoro refusée (HTTP ${response.status}).`);
+      }
       if (!response.ok) {
         throw new Error(`Kokoro HTTP ${response.status}`);
       }
 
       const contentType = response.headers.get('content-type') || '';
+      const rawBuffer = await readBoundedTtsBuffer(response, MAX_KOKORO_RESPONSE_BYTES);
       let wavBuffer: Buffer;
       let explicitDuration = 0;
 
       if (contentType.includes('application/json')) {
-        const json = (await response.json()) as {
+        const json = JSON.parse(rawBuffer.toString('utf8')) as {
           audioBase64?: string;
           audio_base64?: string;
           durationSec?: number;
@@ -2023,8 +2070,7 @@ async function synthesizeWithKokoro(
         wavBuffer = Buffer.from(rawB64, 'base64');
         explicitDuration = typeof json.durationSec === 'number' ? json.durationSec : 0;
       } else {
-        const ab = await response.arrayBuffer();
-        wavBuffer = Buffer.from(ab);
+        wavBuffer = rawBuffer;
       }
 
       const audioCheck = validateAndDetectAudioPayload(wavBuffer);

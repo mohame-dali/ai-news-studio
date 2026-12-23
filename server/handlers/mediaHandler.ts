@@ -4272,7 +4272,43 @@ export async function generateComfyUiImageServer(options: {
       };
     }
 
-    const bytes = Buffer.from(await imgRes.arrayBuffer());
+    const MAX_AI_IMAGE_BYTES = 16 * 1024 * 1024;
+    const imgLen = imgRes.headers?.get('content-length');
+    if (imgLen && /^\d+$/.test(imgLen.trim()) && Number(imgLen.trim()) > MAX_AI_IMAGE_BYTES) {
+      await imgRes.body?.cancel().catch(() => undefined);
+      return { ok: false, statusCode: 502, error: 'Image ComfyUI générée trop volumineuse.' };
+    }
+    let bytes: Buffer;
+    if (imgRes.body && typeof imgRes.body.getReader === 'function') {
+      const reader = imgRes.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > MAX_AI_IMAGE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: false, statusCode: 502, error: 'Image ComfyUI générée trop volumineuse.' };
+          }
+          chunks.push(value);
+        }
+        bytes = Buffer.concat(
+          chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
+          total
+        );
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const ab = await imgRes.arrayBuffer();
+      if (ab.byteLength > MAX_AI_IMAGE_BYTES) {
+        return { ok: false, statusCode: 502, error: 'Image ComfyUI générée trop volumineuse.' };
+      }
+      bytes = Buffer.from(ab);
+    }
     if (bytes.length === 0) {
       return { ok: false, statusCode: 503, error: 'Image ComfyUI générée vide.' };
     }
@@ -5088,9 +5124,18 @@ export async function generatePollinationsImageServer(options: {
   try {
     const res = await fetchFn(endpoint, {
       method: 'GET',
+      redirect: 'manual',
       headers,
       signal: AbortSignal.timeout(45_000),
     });
+
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        ok: false,
+        configured: Boolean(pollinationsApiKey),
+        error: `Redirection Pollinations refusée (HTTP ${res.status}).`,
+      };
+    }
 
     if (!res.ok) {
       const authHint =
@@ -5105,7 +5150,55 @@ export async function generatePollinationsImageServer(options: {
     }
 
     const contentType = res.headers.get('content-type') || '';
-    const bytes = Buffer.from(await res.arrayBuffer());
+    const MAX_POLLINATIONS_BYTES = 16 * 1024 * 1024;
+    const polLen = res.headers?.get('content-length');
+    if (polLen && /^\d+$/.test(polLen.trim()) && Number(polLen.trim()) > MAX_POLLINATIONS_BYTES) {
+      await res.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        configured: Boolean(pollinationsApiKey),
+        error: 'Image retournée par Pollinations trop volumineuse.',
+      };
+    }
+    let bytes: Buffer;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > MAX_POLLINATIONS_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            return {
+              ok: false,
+              configured: Boolean(pollinationsApiKey),
+              error: 'Image retournée par Pollinations trop volumineuse.',
+            };
+          }
+          chunks.push(value);
+        }
+        bytes = Buffer.concat(
+          chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
+          total
+        );
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength > MAX_POLLINATIONS_BYTES) {
+        return {
+          ok: false,
+          configured: Boolean(pollinationsApiKey),
+          error: 'Image retournée par Pollinations trop volumineuse.',
+        };
+      }
+      bytes = Buffer.from(ab);
+    }
     const ext = detectSafeRasterExtension(bytes, contentType);
     if (!ext || bytes.length === 0) {
       return {
