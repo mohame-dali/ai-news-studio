@@ -79,7 +79,7 @@ export const SortableTabs: React.FC<SortableTabsProps> = ({
     <Tabs
       tabBarExtraContent={
         allowAdd ? (
-          <Tooltip title="Add article" placement="left">
+          <Tooltip title="Ajouter un article" placement="left">
             <Button
               type="primary"
               size="middle"
@@ -87,7 +87,7 @@ export const SortableTabs: React.FC<SortableTabsProps> = ({
               onClick={onAdd}
               className="inline-flex items-center"
             >
-              Add Article
+              Ajouter un article
             </Button>
           </Tooltip>
         ) : null

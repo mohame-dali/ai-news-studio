@@ -1086,8 +1086,15 @@ export async function parseFrameSequenceStreamToWorkDir(
         resolve();
         return;
       }
-      ws.end(() => resolve());
-      ws.on('error', reject);
+      const onError = (err: Error) => {
+        ws.removeListener('error', onError);
+        reject(err);
+      };
+      ws.on('error', onError);
+      ws.end(() => {
+        ws.removeListener('error', onError);
+        resolve();
+      });
     });
 
   const writeBufferToStream = (ws: fs.WriteStream, buf: Buffer) =>
@@ -1096,11 +1103,21 @@ export async function parseFrameSequenceStreamToWorkDir(
         resolve();
         return;
       }
+      const onError = (err: Error) => {
+        ws.removeListener('error', onError);
+        ws.removeListener('drain', onDrain);
+        reject(err);
+      };
+      const onDrain = () => {
+        ws.removeListener('error', onError);
+        ws.removeListener('drain', onDrain);
+        resolve();
+      };
       if (ws.write(buf)) {
         resolve();
       } else {
-        ws.once('drain', resolve);
-        ws.once('error', reject);
+        ws.once('drain', onDrain);
+        ws.once('error', onError);
       }
     });
 

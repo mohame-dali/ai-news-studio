@@ -1,5 +1,5 @@
 /**
- * AI News Studio — French Style Rules Linter & Optional LanguageTool Connector
+ * AI News Studio — French Style Rules Linter & Optional Loopback LanguageTool Connector
  */
 
 export interface StyleLintIssue {
@@ -89,13 +89,31 @@ export function lintFrenchTextRules(text: string): StyleLintReport {
 }
 
 /**
+ * Validates that an optional LanguageTool URL points strictly to loopback (SSRF defense).
+ */
+export function isLoopbackUrl(urlString: string): boolean {
+  try {
+    const parsed = new URL(urlString);
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname === "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Optional fail-open LanguageTool adapter.
- * Connects to local LanguageTool HTTP endpoint (e.g. http://127.0.0.1:8010/v2/check) if available.
- * Fails open (returns empty issues) on timeout, network error, or when unset.
+ * Connects to local LanguageTool HTTP endpoint (e.g. http://127.0.0.1:8010/v2/check) if loopback.
+ * Fails open (returns empty issues) on timeout, network error, or invalid/non-loopback URL.
  */
 export async function checkLanguageToolOptional(text: string, languageToolUrl?: string): Promise<StyleLintIssue[]> {
   const url = languageToolUrl || (typeof process !== "undefined" ? process.env?.LANGUAGETOOL_URL : undefined);
-  if (!url || !text) return [];
+  if (!url || !text || !isLoopbackUrl(url)) return [];
 
   try {
     const controller = new AbortController();
@@ -115,7 +133,7 @@ export async function checkLanguageToolOptional(text: string, languageToolUrl?: 
     clearTimeout(timer);
 
     if (!res.ok) return [];
-    const data = (await res.json()) as { matches?: Array<{ message: string; rule?: { id: string }; context?: { offset: number; length: number } }> };
+    const data = (await res.json()) as { matches?: Array<{ message: string; rule?: { id: string } }> };
 
     if (!Array.isArray(data.matches)) return [];
 
@@ -125,7 +143,6 @@ export async function checkLanguageToolOptional(text: string, languageToolUrl?: 
       severity: "warning",
     }));
   } catch {
-    // Fail open cleanly on any timeout or connection failure
     return [];
   }
 }

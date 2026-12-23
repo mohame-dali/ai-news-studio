@@ -849,7 +849,7 @@ export const NewsroomQueue: FC<Props> = ({
                           onChange={() => onToggleSelect(item)}
                         >
                           <span className="text-xs font-medium">
-                            {isSelected ? `Retenir (#${selectedIdx + 1})` : "Sélectionner pour l'édition"}
+                            {isSelected ? `Retenu (#${selectedIdx + 1})` : "Sélectionner pour l'édition"}
                           </span>
                         </Checkbox>
                       </Tooltip>
