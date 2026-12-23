@@ -71,7 +71,7 @@ export function detectNgramRepetitions(texts: string[]): NgramReport {
 
   const filterRepeated = (map: Map<string, number>, keyName = "ngram") =>
     Array.from(map.entries())
-      .filter(([_, count]) => count > 1)
+      .filter(([, count]) => count > 1)
       .map(([k, count]) => (keyName === "opening" ? { opening: k, count } : { ngram: k, count }))
       .sort((a, b) => b.count - a.count);
 

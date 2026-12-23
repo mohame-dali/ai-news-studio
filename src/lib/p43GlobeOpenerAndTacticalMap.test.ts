@@ -324,7 +324,7 @@ describe("P4.3 — 3D Orthographic Globe Opener, Tactical Relief Cartography & S
         targetLatDeg: 50.45,
         stylePreset: "e24-modern",
       });
-      const resB = render3DGlobeOpener(recB.ctx, 1080, 1920, 1.2, 3.0, {
+      render3DGlobeOpener(recB.ctx, 1080, 1920, 1.2, 3.0, {
         language: item.lang,
         dateStamp: "16/12/2026",
         badge: "GÉOPOLITIQUE",

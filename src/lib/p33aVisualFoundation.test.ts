@@ -6,7 +6,6 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  extractBigNumberFromText,
   extractVerifiedChartSpec,
   extractVerifiedTimelineSpec,
   resolveGeoContextFromText,
@@ -31,7 +30,6 @@ import { createAppServer } from "../../server.ts";
 import {
   buildAzureMaiImagePayload,
   buildCloudflareImagePayload,
-  generateAzureMaiImageServer,
   generateComfyUiImageServer,
   generateGoogleAiStudioImageServer,
   generatePollinationsImageServer,

@@ -40,7 +40,7 @@ function createMockReq(
   req.url = url;
   req.headers = {
     host: "127.0.0.1:3000",
-    ...(options.headers || {}),
+    ...options.headers,
   };
   req.socket = {
     remoteAddress: options.remoteAddress || "127.0.0.1",

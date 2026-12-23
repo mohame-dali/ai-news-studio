@@ -11,7 +11,7 @@ const PREFIX_REGEXES = [
   /^\d{1,2}\s*(?:min|h)\s*(?:de\s+lecture)?\s*[:\\-–—|]\s*/i,
 ];
 
-const TRAILING_DATE_REGEX = /\s*[–—\-]\s*(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)?\s*\d{1,2}[\/\.-]\d{1,2}(?:[\/\.-]\d{2,4})?\s*$/i;
+const TRAILING_DATE_REGEX = /\s*[–—-]\s*(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)?\s*\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{2,4})?\s*$/i;
 
 const BOILERPLATE_SENTENCES_RE = [
   /écoutez\s+cet?\s+épisode/i,

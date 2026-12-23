@@ -5,7 +5,6 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-import type { EditorialAudioCue } from "@/lib/manuscriptProcessor";
 import {
   ONE_MINUTE_BRIEF_EDITION_TITLE,
   TOP_5_24H_EDITION_TITLE,
@@ -14,7 +13,7 @@ import {
 } from "@/lib/editorialIntelligence";
 import { assembleDailyEdition, selectNonOverlappingStories } from "@/lib/editionBuilder";
 import { generateManuscriptFromInput } from "@/lib/articleGenerator";
-import { buildDefaultConfig, defaultBrands } from "@/lib/constants";
+import { defaultBrands } from "@/lib/constants";
 import { applyTabEditorialStatus } from "@/lib/storage";
 import { applySegmentLicenseCertification } from "@/lib/renderedMedia";
 import { evaluateScriptQuality } from "@/lib/editorialVerifier";

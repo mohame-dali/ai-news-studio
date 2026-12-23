@@ -413,7 +413,7 @@ describe("P3.9 Word-Level Caption Sync & Broadcast Audio Ducking", () => {
         stylePreset,
         sceneCache: createSceneGeometryCache(),
       });
-      const exportRes = renderFrameAtTime(exporter.ctx, {
+      renderFrameAtTime(exporter.ctx, {
         timeSec: probeTime,
         manuscripts: [manuscript],
         timelineSpec,

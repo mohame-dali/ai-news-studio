@@ -5,15 +5,12 @@
 import test from "node:test";
 import assert from "node:assert";
 import {
-  tokenizeFrenchText,
   detectNgramRepetitions,
-  computeJaccardSimilarity,
   auditCrossSlotDuplication,
   selectDiverseFactsMMR,
 } from "./scriptEngine/antiRepetition";
 import {
   tokenizeLexicalFrench,
-  estimateFrenchSyllables,
   computeMATTR,
   computeMTLD,
   computeKandelMolesReadability,

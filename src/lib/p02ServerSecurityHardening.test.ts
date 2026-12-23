@@ -453,7 +453,7 @@ describe("P0-2 Server Security & Resource Hardening + P2-1 Cleanup Verification"
     // Pre-decode rejection for > 1,800 frames: audioWavBase64 is intentionally never decoded
     const emptyWorkDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p02-predecode-"));
     try {
-      const tooManyFrames = new Array<string>(MAX_FRAME_COUNT + 1).fill("AAAA");
+      const tooManyFrames = Array.from<string>({ length: MAX_FRAME_COUNT + 1 }, () => "AAAA");
       await assert.rejects(
         () =>
           writeJsonFrameSequenceToWorkDir(

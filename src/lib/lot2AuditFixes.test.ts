@@ -22,7 +22,6 @@ import {
   isDigitalSilenceWav,
   parseFrameSequenceStreamToWorkDir,
   setTranscodeCommandRunnerForTesting,
-  validateFrameSequenceHeader,
 } from "../../server/handlers/transcodeHandler.ts";
 import { createAppServer } from "../../server.ts";
 import type { ProcessedManuscript } from "../types/index.ts";

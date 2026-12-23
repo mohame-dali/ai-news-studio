@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 import {
-  analyzeEditorialResearch,
   buildDirectorCueForSegment,
   buildTraceableResearchDossier,
 } from "./editorialIntelligence";

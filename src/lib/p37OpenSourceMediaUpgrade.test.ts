@@ -739,7 +739,7 @@ describe("P3.7 — Open-Source Media Intelligence (Wikipedia/Wikimedia, NASA, Lo
           stylePreset: "e24-modern",
           playerConfig: { colors: makeDefaultConfig().theme } as unknown as Config["player"],
         });
-        const resExport = renderFrameAtTime(exportRec.ctx, {
+        renderFrameAtTime(exportRec.ctx, {
           timeSec: sampleTime,
           manuscripts: [manuscript],
           timelineSpec,

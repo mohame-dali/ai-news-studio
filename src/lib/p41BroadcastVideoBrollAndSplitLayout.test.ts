@@ -601,7 +601,7 @@ describe("P4.1 — Open-Source Video B-Roll, 4.5s Sub-Beat Switcher, 2-Up Split 
       sceneCache: createSceneGeometryCache(),
       editorialLayoutMode: "broadcast-split",
     });
-    const exportRes = renderFrameAtTime(exportRec.ctx, {
+    renderFrameAtTime(exportRec.ctx, {
       timeSec: 5.5,
       manuscripts: [splitManuscript],
       timelineSpec,
