@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { URL } from 'node:url';
 import { resolveOllamaBaseUrl } from '../lib/ollamaProcessManager.ts';
+import { checkStudioAccessAuth } from '../security.ts';
 import {
   getEdgeTtsCircuitStatus,
   getKokoroCircuitStatus,
@@ -112,6 +113,18 @@ export async function handleHealthRequest(
     const kokoroCircuit = getKokoroCircuitStatus();
     const distReady = distIndexExists && distLogoExists;
     const ready = distReady && ffmpegAvailable && ffprobeAvailable;
+    const isAuthorized = checkStudioAccessAuth(req).ok;
+
+    if (!isAuthorized) {
+      sendJson(res, 200, method, {
+        ok: ready,
+        ready,
+        status: ready ? 'ready' : 'degraded',
+        timestamp: new Date().toISOString(),
+      });
+      return true;
+    }
+
     const kokoroConfigured =
       kokoro.mode !== 'none' ||
       Boolean(resolveKokoroConfiguredUrl() || process.env.KOKORO_PYTHON_PATH?.trim());

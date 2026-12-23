@@ -26,7 +26,9 @@ RUN bun run build \
 # ==============================================================================
 FROM node:22-bookworm-slim AS runtime
 
-# Security: set STUDIO_ACCESS_TOKEN in runtime env whenever exposing HOST=0.0.0.0 beyond loopback.
+# Security: server.ts refuses to start on HOST=0.0.0.0 unless STUDIO_ACCESS_TOKEN is set
+# (or ALLOW_UNAUTHENTICATED_NETWORK_BIND=1 is explicitly provided for isolated testing).
+# Example: docker run -e STUDIO_ACCESS_TOKEN="<strong-random-token>" -p 3000:3000 <image>
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000

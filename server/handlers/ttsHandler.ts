@@ -956,7 +956,7 @@ export async function executeEdgeTtsWithCircuitBreaker(
         const reason = sanitizeLocalServiceError(err, []);
         const { openedCircuit } = recordEdgeTtsFailure(kind, `[${stage}] ${reason}`, nowFn());
         console.warn(
-          `[TTS Handler] Edge TTS échec (stage=${stage}, kind=${kind}, timeoutMs=${timeoutMs}): ${reason}`
+          `[TTS Handler] Edge TTS échec (stage=${stage}, kind=${kind}, timeoutMs=${timeoutMs}${openedCircuit ? ', circuit=OPEN' : ''}): ${reason}`
         );
 
         if (kind === 'reset' && attempt === 0 && !openedCircuit) {
@@ -1377,9 +1377,29 @@ export function runKokoroPythonSubprocess(
   return new Promise((resolve, reject) => {
     const isWindowsBatch =
       process.platform === 'win32' && /\.(cmd|bat)$/i.test(pythonPath);
+    let tempPyScriptDir: string | null = null;
     let tempPyScriptPath: string | null = null;
     let command = pythonPath;
     let args = ['-c', KOKORO_PYTHON_SCRIPT];
+
+    const cleanupTempScript = () => {
+      if (tempPyScriptDir) {
+        try {
+          fs.rmSync(tempPyScriptDir, { recursive: true, force: true });
+        } catch {
+          // ignore temp cleanup failure
+        }
+        tempPyScriptDir = null;
+        tempPyScriptPath = null;
+      } else if (tempPyScriptPath) {
+        try {
+          fs.rmSync(tempPyScriptPath, { force: true });
+        } catch {
+          // ignore temp cleanup failure
+        }
+        tempPyScriptPath = null;
+      }
+    };
 
     let useVerbatimArgs = false;
     if (isWindowsBatch) {
@@ -1399,26 +1419,23 @@ export function runKokoroPythonSubprocess(
         );
         return;
       }
-      tempPyScriptPath = path.join(
-        os.tmpdir(),
-        `kokoro-tts-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.py`
-      );
-      fs.writeFileSync(tempPyScriptPath, KOKORO_PYTHON_SCRIPT, 'utf8');
+      try {
+        tempPyScriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kokoro-tts-'));
+        tempPyScriptPath = path.join(tempPyScriptDir, 'synth.py');
+        fs.writeFileSync(tempPyScriptPath, KOKORO_PYTHON_SCRIPT, {
+          encoding: 'utf8',
+          flag: 'wx',
+          mode: 0o600,
+        });
+      } catch (writeErr) {
+        cleanupTempScript();
+        reject(writeErr);
+        return;
+      }
       command = process.env.ComSpec || 'cmd.exe';
       args = ['/d', '/s', '/c', `""${pythonPath}" "${tempPyScriptPath}""`];
       useVerbatimArgs = true;
     }
-
-    const cleanupTempScript = () => {
-      if (tempPyScriptPath) {
-        try {
-          fs.rmSync(tempPyScriptPath, { force: true });
-        } catch {
-          // ignore temp cleanup failure
-        }
-        tempPyScriptPath = null;
-      }
-    };
 
     const child = execFile(
       command,
@@ -1684,9 +1701,27 @@ export async function shutdownKokoroWorkerForTesting(): Promise<void> {
   });
 }
 
-function spawnPersistentKokoroWorker(pythonPath: string, scriptPath: string): ActiveKokoroWorker {
+export function spawnPersistentKokoroWorker(
+  pythonPath: string,
+  scriptPath: string,
+  options?: { platform?: NodeJS.Platform }
+): ActiveKokoroWorker {
   ensureKokoroExitHook();
-  const isWindowsBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(pythonPath);
+  const effectivePlatform = options?.platform ?? process.platform;
+  const isWindowsBatch = effectivePlatform === 'win32' && /\.(cmd|bat)$/i.test(pythonPath);
+  if (isWindowsBatch && /["&|<>^%\r\n]/.test(pythonPath)) {
+    throw new KokoroSubprocessError(
+      'Worker Kokoro refusé : caractères non autorisés dans le chemin batch.',
+      {
+        code: null,
+        exitCode: null,
+        signal: null,
+        killed: false,
+        stderrTail: '',
+        kind: 'crash',
+      }
+    );
+  }
   const command = isWindowsBatch ? process.env.ComSpec || 'cmd.exe' : pythonPath;
   const args = isWindowsBatch ? ['/d', '/c', pythonPath, scriptPath] : [scriptPath];
 
@@ -2367,6 +2402,9 @@ export async function synthesizeSpeechServer(options: {
     } catch (edgeErr) {
       const circuitOpen =
         edgeErr instanceof EdgeTtsCircuitOpenError || isEdgeTtsCircuitOpen(nowFn());
+      console.warn(
+        `[TTS Handler] Edge TTS indisponible (circuitOpen=${circuitOpen}), tentative de repli local Kokoro-82M (${DEFAULT_KOKORO_VOICE}).`
+      );
       try {
         const kokoroFallback = await synthesizeWithKokoro(cleanText, DEFAULT_KOKORO_VOICE, {
           fetchImpl: options.fetchImpl,

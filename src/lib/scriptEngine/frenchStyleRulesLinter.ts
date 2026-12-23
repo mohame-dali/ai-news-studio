@@ -88,37 +88,96 @@ export function lintFrenchTextRules(text: string): StyleLintReport {
   };
 }
 
+const MAX_LANGUAGETOOL_RESPONSE_BYTES = 512 * 1024;
+
+function isLoopbackIpv4(hostname: string): boolean {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  return nums[0] === 127;
+}
+
+function isIpv4MappedLoopback(hostname: string): boolean {
+  const bare = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  if (!bare.startsWith("::ffff:")) return false;
+  const suffix = bare.slice("::ffff:".length);
+  if (isLoopbackIpv4(suffix)) return true;
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(suffix);
+  if (!hexMatch) return false;
+  const hi = Number.parseInt(hexMatch[1], 16);
+  return (hi >> 8) === 127;
+}
+
 /**
  * Validates that an optional LanguageTool URL points strictly to loopback (SSRF defense).
  */
 export function isLoopbackUrl(urlString: string): boolean {
   try {
     const parsed = new URL(urlString);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
     const hostname = parsed.hostname.toLowerCase();
     return (
       hostname === "localhost" ||
-      hostname === "127.0.0.1" ||
       hostname === "::1" ||
-      hostname === "[::1]"
+      hostname === "[::1]" ||
+      isLoopbackIpv4(hostname) ||
+      isIpv4MappedLoopback(hostname)
     );
   } catch {
     return false;
   }
 }
 
+async function readBoundedTextResponse(res: Response, maxBytes: number): Promise<string | null> {
+  const contentLength = res.headers?.get("content-length");
+  if (contentLength && /^\d+$/.test(contentLength.trim())) {
+    if (Number(contentLength.trim()) > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    return new TextEncoder().encode(text).byteLength <= maxBytes ? text : null;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let totalBytes = 0;
+  let result = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        result += decoder.decode(value, { stream: true });
+      }
+    }
+    result += decoder.decode();
+    return result;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /**
  * Optional fail-open LanguageTool adapter.
  * Connects to local LanguageTool HTTP endpoint (e.g. http://127.0.0.1:8010/v2/check) if loopback.
- * Fails open (returns empty issues) on timeout, network error, or invalid/non-loopback URL.
+ * Fails open (returns empty issues) on timeout, redirect, oversized response, network error, or invalid/non-loopback URL.
  */
 export async function checkLanguageToolOptional(text: string, languageToolUrl?: string): Promise<StyleLintIssue[]> {
   const url = languageToolUrl || (typeof process !== "undefined" ? process.env?.LANGUAGETOOL_URL : undefined);
   if (!url || !text || !isLoopbackUrl(url)) return [];
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200); // 1.2s timeout fail-open
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1200); // 1.2s timeout fail-open
-
     const body = new URLSearchParams({
       text,
       language: "fr",
@@ -128,13 +187,18 @@ export async function checkLanguageToolOptional(text: string, languageToolUrl?: 
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body,
+      redirect: "manual",
       signal: controller.signal,
     });
-    clearTimeout(timer);
 
+    // Reject any redirect so callers cannot bounce off loopback to arbitrary targets
+    if (res.status >= 300 && res.status < 400) return [];
     if (!res.ok) return [];
-    const data = (await res.json()) as { matches?: Array<{ message: string; rule?: { id: string } }> };
 
+    const rawBody = await readBoundedTextResponse(res, MAX_LANGUAGETOOL_RESPONSE_BYTES);
+    if (!rawBody) return [];
+
+    const data = JSON.parse(rawBody) as { matches?: Array<{ message: string; rule?: { id: string } }> };
     if (!Array.isArray(data.matches)) return [];
 
     return data.matches.map((m) => ({
@@ -144,5 +208,7 @@ export async function checkLanguageToolOptional(text: string, languageToolUrl?: 
     }));
   } catch {
     return [];
+  } finally {
+    clearTimeout(timer);
   }
 }

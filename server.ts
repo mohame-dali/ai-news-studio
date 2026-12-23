@@ -29,7 +29,6 @@ const MIME_TYPES: Record<string, string> = {
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
   '.txt': 'text/plain; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
 };
 
 export interface AppServerOptions {
@@ -82,6 +81,10 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
   const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
 
       const handledApi = await handleApiRequest(req, res);
       if (handledApi) return;
@@ -168,6 +171,12 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
           return;
         }
         const ext = path.extname(targetFile).toLowerCase();
+        if (ext === '.map') {
+          res.statusCode = 404;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ success: false, error: 'Ressource introuvable.' }));
+          return;
+        }
         const mimeType = MIME_TYPES[ext] || 'application/octet-stream';
         const isHtml = ext === '.html';
         const cacheControl = isHtml
@@ -340,8 +349,20 @@ if (isEntrypoint) {
   const exposure = evaluateBindExposure(host, process.env.STUDIO_ACCESS_TOKEN);
   const listenHost =
     exposure.normalizedHost === '::1' ? '::1' : exposure.normalizedHost;
-  if (exposure.exposedWithoutAuth && exposure.warning) {
-    console.warn(exposure.warning);
+  if (exposure.exposedWithoutAuth) {
+    if (process.env.ALLOW_UNAUTHENTICATED_NETWORK_BIND === '1') {
+      console.warn(
+        `${exposure.warning || '[AI News Studio] AVERTISSEMENT SÉCURITÉ : exposition réseau sans authentification.'} ` +
+          `(autorisé explicitement via ALLOW_UNAUTHENTICATED_NETWORK_BIND=1)`
+      );
+    } else {
+      console.error(
+        `[AI News Studio] REFUS DE DÉMARRAGE : le serveur ne peut pas écouter sur "${exposure.normalizedHost}" ` +
+          `(non-loopback) sans STUDIO_ACCESS_TOKEN défini. Définissez STUDIO_ACCESS_TOKEN, ` +
+          `utilisez HOST=127.0.0.1, ou définissez explicitement ALLOW_UNAUTHENTICATED_NETWORK_BIND=1.`
+      );
+      process.exit(1);
+    }
   }
   const server = createAppServer();
   const handleShutdown = createGracefulShutdownHandler(server, {

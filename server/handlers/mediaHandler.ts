@@ -817,7 +817,7 @@ export async function searchOpenverseServer(
   }
 }
 
-function mapWikimediaPageToMediaItem(
+export function mapWikimediaPageToMediaItem(
   page: any,
   retrievedAt: string,
   options: { commercialSafeOnly?: boolean; mediaRole?: NormalizedMediaItem['mediaRole'] } = {}
@@ -831,7 +831,6 @@ function mapWikimediaPageToMediaItem(
     cleanUrl.endsWith('.jpeg') ||
     cleanUrl.endsWith('.png') ||
     cleanUrl.endsWith('.webp') ||
-    cleanUrl.endsWith('.svg') ||
     cleanUrl.endsWith('.mp4') ||
     cleanUrl.endsWith('.webm');
   if (!isSupported) return null;
@@ -2598,7 +2597,8 @@ export async function searchEuropeanaServer(
 
 export async function handleMediaRequest(
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  deps: { proxyFetch?: typeof fetchWithValidatedRedirects } = {}
 ): Promise<boolean> {
   if (!req.url) return false;
   const fullUrl = new URL(req.url, 'http://127.0.0.1:3000');
@@ -2673,7 +2673,8 @@ export async function handleMediaRequest(
         typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/i.test(req.headers.range.trim())
           ? req.headers.range.trim()
           : undefined;
-      const upstream = await fetchWithValidatedRedirects(parsedTarget.toString(), {
+      const proxyFetchImpl = deps.proxyFetch || fetchWithValidatedRedirects;
+      const upstream = await proxyFetchImpl(parsedTarget.toString(), {
         method: 'GET',
         allowedPorts: [443],
         allowedHosts: [...MEDIA_PROXY_ALLOWED_HOSTS],
@@ -2691,14 +2692,17 @@ export async function handleMediaRequest(
         return true;
       }
 
-      const contentType = (upstream.headers.get('content-type') || 'application/octet-stream')
+      const contentType = (upstream.headers.get('content-type') || '')
         .split(';')[0]
         .trim()
         .toLowerCase();
+      if (contentType.startsWith('image/svg')) {
+        sendJsonError(res, 415, 'Les fichiers SVG ne sont pas autorisés sur le proxy média.');
+        return true;
+      }
       if (
         !contentType.startsWith('video/') &&
         !contentType.startsWith('image/') &&
-        contentType !== 'application/octet-stream' &&
         contentType !== 'application/ogg'
       ) {
         sendJsonError(res, 415, 'Type MIME distant non pris en charge par le proxy média.');
@@ -2708,6 +2712,7 @@ export async function handleMediaRequest(
       res.statusCode = upstream.status === 206 ? 206 : 200;
       res.setHeader('Content-Type', contentType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.setHeader('Content-Length', String(upstream.body.byteLength));
       const contentRange = upstream.headers.get('content-range');
@@ -3617,6 +3622,52 @@ function isPathWithinBaseDir(baseDir: string, candidatePath: string): boolean {
   return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.includes(path.sep));
 }
 
+function isRealPathWithinBaseDir(realBaseDir: string, realCandidate: string): boolean {
+  const normBase = process.platform === 'win32' ? realBaseDir.toLowerCase() : realBaseDir;
+  const normCandidate = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
+  const sep = path.sep;
+  const baseWithSep = normBase.endsWith(sep) ? normBase : `${normBase}${sep}`;
+  return normCandidate.startsWith(baseWithSep);
+}
+
+const MAX_CACHED_MEDIA_READ_BYTES = 25 * 1024 * 1024;
+const MAX_CACHED_SIDECAR_READ_BYTES = 1 * 1024 * 1024;
+
+function resolveConfinedRealFile(
+  realBaseDir: string,
+  candidatePath: string,
+  res: ServerResponse,
+  missingMessage: string
+): { realPath: string; stat: fs.Stats } | null {
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(candidatePath);
+  } catch {
+    sendCachedMediaError(res, 404, missingMessage);
+    return null;
+  }
+
+  if (!isRealPathWithinBaseDir(realBaseDir, realTarget)) {
+    sendCachedMediaError(res, 403, 'Accès média interdit hors du répertoire autorisé.');
+    return null;
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(realTarget);
+  } catch {
+    sendCachedMediaError(res, 404, missingMessage);
+    return null;
+  }
+
+  if (!stat.isFile()) {
+    sendCachedMediaError(res, 403, 'La cible média doit être un fichier régulier.');
+    return null;
+  }
+
+  return { realPath: realTarget, stat };
+}
+
 export function serveCachedMediaFile(rawName: string, res: ServerResponse): void {
   if (
     !rawName ||
@@ -3663,6 +3714,14 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
     return;
   }
 
+  let realBaseDir: string;
+  try {
+    realBaseDir = fs.realpathSync(baseDir);
+  } catch {
+    sendCachedMediaError(res, 404, 'Répertoire de cache média introuvable.');
+    return;
+  }
+
   if (isSidecar) {
     const imageFilename = decodedName.slice(0, -'.meta.json'.length);
     const resolvedImage = path.resolve(baseDir, imageFilename);
@@ -3670,14 +3729,37 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
       sendCachedMediaError(res, 400, 'Chemin média associé hors répertoire autorisé.');
       return;
     }
-    if (!fs.existsSync(resolved) || !fs.existsSync(resolvedImage)) {
-      sendCachedMediaError(res, 404, 'Sidecar ou image générée introuvable.');
+
+    const sidecarEntry = resolveConfinedRealFile(
+      realBaseDir,
+      resolved,
+      res,
+      'Sidecar ou image générée introuvable.'
+    );
+    if (!sidecarEntry) return;
+
+    const imageEntry = resolveConfinedRealFile(
+      realBaseDir,
+      resolvedImage,
+      res,
+      'Sidecar ou image générée introuvable.'
+    );
+    if (!imageEntry) return;
+
+    if (sidecarEntry.stat.size > MAX_CACHED_SIDECAR_READ_BYTES) {
+      sendCachedMediaError(res, 413, 'Fichier sidecar IA trop volumineux.');
+      return;
+    }
+    if (imageEntry.stat.size > MAX_CACHED_MEDIA_READ_BYTES) {
+      sendCachedMediaError(res, 413, 'Image générée trop volumineuse pour vérification.');
       return;
     }
 
     let sidecarJson: Record<string, unknown>;
     try {
-      sidecarJson = JSON.parse(fs.readFileSync(resolved, 'utf8')) as Record<string, unknown>;
+      sidecarJson = JSON.parse(
+        fs.readFileSync(sidecarEntry.realPath, 'utf8')
+      ) as Record<string, unknown>;
     } catch {
       sendCachedMediaError(res, 409, 'Métadonnées sidecar IA illisibles ou corrompues.');
       return;
@@ -3687,7 +3769,13 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
       typeof sidecarJson.imageSha256 === 'string'
         ? sidecarJson.imageSha256.trim().toLowerCase()
         : '';
-    const imageBytes = fs.readFileSync(resolvedImage);
+    let imageBytes: Buffer;
+    try {
+      imageBytes = fs.readFileSync(imageEntry.realPath);
+    } catch {
+      sendCachedMediaError(res, 404, 'Sidecar ou image générée introuvable.');
+      return;
+    }
     const actualSha = crypto.createHash('sha256').update(imageBytes).digest('hex').toLowerCase();
 
     if (!SHA256_HEX_RE.test(declaredSha) || declaredSha !== actualSha) {
@@ -3711,8 +3799,16 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
     return;
   }
 
-  if (!fs.existsSync(resolved)) {
-    sendCachedMediaError(res, 404, 'Image générée introuvable.');
+  const imageEntry = resolveConfinedRealFile(
+    realBaseDir,
+    resolved,
+    res,
+    'Image générée introuvable.'
+  );
+  if (!imageEntry) return;
+
+  if (imageEntry.stat.size > MAX_CACHED_MEDIA_READ_BYTES) {
+    sendCachedMediaError(res, 413, 'Image générée trop volumineuse.');
     return;
   }
 
@@ -3726,8 +3822,18 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
   res.statusCode = 200;
   res.setHeader('Content-Type', mime);
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Length', String(imageEntry.stat.size));
   res.setHeader('Cache-Control', 'public, max-age=86400');
-  fs.createReadStream(resolved).pipe(res);
+
+  const stream = fs.createReadStream(imageEntry.realPath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      sendCachedMediaError(res, 500, 'Erreur de lecture du média en cache.');
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
 }
 
 export function validateLocalComfyUiUrl(rawUrl?: string): URL {

@@ -5,7 +5,6 @@ import type { LookupAddress } from 'node:dns';
 import { URL } from 'node:url';
 import ipaddr from 'ipaddr.js';
 
-const NATIVE_FETCH = globalThis.fetch;
 
 export class SafeFetchError extends Error {
   statusCode: number;
@@ -444,7 +443,30 @@ async function readBoundedWebBody(
         await reader.cancel().catch(() => undefined);
         throw new SafeFetchError('Délai dépassé lors du téléchargement distant.', 504, 'TIMEOUT');
       }
-      const { done, value } = await reader.read();
+      let readTimer: ReturnType<typeof setTimeout> | undefined;
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            readTimer = setTimeout(() => {
+              reject(
+                new SafeFetchError(
+                  'Délai dépassé lors du téléchargement distant.',
+                  504,
+                  'TIMEOUT'
+                )
+              );
+              void reader.cancel().catch(() => undefined);
+            }, remainingMs);
+          }),
+        ]);
+      } finally {
+        if (readTimer !== undefined) {
+          clearTimeout(readTimer);
+        }
+      }
+      const { done, value } = readResult;
       if (done) break;
       if (value && value.byteLength > 0) {
         totalBytes += value.byteLength;
@@ -671,10 +693,10 @@ export async function safeFetchUrl(
     }
     const hopTimeoutMs = Math.max(100, Math.min(perHopTimeoutMs, remainingMs));
 
+    // Keep IP-pinned Node HTTP/HTTPS transport active by default even if globalThis.fetch
+    // was monkey-patched. Explicit options.fetchImpl is reserved for isolated unit tests.
     const activeFetch = options.fetchImpl || globalThis.fetch;
-    const usePinnedTransport =
-      options.forcePinnedTransport === true ||
-      (!options.fetchImpl && globalThis.fetch === NATIVE_FETCH);
+    const usePinnedTransport = options.forcePinnedTransport === true || !options.fetchImpl;
 
     let status: number;
     let statusText: string;

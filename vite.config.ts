@@ -92,10 +92,10 @@ export default defineConfig(() => {
       },
     },
     server: {
-      host: process.env.HOST?.trim() || '0.0.0.0',
+      host: process.env.HOST?.trim() || '127.0.0.1',
       port: 3000,
       strictPort: true,
-      allowedHosts: true as const,
+      allowedHosts: process.env.VITE_ALLOWED_HOSTS ? process.env.VITE_ALLOWED_HOSTS.split(',').map((h) => h.trim()).filter(Boolean) : undefined,
     },
     build: {
       rolldownOptions: {

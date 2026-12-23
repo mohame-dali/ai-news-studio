@@ -2053,7 +2053,7 @@ export async function handleScrapingRequest(
 
       if (!response.ok) {
         if ([402, 403, 451].includes(response.status)) {
-          if ([402, 403, 451].includes(response.status) && canUseWorldNewsExtract()) {
+          if (canUseWorldNewsExtract()) {
             console.log(
               `[Scraper] HTTP ${response.status} on ${targetUrl} — attempting World News /extract-news fallback`
             );

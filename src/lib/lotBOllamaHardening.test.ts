@@ -282,4 +282,54 @@ describe("LOT-B — Ollama proxy hardening & prompt delimiters", () => {
     });
     assert.equal(r3.getStatus(), 429);
   });
+
+  it("6. GET /api/ollama/health aborts payloads larger than 512 KB without parsing JSON", async () => {
+    let cancelCalled = false;
+    let jsonParseInvoked = false;
+    let emittedBytes = 0;
+    const req = createMockReq("GET", "/api/ollama/health", {
+      remoteAddress: "127.0.0.101",
+    });
+    const resCap = createMockRes();
+    const oversizedChunk = new Uint8Array(256 * 1024);
+
+    await handleOllamaProxyRequest(req, resCap.res, {
+      maxResponseBytes: 4 * 1024 * 1024,
+      ensureOllamaFn: async () => ({
+        running: true,
+        started: false,
+        baseUrl: "http://127.0.0.1:11434",
+      }),
+      fetchFn: async () => {
+        const res = new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              emittedBytes += oversizedChunk.byteLength;
+              controller.enqueue(oversizedChunk);
+              if (emittedBytes > 1024 * 1024) {
+                controller.close();
+              }
+            },
+            cancel() {
+              cancelCalled = true;
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+        res.json = async () => {
+          jsonParseInvoked = true;
+          return { models: [] };
+        };
+        return res;
+      },
+    });
+
+    assert.equal(resCap.getStatus(), 200);
+    assert.equal(cancelCalled, true, "Oversized /api/ollama/health stream must be canceled");
+    assert.equal(jsonParseInvoked, false, "res.json() must not be called on /api/ollama/health");
+    const parsed = JSON.parse(resCap.getBody());
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.reachable, false);
+    assert.equal(parsed.status, "offline");
+  });
 });

@@ -405,7 +405,13 @@ export async function handleOllamaProxyRequest(
         );
         return true;
       }
-      const data = (await healthRes.json()) as { models?: Array<{ name?: string }> };
+      const healthBuf = await readBoundedResponseBuffer(
+        healthRes,
+        Math.min(maxResponseBytes, 512 * 1024)
+      );
+      const data = JSON.parse(healthBuf.toString('utf8')) as {
+        models?: Array<{ name?: string }>;
+      };
       const models = Array.isArray(data?.models)
         ? data.models
             .map((m) => m?.name)

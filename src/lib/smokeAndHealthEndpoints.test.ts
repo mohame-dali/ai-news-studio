@@ -71,4 +71,62 @@ describe("Production Smoke Script & /api/health + /api/ready Endpoints", () => {
     assert.ok(smokeSrc.includes("sidechaincompress"));
     assert.ok(smokeSrc.includes("HTTPS_DOWNGRADE_BLOCKED"));
   });
+
+  it("3. Gates /api/ready diagnostic details behind STUDIO_ACCESS_TOKEN when configured", async () => {
+    const previousToken = process.env.STUDIO_ACCESS_TOKEN;
+    process.env.STUDIO_ACCESS_TOKEN = "test-ready-secret-token";
+    const server = createAppServer({ cwd: ROOT });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const getJson = (reqPath: string, headers: Record<string, string> = {}) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          http
+            .get(`${baseUrl}${reqPath}`, { headers }, (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () =>
+                resolve({
+                  status: res.statusCode || 0,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                })
+              );
+            })
+            .on("error", reject);
+        });
+
+      const unauthRes = await getJson("/api/ready");
+      assert.equal(unauthRes.status, 200);
+      const unauthData = JSON.parse(unauthRes.body);
+      assert.equal(unauthData.ok, unauthData.ready);
+      assert.ok(unauthData.status === "ready" || unauthData.status === "degraded");
+      assert.equal(typeof unauthData.timestamp, "string");
+      assert.equal(unauthData.checks, undefined, "Unauthenticated /api/ready must not leak checks");
+      assert.ok(!unauthRes.body.includes("ollama"), "Unauthenticated /api/ready must not leak Ollama URL");
+      assert.ok(!unauthRes.body.includes("providers"), "Unauthenticated /api/ready must not leak provider config");
+      assert.ok(!unauthRes.body.includes("studioAuthEnabled"), "Unauthenticated /api/ready must not leak auth config");
+
+      const authRes = await getJson("/api/ready", {
+        Authorization: "Bearer test-ready-secret-token",
+      });
+      assert.equal(authRes.status, 200);
+      const authData = JSON.parse(authRes.body);
+      assert.ok(authData.checks?.dist);
+      assert.ok(authData.checks?.ffmpeg);
+      assert.ok(authData.checks?.tts);
+      assert.ok(authData.checks?.ollama);
+      assert.ok(authData.checks?.providers);
+    } finally {
+      if (previousToken === undefined) {
+        delete process.env.STUDIO_ACCESS_TOKEN;
+      } else {
+        process.env.STUDIO_ACCESS_TOKEN = previousToken;
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
