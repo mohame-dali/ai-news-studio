@@ -2,54 +2,153 @@
  * AI News Studio — Deterministic Procedural Textures for Vox Explainers (Paper grain, halftone, grid, hatch)
  */
 
-export function drawVoxPaperBackground(ctx: CanvasRenderingContext2D, width: number, height: number, presetId: string) {
+export function drawVoxPaperBackground(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  presetId: string
+): void {
   const isClassic = presetId === "vox_classic";
-  
-  // Base background fill
-  ctx.fillStyle = isClassic ? "#F4F1EA" : "#0F172A";
-  ctx.fillRect(0, 0, width, height);
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
 
-  // Subtle cross grid / dot pattern (deterministic, zero random)
   ctx.save();
-  ctx.strokeStyle = isClassic ? "rgba(26, 34, 56, 0.06)" : "rgba(255, 255, 255, 0.04)";
-  ctx.lineWidth = 1;
 
-  const gridSize = 40;
-  for (let x = 0; x < width; x += gridSize) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
-    ctx.stroke();
-  }
-  for (let y = 0; y < height; y += gridSize) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-  }
+  if (isClassic) {
+    // Warm cream editorial archival paper gradient (zero Math.random)
+    const baseGrad = ctx.createLinearGradient(0, 0, safeW, safeH);
+    baseGrad.addColorStop(0, "#F7F4EE");
+    baseGrad.addColorStop(0.55, "#F2ECE0");
+    baseGrad.addColorStop(1, "#E7DEC9");
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, safeW, safeH);
 
-  // Soft vignette
-  const grad = ctx.createRadialGradient(width / 2, height / 2, width * 0.3, width / 2, height / 2, width * 0.8);
-  grad.addColorStop(0, "rgba(0,0,0,0)");
-  grad.addColorStop(1, isClassic ? "rgba(26, 34, 56, 0.12)" : "rgba(0, 0, 0, 0.45)");
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, width, height);
+    // Subtle deterministic horizontal paper fibers
+    ctx.fillStyle = "rgba(26, 34, 56, 0.025)";
+    const fiberStep = Math.max(6, Math.round(safeH / 160));
+    for (let y = 0; y < safeH; y += fiberStep) {
+      if ((y / fiberStep) % 3 === 0) {
+        ctx.fillRect(0, y, safeW, 1);
+      }
+    }
+
+    // Ink drafting grid scaled to canvas dimensions
+    const gridSize = Math.max(24, Math.round(Math.min(safeW, safeH) * 0.04));
+    ctx.strokeStyle = "rgba(26, 34, 56, 0.065)";
+    ctx.lineWidth = 1;
+    for (let x = 0; x < safeW; x += gridSize) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, safeH);
+      ctx.stroke();
+    }
+    for (let y = 0; y < safeH; y += gridSize) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(safeW, y);
+      ctx.stroke();
+    }
+
+    // Soft warm vignette
+    const grad = ctx.createRadialGradient(
+      safeW / 2,
+      safeH * 0.46,
+      Math.min(safeW, safeH) * 0.25,
+      safeW / 2,
+      safeH * 0.5,
+      Math.max(safeW, safeH) * 0.78
+    );
+    grad.addColorStop(0, "rgba(253, 224, 71, 0.08)");
+    grad.addColorStop(0.6, "rgba(0, 0, 0, 0)");
+    grad.addColorStop(1, "rgba(26, 34, 56, 0.14)");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, safeW, safeH);
+  } else {
+    // Vox Modern: layered slate-indigo editorial stage (avoids bare flat #0F172A frames)
+    const baseGrad = ctx.createLinearGradient(0, 0, safeW, safeH);
+    baseGrad.addColorStop(0, "#17233A");
+    baseGrad.addColorStop(0.45, "#1E2D47");
+    baseGrad.addColorStop(1, "#121C2E");
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, safeW, safeH);
+
+    // Subtle lemon & cyan studio light blooms for open contemporary depth
+    const lemonGlow = ctx.createRadialGradient(
+      safeW * 0.22,
+      safeH * 0.28,
+      10,
+      safeW * 0.22,
+      safeH * 0.28,
+      Math.max(safeW, safeH) * 0.52
+    );
+    lemonGlow.addColorStop(0, "rgba(250, 204, 21, 0.14)");
+    lemonGlow.addColorStop(1, "rgba(250, 204, 21, 0)");
+    ctx.fillStyle = lemonGlow;
+    ctx.fillRect(0, 0, safeW, safeH);
+
+    const cyanGlow = ctx.createRadialGradient(
+      safeW * 0.82,
+      safeH * 0.72,
+      10,
+      safeW * 0.82,
+      safeH * 0.72,
+      Math.max(safeW, safeH) * 0.5
+    );
+    cyanGlow.addColorStop(0, "rgba(56, 189, 248, 0.12)");
+    cyanGlow.addColorStop(1, "rgba(56, 189, 248, 0)");
+    ctx.fillStyle = cyanGlow;
+    ctx.fillRect(0, 0, safeW, safeH);
+
+    // Resolution-scaled dot/crosshair editorial grid
+    const gridSize = Math.max(28, Math.round(Math.min(safeW, safeH) * 0.048));
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
+    ctx.lineWidth = 1;
+    for (let x = 0; x < safeW; x += gridSize) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, safeH);
+      ctx.stroke();
+    }
+    for (let y = 0; y < safeH; y += gridSize) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(safeW, y);
+      ctx.stroke();
+    }
+
+    // Crisp micro-dots at grid intersections
+    ctx.fillStyle = "rgba(250, 204, 21, 0.16)";
+    for (let x = gridSize; x < safeW; x += gridSize * 2) {
+      for (let y = gridSize; y < safeH; y += gridSize * 2) {
+        ctx.fillRect(x - 1, y - 1, 2, 2);
+      }
+    }
+  }
 
   ctx.restore();
 }
 
-export function drawHalftoneAccentBanner(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, color: string) {
+export function drawHalftoneAccentBanner(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  color: string
+): void {
+  if (w <= 0 || h <= 0) return;
   ctx.save();
   ctx.fillStyle = color;
   ctx.fillRect(x, y, w, h);
 
-  // Halftone dot overlay
-  ctx.fillStyle = "rgba(0,0,0,0.15)";
-  const dotSpacing = 8;
-  for (let dx = x + 4; dx < x + w; dx += dotSpacing) {
-    for (let dy = y + 4; dy < y + h; dy += dotSpacing) {
+  // Deterministic halftone dot overlay
+  ctx.fillStyle = "rgba(0,0,0,0.16)";
+  const dotSpacing = Math.max(6, Math.min(10, Math.round(h * 0.55)));
+  const dotRadius = Math.max(1, Math.min(1.8, dotSpacing * 0.18));
+  for (let dx = x + dotSpacing / 2; dx < x + w; dx += dotSpacing) {
+    for (let dy = y + dotSpacing / 2; dy < y + h; dy += dotSpacing) {
       ctx.beginPath();
-      ctx.arc(dx, dy, 1.5, 0, Math.PI * 2);
+      ctx.arc(dx, dy, dotRadius, 0, Math.PI * 2);
       ctx.fill();
     }
   }

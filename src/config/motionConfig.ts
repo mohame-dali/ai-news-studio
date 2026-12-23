@@ -501,8 +501,12 @@ export function resolveEditorialStylePresetId(
   playerConfig?: { stylePreset?: string | null } | null
 ): EditorialStylePresetId {
   const candidate = (preset ?? playerConfig?.stylePreset ?? "").trim();
-  if (candidate === "e24-modern") {
-    return "e24-modern";
+  if (
+    candidate === "e24-modern" ||
+    candidate === "vox_classic" ||
+    candidate === "vox_modern"
+  ) {
+    return candidate;
   }
   return DEFAULT_EDITORIAL_STYLE_PRESET;
 }

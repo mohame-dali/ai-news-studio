@@ -70,6 +70,10 @@ import {
 } from "@/scenes/renderSpec";
 import { resolveSubBeatState } from "@/scenes/subBeatTimeline";
 import { seekVideoDeterministically } from "@/scenes/videoFrameSampler";
+import { drawVoxCutoutPhoto } from "@/scenes/vox/voxCutoutPhoto";
+import { drawVoxDocumentCard } from "@/scenes/vox/voxDocumentCard";
+import { drawVoxPaperBackground } from "@/scenes/vox/voxTextures";
+import { isVoxStylePreset, resolveVoxGraphicProgress } from "@/scenes/vox/voxTokens";
 import type { OfflineMapSceneSpec, SceneGeometryCache, SceneRenderContext } from "@/scenes/types";
 import type { TtsWord } from "@/services/ttsService";
 import type {
@@ -689,6 +693,87 @@ function drawBroadcastSplitAttributionPill(
  * Shared deterministic frame renderer used identically by BOTH live preview playback
  * (VideofyPlayer) and offline export frame-sequence rendering (videoExportRecorder).
  */
+function extractVoxMediaRights(media?: MediaAssetType): {
+  license?: string;
+  licenseValidated?: boolean;
+  attributionText?: string;
+  publisher?: string;
+} {
+  if (!media) return {};
+  const m = media as {
+    license?: string;
+    licenseValidated?: boolean;
+    byline?: string;
+    attributionText?: string;
+    credit?: string;
+    source?: string;
+  };
+  return {
+    license: typeof m.license === "string" ? m.license : undefined,
+    licenseValidated: typeof m.licenseValidated === "boolean" ? m.licenseValidated : undefined,
+    attributionText:
+      formatMediaAttributionText(media) ||
+      (typeof m.attributionText === "string" ? m.attributionText : undefined),
+    publisher:
+      (typeof m.byline === "string" && m.byline.trim()) ||
+      (typeof m.credit === "string" && m.credit.trim()) ||
+      (typeof m.source === "string" && m.source.trim()) ||
+      undefined,
+  };
+}
+
+function resolveVoxDocumentProps(params: {
+  segment: SegmentType;
+  parentManuscript?: ProcessedManuscript;
+  cleanCaption: string;
+  sourceDate?: string;
+  quoteOverride?: string;
+  publisherOverride?: string;
+}): {
+  headline: string;
+  excerpt: string;
+  exactExcerpt?: string;
+  highlightSpan?: string;
+  publisher: string;
+  date?: string;
+} {
+  const pressCard = params.segment.directorCue?.pressCard;
+  const pullQuote = params.segment.directorCue?.pullQuote;
+  const firstFact = params.parentManuscript?.meta?.editorialIntelligence?.reasoning?.traceableFacts?.[0];
+  const firstSourceName = params.parentManuscript?.meta?.sources?.[0]?.name;
+  const excerpt =
+    params.quoteOverride ||
+    pressCard?.excerpt ||
+    pullQuote?.quote ||
+    firstFact?.fact ||
+    params.cleanCaption;
+  const exactExcerpt =
+    firstFact?.fact ||
+    pressCard?.excerpt ||
+    pullQuote?.quote;
+  const candidateSpan =
+    pressCard?.highlightWords?.[0] ||
+    (pullQuote?.quote && pullQuote.quote.length <= 48 ? pullQuote.quote : undefined);
+
+  return {
+    headline:
+      pressCard?.headline ||
+      params.parentManuscript?.meta?.title ||
+      params.cleanCaption ||
+      "Repère documentaire",
+    excerpt,
+    exactExcerpt,
+    highlightSpan: candidateSpan,
+    publisher:
+      params.publisherOverride ||
+      pressCard?.publisher ||
+      pullQuote?.sourceLabel ||
+      firstSourceName ||
+      "Source officielle",
+    date: pressCard?.dateLabel || params.sourceDate || undefined,
+  };
+}
+
 export function renderFrameAtTime(
   ctx: CanvasRenderingContext2D,
   options: RenderFrameAtTimeOptions
@@ -718,6 +803,7 @@ export function renderFrameAtTime(
   const effectiveStylePreset = resolveEditorialStylePresetId(stylePreset, playerConfig);
   const styleTokens = getEditorialStyleTokens(effectiveStylePreset);
   const isE24Style = effectiveStylePreset === "e24-modern";
+  const isVoxStyle = isVoxStylePreset(effectiveStylePreset);
   const socialGrid = getSocialSafeZoneGrid(width, height);
 
   const slots = resolveTimelineSlots(manuscripts, timelineSpec);
@@ -759,6 +845,10 @@ export function renderFrameAtTime(
   const segDuration = Math.max(0.1, renderSpec.endAt - renderSpec.startFrom);
   const segTime = Math.max(0, clampedTime - renderSpec.startFrom);
   const progress = Math.max(0, Math.min(1, segTime / segDuration));
+  // Only graphic overlays step at 12 fps in vox_classic; camera push-in (`progress`) stays continuous
+  const voxGraphicProgress = isVoxStyle
+    ? resolveVoxGraphicProgress(segTime, segDuration, effectiveStylePreset)
+    : progress;
 
   const transitionInputs: SegmentTransitionInput[] = slots.map((s) => ({
     storyNumber: s.storyNumber,
@@ -776,8 +866,12 @@ export function renderFrameAtTime(
   );
 
   // 1. Clear frame background
-  ctx.fillStyle = "#0a0a0a";
-  ctx.fillRect(0, 0, width, height);
+  if (isVoxStyle) {
+    drawVoxPaperBackground(ctx, width, height, effectiveStylePreset);
+  } else {
+    ctx.fillStyle = "#0a0a0a";
+    ctx.fillRect(0, 0, width, height);
+  }
 
   // 2. Parse caption & resolve scene vs external photo/video media
   const rawSegText = seg.text || (seg.texts && seg.texts[0]?.displayText) || "";
@@ -1144,8 +1238,12 @@ export function renderFrameAtTime(
     const splitGrid = getBroadcastSplitGrid(width, height, sceneContext.safeZone);
     const subBeat = resolveSubBeatState(seg, segTime, { durationSec: segDuration });
 
-    ctx.fillStyle = "#0B0F19";
-    ctx.fillRect(0, 0, width, height);
+    if (isVoxStyle) {
+      drawVoxPaperBackground(ctx, width, height, effectiveStylePreset);
+    } else {
+      ctx.fillStyle = "#0B0F19";
+      ctx.fillRect(0, 0, width, height);
+    }
 
     const isCutTransition = transitionState.active && transitionState.kind === "cut";
     if (isCutTransition) {
@@ -1317,6 +1415,29 @@ export function renderFrameAtTime(
         scrim.addColorStop(1, "rgba(11, 15, 25, 0.65)");
         ctx.fillStyle = scrim;
         ctx.fillRect(um.left, um.top, um.width, um.height);
+      } else if (isVoxStyle) {
+        ctx.save();
+        ctx.translate(um.left, um.top);
+        drawVoxPaperBackground(ctx, um.width, um.height, effectiveStylePreset);
+        const docProps = resolveVoxDocumentProps({
+          segment: enrichedSegment,
+          parentManuscript,
+          cleanCaption,
+          sourceDate: slot.sourceDate,
+        });
+        drawVoxDocumentCard({
+          ctx,
+          width: um.width,
+          height: um.height,
+          ...docProps,
+          progress: voxGraphicProgress,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          presetId: effectiveStylePreset,
+          safeZone: { left: 16, top: 12, right: um.width - 16, bottom: um.height - 12, width: Math.max(120, um.width - 32), height: Math.max(100, um.height - 24) },
+          fitInsideSafeZone: true,
+        });
+        ctx.restore();
       } else {
         drawDeterministicSplitEditorialCard(ctx, um, {
           category: enrichedSegment.category,
@@ -1326,6 +1447,32 @@ export function renderFrameAtTime(
           segTime,
         });
       }
+      ctx.restore();
+    } else if (isVoxStyle) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(um.left, um.top, um.width, um.height);
+      ctx.clip();
+      ctx.translate(um.left, um.top);
+      drawVoxPaperBackground(ctx, um.width, um.height, effectiveStylePreset);
+      const docProps = resolveVoxDocumentProps({
+        segment: enrichedSegment,
+        parentManuscript,
+        cleanCaption,
+        sourceDate: slot.sourceDate,
+      });
+      drawVoxDocumentCard({
+        ctx,
+        width: um.width,
+        height: um.height,
+        ...docProps,
+        progress: voxGraphicProgress,
+        segmentTime: segTime,
+        segmentDuration: segDuration,
+        presetId: effectiveStylePreset,
+        safeZone: { left: 16, top: 12, right: um.width - 16, bottom: um.height - 12, width: Math.max(120, um.width - 32), height: Math.max(100, um.height - 24) },
+        fitInsideSafeZone: true,
+      });
       ctx.restore();
     } else {
       ctx.save();
@@ -1371,8 +1518,15 @@ export function renderFrameAtTime(
     ctx.roundRect(lv.left, lv.top, lv.width, lv.height, splitGrid.lowerViewportRadius);
     ctx.clip();
 
-    ctx.fillStyle = "#0F172A";
-    ctx.fillRect(lv.left, lv.top, lv.width, lv.height);
+    if (isVoxStyle) {
+      ctx.save();
+      ctx.translate(lv.left, lv.top);
+      drawVoxPaperBackground(ctx, lv.width, lv.height, effectiveStylePreset);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = "#0F172A";
+      ctx.fillRect(lv.left, lv.top, lv.width, lv.height);
+    }
 
     const primaryBlurRegions = seg.blurRegions;
 
@@ -1461,27 +1615,97 @@ export function renderFrameAtTime(
     }
 
     if (!drewSplitPrimary && effectiveImgElem && effectiveImgElem.naturalWidth > 0) {
-      drewSplitPrimary = drawCoverElementInRect(ctx, effectiveImgElem, viewportRect, {
-        kenBurnsScale: subBeat.kenBurnsScale,
-        hotspot: renderSpec.hotspot,
-        blurRegions: primaryBlurRegions,
-      });
-      if (drewSplitPrimary) {
-        activeAttrText = formatMediaAttributionText(activeMedia);
+      if (isVoxStyle) {
+        const rights = extractVoxMediaRights(activeMedia);
+        const cutout = drawVoxCutoutPhoto({
+          ctx,
+          width: lv.width,
+          height: lv.height,
+          image: effectiveImgElem,
+          caption: parentManuscript?.meta?.title || cleanCaption,
+          publisher: rights.publisher,
+          attributionText: rights.attributionText,
+          license: rights.license,
+          licenseValidated: rights.licenseValidated,
+          progress: voxGraphicProgress,
+          cameraProgress: progress,
+          presetId: effectiveStylePreset,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          safeZone: {
+            left: lv.left + 12,
+            top: lv.top + 12,
+            right: lv.right - 12,
+            bottom: lv.bottom - 12,
+            width: Math.max(120, lv.width - 24),
+            height: Math.max(100, lv.height - 24),
+          },
+          fitInsideSafeZone: true,
+        });
+        drewSplitPrimary = cutout.drewImage;
+        if (cutout.drewImage) {
+          activeAttrText = cutout.attributionDisplayed || formatMediaAttributionText(activeMedia);
+        }
+      } else {
+        drewSplitPrimary = drawCoverElementInRect(ctx, effectiveImgElem, viewportRect, {
+          kenBurnsScale: subBeat.kenBurnsScale,
+          hotspot: renderSpec.hotspot,
+          blurRegions: primaryBlurRegions,
+        });
+        if (drewSplitPrimary) {
+          activeAttrText = formatMediaAttributionText(activeMedia);
+        }
       }
     }
 
     if (!drewSplitPrimary && scenePrimaryImg && scenePrimaryImg.naturalWidth > 0) {
-      drewSplitPrimary = drawCoverElementInRect(ctx, scenePrimaryImg, viewportRect, {
-        kenBurnsScale: subBeat.kenBurnsScale,
-        blurRegions: primaryBlurRegions,
-      });
-      if (drewSplitPrimary && sceneMediaSpec) {
-        activeAttrText = formatSceneMediaAttribution(
-          sceneMediaSpec.mediaAttribution,
-          sceneMediaSpec.mediaLicense,
-          sceneMediaSpec.sourceLabel
-        );
+      if (isVoxStyle) {
+        const cutout = drawVoxCutoutPhoto({
+          ctx,
+          width: lv.width,
+          height: lv.height,
+          image: scenePrimaryImg,
+          caption: parentManuscript?.meta?.title || cleanCaption,
+          publisher: sceneMediaSpec?.sourceLabel,
+          attributionText: sceneMediaSpec?.mediaAttribution,
+          license: sceneMediaSpec?.mediaLicense,
+          progress: voxGraphicProgress,
+          cameraProgress: progress,
+          presetId: effectiveStylePreset,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          safeZone: {
+            left: lv.left + 12,
+            top: lv.top + 12,
+            right: lv.right - 12,
+            bottom: lv.bottom - 12,
+            width: Math.max(120, lv.width - 24),
+            height: Math.max(100, lv.height - 24),
+          },
+          fitInsideSafeZone: true,
+        });
+        drewSplitPrimary = cutout.drewImage;
+        if (cutout.drewImage && sceneMediaSpec) {
+          activeAttrText =
+            cutout.attributionDisplayed ||
+            formatSceneMediaAttribution(
+              sceneMediaSpec.mediaAttribution,
+              sceneMediaSpec.mediaLicense,
+              sceneMediaSpec.sourceLabel
+            );
+        }
+      } else {
+        drewSplitPrimary = drawCoverElementInRect(ctx, scenePrimaryImg, viewportRect, {
+          kenBurnsScale: subBeat.kenBurnsScale,
+          blurRegions: primaryBlurRegions,
+        });
+        if (drewSplitPrimary && sceneMediaSpec) {
+          activeAttrText = formatSceneMediaAttribution(
+            sceneMediaSpec.mediaAttribution,
+            sceneMediaSpec.mediaLicense,
+            sceneMediaSpec.sourceLabel
+          );
+        }
       }
     }
 
@@ -1530,16 +1754,45 @@ export function renderFrameAtTime(
           ],
           fallbackLabel: enrichedSegment.slotLabel || enrichedSegment.category || "Repère éditorial",
         }) || (enrichedSegment.category || "Repère éditorial");
-      drawDeterministicSplitEditorialCard(ctx, lv, {
-        category: enrichedSegment.category || "SYNTHÈSE",
-        headline: resolvedCardHeadline,
-        sourceLabel:
-          (resolvedScene && "sourceLabel" in resolvedScene && resolvedScene.sourceLabel) ||
-          firstFactSource ||
-          slot.sourceDate ||
-          undefined,
-        segTime,
-      });
+      if (isVoxStyle) {
+        const docProps = resolveVoxDocumentProps({
+          segment: enrichedSegment,
+          parentManuscript,
+          cleanCaption,
+          sourceDate: slot.sourceDate,
+        });
+        drawVoxDocumentCard({
+          ctx,
+          width: lv.width,
+          height: lv.height,
+          ...docProps,
+          headline: resolvedCardHeadline,
+          progress: voxGraphicProgress,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          presetId: effectiveStylePreset,
+          safeZone: {
+            left: lv.left + 12,
+            top: lv.top + 12,
+            right: lv.right - 12,
+            bottom: lv.bottom - 12,
+            width: Math.max(120, lv.width - 24),
+            height: Math.max(100, lv.height - 24),
+          },
+          fitInsideSafeZone: true,
+        });
+      } else {
+        drawDeterministicSplitEditorialCard(ctx, lv, {
+          category: enrichedSegment.category || "SYNTHÈSE",
+          headline: resolvedCardHeadline,
+          sourceLabel:
+            (resolvedScene && "sourceLabel" in resolvedScene && resolvedScene.sourceLabel) ||
+            firstFactSource ||
+            slot.sourceDate ||
+            undefined,
+          segTime,
+        });
+      }
       if (resolvedScene && "sourceLabel" in resolvedScene && resolvedScene.sourceLabel) {
         activeAttrText = resolvedScene.sourceLabel;
       }
@@ -1557,12 +1810,41 @@ export function renderFrameAtTime(
           ],
           fallbackLabel: enrichedSegment.slotLabel || enrichedSegment.category || "Point d'actualité",
         }) || (enrichedSegment.category || "Point d'actualité");
-      drawDeterministicSplitEditorialCard(ctx, lv, {
-        category: enrichedSegment.category,
-        headline: resolvedCardHeadline,
-        sourceLabel: slot.sourceDate || firstFactSource || undefined,
-        segTime,
-      });
+      if (isVoxStyle) {
+        const docProps = resolveVoxDocumentProps({
+          segment: enrichedSegment,
+          parentManuscript,
+          cleanCaption,
+          sourceDate: slot.sourceDate,
+        });
+        drawVoxDocumentCard({
+          ctx,
+          width: lv.width,
+          height: lv.height,
+          ...docProps,
+          headline: resolvedCardHeadline,
+          progress: voxGraphicProgress,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          presetId: effectiveStylePreset,
+          safeZone: {
+            left: lv.left + 12,
+            top: lv.top + 12,
+            right: lv.right - 12,
+            bottom: lv.bottom - 12,
+            width: Math.max(120, lv.width - 24),
+            height: Math.max(100, lv.height - 24),
+          },
+          fitInsideSafeZone: true,
+        });
+      } else {
+        drawDeterministicSplitEditorialCard(ctx, lv, {
+          category: enrichedSegment.category,
+          headline: resolvedCardHeadline,
+          sourceLabel: slot.sourceDate || firstFactSource || undefined,
+          segTime,
+        });
+      }
     }
 
     ctx.restore();
@@ -1897,104 +2179,170 @@ export function renderFrameAtTime(
       effectiveImgElem &&
       effectiveImgElem.naturalWidth > 0
     ) {
-      ctx.save();
-
-      let scale = styleTokens.kenBurns.baseScale + 0.02;
-      let transX = 0;
-      let transY = 0;
-      let rotateRad = 0;
-      const iZoom = styleTokens.kenBurns.zoomDelta;
-      const iPan = styleTokens.kenBurns.panRatio;
-      const iRot = styleTokens.kenBurns.rotateDeg;
-
-      switch (seg.cameraMovement) {
-        case "zoom-in":
-          scale = 1.0 + progress * iZoom;
-          break;
-        case "zoom-out":
-          scale = 1.0 + iZoom - progress * iZoom;
-          break;
-        case "pan-left":
-          scale = 1.0 + iZoom * 0.67;
-          transX = (0.5 - progress) * (width * iPan);
-          break;
-        case "pan-right":
-          scale = 1.0 + iZoom * 0.67;
-          transX = -(0.5 - progress) * (width * iPan);
-          break;
-        case "pan-up":
-          scale = 1.0 + iZoom * 0.67;
-          transY = (0.5 - progress) * (height * iPan);
-          break;
-        case "pan-down":
-          scale = 1.0 + iZoom * 0.67;
-          transY = -(0.5 - progress) * (height * iPan);
-          break;
-        case "zoom-rotate-left":
-          scale = 1.0 + progress * (iZoom * 0.8);
-          rotateRad = (-progress * iRot * Math.PI) / 180;
-          break;
-        case "zoom-rotate-right":
-          scale = 1.0 + progress * (iZoom * 0.8);
-          rotateRad = (progress * iRot * Math.PI) / 180;
-          break;
-        default:
-          scale = styleTokens.kenBurns.baseScale;
-      }
-
-      const totalScale = scale * renderSpec.hotspot.scale;
-      ctx.translate(width / 2 + transX, height / 2 + transY);
-      if (rotateRad !== 0) {
-        ctx.rotate(rotateRad);
-      }
-      ctx.scale(totalScale, totalScale);
-
-      const imgRatio = effectiveImgElem.naturalWidth / effectiveImgElem.naturalHeight;
-      const canvasRatio = width / height;
-      let renderW = width;
-      let renderH = height;
-
-      if (imgRatio > canvasRatio) {
-        renderW = height * imgRatio;
+      if (isVoxStyle) {
+        drawVoxPaperBackground(ctx, width, height, effectiveStylePreset);
+        const rights = extractVoxMediaRights(activeMedia);
+        const cutout = drawVoxCutoutPhoto({
+          ctx,
+          width,
+          height,
+          image: effectiveImgElem,
+          caption: parentManuscript?.meta?.title || cleanCaption,
+          publisher: rights.publisher,
+          attributionText: rights.attributionText,
+          license: rights.license,
+          licenseValidated: rights.licenseValidated,
+          progress: voxGraphicProgress,
+          cameraProgress: progress,
+          presetId: effectiveStylePreset,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          safeZone: sceneContext.safeZone,
+        });
+        drewClassicMedia = cutout.drewImage;
+        if (drewClassicMedia) {
+          renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
+        }
       } else {
-        renderH = width / imgRatio;
+        ctx.save();
+
+        let scale = styleTokens.kenBurns.baseScale + 0.02;
+        let transX = 0;
+        let transY = 0;
+        let rotateRad = 0;
+        const iZoom = styleTokens.kenBurns.zoomDelta;
+        const iPan = styleTokens.kenBurns.panRatio;
+        const iRot = styleTokens.kenBurns.rotateDeg;
+
+        switch (seg.cameraMovement) {
+          case "zoom-in":
+            scale = 1.0 + progress * iZoom;
+            break;
+          case "zoom-out":
+            scale = 1.0 + iZoom - progress * iZoom;
+            break;
+          case "pan-left":
+            scale = 1.0 + iZoom * 0.67;
+            transX = (0.5 - progress) * (width * iPan);
+            break;
+          case "pan-right":
+            scale = 1.0 + iZoom * 0.67;
+            transX = -(0.5 - progress) * (width * iPan);
+            break;
+          case "pan-up":
+            scale = 1.0 + iZoom * 0.67;
+            transY = (0.5 - progress) * (height * iPan);
+            break;
+          case "pan-down":
+            scale = 1.0 + iZoom * 0.67;
+            transY = -(0.5 - progress) * (height * iPan);
+            break;
+          case "zoom-rotate-left":
+            scale = 1.0 + progress * (iZoom * 0.8);
+            rotateRad = (-progress * iRot * Math.PI) / 180;
+            break;
+          case "zoom-rotate-right":
+            scale = 1.0 + progress * (iZoom * 0.8);
+            rotateRad = (progress * iRot * Math.PI) / 180;
+            break;
+          default:
+            scale = styleTokens.kenBurns.baseScale;
+        }
+
+        const totalScale = scale * renderSpec.hotspot.scale;
+        ctx.translate(width / 2 + transX, height / 2 + transY);
+        if (rotateRad !== 0) {
+          ctx.rotate(rotateRad);
+        }
+        ctx.scale(totalScale, totalScale);
+
+        const imgRatio = effectiveImgElem.naturalWidth / effectiveImgElem.naturalHeight;
+        const canvasRatio = width / height;
+        let renderW = width;
+        let renderH = height;
+
+        if (imgRatio > canvasRatio) {
+          renderW = height * imgRatio;
+        } else {
+          renderH = width / imgRatio;
+        }
+
+        const anchorX = (renderSpec.hotspot.x - 0.5) * renderW;
+        const anchorY = (renderSpec.hotspot.y - 0.5) * renderH;
+        const drawX = -renderW / 2 - anchorX * 0.35;
+        const drawY = -renderH / 2 - anchorY * 0.35;
+
+        ctx.drawImage(effectiveImgElem, drawX, drawY, renderW, renderH);
+
+        const imgBlurRegions =
+          (activeMedia && "blurRegions" in activeMedia
+            ? activeMedia.blurRegions
+            : undefined) || seg.blurRegions;
+        drawBlurredRegions(
+          ctx,
+          effectiveImgElem,
+          drawX,
+          drawY,
+          renderW,
+          renderH,
+          imgBlurRegions
+        );
+
+        ctx.restore();
+        drewClassicMedia = true;
+        renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
       }
-
-      const anchorX = (renderSpec.hotspot.x - 0.5) * renderW;
-      const anchorY = (renderSpec.hotspot.y - 0.5) * renderH;
-      const drawX = -renderW / 2 - anchorX * 0.35;
-      const drawY = -renderH / 2 - anchorY * 0.35;
-
-      ctx.drawImage(effectiveImgElem, drawX, drawY, renderW, renderH);
-
-      const imgBlurRegions =
-        (activeMedia && "blurRegions" in activeMedia
-          ? activeMedia.blurRegions
-          : undefined) || seg.blurRegions;
-      drawBlurredRegions(
-        ctx,
-        effectiveImgElem,
-        drawX,
-        drawY,
-        renderW,
-        renderH,
-        imgBlurRegions
-      );
-
-      ctx.restore();
-      drewClassicMedia = true;
-      renderBroadcastOverlayChrome(ctx, sceneContext, overlayDisclosureSpec);
     }
 
     if (!drewClassicMedia) {
-      renderVisualSceneFrame(
-        ctx,
-        resolvedScene || {
-          type: "actu-direct",
-          provenance: isActiveAiMedia ? "AI_RECONSTRUCTION" : "ORIGINAL_GRAPHIC",
-        },
-        sceneContext
-      );
+      if (
+        isVoxStyle &&
+        (!resolvedScene ||
+          resolvedScene.type === "actu-direct" ||
+          resolvedScene.type === "quote")
+      ) {
+        drawVoxPaperBackground(ctx, width, height, effectiveStylePreset);
+        const docProps = resolveVoxDocumentProps({
+          segment: enrichedSegment,
+          parentManuscript,
+          cleanCaption,
+          sourceDate: slot.sourceDate,
+          quoteOverride: resolvedScene?.type === "quote" ? resolvedScene.quote : undefined,
+          publisherOverride:
+            resolvedScene?.type === "quote"
+              ? resolvedScene.speaker || resolvedScene.sourceLabel
+              : undefined,
+        });
+        drawVoxDocumentCard({
+          ctx,
+          width,
+          height,
+          ...docProps,
+          progress: voxGraphicProgress,
+          segmentTime: segTime,
+          segmentDuration: segDuration,
+          presetId: effectiveStylePreset,
+          safeZone: sceneContext.safeZone,
+        });
+        renderBroadcastOverlayChrome(
+          ctx,
+          sceneContext,
+          overlayDisclosureSpec ||
+            resolvedScene || {
+              type: "actu-direct",
+              provenance: isActiveAiMedia ? "AI_RECONSTRUCTION" : "ORIGINAL_GRAPHIC",
+            }
+        );
+      } else {
+        renderVisualSceneFrame(
+          ctx,
+          resolvedScene || {
+            type: "actu-direct",
+            provenance: isActiveAiMedia ? "AI_RECONSTRUCTION" : "ORIGINAL_GRAPHIC",
+          },
+          sceneContext
+        );
+      }
     }
   }
 

@@ -31,6 +31,8 @@ import { offlineMapRenderer } from "./templates/OfflineMapScene";
 import { d3ChartRenderer } from "./templates/D3ChartScene";
 import { whiteboardRenderer } from "./templates/WhiteboardScene";
 import { layeredIllustrationRenderer } from "./templates/LayeredIllustrationScene";
+import { drawVoxPaperBackground } from "./vox/voxTextures";
+import { isVoxStylePreset } from "./vox/voxTokens";
 import type {
   ActuDirectSceneSpec,
   BigNumberSceneSpec,
@@ -88,6 +90,10 @@ function drawEditorialBackdrop(
   isDramatic: boolean,
   stylePreset?: EditorialStylePresetId
 ): void {
+  if (isVoxStylePreset(stylePreset)) {
+    drawVoxPaperBackground(ctx, width, height, stylePreset);
+    return;
+  }
   const theme = getEditorialStyleTokens(stylePreset).theme;
   const stops = isDramatic
     ? theme.backdrop.dramaticStops

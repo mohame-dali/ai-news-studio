@@ -12,6 +12,28 @@ export function quantizeGraphicTime(t: number, fps = 12): number {
   return Math.floor(t * fps) / fps;
 }
 
+export function isVoxStylePreset(presetId?: string | null): presetId is VoxPresetId {
+  return presetId === "vox_classic" || presetId === "vox_modern";
+}
+
+/**
+ * Resolves graphic overlay progress:
+ * - vox_classic: quantized strictly to 12 fps for vintage tactile print feel
+ * - vox_modern (and others): continuous, zero frame-stepping
+ */
+export function resolveVoxGraphicProgress(
+  segmentTime: number,
+  segmentDuration: number,
+  presetId?: string | null
+): number {
+  const safeDur = Math.max(0.1, Number.isFinite(segmentDuration) ? segmentDuration : 1);
+  const safeTime = Math.max(0, Number.isFinite(segmentTime) ? segmentTime : 0);
+  const effectiveTime =
+    presetId === "vox_classic" ? quantizeGraphicTime(safeTime, 12) : safeTime;
+  return Math.max(0, Math.min(1, effectiveTime / safeDur));
+}
+
+
 export const voxClassicTokens: EditorialStyleTokens = {
   id: "vox_classic" as EditorialStylePresetId,
   label: "Vox Classic (Explainer Rétro)",
