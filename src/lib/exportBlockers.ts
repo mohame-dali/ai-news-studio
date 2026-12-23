@@ -452,7 +452,7 @@ export function summarizeEditionExportBlockers(params: {
       : !mediaRights.canExport
         ? `Export certifié bloqué : droits médias non certifiés (${mediaRights.blockingIssues.length})`
         : gate.totalCount > 1
-          ? `Export certifié bloqué : ${gate.validCount}/${gate.totalCount} sujets validés`
+          ? `Export certifié bloqué : ${gate.validCount}/${gate.totalCount} ${gate.validCount > 1 ? "sujets validés" : "sujet validé"}`
           : "Export certifié bloqué : validation éditoriale requise";
 
   return {

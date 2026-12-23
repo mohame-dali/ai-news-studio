@@ -67,6 +67,10 @@ import {
   storyInvolvesFrance,
 } from "@/lib/articleGenerator";
 import { formatDynamicSlotLabel } from "@/lib/editorialRules";
+import {
+  buildSlotsFromSegments,
+  evaluateScriptRichness,
+} from "@/lib/scriptEngine/scriptRichnessAdapter";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import {
   evaluateScriptGenerationReadiness,
@@ -323,6 +327,15 @@ export const EditorialWorkspace: FC<Props> = ({
   const visualPlanSummary = useMemo(() => {
     return computeEditionVisualSummary(tab);
   }, [tab]);
+
+  const scriptRichnessSummary = useMemo(() => {
+    if (tab.sourceMetadata?.scriptRichness) {
+      return tab.sourceMetadata.scriptRichness;
+    }
+    const segs = tab.manuscript?.segments;
+    if (!segs || segs.length === 0) return undefined;
+    return evaluateScriptRichness(buildSlotsFromSegments(segs));
+  }, [tab.sourceMetadata?.scriptRichness, tab.manuscript?.segments]);
 
   const scrollToSegmentControl = (segmentIndex: number) => {
     if (typeof document === "undefined") return;
@@ -1295,6 +1308,70 @@ export const EditorialWorkspace: FC<Props> = ({
                   )}
                 </div>
               )}
+              {scriptRichnessSummary && (
+                <div
+                  data-testid="script-richness-panel"
+                  className="p-2 rounded bg-white/80 dark:bg-gray-900/60 border border-emerald-200/80 dark:border-emerald-900/50 space-y-1.5 text-[11px]"
+                >
+                  <Flex justify="space-between" align="center" wrap="wrap" gap={6}>
+                    <Text strong className="text-[11px] uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
+                      Richesse lexicale &amp; anti-répétition
+                    </Text>
+                    <Space size={4} wrap>
+                      <Tag className="!mr-0 text-[10px]">
+                        MTLD : {scriptRichnessSummary.mtld}
+                      </Tag>
+                      <Tag className="!mr-0 text-[10px]">
+                        MATTR : {scriptRichnessSummary.mattr}
+                      </Tag>
+                      <Tag className="!mr-0 text-[10px]">
+                        Kandel &amp; Moles : {scriptRichnessSummary.kandelMoles}
+                      </Tag>
+                      <Tag
+                        color={scriptRichnessSummary.maxCrossSlotJaccard >= 0.55 ? "warning" : "default"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        Jaccard inter-séquences : {scriptRichnessSummary.maxCrossSlotJaccard}
+                      </Tag>
+                      <Tag
+                        color={scriptRichnessSummary.repeated3Grams.length > 2 ? "warning" : "default"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        2/3-grammes répétés : {scriptRichnessSummary.repeated2Grams.length}/{scriptRichnessSummary.repeated3Grams.length}
+                      </Tag>
+                      <Tag
+                        color={scriptRichnessSummary.styleLintPassed ? "success" : "warning"}
+                        className="!mr-0 text-[10px]"
+                      >
+                        Style FR : {scriptRichnessSummary.styleLintIssues.length} alerte{scriptRichnessSummary.styleLintIssues.length > 1 ? "s" : ""}
+                      </Tag>
+                      {scriptRichnessSummary.factualDriftFlags.length > 0 && (
+                        <Tag color="error" className="!mr-0 text-[10px]">
+                          Dérive factuelle : {scriptRichnessSummary.factualDriftFlags.length}
+                        </Tag>
+                      )}
+                      {scriptRichnessSummary.polishTriggered && (
+                        <Tag color={scriptRichnessSummary.polishApplied ? "blue" : "default"} className="!mr-0 text-[10px]">
+                          Pass 3b : {scriptRichnessSummary.polishApplied ? "appliquée" : "rejetée"}
+                        </Tag>
+                      )}
+                    </Space>
+                  </Flex>
+                  {scriptRichnessSummary.styleLintIssues.length > 0 && (
+                    <ul className="list-disc list-inside mb-0 text-[10px] text-gray-600 dark:text-gray-300">
+                      {scriptRichnessSummary.styleLintIssues.slice(0, 4).map((issue, idx) => (
+                        <li key={`sr-lint-${idx}`}>{issue.message}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {scriptRichnessSummary.backgroundContext && scriptRichnessSummary.backgroundContext.length > 0 && (
+                    <div className="pt-1 border-t border-emerald-100 dark:border-emerald-900/40 text-[10px] text-gray-600 dark:text-gray-300">
+                      <strong>Contexte d&apos;arrière-plan (hors faits d&apos;actualité) :</strong>{" "}
+                      {scriptRichnessSummary.backgroundContext.map((ctx) => ctx.title).join(" · ")}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1309,6 +1386,7 @@ export const EditorialWorkspace: FC<Props> = ({
             </Text>
             {segments.map((seg, idx) => {
               const fallbackCat = (tab.broadcastCategory || catMeta?.label || "ACTU").toUpperCase();
+              const seqIndexLabel = String(idx + 1).padStart(2, "0");
               const numLabel = String(seg.storyNumber || storyOrder || 1).padStart(2, "0");
               const rawBadgeLabel =
                 seg.slotLabel || `${numLabel} • ${fallbackCat} • SÉQUENCE ${idx + 1}`;
@@ -1316,7 +1394,8 @@ export const EditorialWorkspace: FC<Props> = ({
                 typeof seg.start === "number" && typeof seg.end === "number"
                   ? Math.max(0.1, seg.end - seg.start)
                   : undefined;
-              const badgeLabel = formatDynamicSlotLabel(rawBadgeLabel, durSec);
+              const formattedLabel = formatDynamicSlotLabel(rawBadgeLabel, durSec);
+              const badgeLabel = formattedLabel.replace(/^\d{2}\s*•\s*/, `${seqIndexLabel} • `);
               const dur = durSec !== undefined ? `${durSec.toFixed(1)}s` : null;
               const segDate =
                 seg.sourceDate ||

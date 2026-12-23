@@ -579,6 +579,58 @@ export const editorialIntelligenceBundleSchema = z.object({
 });
 export type EditorialIntelligenceBundle = z.infer<typeof editorialIntelligenceBundleSchema>;
 
+export const scriptRichnessReportSchema = z.object({
+  wordCount: z.number().int().nonnegative(),
+  sentenceCount: z.number().int().nonnegative(),
+  mattr: z.number(),
+  mtld: z.number(),
+  kandelMoles: z.number(),
+  avgSentenceWords: z.number(),
+  lexicalRichnessScore: z.number(),
+  repeated2Grams: z.array(z.object({ ngram: z.string(), count: z.number().int().nonnegative() })),
+  repeated3Grams: z.array(z.object({ ngram: z.string(), count: z.number().int().nonnegative() })),
+  repeated4Grams: z.array(z.object({ ngram: z.string(), count: z.number().int().nonnegative() })),
+  repeatedOpenings: z.array(z.object({ opening: z.string(), count: z.number().int().nonnegative() })),
+  maxCrossSlotJaccard: z.number(),
+  flaggedCrossSlotPairs: z.array(
+    z.object({
+      slotA: z.string(),
+      slotB: z.string(),
+      jaccardSimilarity: z.number(),
+    })
+  ),
+  styleLintIssues: z.array(
+    z.object({
+      ruleId: z.string(),
+      message: z.string(),
+      severity: z.enum(["error", "warning", "info"]),
+      snippet: z.string().optional(),
+    })
+  ),
+  styleLintPassed: z.boolean(),
+  polishTriggered: z.boolean(),
+  polishApplied: z.boolean(),
+  polishRejectedReason: z.string().optional(),
+  factualDriftFlags: z.array(z.string()),
+  temporalWarnings: z.array(z.string()),
+  contradictionsDetected: z.array(z.string()),
+  editorialNotesCount: z.number().int().nonnegative(),
+  backgroundContextUsed: z.boolean().optional(),
+  backgroundContext: z
+    .array(
+      z.object({
+        title: z.string(),
+        extract: z.string(),
+        pageUrl: z.string(),
+        sourceType: z.literal("background_context"),
+        retrievedAt: z.string(),
+      })
+    )
+    .optional(),
+});
+
+export type ScriptRichnessReportMetadata = z.infer<typeof scriptRichnessReportSchema>;
+
 export const tabSourceMetadataSchema = z.object({
   facts: z.array(extractedFactSchema).optional(),
   extractedAt: z.string().optional(),
@@ -589,6 +641,7 @@ export const tabSourceMetadataSchema = z.object({
   independentSourceCount: z.number().int().positive().optional(),
   scriptQuality: scriptQualityCheckSchema.optional(),
   editorialIntelligence: editorialIntelligenceBundleSchema.optional(),
+  scriptRichness: scriptRichnessReportSchema.optional(),
 });
 
 export type TabSourceMetadata = z.infer<typeof tabSourceMetadataSchema>;

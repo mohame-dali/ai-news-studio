@@ -1,20 +1,139 @@
 /**
  * AI News Studio — Pass 3b Targeted De-Repetition & Factual Integrity Audit
+ *
+ * Strictly bounded 1-retry Ollama polish pass triggered ONLY when anti-repetition or lexical
+ * diversity thresholds are crossed. Re-runs `scriptDriftAudit` and strict claim/number/date/
+ * quote/hedging integrity checks before accepting any rewrite.
  */
 
 import { requestOllamaJsonGenerate } from "@/services/ollamaClient";
 import type { BroadcastScriptResult } from "./pass2BroadcastScript";
 import type { FactLedgerResult } from "./pass1FactLedger";
 import { auditCrossSlotDuplication, detectNgramRepetitions } from "./antiRepetition";
+import { analyzeFrenchLexicalMetrics } from "./lexicalMetricsFr";
 import { auditScriptDriftAndCompliance } from "./scriptDriftAudit";
+import { PASS3B_POLISH_THRESHOLDS } from "./featureFlags";
 
-export async function polishPass3bScript(params: {
+const SPOKEN_VIGILANCE_RE = /^\s*point\s+de\s+vigilance\s*[:–—-]\s*/i;
+const HEDGING_MARKER_RE =
+  /\b(?:selon|d['’]apr[eè]s|pourrait|pourraient|devrait|devraient|serait|seraient|aurait|auraient|pr[eé]sum[eé]|all[eé]gu[eé]|estim[eé]|conditionnel|[eé]ventuel(?:le|s|les)?|soup[cç]onn[eé]|susceptible|si\s+confirme|sous\s+r[eé]serve|annonc[eé]\s+comme|selon\s+des\s+sources)\b/i;
+
+export interface Pass3bPolishOutcome {
+  script: BroadcastScriptResult;
+  triggered: boolean;
+  applied: boolean;
+  rejectedReason?: string;
+}
+
+export function stripSpokenVigilanceInjection(text: string): string {
+  if (!text) return text;
+  if (!SPOKEN_VIGILANCE_RE.test(text)) return text;
+  return text.replace(SPOKEN_VIGILANCE_RE, "").trim();
+}
+
+function collectNumericTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const matches = text.match(/\d+(?:[\s\u00a0\u202f]\d{3})*(?:[.,]\d+)?/g) || [];
+  for (const m of matches) {
+    tokens.add(m.replace(/[\s\u00a0\u202f]/g, "").replace(",", "."));
+  }
+  return tokens;
+}
+
+function collectQuotedSpans(text: string): string[] {
+  const spans: string[] = [];
+  const guillemetRe = /«\s*([^»]{4,})\s*»/g;
+  const quoteRe = /"([^"]{4,})"/g;
+  let match: RegExpExecArray | null;
+  while ((match = guillemetRe.exec(text)) !== null) {
+    spans.push(match[1].trim().toLowerCase());
+  }
+  while ((match = quoteRe.exec(text)) !== null) {
+    spans.push(match[1].trim().toLowerCase());
+  }
+  return spans;
+}
+
+function verifyPolishIntegrity(
+  original: BroadcastScriptResult,
+  polished: BroadcastScriptResult,
+  ledger: FactLedgerResult
+): string | null {
+  const nonConfirmedClaimIds = new Set(
+    ledger.claims.filter((c) => c.hedging !== "confirmed").map((c) => c.id)
+  );
+
+  // 1. All original claim IDs must be preserved across beats
+  const originalClaimIds = new Set(original.beats.flatMap((b) => b.usedClaimIds || []));
+  const polishedClaimIds = new Set(polished.beats.flatMap((b) => b.usedClaimIds || []));
+  for (const id of originalClaimIds) {
+    if (!polishedClaimIds.has(id)) {
+      return `claim_id_dropped:${id}`;
+    }
+  }
+
+  // 2. Numeric tokens (numbers & years/dates) must not be altered or dropped
+  const originalSpokenAll = original.beats.map((b) => b.spokenText).join(" ");
+  const polishedSpokenAll = polished.beats.map((b) => b.spokenText).join(" ");
+  const origNumbers = collectNumericTokens(originalSpokenAll);
+  const polNumbers = collectNumericTokens(polishedSpokenAll);
+  for (const num of origNumbers) {
+    if (!polNumbers.has(num)) {
+      return `number_or_date_drifted:${num}`;
+    }
+  }
+  for (const num of polNumbers) {
+    if (!origNumbers.has(num)) {
+      return `number_or_date_added:${num}`;
+    }
+  }
+
+  // 3. Quoted spans must remain intact
+  const origQuotes = collectQuotedSpans(originalSpokenAll);
+  const polLower = polishedSpokenAll.toLowerCase();
+  for (const q of origQuotes) {
+    if (!polLower.includes(q)) {
+      return "quote_altered_or_dropped";
+    }
+  }
+
+  // 4. Hedging qualifiers on beats tied to non-confirmed claims must not be dropped
+  for (let i = 0; i < original.beats.length; i++) {
+    const origBeat = original.beats[i];
+    const hasNonConfirmedClaim = (origBeat.usedClaimIds || []).some((id) =>
+      nonConfirmedClaimIds.has(id)
+    );
+    const origHasHedging = HEDGING_MARKER_RE.test(origBeat.spokenText);
+    if (origHasHedging || hasNonConfirmedClaim) {
+      const polBeat = polished.beats[i];
+      if (!polBeat || (origHasHedging && !HEDGING_MARKER_RE.test(polBeat.spokenText))) {
+        return `hedging_dropped_beat_${i}`;
+      }
+    }
+  }
+
+  // 5. Guarantee zero spoken "Point de vigilance" injection introduced by rewrite
+  const origHasVigilance = original.beats.some((b) => SPOKEN_VIGILANCE_RE.test(b.spokenText));
+  const polHasVigilance = polished.beats.some((b) => SPOKEN_VIGILANCE_RE.test(b.spokenText));
+  if (!origHasVigilance && polHasVigilance) {
+    return "spoken_vigilance_injected";
+  }
+
+  return null;
+}
+
+export async function polishPass3bScriptWithReport(params: {
   title: string;
   script: BroadcastScriptResult;
   ledger: FactLedgerResult;
   bodyContent: string;
   signal?: AbortSignal;
-}): Promise<BroadcastScriptResult> {
+  generateFn?: (args: {
+    prompt: string;
+    options: { temperature: number; num_predict: number };
+    signal?: AbortSignal;
+  }) => Promise<{ data?: any }>;
+}): Promise<Pass3bPolishOutcome> {
   const slots: Record<string, string> = {
     hook: params.script.hooks[params.script.selectedHookIndex]?.text || "",
   };
@@ -23,21 +142,31 @@ export async function polishPass3bScript(params: {
     slots[`beat_${idx}_spoken`] = b.spokenText;
   });
 
-  const duplication = auditCrossSlotDuplication(slots, 0.55);
-  const ngrams = detectNgramRepetitions(params.script.beats.map((b) => b.spokenText));
+  const duplication = auditCrossSlotDuplication(slots, PASS3B_POLISH_THRESHOLDS.crossSlotJaccard);
+  const spokenTexts = params.script.beats.map((b) => b.spokenText);
+  const ngrams = detectNgramRepetitions(spokenTexts);
+  const lexical = analyzeFrenchLexicalMetrics(spokenTexts.join(" "));
 
-  const hasOverlap = duplication.some((d) => d.isFlagged) || ngrams.repeated3Grams.length > 2;
+  const crossesLexicalThreshold =
+    lexical.wordCount >= PASS3B_POLISH_THRESHOLDS.minWordCountForLexicalCheck &&
+    (lexical.mtld < PASS3B_POLISH_THRESHOLDS.minMtld ||
+      lexical.mattr < PASS3B_POLISH_THRESHOLDS.minMattr);
+
+  const hasOverlap =
+    duplication.some((d) => d.isFlagged) ||
+    ngrams.repeated3Grams.length > PASS3B_POLISH_THRESHOLDS.repeated3GramsCount ||
+    crossesLexicalThreshold;
+
   if (!hasOverlap) {
-    return params.script; // Clean, no polish needed
+    return { script: params.script, triggered: false, applied: false };
   }
 
-  // Targeted Ollama rewrite prompt for de-repetition
   const prompt = `Tu es rédacteur en chef expert en journalisme audiovisuel français.
 Le script actuel présente des redondances de formulation ou des répétitions de séquences.
 Règles impératives :
 1. Réécris les textes des séquences (beats) et des accroches pour éliminer les répétitions lexicales et les redondances entre les slots.
-2. CONSERVE 100% des identifiants de faits (usedClaimIds), des chiffres, des dates, des noms propres, des citations et des nuances de hedging du ledger source.
-3. Zéro invention de faits nouveaux.
+2. CONSERVE 100 % des identifiants de faits (usedClaimIds), des chiffres, des dates, des noms propres, des citations et des nuances de hedging du ledger source.
+3. Zéro invention de faits nouveaux. N'ajoute JAMAIS de formule orale « Point de vigilance : ».
 4. Vocabulaire français varié, actif, sans clichés d'IA.
 
 Script original à polir :
@@ -49,31 +178,63 @@ ${JSON.stringify(params.ledger.claims, null, 2)}
 Renvoie l'objet JSON complet mis à jour au même format BroadcastScriptResult.`;
 
   try {
-    const res = await requestOllamaJsonGenerate<any>({
+    const caller = params.generateFn || requestOllamaJsonGenerate;
+    const res = await caller({
       prompt,
       options: { temperature: 0.25, num_predict: 1600 },
       signal: params.signal,
     });
 
     if (!res.data || !Array.isArray(res.data.beats)) {
-      return params.script;
+      return {
+        script: params.script,
+        triggered: true,
+        applied: false,
+        rejectedReason: "invalid_llm_payload",
+      };
     }
 
     const polishedScript: BroadcastScriptResult = {
       hooks: Array.isArray(res.data.hooks) ? res.data.hooks : params.script.hooks,
-      selectedHookIndex: typeof res.data.selectedHookIndex === "number" ? res.data.selectedHookIndex : params.script.selectedHookIndex,
+      selectedHookIndex:
+        typeof res.data.selectedHookIndex === "number"
+          ? res.data.selectedHookIndex
+          : params.script.selectedHookIndex,
       beats: res.data.beats.map((b: any, idx: number) => ({
         role: b.role || params.script.beats[idx]?.role || "WHAT_HAPPENED",
-        onScreenHook: String(b.onScreenHook || params.script.beats[idx]?.onScreenHook || "ACTUALITÉ").slice(0, 45),
-        spokenText: String(b.spokenText || params.script.beats[idx]?.spokenText || ""),
-        usedClaimIds: Array.isArray(b.usedClaimIds) ? b.usedClaimIds : (params.script.beats[idx]?.usedClaimIds || []),
-        visualCue: b.visualCue || params.script.beats[idx]?.visualCue || { subjectKeywords: [], visualType: "documentary" },
+        onScreenHook: String(
+          b.onScreenHook || params.script.beats[idx]?.onScreenHook || "ACTUALITÉ"
+        ).slice(0, 45),
+        spokenText: String(b.spokenText ?? params.script.beats[idx]?.spokenText ?? ""),
+        usedClaimIds: Array.isArray(b.usedClaimIds)
+          ? b.usedClaimIds
+          : params.script.beats[idx]?.usedClaimIds || [],
+        visualCue: b.visualCue ||
+          params.script.beats[idx]?.visualCue || {
+            subjectKeywords: [],
+            visualType: "documentary",
+          },
         evidenceBlock: b.evidenceBlock || params.script.beats[idx]?.evidenceBlock,
       })),
-      closingSynthesis: String(res.data.closingSynthesis || params.script.closingSynthesis),
+      closingSynthesis: stripSpokenVigilanceInjection(
+        String(res.data.closingSynthesis || params.script.closingSynthesis)
+      ),
     };
 
-    // Audit factual drift on polished script
+    const integrityRejection = verifyPolishIntegrity(
+      params.script,
+      polishedScript,
+      params.ledger
+    );
+    if (integrityRejection) {
+      return {
+        script: params.script,
+        triggered: true,
+        applied: false,
+        rejectedReason: integrityRejection,
+      };
+    }
+
     const audit = auditScriptDriftAndCompliance({
       title: params.title,
       bodyContent: params.bodyContent,
@@ -82,12 +243,42 @@ Renvoie l'objet JSON complet mis à jour au même format BroadcastScriptResult.`
     });
 
     if (audit.factualDriftFlags.length > 0) {
-      // Reject polish if factual drift detected, keep original script
-      return params.script;
+      return {
+        script: params.script,
+        triggered: true,
+        applied: false,
+        rejectedReason: `factual_drift:${audit.factualDriftFlags[0]}`,
+      };
     }
 
-    return polishedScript;
+    return {
+      script: {
+        ...polishedScript,
+        beats: polishedScript.beats.map((b) => ({
+          ...b,
+          spokenText: stripSpokenVigilanceInjection(b.spokenText),
+        })),
+      },
+      triggered: true,
+      applied: true,
+    };
   } catch {
-    return params.script;
+    return {
+      script: params.script,
+      triggered: true,
+      applied: false,
+      rejectedReason: "llm_error",
+    };
   }
+}
+
+export async function polishPass3bScript(params: {
+  title: string;
+  script: BroadcastScriptResult;
+  ledger: FactLedgerResult;
+  bodyContent: string;
+  signal?: AbortSignal;
+}): Promise<BroadcastScriptResult> {
+  const outcome = await polishPass3bScriptWithReport(params);
+  return outcome.script;
 }

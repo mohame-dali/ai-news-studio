@@ -1,6 +1,11 @@
 /**
- * AI News Studio — Optional Keyless Background Context Enricher (Wikipedia FR & Multi-Source Clustering)
+ * AI News Studio — Optional Keyless Background Context Enricher (Wikipedia FR via backend safeFetch route)
+ *
+ * All retrieved excerpts are strictly tagged `sourceType: "background_context"` and are never merged
+ * into breaking-news claims.
  */
+
+import { getScriptEngineFlags } from "./featureFlags";
 
 export interface WikipediaSummaryResult {
   title: string;
@@ -10,55 +15,43 @@ export interface WikipediaSummaryResult {
   retrievedAt: string;
 }
 
+export interface FetchWikipediaBackgroundOptions {
+  /** Overrides `VITE_SCRIPT_ENGINE_WIKIPEDIA_CONTEXT` (defaults to `false`). */
+  enabled?: boolean;
+  /** Optional base URL (e.g. `http://127.0.0.1:3000`) for Node tests calling a local server. */
+  apiBase?: string;
+  /** Optional fetch implementation injection for testing. */
+  fetchImpl?: typeof fetch;
+}
+
 const wikipediaCache = new Map<string, { result: WikipediaSummaryResult; expiresAt: number }>();
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache
-const MAX_WIKIPEDIA_RESPONSE_BYTES = 512 * 1024;
-const WIKIPEDIA_USER_AGENT = "AINewsStudio/2.0 (French Editorial Background Enricher)";
 
-async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string | null> {
-  const contentLength = res.headers?.get("content-length");
-  if (contentLength && /^\d+$/.test(contentLength.trim())) {
-    if (Number(contentLength.trim()) > maxBytes) {
-      await res.body?.cancel().catch(() => undefined);
-      return null;
-    }
-  }
-  if (!res.body) {
-    const text = await res.text();
-    return new TextEncoder().encode(text).byteLength <= maxBytes ? text : null;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let totalBytes = 0;
-  let result = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          return null;
-        }
-        result += decoder.decode(value, { stream: true });
-      }
-    }
-    result += decoder.decode();
-    return result;
-  } finally {
-    reader.releaseLock();
-  }
+export function resetWikipediaClientCacheForTesting(): void {
+  wikipediaCache.clear();
 }
 
 /**
- * Fetches background summary from French Wikipedia REST API for a certified named entity / subject.
- * Uses in-memory cache, short timeout with finally cleanup, bounded response reads, and descriptive User-Agent.
- * Fails open (returns null) on timeout, oversized response, network error, or 404.
+ * Fetches background summary from the backend `/api/context/wikipedia` endpoint (which enforces
+ * `server/safeFetch.ts` DNS pinning, SSRF guards, User-Agent, timeout, and 512 KB byte cap).
+ * Disabled by default unless feature flag or `options.enabled` is true.
+ * Fails open (returns null) on disabled flag, timeout, network error, or 404.
  */
-export async function fetchFrenchWikipediaBackground(subjectQuery: string): Promise<WikipediaSummaryResult | null> {
+export async function fetchFrenchWikipediaBackground(
+  subjectQuery: string,
+  options?: FetchWikipediaBackgroundOptions
+): Promise<WikipediaSummaryResult | null> {
+  const flags = getScriptEngineFlags(
+    typeof options?.enabled === "boolean"
+      ? { enableWikipediaContextEnrichment: options.enabled }
+      : undefined
+  );
+  if (!flags.enableWikipediaContextEnrichment) {
+    return null;
+  }
+
   const query = subjectQuery?.trim();
-  if (!query || query.length < 3) return null;
+  if (!query || query.length < 3 || query.length > 120) return null;
 
   const cacheKey = query.toLowerCase();
   const cached = wikipediaCache.get(cacheKey);
@@ -67,35 +60,48 @@ export async function fetchFrenchWikipediaBackground(subjectQuery: string): Prom
     return cached.result;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2500); // 2.5s timeout
-  try {
-    const encoded = encodeURIComponent(query.replace(/\s+/g, "_"));
-    const url = `https://fr.wikipedia.org/api/rest_v1/page/summary/${encoded}`;
+  const fetchFn = options?.fetchImpl || (typeof fetch === "function" ? fetch : undefined);
+  if (!fetchFn) return null;
 
-    const res = await fetch(url, {
+  const base = (options?.apiBase || "").replace(/\/+$/, "");
+  const endpoint = `${base}/api/context/wikipedia?q=${encodeURIComponent(query)}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetchFn(endpoint, {
       method: "GET",
-      headers: {
-        Accept: "application/json",
-        "User-Agent": WIKIPEDIA_USER_AGENT,
-      },
+      headers: { Accept: "application/json" },
       signal: controller.signal,
     });
 
     if (!res.ok) return null;
-    const rawBody = await readBoundedResponseText(res, MAX_WIKIPEDIA_RESPONSE_BYTES);
-    if (!rawBody) return null;
+    const payload = (await res.json()) as {
+      ok?: boolean;
+      enabled?: boolean;
+      result?: {
+        title?: string;
+        extract?: string;
+        pageUrl?: string;
+        sourceType?: string;
+        retrievedAt?: string;
+      } | null;
+    };
 
-    const data = JSON.parse(rawBody) as { title?: string; extract?: string; content_urls?: { desktop?: { page?: string } } };
-
-    if (!data.extract || data.extract.length < 30) return null;
+    const raw = payload?.result;
+    if (!raw || typeof raw.extract !== "string" || raw.extract.trim().length < 30) {
+      return null;
+    }
 
     const result: WikipediaSummaryResult = {
-      title: data.title || query,
-      extract: data.extract,
-      pageUrl: data.content_urls?.desktop?.page || `https://fr.wikipedia.org/wiki/${encoded}`,
+      title: String(raw.title || query).trim(),
+      extract: raw.extract.trim(),
+      pageUrl:
+        typeof raw.pageUrl === "string" && raw.pageUrl.startsWith("https://fr.wikipedia.org/")
+          ? raw.pageUrl
+          : `https://fr.wikipedia.org/wiki/${encodeURIComponent(query.replace(/\s+/g, "_"))}`,
       sourceType: "background_context",
-      retrievedAt: new Date().toISOString(),
+      retrievedAt: typeof raw.retrievedAt === "string" ? raw.retrievedAt : new Date(now).toISOString(),
     };
 
     wikipediaCache.set(cacheKey, { result, expiresAt: now + CACHE_TTL_MS });

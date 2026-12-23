@@ -49,7 +49,11 @@ import {
 } from "@/services/ollamaClient";
 import { extractPass1FactLedger } from "./scriptEngine/pass1FactLedger";
 import { generatePass2BroadcastScript } from "./scriptEngine/pass2BroadcastScript";
-import { auditScriptDriftAndCompliance } from "./scriptEngine/scriptDriftAudit";
+import {
+  buildSlotsFromSegments,
+  evaluateScriptRichness,
+  runPostPass2ScriptPipeline,
+} from "./scriptEngine/scriptRichnessAdapter";
 import {
   DURATION_PRESETS,
   EDITORIAL_RULES_PROMPT,
@@ -1575,14 +1579,17 @@ export async function generateManuscriptFromInput(
       }).catch(() => null)
     : null;
 
-  const auditedDrift = pass1Ledger && pass2Script
-    ? auditScriptDriftAndCompliance({
+  const pass2Pipeline = pass1Ledger && pass2Script
+    ? await runPostPass2ScriptPipeline({
         title,
         bodyContent: content,
         ledger: pass1Ledger,
         script: pass2Script,
-      })
+        signal: options.signal,
+      }).catch(() => null)
     : null;
+  const auditedDrift = pass2Pipeline?.driftAudit || null;
+  const pass2Richness = pass2Pipeline?.richnessReport;
 
   options.onProgress?.("Analyse éditoriale et raisonnement");
   const traceableDossier: TraceableResearchDossier = buildTraceableResearchDossier({
@@ -1965,12 +1972,19 @@ export async function generateManuscriptFromInput(
       media: plannedSegments.map((s) => s.mainMedia!).filter(Boolean),
     };
 
+    const hrScriptRichness =
+      pass2Richness ||
+      evaluateScriptRichness(buildSlotsFromSegments(plannedSegments), {
+        driftAudit: auditedDrift,
+      });
+
     const sourceMetadata: TabSourceMetadata = {
       facts: normalizedFacts,
       extractedAt: sourceArticle.importedAt,
       sourceTitle: title,
       scriptQuality,
       editorialIntelligence,
+      ...(hrScriptRichness ? { scriptRichness: hrScriptRichness } : {}),
       ...(sourceUrl ? { sourceUrl } : {}),
       ...(accessStatus ? { accessStatus } : {}),
       ...(canonicalPublisher ? { canonicalPublisher } : {}),
@@ -2733,12 +2747,19 @@ export async function generateManuscriptFromInput(
       media: plannedSegments.map((s) => s.mainMedia!).filter(Boolean),
     };
 
+    const branchScriptRichness =
+      pass2Richness ||
+      evaluateScriptRichness(buildSlotsFromSegments(plannedSegments), {
+        driftAudit: auditedDrift,
+      });
+
     const sourceMetadata: TabSourceMetadata = {
       facts: normalizedFacts,
       extractedAt: sourceArticle.importedAt,
       sourceTitle: title,
       scriptQuality,
       editorialIntelligence,
+      ...(branchScriptRichness ? { scriptRichness: branchScriptRichness } : {}),
       ...(sourceUrl ? { sourceUrl } : {}),
       ...(accessStatus ? { accessStatus } : {}),
       ...(canonicalPublisher ? { canonicalPublisher } : {}),
@@ -3321,12 +3342,19 @@ export async function generateManuscriptFromInput(
     media: plannedSegments.map((s) => s.mainMedia!).filter(Boolean),
   };
 
+  const standardScriptRichness =
+    pass2Richness ||
+    evaluateScriptRichness(buildSlotsFromSegments(plannedSegments), {
+      driftAudit: auditedDrift,
+    });
+
   const sourceMetadata: TabSourceMetadata = {
     facts: normalizedFacts,
     extractedAt: sourceArticle.importedAt,
     sourceTitle: title,
     scriptQuality,
     editorialIntelligence,
+    ...(standardScriptRichness ? { scriptRichness: standardScriptRichness } : {}),
     ...(sourceUrl ? { sourceUrl } : {}),
     ...(accessStatus ? { accessStatus } : {}),
     ...(canonicalPublisher ? { canonicalPublisher } : {}),

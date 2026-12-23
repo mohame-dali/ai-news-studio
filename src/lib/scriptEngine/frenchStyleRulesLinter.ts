@@ -2,6 +2,8 @@
  * AI News Studio — French Style Rules Linter & Optional Loopback LanguageTool Connector
  */
 
+import { getScriptEngineFlags } from "./featureFlags.ts";
+
 export interface StyleLintIssue {
   ruleId: string;
   message: string;
@@ -167,12 +169,16 @@ async function readBoundedTextResponse(res: Response, maxBytes: number): Promise
 }
 
 /**
- * Optional fail-open LanguageTool adapter.
- * Connects to local LanguageTool HTTP endpoint (e.g. http://127.0.0.1:8010/v2/check) if loopback.
+ * Optional fail-open LanguageTool adapter (loopback URL must be explicitly supplied by caller).
+ * Kept for server-side callers and direct loopback unit tests; browser code should use `checkLanguageToolViaServer`.
  * Fails open (returns empty issues) on timeout, redirect, oversized response, network error, or invalid/non-loopback URL.
  */
-export async function checkLanguageToolOptional(text: string, languageToolUrl?: string): Promise<StyleLintIssue[]> {
-  const url = languageToolUrl || (typeof process !== "undefined" ? process.env?.LANGUAGETOOL_URL : undefined);
+export async function checkLanguageToolOptional(
+  text: string,
+  languageToolUrl?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<StyleLintIssue[]> {
+  const url = languageToolUrl?.trim();
   if (!url || !text || !isLoopbackUrl(url)) return [];
 
   const controller = new AbortController();
@@ -183,7 +189,7 @@ export async function checkLanguageToolOptional(text: string, languageToolUrl?: 
       language: "fr",
     });
 
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body,
@@ -206,6 +212,46 @@ export async function checkLanguageToolOptional(text: string, languageToolUrl?: 
       message: m.message,
       severity: "warning",
     }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Browser-safe LanguageTool check routed strictly through backend `/api/context/languagetool`.
+ * Disabled by default unless `VITE_SCRIPT_ENGINE_LANGUAGETOOL` or `options.enabled` is true.
+ * Fails open (returns empty issues) on any error or offline backend.
+ */
+export async function checkLanguageToolViaServer(
+  text: string,
+  options?: { enabled?: boolean; fetchImpl?: typeof fetch; apiBase?: string }
+): Promise<StyleLintIssue[]> {
+  const flags = getScriptEngineFlags(
+    typeof options?.enabled === "boolean"
+      ? { enableLanguageToolCheck: options.enabled }
+      : undefined
+  );
+  if (!flags.enableLanguageToolCheck || !text?.trim()) return [];
+
+  const base = (options?.apiBase || "").replace(/\/+$/, "");
+  const endpoint = `${base}/api/context/languagetool`;
+  const fetchFn = options?.fetchImpl || (typeof fetch === "function" ? fetch : undefined);
+  if (!fetchFn) return [];
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetchFn(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: text.slice(0, 20_000) }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { issues?: StyleLintIssue[] };
+    return Array.isArray(data?.issues) ? data.issues : [];
   } catch {
     return [];
   } finally {

@@ -11,6 +11,7 @@ import { handleTranscodeRequest } from './handlers/transcodeHandler.ts';
 import { handleOllamaProxyRequest } from './handlers/ollamaProxyHandler.ts';
 import { handleYouTubeRequest } from './handlers/youtubeHandler.ts';
 import { handleFinanceRequest } from './handlers/financeHandler.ts';
+import { handleScriptContextRequest } from './handlers/scriptContextHandler.ts';
 
 /**
  * Shared Node HTTP API router used by both Vite dev middleware (`plugins/*`)
@@ -34,6 +35,7 @@ export async function handleApiRequest(
   if (await handleTtsRequest(req, res)) return true;
   if (await handleMediaRequest(req, res)) return true;
   if (await handleFinanceRequest(req, res)) return true;
+  if (await handleScriptContextRequest(req, res)) return true;
   if (await handleExportAuthRequest(req, res)) return true;
   if (await handleTranscodeRequest(req, res)) return true;
   if (await handleOllamaProxyRequest(req, res)) return true;

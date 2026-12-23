@@ -66,7 +66,7 @@ export const EditionStoryNav: FC<Props> = ({
               ) : (
                 <span>
                   <LockOutlined className="mr-1" />
-                  {gate.validCount}/{gate.totalCount} sujet{gate.totalCount > 1 ? "s" : ""} validé
+                  {gate.validCount}/{gate.totalCount} sujet{gate.validCount > 1 ? "s" : ""} validé
                   {gate.validCount > 1 ? "s" : ""}
                 </span>
               )}
