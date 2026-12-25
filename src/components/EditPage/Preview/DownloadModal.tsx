@@ -53,6 +53,14 @@ import {
 } from "@/lib/storage";
 import { resolveTikTokMetadataFacts } from "@/lib/tiktokMetadata";
 import { buildEditionCaptionCues, downloadSubtitleSidecar } from "@/lib/subtitleSidecar";
+import {
+  buildSocialMetadataPack,
+  buildSourceAttribution,
+  computeAiActDisclosure,
+  detectAiVisuals,
+  detectSyntheticVoice,
+  extractFirstSentence,
+} from "@/lib/aiActDisclosure";
 import type { Tab } from "@/types";
 
 export { resolveTikTokMetadataFacts, buildExportFilenameSlug, shouldResetModalMetadata };
@@ -353,6 +361,44 @@ export const DownloadModal: FC<Props> = ({
   const gate = blockerSummary.gate;
   const editorialStatus = gate.derivedEditorialStatus;
   const isApproved = gate.canExport;
+
+  // Mention de transparence (article 50) : calculée à partir des
+  // métadonnées réelles du projet — voix TTS mesurée, visuels IA
+  // signalés par l'évaluation des droits, relecture humaine P0-A.
+  const aiActDisclosure = useMemo(() => {
+    const aiVisuals = detectAiVisuals(mediaRights.segments);
+    return computeAiActDisclosure({
+      hasSyntheticVoice: detectSyntheticVoice(processedManuscripts),
+      hasAiVisuals: aiVisuals.hasAiVisuals,
+      aiVisualCount: aiVisuals.aiVisualCount,
+      humanReviewComplete: isApproved,
+    });
+  }, [mediaRights.segments, processedManuscripts, isApproved]);
+
+  // Pack réseaux sociaux : accroche et résumé issus du script / des
+  // faits sourcés (rien d'inventé), attribution source/date réelle.
+  const socialPack = useMemo(() => {
+    const hook = extractFirstSentence(metadataScript, 140);
+    const summary = extractFirstSentence(metadataFacts[0]?.fact || metadataScript, 200);
+    const sourceAttribution = buildSourceAttribution(
+      metadataSources,
+      [...new Set(metadataFacts.map((fact) => fact.when || fact.date).filter(Boolean))]
+    );
+    return {
+      hook,
+      summary,
+      sourceAttribution,
+      text: buildSocialMetadataPack({
+        title: tiktokMetadata?.title,
+        hook,
+        summary,
+        caption: tiktokMetadata?.caption,
+        hashtags: tiktokMetadata?.hashtags,
+        sourceAttribution,
+        disclosureText: aiActDisclosure.text,
+      }),
+    };
+  }, [metadataScript, metadataFacts, metadataSources, tiktokMetadata, aiActDisclosure.text]);
 
   useEffect(() => {
     if (!open) return;
@@ -1781,6 +1827,28 @@ export const DownloadModal: FC<Props> = ({
           </Form.Item>
         </div>
 
+        <section className="mb-3 border border-gray-200 dark:border-gray-700 rounded-lg p-2.5 bg-gray-50 dark:bg-gray-800/60" aria-label="Mention de transparence IA">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+            <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+              Mention de transparence — article 50 du règlement européen sur l’IA
+            </div>
+            {aiActDisclosure.text && (
+              <Button size="small" onClick={() => void copyMetadata("Mention IA", aiActDisclosure.text ?? "")}>
+                Copier
+              </Button>
+            )}
+          </div>
+          <p className="text-[11px] text-gray-600 dark:text-gray-400 mb-0">
+            {aiActDisclosure.text ??
+              "Aucun contenu de synthèse détecté dans ce projet (ni voix de synthèse, ni visuel IA) — aucune mention IA n’est requise."}
+          </p>
+          {aiActDisclosure.text && !isApproved && (
+            <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1 mb-0">
+              Relecture humaine (P0-A) non terminée : la mention « vérifié par la rédaction » ne sera ajoutée qu’après validation. Cette mention est informative et ne bloque pas l’export.
+            </p>
+          )}
+        </section>
+
         <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 mb-3 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
           <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
             Sous-titres synchronisés (UTF-8)
@@ -1818,14 +1886,26 @@ export const DownloadModal: FC<Props> = ({
             >
               Générer depuis les faits du script
             </Button>
+            <Button
+              size="small"
+              onClick={() => void copyMetadata("Pack réseaux sociaux", socialPack.text)}
+              disabled={!tiktokMetadata || isProcessing}
+            >
+              Copier le pack complet
+            </Button>
           </div>
           {tiktokMetadata && (
             <div className="space-y-2">
               {([
                 ["Titre", tiktokMetadata.title],
+                ["Accroche", socialPack.hook],
+                ["Résumé", socialPack.summary],
                 ["Description", tiktokMetadata.caption],
+                ["Source", socialPack.sourceAttribution],
                 ["Hashtags", tiktokMetadata.hashtags.join(" ")],
-              ] as const).map(([label, value]) => (
+              ] as const)
+                .filter(([, value]) => value.trim().length > 0)
+                .map(([label, value]) => (
                 <div key={label} className="flex items-start gap-2">
                   <Input.TextArea aria-label={label} value={value} readOnly autoSize={{ minRows: 1, maxRows: 4 }} />
                   <Button size="small" onClick={() => void copyMetadata(label, value)}>Copier</Button>
