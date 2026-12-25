@@ -1,4 +1,5 @@
 import { voxClassicTokens, voxModernTokens } from "@/scenes/vox/voxTokens";
+import { AUDIO_DUCKING, AUDIO_SFX_CUES } from "@/lib/audioCues";
 
 export const motionConfig = {
   previewDriftThresholdSeconds: 0.08,
@@ -13,7 +14,15 @@ export const motionConfig = {
     leftPercent: 8,
     rightPercent: 15,
   },
+  /**
+   * Ducking / mixage : source unique de vérité `AUDIO_DUCKING`
+   * (`src/lib/audioCues.ts`), consommée par `buildBroadcastAudioFilterGraph`
+   * dans `server/handlers/transcodeHandler.ts`. Les quatre champs historiques
+   * (`duckLevel`, `restoreLevel`, `rampDownSeconds`, `rampUpSeconds`) sont
+   * conservés pour compatibilité.
+   */
   ducking: {
+    ...AUDIO_DUCKING,
     duckLevel: 0.15,
     restoreLevel: 0.5,
     rampDownSeconds: 0.2,
@@ -188,6 +197,15 @@ export {
   VOX_TIMING,
 } from "@/scenes/vox/voxTiming";
 export type { VoxTiming } from "@/scenes/vox/voxTiming";
+
+/**
+ * Carte événement -> SFX (P6) : définie dans `src/lib/audioCues.ts`
+ * (module feuille) et ré-exportée ici pour l'éditeur. Le transcodage
+ * consomme la même carte via `buildSfxCueFilter` : une seule source.
+ */
+export { AUDIO_DUCKING, AUDIO_SFX_CUES } from "@/lib/audioCues";
+export type { AudioCueEvent, AudioSfxCueSpec, AudioSfxCueType } from "@/lib/audioCues";
+export const AUDIO_SFX_CUE_MAP = AUDIO_SFX_CUES;
 
 export type MotionPreset = keyof typeof motionConfig.presets;
 export type EditorialFormatPresetId = keyof typeof motionConfig.editorialFormatPresets;

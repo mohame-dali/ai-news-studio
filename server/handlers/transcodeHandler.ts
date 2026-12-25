@@ -9,6 +9,16 @@ import {
   type ExportAuthorization,
   type ExportFrameBundleMetadata,
 } from '../../src/lib/exportAuthorization.ts';
+import {
+  AUDIO_DUCKING,
+  type AudioCueEvent,
+  buildLoudnormFilter,
+  buildRoomToneFilter,
+  buildSfxCueFilter,
+  buildSynthBedFilter,
+  dbToGain,
+  sanitizeAudioCueEvents,
+} from '../../src/lib/audioCues.ts';
 import { MP3_EXPORT_ROUTE, handleAudioMp3Export } from './mp3ExportHandler.ts';
 import {
   BadJsonBodyError,
@@ -36,7 +46,7 @@ const ALLOWED_FRAME_FORMATS = new Set(['jpeg', 'png', 'webp']);
 export const DEFAULT_FFMPEG_TIMEOUT_MS = 120_000;
 export const DEFAULT_SIGKILL_DELAY_MS = 2_000;
 const DEFAULT_FFPROBE_TIMEOUT_MS = 20_000;
-export const EXPORT_LOUDNORM_FILTER = 'loudnorm=I=-14:TP=-1.5:LRA=11';
+export const EXPORT_LOUDNORM_FILTER = buildLoudnormFilter(); // -14 LUFS / -1 dBTP (AUDIO_DUCKING, P6)
 const BATCH_SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_BATCH_COUNT = 32;
 
@@ -68,6 +78,8 @@ export interface FrameSequenceHeader {
   musicVolume?: number;
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
+  audioCueEvents?: AudioCueEvent[];
+  synthBedEnabled?: boolean;
   generationId?: string;
   approvalFingerprint?: string;
   mediaRightsFingerprint?: string;
@@ -88,6 +100,8 @@ export interface JsonFrameSequencePayload {
   musicVolume?: number;
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
+  audioCueEvents?: AudioCueEvent[];
+  synthBedEnabled?: boolean;
   generationId?: string;
   approvalFingerprint?: string;
   mediaRightsFingerprint?: string;
@@ -497,6 +511,9 @@ export function buildBroadcastAudioFilterGraph(params: {
   expectedDuration: number;
   skipAudioLoudnorm?: boolean;
   transitionCueTimestampsSec?: number[];
+  audioCueEvents?: AudioCueEvent[];
+  synthBedEnabled?: boolean;
+  roomToneEnabled?: boolean;
 }): {
   filterComplex?: string;
   audioFilter?: string;
@@ -515,8 +532,20 @@ export function buildBroadcastAudioFilterGraph(params: {
     )
     .slice(0, MAX_TRANSITION_CUES);
 
+  // P6 — Événements SFX typés (carte AUDIO_SFX_CUES) : horodatages issus
+  // exclusivement des frontières de plans / événements du render spec.
+  const validTypedCues = sanitizeAudioCueEvents(params.audioCueEvents, safeDuration);
+  const roomToneEnabled = params.roomToneEnabled !== false;
+  const synthBedEnabled = params.synthBedEnabled === true;
+
   const hasMusicTrack = params.hasMusic && clampedVol > 0;
-  if (!hasMusicTrack && validCues.length === 0) {
+  if (
+    !hasMusicTrack &&
+    validCues.length === 0 &&
+    validTypedCues.length === 0 &&
+    !synthBedEnabled &&
+    !roomToneEnabled
+  ) {
     return {
       audioFilter: params.skipAudioLoudnorm ? undefined : EXPORT_LOUDNORM_FILTER,
       audioMapLabel: '1:a:0',
@@ -524,7 +553,11 @@ export function buildBroadcastAudioFilterGraph(params: {
   }
 
   const trimDur = safeDuration.toFixed(3);
-  const volStr = clampedVol.toFixed(4);
+  // P6 — Le lit musical est calé à -19 dB sous la voix (AUDIO_DUCKING) :
+  // `musicVolume` (0-1) reste un trim utilisateur par-dessus ce niveau.
+  const bedGain = dbToGain(AUDIO_DUCKING.bedLevelDb);
+  const volStr = (clampedVol * bedGain).toFixed(4);
+  const duck = AUDIO_DUCKING;
 
   const stages: string[] = [];
   const mixInputs: string[] = ['[narr_mix]'];
@@ -532,12 +565,27 @@ export function buildBroadcastAudioFilterGraph(params: {
   if (hasMusicTrack) {
     stages.push(
       '[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[narr_mix][narr_sc]',
-      `[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimDur},asetpts=PTS-STARTPTS,volume=${volStr}[music_vol]`,
-      '[music_vol][narr_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=350:makeup=1:level_sc=1[music_ducked]'
+      // Creux de clarté vocale 2-4 kHz sur la musique (les consonnes restent lisibles).
+      `[2:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimDur},asetpts=PTS-STARTPTS,equalizer=f=${duck.vocalCarveCenterHz}:width_type=o:width=1:g=${duck.vocalCarveGainDb},volume=${volStr}[music_vol]`,
+      `[music_vol][narr_sc]sidechaincompress=threshold=${duck.sidechainThreshold}:ratio=${duck.sidechainRatio}:attack=${duck.sidechainAttackMs}:release=${duck.sidechainReleaseMs}:makeup=1:level_sc=1[music_ducked]`
     );
     mixInputs.push('[music_ducked]');
   } else {
     stages.push('[1:a]aformat=sample_rates=44100:channel_layouts=stereo[narr_mix]');
+  }
+
+  // P6 — Nappe instrumentale de synthèse (désactivée par défaut) : aucun fichier externe.
+  if (synthBedEnabled) {
+    const bed = buildSynthBedFilter(safeDuration);
+    stages.push(bed.stage);
+    mixInputs.push(bed.label);
+  }
+
+  // P6 — Plancher de bruit de salle à -55 dB (graine fixe) : jamais de silence numérique mort.
+  if (roomToneEnabled) {
+    const room = buildRoomToneFilter(safeDuration);
+    stages.push(room.stage);
+    mixInputs.push(room.label);
   }
 
   validCues.forEach((cueSec, idx) => {
@@ -550,6 +598,13 @@ export function buildBroadcastAudioFilterGraph(params: {
       `[whoosh_${idx}][ping_${idx}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[cue_${idx}]`
     );
     mixInputs.push(`[cue_${idx}]`);
+  });
+
+  // P6 — SFX typés depuis la carte AUDIO_SFX_CUES (déterministe).
+  validTypedCues.forEach((event, idx) => {
+    const built = buildSfxCueFilter(event, idx);
+    stages.push(...built.stages);
+    mixInputs.push(built.label);
   });
 
   if (params.skipAudioLoudnorm) {
@@ -760,6 +815,9 @@ export function buildMuxFfmpegArgs(params: {
   musicVolume?: number;
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
+  audioCueEvents?: AudioCueEvent[];
+  synthBedEnabled?: boolean;
+  roomToneEnabled?: boolean;
   draftMode?: boolean;
   draftWatermarkFilter?: string | null;
   broadcastFinishPresetId?: string | null;
@@ -778,6 +836,9 @@ export function buildMuxFfmpegArgs(params: {
     expectedDuration: params.expectedDuration,
     skipAudioLoudnorm: params.skipAudioLoudnorm,
     transitionCueTimestampsSec: params.transitionCueTimestampsSec,
+    audioCueEvents: params.audioCueEvents,
+    synthBedEnabled: params.synthBedEnabled,
+    roomToneEnabled: params.roomToneEnabled,
   });
 
   const musicOffset =
@@ -958,6 +1019,35 @@ export function validateFrameSequenceHeader(
     transitionCueTimestampsSec = sanitizedCues;
   }
 
+  // P6 — Événements SFX typés : [{ type, atSec }] ; les bornes sont
+  // appliquées par sanitizeAudioCueEvents au moment du mixage.
+  let audioCueEvents: AudioCueEvent[] | undefined;
+  if (raw.audioCueEvents !== undefined) {
+    if (!Array.isArray(raw.audioCueEvents)) {
+      throw new TranscodeValidationError('Liste des événements audio invalide.');
+    }
+    const sanitizedEvents: AudioCueEvent[] = [];
+    for (const item of raw.audioCueEvents) {
+      if (typeof item !== 'object' || item === null) {
+        throw new TranscodeValidationError('Événement audio invalide.');
+      }
+      const { type, atSec } = item as { type?: unknown; atSec?: unknown };
+      if (typeof type !== 'string' || !Number.isFinite(Number(atSec))) {
+        throw new TranscodeValidationError('Événement audio invalide.');
+      }
+      sanitizedEvents.push({ type: type as AudioCueEvent['type'], atSec: Number(atSec) });
+    }
+    audioCueEvents = sanitizedEvents;
+  }
+
+  let synthBedEnabled: boolean | undefined;
+  if (raw.synthBedEnabled !== undefined) {
+    if (typeof raw.synthBedEnabled !== 'boolean') {
+      throw new TranscodeValidationError('Option de nappe de synthèse invalide.');
+    }
+    synthBedEnabled = raw.synthBedEnabled;
+  }
+
   return {
     fps,
     width,
@@ -970,6 +1060,8 @@ export function validateFrameSequenceHeader(
     ...(musicVolume !== undefined ? { musicVolume } : {}),
     ...(musicStartOffsetSec !== undefined ? { musicStartOffsetSec } : {}),
     ...(transitionCueTimestampsSec ? { transitionCueTimestampsSec } : {}),
+    ...(audioCueEvents ? { audioCueEvents } : {}),
+    ...(synthBedEnabled !== undefined ? { synthBedEnabled } : {}),
     ...(typeof raw.generationId === 'string' ? { generationId: raw.generationId } : {}),
     ...(typeof raw.approvalFingerprint === 'string'
       ? { approvalFingerprint: raw.approvalFingerprint }
@@ -1326,6 +1418,8 @@ export async function writeJsonFrameSequenceToWorkDir(
     musicVolume: payload.musicVolume,
     musicStartOffsetSec: payload.musicStartOffsetSec,
     transitionCueTimestampsSec: payload.transitionCueTimestampsSec,
+    audioCueEvents: payload.audioCueEvents,
+    synthBedEnabled: payload.synthBedEnabled,
     generationId: payload.generationId,
     approvalFingerprint: payload.approvalFingerprint,
     mediaRightsFingerprint: payload.mediaRightsFingerprint,
@@ -1370,6 +1464,9 @@ export async function muxFrameSequenceToMp4(params: {
   musicVolume?: number;
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
+  audioCueEvents?: AudioCueEvent[];
+  synthBedEnabled?: boolean;
+  roomToneEnabled?: boolean;
   draftMode?: boolean;
   broadcastFinishPresetId?: string | null;
   timeoutMs?: number;
@@ -1391,8 +1488,9 @@ export async function muxFrameSequenceToMp4(params: {
       params.musicVolume > 0
   );
   const hasCues = Boolean(
-    params.transitionCueTimestampsSec &&
-      params.transitionCueTimestampsSec.some((t) => Number.isFinite(t) && t > 0.05)
+    (params.transitionCueTimestampsSec &&
+      params.transitionCueTimestampsSec.some((t) => Number.isFinite(t) && t > 0.05)) ||
+      (params.audioCueEvents && params.audioCueEvents.length > 0)
   );
   // Skip loudnorm on pure all-zero digital silence (no music/cues): normalizing 0 is a no-op
   // and newer Windows FFmpeg builds (7.x/8.x) fail with EINVAL (-22) / Qavg: nan on -inf LUFS.
@@ -1429,6 +1527,9 @@ export async function muxFrameSequenceToMp4(params: {
     musicVolume: params.musicVolume,
     musicStartOffsetSec: params.musicStartOffsetSec,
     transitionCueTimestampsSec: params.transitionCueTimestampsSec,
+    audioCueEvents: params.audioCueEvents,
+    synthBedEnabled: params.synthBedEnabled,
+    roomToneEnabled: params.roomToneEnabled,
     draftMode: params.draftMode,
     draftWatermarkFilter: draftWatermark?.filter ?? null,
     broadcastFinishPresetId: params.broadcastFinishPresetId ?? null,
@@ -2374,6 +2475,8 @@ export async function handleTranscodeRequest(
         musicVolume: header.musicVolume,
         musicStartOffsetSec: header.musicStartOffsetSec,
         transitionCueTimestampsSec: header.transitionCueTimestampsSec,
+        audioCueEvents: header.audioCueEvents,
+        synthBedEnabled: header.synthBedEnabled,
         draftMode: isDraftRoute,
         abortSignal: abortController.signal,
       });
@@ -2783,6 +2886,8 @@ export async function handleTranscodeRequest(
       musicVolume: header.musicVolume,
       musicStartOffsetSec: header.musicStartOffsetSec,
       transitionCueTimestampsSec: header.transitionCueTimestampsSec,
+      audioCueEvents: header.audioCueEvents,
+      synthBedEnabled: header.synthBedEnabled,
       draftMode: isDraftTranscode,
       abortSignal: abortController.signal,
     });
