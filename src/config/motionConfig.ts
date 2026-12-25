@@ -68,6 +68,21 @@ export const motionConfig = {
       defaultMotionPreset: "Mouvement réduit",
       maxWordsPerSegment: 28,
     },
+    ACTU_65S: {
+      id: "ACTU_65S",
+      label: "Actu 65 s",
+      description: "Brève verticale calibrée pour 65 secondes (60–75 s) — format quotidien",
+      minDurationSec: 60,
+      maxDurationSec: 75,
+      targetDurationSec: 65,
+      // Plafond dur : une « Actu 65 s » ne dépasse jamais 75 s.
+      hardCeilingSec: 75,
+      // Informatif uniquement : TikTok Creator Rewards exige >= 60 s,
+      // mais ce seuil ne bloque jamais l'export.
+      tiktokRewardsMinDurationSec: 60,
+      defaultMotionPreset: "Actu",
+      maxWordsPerSegment: 24,
+    },
     LE_JOUR_EN_CLAIR: {
       id: "LE_JOUR_EN_CLAIR",
       label: "Le Jour en Clair",
@@ -145,6 +160,50 @@ export const motionConfig = {
     kokoroDefaultVoice: "ff_siwis" as string,
   },
 } as const;
+
+/**
+ * Constantes de rythme Vox — règles de référence pour les rendus explainer.
+ * Valeurs documentées, pas de nouveaux comportements : elles nomment des
+ * durées déjà utilisées par le moteur de rendu (voir voxTokens.ts) afin
+ * que le code de rendu puisse s'y référer au lieu de nombres magiques.
+ * Aucune valeur de preset existante n'est modifiée.
+ */
+// vox_classic : graphismes quantifiés image par image (12 i/s), caméra continue.
+// Cf. quantizeGraphicTime / resolveVoxGraphicProgress dans src/scenes/vox/voxTokens.ts.
+export const VOX_CLASSIC_STEPPED_FPS = 12;
+// Balayage de surlignage : 6 à 8 images à 24 i/s, soit environ 0,25 à 0,33 s.
+export const VOX_HIGHLIGHT_SWEEP_FRAMES_MIN = 6;
+export const VOX_HIGHLIGHT_SWEEP_FRAMES_MAX = 8;
+export const VOX_HIGHLIGHT_SWEEP_DURATION_SECONDS = 0.3;
+// Zoom sur document : fenêtre de 2 à 4 s, surligneur synchronisé à la voix.
+export const VOX_DOCUMENT_ZOOM_MIN_SECONDS = 2;
+export const VOX_DOCUMENT_ZOOM_MAX_SECONDS = 4;
+// Carte : un seul mouvement par plan, fenêtre de 2 à 5 s.
+export const VOX_MAP_MOVE_MIN_SECONDS = 2;
+export const VOX_MAP_MOVE_MAX_SECONDS = 5;
+export const VOX_MAX_MAP_MOVES_PER_SHOT = 1;
+// Étiquette : affichée au minimum 1,5 s pour rester lisible.
+export const VOX_LABEL_MIN_DISPLAY_SECONDS = 1.5;
+// Construction d'un graphique : 1 à 2 s, puis pause sur la valeur finale.
+export const VOX_CHART_BUILD_MIN_SECONDS = 1;
+export const VOX_CHART_BUILD_MAX_SECONDS = 2;
+
+/** Regroupement des constantes de rythme Vox, à importer tel quel par le rendu. */
+export const VOX_TIMING = {
+  classicSteppedFps: VOX_CLASSIC_STEPPED_FPS,
+  highlightSweepFramesMin: VOX_HIGHLIGHT_SWEEP_FRAMES_MIN,
+  highlightSweepFramesMax: VOX_HIGHLIGHT_SWEEP_FRAMES_MAX,
+  highlightSweepDurationSeconds: VOX_HIGHLIGHT_SWEEP_DURATION_SECONDS,
+  documentZoomMinSeconds: VOX_DOCUMENT_ZOOM_MIN_SECONDS,
+  documentZoomMaxSeconds: VOX_DOCUMENT_ZOOM_MAX_SECONDS,
+  mapMoveMinSeconds: VOX_MAP_MOVE_MIN_SECONDS,
+  mapMoveMaxSeconds: VOX_MAP_MOVE_MAX_SECONDS,
+  maxMapMovesPerShot: VOX_MAX_MAP_MOVES_PER_SHOT,
+  labelMinDisplaySeconds: VOX_LABEL_MIN_DISPLAY_SECONDS,
+  chartBuildMinSeconds: VOX_CHART_BUILD_MIN_SECONDS,
+  chartBuildMaxSeconds: VOX_CHART_BUILD_MAX_SECONDS,
+} as const;
+export type VoxTiming = typeof VOX_TIMING;
 
 export type MotionPreset = keyof typeof motionConfig.presets;
 export type EditorialFormatPresetId = keyof typeof motionConfig.editorialFormatPresets;
@@ -521,6 +580,33 @@ export function getDefaultTtsVoice(kokoroActive = false): string {
   return kokoroActive
     ? motionConfig.tts.kokoroDefaultVoice
     : motionConfig.tts.defaultVoice;
+}
+
+/**
+ * Bascules d'aperçu de l'éditeur — aperçu uniquement, jamais un blocage d'export.
+ * - `mutePreview` : aperçu sans son (les sous-titres doivent raconter l'histoire seuls).
+ * - `safeZoneOverlay` : superposition visuelle des zones sûres du studio
+ *   (motionConfig.safeZones, via getSafeZoneRect) dans l'aperçu de l'éditeur.
+ *   Il s'agit d'un repère visuel non bloquant : aucun contrôle d'export
+ *   dur (notamment aucune règle publicitaire Meta 14 % / 35 %) n'est ajouté.
+ * Câblage UI : l'interface d'aperçu de l'éditeur doit lire
+ * DEFAULT_EDITOR_PREVIEW_TOGGLES (ou resolveEditorPreviewToggles) comme
+ * valeurs par défaut ; le câblage des interrupteurs dans l'UI reste à faire.
+ */
+export interface EditorPreviewToggles {
+  mutePreview: boolean;
+  safeZoneOverlay: boolean;
+}
+
+export const DEFAULT_EDITOR_PREVIEW_TOGGLES: EditorPreviewToggles = {
+  mutePreview: false,
+  safeZoneOverlay: false,
+};
+
+export function resolveEditorPreviewToggles(
+  overrides?: Partial<EditorPreviewToggles> | null
+): EditorPreviewToggles {
+  return { ...DEFAULT_EDITOR_PREVIEW_TOGGLES, ...overrides };
 }
 
 export interface SafeZoneRect {
