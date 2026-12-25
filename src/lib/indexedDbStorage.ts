@@ -151,6 +151,7 @@ export function openStudioDatabase(): Promise<IDBDatabase | null> {
         resolve(null);
       };
       request.onblocked = () => {
+        dbPromise = null;
         lastIdbAvailable = false;
         resolve(null);
       };
@@ -523,8 +524,16 @@ export async function idbSaveAllTrackerItems(items: TrackerItem[]): Promise<void
   });
 }
 
-const SENSITIVE_KEY_PATTERN =
-  /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|credentials|private[_-]?key|client[_-]?secret|bearer|authorization|studio[_-]?access[_-]?token|export[_-]?auth[_-]?secret|export[_-]?authorization|ollama[_-]?api[_-]?key|gemini[_-]?api[_-]?key|openai[_-]?api[_-]?key)$/i;
+// Substring match on the separator-stripped key: catches compound names
+// such as myApiKey, openaiApiKey, x-api-key or x-openai-api-key, which an
+// anchored exact-match pattern misses. "author" is not matched.
+const SENSITIVE_BACKUP_KEY_PARTS =
+  /apikey|accesstoken|refreshtoken|secret|password|passwd|credential|privatekey|clientsecret|bearer|authorization|authtoken|sessiontoken|idtoken|studioaccesstoken|exportauthsecret|exportauthorization|ollamaapikey|geminiapikey|openaiapikey/i;
+
+function isSensitiveBackupKey(key: string): boolean {
+  const flat = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return SENSITIVE_BACKUP_KEY_PARTS.test(flat);
+}
 
 function sanitizeBackupValue(value: unknown, seen = new WeakSet<object>()): unknown {
   if (value === null || value === undefined) return value;
@@ -538,7 +547,7 @@ function sanitizeBackupValue(value: unknown, seen = new WeakSet<object>()): unkn
 
   const out: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_KEY_PATTERN.test(key)) {
+    if (isSensitiveBackupKey(key)) {
       continue;
     }
     if (val !== undefined) {

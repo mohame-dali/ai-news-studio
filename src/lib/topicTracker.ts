@@ -142,7 +142,16 @@ export function validateTiktokUrl(
 export function normalizeIsoDateOnly(raw?: string | null): string | undefined {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return undefined;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (isoMatch) {
+    // Reject impossible calendar dates such as 2026-02-30 or 2026-13-99,
+    // which a shape-only regex would accept verbatim.
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    if (month < 1 || month > 12 || day < 1) return undefined;
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day > daysInMonth) return undefined;
     return trimmed;
   }
   const d = new Date(trimmed);
@@ -150,8 +159,33 @@ export function normalizeIsoDateOnly(raw?: string | null): string | undefined {
   return d.toISOString().slice(0, 10);
 }
 
+/**
+ * Sanitizes an imported updatedAt: malformed or future (> 5 min clock skew)
+ * values fall back to now, unless strict import mode rejects the row.
+ */
+function sanitizeUpdatedAt(raw: unknown, strict = false): string {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  if (typeof raw !== "string" || !raw.trim()) return nowIso;
+  const parsed = new Date(raw.trim());
+  if (Number.isNaN(parsed.getTime())) {
+    if (strict) {
+      throw new Error("Date de mise à jour invalide dans l’entrée importée.");
+    }
+    return nowIso;
+  }
+  if (parsed.getTime() > now.getTime() + 5 * 60 * 1000) {
+    if (strict) {
+      throw new Error("Date de mise à jour future dans l’entrée importée.");
+    }
+    return nowIso;
+  }
+  return parsed.toISOString();
+}
+
 export function normalizeTrackerItemInput(
-  input: Partial<TrackerItem> & { title: string }
+  input: Partial<TrackerItem> & { title: string },
+  options?: { strictImport?: boolean }
 ): TrackerItem {
   const title = (input.title || "").trim();
   if (!title) {
@@ -160,6 +194,14 @@ export function normalizeTrackerItemInput(
   const urlCheck = validateTiktokUrl(input.tiktokUrl);
   if (!urlCheck.ok) {
     throw new Error(urlCheck.error);
+  }
+  // In strict import mode, a present-but-invalid status/format is a corrupt
+  // row and must fail loudly instead of being silently coerced to a default.
+  if (options?.strictImport && input.status !== undefined && !isValidTrackerStatus(input.status)) {
+    throw new Error("Statut invalide dans l’entrée importée.");
+  }
+  if (options?.strictImport && input.format !== undefined && !isValidTrackerFormat(input.format)) {
+    throw new Error("Format invalide dans l’entrée importée.");
   }
   const status: TrackerStatus = isValidTrackerStatus(input.status)
     ? input.status
@@ -195,10 +237,7 @@ export function normalizeTrackerItemInput(
     ...(publishedAt ? { publishedAt } : {}),
     ...(urlCheck.value ? { tiktokUrl: urlCheck.value } : {}),
     notes: typeof input.notes === "string" ? input.notes.trim() : "",
-    updatedAt:
-      typeof input.updatedAt === "string" && input.updatedAt.trim()
-        ? input.updatedAt
-        : new Date().toISOString(),
+    updatedAt: sanitizeUpdatedAt(input.updatedAt, options?.strictImport ?? false),
   };
 }
 
@@ -374,6 +413,9 @@ export function computeTrackerCounts(items: TrackerItem[]): TrackerCounts {
     publie_tiktok: 0,
   };
   for (const item of items) {
+    // Guard against unknown statuses (e.g. un-normalized imported data):
+    // without this, counts[status] is NaN and adds a stray key.
+    if (!isValidTrackerStatus(item.status)) continue;
     counts[item.status] += 1;
   }
   return counts;
@@ -427,7 +469,10 @@ export function syncTrackerWithSavedEditions(
  */
 export function neutralizeCsvCell(raw: unknown): string {
   const text = raw === null || raw === undefined ? "" : String(raw);
-  const needsPrefix = /^[=+\-@\t\r]/.test(text);
+  // Strip leading whitespace/newlines and '|' before the formula check:
+  // "=…", " =…", "\n=…" and "|=…" are all formula-injection attempts.
+  const stripped = text.replace(/^[\s|]+/, "");
+  const needsPrefix = /^[=+\-@\t\r]/.test(stripped);
   const safe = needsPrefix ? `'${text}` : text;
   if (/[",\r\n;]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
@@ -491,8 +536,20 @@ export function serializeTrackerBackupJson(items: TrackerItem[]): string {
   return JSON.stringify(envelope, null, 2);
 }
 
-export function parseTrackerBackupJson(rawJson: string): TrackerItem[] {
-  const parsed = JSON.parse(rawJson) as unknown;
+export interface TrackerBackupImportReport {
+  items: TrackerItem[];
+  skipped: number;
+}
+
+export function parseTrackerBackupJsonWithReport(
+  rawJson: string
+): TrackerBackupImportReport {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson) as unknown;
+  } catch {
+    throw new Error("Fichier JSON de suivi invalide : JSON mal formé.");
+  }
   let candidates: unknown[] | null = null;
   if (Array.isArray(parsed)) {
     candidates = parsed;
@@ -510,12 +567,33 @@ export function parseTrackerBackupJson(rawJson: string): TrackerItem[] {
     );
   }
   const deduped = new Map<string, TrackerItem>();
+  let skipped = 0;
   for (const rawItem of candidates) {
-    if (!rawItem || typeof rawItem !== "object") continue;
+    if (!rawItem || typeof rawItem !== "object") {
+      skipped += 1;
+      continue;
+    }
     const obj = rawItem as Partial<TrackerItem>;
-    if (typeof obj.title !== "string" || !obj.title.trim()) continue;
-    const normalized = normalizeTrackerItemInput({ ...obj, title: obj.title });
-    deduped.set(normalized.id, normalized);
+    if (typeof obj.title !== "string" || !obj.title.trim()) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      // Strict import: invalid status/format or a spoofed updatedAt
+      // rejects this row instead of silently coercing it.
+      const normalized = normalizeTrackerItemInput(
+        { ...obj, title: obj.title },
+        { strictImport: true }
+      );
+      deduped.set(normalized.id, normalized);
+    } catch {
+      skipped += 1;
+      continue;
+    }
   }
-  return sortTrackerItems(Array.from(deduped.values()));
+  return { items: sortTrackerItems(Array.from(deduped.values())), skipped };
+}
+
+export function parseTrackerBackupJson(rawJson: string): TrackerItem[] {
+  return parseTrackerBackupJsonWithReport(rawJson).items;
 }

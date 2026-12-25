@@ -30,7 +30,7 @@ import {
   exportTrackerItemsToCsv,
   hydrateTrackerFromIndexedDb,
   loadTrackerItems,
-  parseTrackerBackupJson,
+  parseTrackerBackupJsonWithReport,
   replaceAllTrackerItems,
   saveTrackerItem,
   serializeTrackerBackupJson,
@@ -77,6 +77,8 @@ function downloadTextFile(filename: string, content: string, mimeType: string): 
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const MAX_TRACKER_IMPORT_BYTES = 1 * 1024 * 1024;
+
 function formatDateFr(isoDate?: string): string {
   if (!isoDate) return "—";
   const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -107,6 +109,16 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
       .then(([, hydrated]) => {
         if (!active) return;
         setItems(hydrated);
+      })
+      .catch((err) => {
+        if (!active) return;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Impossible de charger le suivi depuis IndexedDB.";
+        message.error(
+          `Synchronisation du suivi impossible : ${msg} Les données locales affichées peuvent être obsolètes.`
+        );
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -254,7 +266,13 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
       `\uFEFF${csv}`,
       "text/csv;charset=utf-8"
     );
-    message.success("Export CSV téléchargé.");
+    if (filteredItems.length < items.length) {
+      message.warning(
+        `Export CSV téléchargé : ${filteredItems.length} entrée(s) sur ${items.length} — seules les entrées filtrées sont exportées, contrairement à l’export JSON complet.`
+      );
+    } else {
+      message.success("Export CSV téléchargé.");
+    }
   };
 
   const handleExportJson = () => {
@@ -272,21 +290,44 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    if (file.size > MAX_TRACKER_IMPORT_BYTES) {
+      message.error(
+        "Fichier trop volumineux : l’import JSON du suivi est limité à 1 Mo."
+      );
+      return;
+    }
     try {
       const raw = await file.text();
-      const imported = parseTrackerBackupJson(raw);
-      const merged = new Map<string, TrackerItem>();
-      for (const existing of items) {
-        merged.set(existing.id, existing);
+      const report = parseTrackerBackupJsonWithReport(raw);
+      const existingIds = new Set(items.map((item) => item.id));
+      const created = report.items.filter((item) => !existingIds.has(item.id)).length;
+      const updated = report.items.length - created;
+      if (report.items.length === 0) {
+        message.warning(
+          `Aucune entrée valide importée${report.skipped > 0 ? ` (${report.skipped} entrée(s) ignorée(s))` : ""}.`
+        );
+        return;
       }
-      for (const item of imported) {
-        merged.set(item.id, item);
-      }
-      const next = replaceAllTrackerItems(Array.from(merged.values()));
-      setItems(next);
-      message.success(
-        `${imported.length} entrée${imported.length > 1 ? "s" : ""} importée${imported.length > 1 ? "s" : ""} avec succès.`
-      );
+      Modal.confirm({
+        title: "Importer ce fichier de suivi ?",
+        content: `${report.items.length} entrée(s) valide(s) seront importées (${created} nouvelle(s), ${updated} mise(s) à jour) et écraseront les entrées existantes portant le même identifiant.${report.skipped > 0 ? ` ${report.skipped} entrée(s) corrompue(s) seront ignorée(s).` : ""}`,
+        okText: "Importer",
+        cancelText: "Annuler",
+        onOk: () => {
+          const merged = new Map<string, TrackerItem>();
+          for (const existing of items) {
+            merged.set(existing.id, existing);
+          }
+          for (const item of report.items) {
+            merged.set(item.id, item);
+          }
+          const next = replaceAllTrackerItems(Array.from(merged.values()));
+          setItems(next);
+          message.success(
+            `${created} entrée(s) créée(s), ${updated} mise(s) à jour${report.skipped > 0 ? `, ${report.skipped} ignorée(s)` : ""}.`
+          );
+        },
+      });
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Fichier JSON de suivi invalide.";
