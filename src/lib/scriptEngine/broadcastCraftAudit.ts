@@ -19,8 +19,13 @@ export const HOOK_MAX_WORDS = 14;
 export const SHORT_SENTENCE_MAX_WORDS = 20;
 export const LONG_SENTENCE_MIN_WORDS = 29;
 export const STATIC_BEAT_MAX_SEC = 5.0;
+/** P8 — Fenêtre d'ouverture surveillée pour la variété de mise en page. */
+export const LAYOUT_VARIETY_WINDOW_SEC = 15.0;
+/** P8 — Durée maximale d'une même mise en page dans les 15 premières secondes. */
+export const LAYOUT_VARIETY_MAX_SEC = 5.0;
 
 export interface BroadcastVisualBeatInput {
+  /** P8 — `visualType` Pass 2 (`visualCue.visualType`) du plan. */
   visualType?: string;
   wordCount?: number;
   durationSec?: number;
@@ -55,6 +60,13 @@ export interface BroadcastCraftReport {
     maxConsecutiveSameVisual: number;
     repeatedVisualType?: string;
     monotonousVisualRun: boolean;
+    /** P8 — Plus longue série de plans consécutifs partageant la même mise en page. */
+    maxConsecutiveSameLayout: number;
+    repeatedLayoutType?: string;
+    monotonousLayoutRun: boolean;
+    /** P8 — Une même mise en page persiste > 5 s dans les 15 premières secondes. */
+    longLayoutRunInFirst15Sec: boolean;
+    longLayoutRunType?: string;
     longStaticBeatsCount: number;
     weakOutroDetected: boolean;
   };
@@ -67,6 +79,13 @@ export interface AuditBroadcastCraftInput {
   closingText?: string;
   visualSequence?: BroadcastVisualBeatInput[];
   profileId?: NewsroomStyleProfile;
+  /**
+   * P8 — Mise en page de l'édition. Les plans `documentary` conservent cette
+   * mise en page ; les autres `visualType` passent en plein écran
+   * (`classic-bottom`), comme dans `resolveSegmentLayoutMode`. Par défaut,
+   * `broadcast-split` (édition en écran partagé, là où la variété compte).
+   */
+  editionLayoutMode?: "broadcast-split" | "classic-bottom";
 }
 
 const WORD_REGEX = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
@@ -292,6 +311,29 @@ function normalizeVisualType(raw?: string): string {
   return v || "documentary";
 }
 
+/**
+ * P8 — Miroir, dans l'audit pur, de `resolveSegmentLayoutMode`
+ * (`src/scenes/renderFrameAtTime.ts`). Dupliqué ici pour garder l'audit
+ * sans dépendance au moteur de rendu (navigateur, déterministe) : toute
+ * évolution du branchement doit être reportée dans les deux fonctions.
+ */
+function resolveBeatLayoutMode(
+  visualType: string,
+  editionLayoutMode: "broadcast-split" | "classic-bottom"
+): "broadcast-split" | "classic-bottom" {
+  const v = normalizeVisualType(visualType);
+  if (
+    v === "map" ||
+    v === "quote_card" ||
+    v === "data_chart" ||
+    v === "kinetic_typography" ||
+    v === "vector_scene"
+  ) {
+    return "classic-bottom";
+  }
+  return editionLayoutMode;
+}
+
 export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastCraftReport {
   const profileSpec = input.profileId ? NEWSROOM_STYLE_PROFILES[input.profileId] : NEWSROOM_STYLE_PROFILES.neutre_jt;
   const cleanedSlots = input.spokenSlots.map((s) => (s || "").trim()).filter(Boolean);
@@ -337,10 +379,30 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
   const hookTooSlow = hookWordCount > HOOK_MAX_WORDS;
 
   const visualSequence = input.visualSequence ?? [];
+  const editionLayoutMode = input.editionLayoutMode ?? "broadcast-split";
   let maxConsecutiveSameVisual = visualSequence.length > 0 ? 1 : 0;
   let repeatedVisualType: string | undefined;
   let currentRun = 0;
   let prevType = "";
+
+  // P8 — Variété de mise en page : même suivi, mais sur la mise en page
+  // dérivée du `visualType` (plein écran vs écran partagé), et durée
+  // cumulée de chaque série dans les 15 premières secondes.
+  let maxConsecutiveSameLayout = visualSequence.length > 0 ? 1 : 0;
+  let repeatedLayoutType: string | undefined;
+  let currentLayoutRun = 0;
+  let prevLayout: "broadcast-split" | "classic-bottom" | "" = "";
+  let elapsedSec = 0;
+  let currentLayoutOverlapSec = 0;
+  let longLayoutRunInFirst15Sec = false;
+  let longLayoutRunType: string | undefined;
+  const closeLayoutRun = () => {
+    if (currentLayoutOverlapSec > LAYOUT_VARIETY_MAX_SEC && !longLayoutRunInFirst15Sec) {
+      longLayoutRunInFirst15Sec = true;
+      longLayoutRunType = prevLayout || undefined;
+    }
+    currentLayoutOverlapSec = 0;
+  };
 
   let longStaticBeatsCount = 0;
   for (const beat of visualSequence) {
@@ -365,9 +427,34 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     if (estimatedDuration > STATIC_BEAT_MAX_SEC) {
       longStaticBeatsCount += 1;
     }
+
+    const beatLayout = resolveBeatLayoutMode(vType, editionLayoutMode);
+    if (beatLayout === prevLayout) {
+      currentLayoutRun += 1;
+    } else {
+      closeLayoutRun();
+      prevLayout = beatLayout;
+      currentLayoutRun = 1;
+    }
+    if (currentLayoutRun > maxConsecutiveSameLayout) {
+      maxConsecutiveSameLayout = currentLayoutRun;
+      if (currentLayoutRun >= 2) {
+        repeatedLayoutType = beatLayout;
+      }
+    }
+    const beatStartSec = elapsedSec;
+    const beatEndSec = elapsedSec + estimatedDuration;
+    currentLayoutOverlapSec += Math.max(
+      0,
+      Math.min(beatEndSec, LAYOUT_VARIETY_WINDOW_SEC) -
+        Math.max(beatStartSec, 0)
+    );
+    elapsedSec = beatEndSec;
   }
+  closeLayoutRun();
 
   const monotonousVisualRun = maxConsecutiveSameVisual >= 2;
+  const monotonousLayoutRun = maxConsecutiveSameLayout >= 2;
   const weakOutroDetected =
     bannedOutroHits.length > 0 ||
     WEAK_OUTRO_PATTERNS.some((rx) => rx.test(closingSource));
@@ -436,6 +523,22 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     });
   }
 
+  if (monotonousLayoutRun && repeatedLayoutType) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `${maxConsecutiveSameLayout} plans consécutifs partagent la même mise en page (« ${repeatedLayoutType} ») : alternez plein écran (carte, citation, chiffre) et écran partagé pour créer une rupture visuelle.`,
+    });
+  }
+
+  if (longLayoutRunInFirst15Sec && longLayoutRunType) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `La mise en page « ${longLayoutRunType} » persiste plus de ${LAYOUT_VARIETY_MAX_SEC} s dans les ${LAYOUT_VARIETY_WINDOW_SEC} premières secondes : changez de mise en page avant ${LAYOUT_VARIETY_MAX_SEC} s pour éviter le décrochage.`,
+    });
+  }
+
   if (longStaticBeatsCount > 0) {
     directives.push({
       category: "realisation",
@@ -477,6 +580,11 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
       maxConsecutiveSameVisual,
       ...(repeatedVisualType ? { repeatedVisualType } : {}),
       monotonousVisualRun,
+      maxConsecutiveSameLayout,
+      ...(repeatedLayoutType ? { repeatedLayoutType } : {}),
+      monotonousLayoutRun,
+      longLayoutRunInFirst15Sec,
+      ...(longLayoutRunType ? { longLayoutRunType } : {}),
       longStaticBeatsCount,
       weakOutroDetected,
     },
