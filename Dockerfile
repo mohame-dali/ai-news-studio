@@ -45,7 +45,6 @@ COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/public ./public
 COPY --from=builder --chown=node:node /app/server ./server
 COPY --from=builder --chown=node:node /app/server.ts ./server.ts
-COPY --from=builder --chown=node:node /app/src ./src
 
 RUN mkdir -p /app/.cache/media && chown -R node:node /app/.cache
 

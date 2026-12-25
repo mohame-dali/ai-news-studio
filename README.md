@@ -41,6 +41,9 @@ npm install
 npm run check:env
 
 # Démarrer le serveur de développement sur http://localhost:3000
+# (par défaut, `npm run dev` n'écoute que sur 127.0.0.1 — accès strictement local)
+# Pour exposer le studio sur le réseau local, utilisez explicitement
+# `npm run dev:network` (0.0.0.0) avec STUDIO_ACCESS_TOKEN défini.
 npm run dev
 # ou
 npm run start:studio
