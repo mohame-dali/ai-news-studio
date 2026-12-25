@@ -17,6 +17,110 @@ export function isVoxStylePreset(presetId?: string | null): presetId is VoxPrese
 }
 
 /**
+ * Hook Title Card (P1) — opening title shown on the first beat only.
+ * Deterministic timing: the card is visible for the first 3.0 s of the video,
+ * with a 0.28 s ease-out scale punch (1.06 -> 1.00), a hold, then a 0.4 s
+ * crossfade that completes before t = 3.0 s. No randomness anywhere.
+ */
+export const VOX_HOOK_TITLE_DURATION_SEC = 3.0;
+export const VOX_HOOK_TITLE_PUNCH_SEC = 0.28;
+export const VOX_HOOK_TITLE_FADE_SEC = 0.4;
+export const VOX_HOOK_TITLE_MAX_WORDS = 6;
+
+export interface HookTitleTokens {
+  fontFamily: string;
+  fontWeight: number;
+  uppercase: boolean;
+  textColor: string;
+  /** Opaque band colour drawn behind the title (legibility over any media). */
+  bandColor: string;
+  accentColor: string;
+  /** Base font size as a fraction of canvas width (height-capped by the renderer). */
+  fontRatio: number;
+  minFontRatio: number;
+  maxLines: number;
+}
+
+/**
+ * Resolves the hook-title style for a preset. Vox presets use their own
+ * token values; every other preset derives from its EditorialStyleTokens
+ * (subtitle font / colours + theme highlight), so no preset is left unstyled.
+ */
+export function resolveHookTitleTokens(
+  presetId: string | null | undefined,
+  styleTokens: EditorialStyleTokens
+): HookTitleTokens {
+  if (presetId === "vox_classic") {
+    return {
+      fontFamily: voxClassicTokens.subtitle.fontFamily,
+      fontWeight: voxClassicTokens.subtitle.fontWeight,
+      uppercase: false,
+      textColor: "#1A2238",
+      bandColor: "#F4F1EA",
+      accentColor: "#FDE047",
+      fontRatio: 0.072,
+      minFontRatio: 0.042,
+      maxLines: 2,
+    };
+  }
+  if (presetId === "vox_modern") {
+    return {
+      fontFamily: voxModernTokens.subtitle.fontFamily,
+      fontWeight: voxModernTokens.subtitle.fontWeight,
+      uppercase: true,
+      textColor: "#F8FAFC",
+      bandColor: "#0F172A",
+      accentColor: "#FACC15",
+      fontRatio: 0.072,
+      minFontRatio: 0.042,
+      maxLines: 2,
+    };
+  }
+  return {
+    fontFamily: styleTokens.subtitle.fontFamily,
+    fontWeight: styleTokens.subtitle.fontWeight,
+    uppercase: styleTokens.subtitle.uppercase,
+    textColor: styleTokens.subtitle.textColor,
+    bandColor: styleTokens.subtitle.backgroundColor,
+    accentColor: styleTokens.theme.accent.highlightYellow,
+    fontRatio: 0.072,
+    minFontRatio: 0.042,
+    maxLines: 2,
+  };
+}
+
+/**
+ * Resolves the hook text for a rendered segment.
+ *
+ * Precedence (first non-empty wins):
+ * 1. `onScreenHook` copied onto the segment from a Pass 2 beat
+ *    (`pass2BroadcastScript.ts` generates it, max 6 words / 45 chars).
+ * 2. `hookVariants[0]` — the schema-carried hook variants
+ *    (`segmentSchema.hookVariants`, `src/types/index.ts`).
+ *
+ * Returns "" when nothing resolves, so the renderer cleanly skips the card.
+ * NOTE (persistence gap, found while wiring P1): `segmentSchema` has no
+ * `onScreenHook` field, so today the card fires only when the segment
+ * actually carries `hookVariants` (or a future adapter copies the beat's
+ * `onScreenHook` onto it). The renderer must never invent a hook from the
+ * article title — an empty hook means no card.
+ */
+export function resolveHookTitleText(segment: {
+  onScreenHook?: unknown;
+  hookVariants?: unknown;
+}): string {
+  const direct =
+    typeof segment.onScreenHook === "string" ? segment.onScreenHook.trim() : "";
+  const variant = Array.isArray(segment.hookVariants)
+    ? segment.hookVariants.find((v): v is string => typeof v === "string" && v.trim().length > 0)
+    : undefined;
+  const raw = direct || (variant ? variant.trim() : "");
+  if (!raw) return "";
+  const words = raw.split(/\s+/).filter(Boolean).slice(0, VOX_HOOK_TITLE_MAX_WORDS);
+  return words.join(" ").slice(0, 45);
+}
+
+/**
  * Resolves graphic overlay progress:
  * - vox_classic: quantized strictly to 12 fps for vintage tactile print feel
  * - vox_modern (and others): continuous, zero frame-stepping

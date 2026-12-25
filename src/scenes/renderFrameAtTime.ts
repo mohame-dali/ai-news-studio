@@ -3,6 +3,7 @@ import {
   motionConfig,
   resolveEditorialStylePresetId,
   type EditorialStylePresetId,
+  type EditorialStyleTokens,
   type MotionPreset,
 } from "@/config/motionConfig";
 import {
@@ -74,7 +75,16 @@ import { drawVoxCutoutPhoto } from "@/scenes/vox/voxCutoutPhoto";
 import { drawVoxDocumentCard } from "@/scenes/vox/voxDocumentCard";
 import { drawVoxLowerThird } from "@/scenes/vox/voxLowerThird";
 import { drawVoxPaperBackground } from "@/scenes/vox/voxTextures";
-import { isVoxStylePreset, resolveVoxGraphicProgress } from "@/scenes/vox/voxTokens";
+import {
+  isVoxStylePreset,
+  quantizeGraphicTime,
+  resolveHookTitleText,
+  resolveHookTitleTokens,
+  VOX_HOOK_TITLE_DURATION_SEC,
+  VOX_HOOK_TITLE_FADE_SEC,
+  VOX_HOOK_TITLE_PUNCH_SEC,
+  type HookTitleTokens,
+} from "@/scenes/vox/voxTokens";
 import { drawBroadcastFinishOverlays } from "@/scenes/broadcastFinish";
 import type { OfflineMapSceneSpec, SceneGeometryCache, SceneRenderContext } from "@/scenes/types";
 import type { TtsWord } from "@/services/ttsService";
@@ -419,93 +429,6 @@ export function resolveBroadcastSplitTier1Mode(params: {
   if (params.resolvedSceneType) return "scene";
   if (params.hasDocumentaryMedia) return "media";
   return "editorial-card";
-}
-
-/**
- * P8 — Vocabulaire visuel Pass 2, partagé par le moteur de rendu.
- * Les valeurs sont celles émises par `generatePass2BroadcastScript`
- * (`visualCue.visualType`) ; le rendu ne les invente pas.
- */
-export type Pass2VisualType =
-  | "documentary"
-  | "vector_scene"
-  | "data_chart"
-  | "map"
-  | "quote_card"
-  | "kinetic_typography";
-
-const PASS2_VISUAL_TYPES: ReadonlySet<string> = new Set([
-  "documentary",
-  "vector_scene",
-  "data_chart",
-  "map",
-  "quote_card",
-  "kinetic_typography",
-]);
-
-/**
- * P8 — Re-dérive le `visualType` Pass 2 d'un segment au moment du rendu.
- * Le `visualType` n'est pas persisté sur les segments aujourd'hui : on le
- * re-dérive des signaux dont le rendu dispose déjà (type de scène résolue
- * + `directorCue`). Si un pipeline futur persiste `visualType` sur le
- * segment, il est lu en priorité (lecture défensive, aucun champ nouveau
- * n'est exigé). Fonction pure et déterministe (P0-C).
- */
-export function resolveSegmentVisualType(params: {
-  segment?: SegmentType | null;
-  resolvedSceneType?: NewsSceneSpec["type"] | null;
-  directorCue?: SegmentType["directorCue"];
-}): Pass2VisualType {
-  const explicit = (params.segment as { visualType?: unknown } | null | undefined)
-    ?.visualType;
-  if (typeof explicit === "string" && PASS2_VISUAL_TYPES.has(explicit)) {
-    return explicit as Pass2VisualType;
-  }
-  switch (params.resolvedSceneType) {
-    case "offline-map":
-      return "map";
-    case "quote":
-      return "quote_card";
-    case "kinetic-type":
-      return "kinetic_typography";
-    case "big-number":
-      return "data_chart";
-    case "layered-illustration":
-      return "vector_scene";
-    default:
-      break;
-  }
-  const cue = params.directorCue;
-  if (cue?.keyStatCard) return "data_chart";
-  if (cue?.pullQuote) return "quote_card";
-  if (cue?.mapFocus || cue?.geoAnchor) return "map";
-  return "documentary";
-}
-
-/**
- * P8 — Mise en page par plan (`visualType` -> `EditorialLayoutMode`).
- * `map`, `quote_card`, `data_chart`, `kinetic_typography` et `vector_scene`
- * passent en plein écran (`classic-bottom`) : la carte, la citation, le
- * chiffre clé et la scène vectorielle occupent toute la scène au lieu
- * d'être compressés dans l'étage supérieur du `broadcast-split`.
- * `documentary` conserve la mise en page de l'édition (écran partagé si
- * l'édition est en `broadcast-split`). Déterministe (P0-C).
- */
-export function resolveSegmentLayoutMode(
-  visualType: Pass2VisualType,
-  editionLayoutMode: EditorialLayoutMode
-): EditorialLayoutMode {
-  switch (visualType) {
-    case "map":
-    case "quote_card":
-    case "data_chart":
-    case "kinetic_typography":
-    case "vector_scene":
-      return "classic-bottom";
-    case "documentary":
-    default:
-      return editionLayoutMode;
-  }
 }
 
 export interface SimpleRect {
@@ -863,6 +786,127 @@ function resolveVoxDocumentProps(params: {
   };
 }
 
+/**
+ * P1 — Hook Title Card (first beat only, 0–3.0 s).
+ * Draws the Pass 2 `onScreenHook` (max 6 words) as a full-width title band
+ * inside the safe zone, with a deterministic 0.28 s ease-out scale punch
+ * (1.06 -> 1.00), a hold, and a 0.4 s crossfade that completes before
+ * t = 3.0 s. The band sits in the upper zone (safeZone.top + 10% of height)
+ * so it never overlaps the middle captions (broadcast-split, y ~0.47–0.54h)
+ * or the bottom-anchored captions (full-frame). Returns false (draws nothing)
+ * when the hook text is empty, when the time is outside 0 to 3.0 s, when the
+ * globe opener owns the opening frame, or when the text cannot be fitted.
+ * Fully deterministic: no Math.random, no wall-clock, no layout jitter —
+ * the same (timeSec, hookText, canvas) always renders the same pixels.
+ */
+interface HookTitleCardOptions {
+  hookText: string;
+  timeSec: number;
+  width: number;
+  height: number;
+  presetId: EditorialStylePresetId | undefined;
+  styleTokens: EditorialStyleTokens;
+  safeZone: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  isVoxClassic: boolean;
+  skipWhenGlobeOpener: boolean;
+}
+
+function drawHookTitleCard(ctx: CanvasRenderingContext2D, opts: HookTitleCardOptions): boolean {
+  const hookText = opts.hookText.trim();
+  if (!hookText) return false;
+  if (opts.skipWhenGlobeOpener) return false;
+  const t = opts.timeSec;
+  if (!Number.isFinite(t) || t < 0 || t >= VOX_HOOK_TITLE_DURATION_SEC) return false;
+
+  const tokens: HookTitleTokens = resolveHookTitleTokens(opts.presetId, opts.styleTokens);
+  // vox_classic steps graphic animation at 12 fps (camera stays continuous);
+  // the punch scale follows the same quantization so the card feels printed.
+  const animTime = opts.isVoxClassic ? quantizeGraphicTime(t, 12) : t;
+  const punchProgress = Math.max(0, Math.min(1, animTime / VOX_HOOK_TITLE_PUNCH_SEC));
+  const punchEase = 1 - Math.pow(1 - punchProgress, 3);
+  const scale = 1.06 - 0.06 * punchEase;
+  const fadeStart = VOX_HOOK_TITLE_DURATION_SEC - VOX_HOOK_TITLE_FADE_SEC;
+  const alpha = t < fadeStart ? 1 : Math.max(0, 1 - (t - fadeStart) / VOX_HOOK_TITLE_FADE_SEC);
+  if (alpha <= 0) return false;
+
+  const displayText = tokens.uppercase ? hookText.toUpperCase() : hookText;
+  const padX = opts.width * 0.04;
+  const maxTextWidth = Math.max(40, opts.safeZone.width - padX * 2);
+  // Font size scales with canvas width (both 9:16 and 16:9), capped by height
+  // so a wide landscape canvas does not get an oversized title.
+  const baseFontSize = Math.min(opts.width * tokens.fontRatio, opts.height * 0.085);
+  const minFontSize = Math.max(12, opts.width * tokens.minFontRatio);
+  const words = displayText.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return false;
+
+  const wrapLines = (fontSize: number): string[] | null => {
+    ctx.font = `${tokens.fontWeight} ${fontSize}px ${tokens.fontFamily}`;
+    const lines: string[] = [];
+    let current = "";
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxTextWidth) {
+        current = candidate;
+      } else if (!current) {
+        return null; // single word wider than the safe zone even at this size
+      } else {
+        lines.push(current);
+        current = word;
+        if (lines.length >= tokens.maxLines) return null;
+      }
+    }
+    if (current) lines.push(current);
+    return lines.length > 0 && lines.length <= tokens.maxLines ? lines : null;
+  };
+
+  let fontSize = baseFontSize;
+  let lines = wrapLines(fontSize);
+  while (!lines && fontSize > minFontSize) {
+    fontSize = Math.max(minFontSize, fontSize * 0.92);
+    lines = wrapLines(fontSize);
+  }
+  if (!lines) return false;
+
+  const lineHeight = fontSize * 1.15;
+  const underlineHeight = Math.max(4, opts.width * 0.006);
+  const underlineGap = fontSize * 0.35;
+  const bandPadY = fontSize * 0.45;
+  const bandHeight = lines.length * lineHeight + bandPadY * 2 + underlineGap + underlineHeight;
+  const bandWidth = opts.safeZone.width;
+  const bandX = opts.safeZone.left;
+  // Upper zone: below the top chrome, above the middle/bottom caption zones.
+  const bandTop = opts.safeZone.top + opts.height * 0.1;
+  // Never let the band reach the caption area (middle of the frame or lower).
+  if (bandTop + bandHeight > opts.height * 0.55) return false;
+  const centerX = bandX + bandWidth / 2;
+  const centerY = bandTop + bandHeight / 2;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(centerX, centerY);
+  ctx.scale(scale, scale);
+  ctx.translate(-centerX, -centerY);
+  ctx.fillStyle = tokens.bandColor;
+  ctx.beginPath();
+  ctx.roundRect(bandX, bandTop, bandWidth, bandHeight, 10);
+  ctx.fill();
+  ctx.fillStyle = tokens.textColor;
+  ctx.font = `${tokens.fontWeight} ${fontSize}px ${tokens.fontFamily}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const firstLineCenterY = bandTop + bandPadY + lineHeight / 2;
+  lines.forEach((line, idx) => {
+    ctx.fillText(line, centerX, firstLineCenterY + idx * lineHeight);
+  });
+  const underlineWidth = bandWidth * 0.22;
+  const underlineY = bandTop + bandPadY + lines.length * lineHeight + underlineGap;
+  ctx.fillStyle = tokens.accentColor;
+  ctx.beginPath();
+  ctx.roundRect(centerX - underlineWidth / 2, underlineY, underlineWidth, underlineHeight, underlineHeight / 2);
+  ctx.fill();
+  ctx.restore();
+  return true;
+}
 export function renderFrameAtTime(
   ctx: CanvasRenderingContext2D,
   options: RenderFrameAtTimeOptions
@@ -1015,18 +1059,6 @@ export function renderFrameAtTime(
   const resolvedScene = rawResolvedScene
     ? sanitizeSceneForCaptionParity(rawResolvedScene, cleanCaption)
     : null;
-  // P8 — Mise en page par plan : le `visualType` du plan décide de la mise
-  // en page de ce segment (plein écran pour carte / citation / chiffre /
-  // typographie cinétique / scène vectorielle, écran partagé sinon).
-  const segmentVisualType = resolveSegmentVisualType({
-    segment: seg,
-    resolvedSceneType: resolvedScene?.type ?? null,
-    directorCue: seg.directorCue,
-  });
-  const segmentLayoutMode = resolveSegmentLayoutMode(
-    segmentVisualType,
-    effectiveLayoutMode
-  );
   const sceneMediaSpec =
     resolvedScene?.type === "offline-map" || resolvedScene?.type === "layered-illustration"
       ? resolvedScene
@@ -1215,13 +1247,13 @@ export function renderFrameAtTime(
     activeStoryProgress,
     worldRoundupHeadlines,
     worldRoundupDate,
-    editorialLayoutMode: segmentLayoutMode,
+    editorialLayoutMode: effectiveLayoutMode,
     brandLogoLeftX: computedBrandLogoLeftX,
   });
 
   const keyStatCard = enrichedSegment.directorCue?.keyStatCard;
   const keyStatMotion = computeKeyStatFlashcardMotion(progress);
-  const keyStatRect = getKeyStatFlashcardRect(width, height, segmentLayoutMode);
+  const keyStatRect = getKeyStatFlashcardRect(width, height, effectiveLayoutMode);
   const captionLanguage =
     (parentManuscript?.meta as { language?: string } | undefined)?.language ?? null;
   const extractLocationTerms = (
@@ -1335,7 +1367,7 @@ export function renderFrameAtTime(
     );
   };
 
-  if (segmentLayoutMode === "broadcast-split") {
+  if (effectiveLayoutMode === "broadcast-split") {
     const splitGrid = getBroadcastSplitGrid(width, height, sceneContext.safeZone);
     const subBeat = resolveSubBeatState(seg, segTime, { durationSec: segDuration });
 
@@ -2154,6 +2186,19 @@ export function renderFrameAtTime(
       });
     }
 
+    // P1 — Hook Title Card on the first beat only (0–3.0 s); skipped when
+    // the hook text is empty or the globe opener owns the opening frame.
+    drawHookTitleCard(ctx, {
+      hookText: resolveHookTitleText(seg),
+      timeSec: clampedTime,
+      width,
+      height,
+      presetId: effectiveStylePreset,
+      styleTokens,
+      safeZone: sceneContext.safeZone,
+      isVoxClassic: effectiveStylePreset === "vox_classic",
+      skipWhenGlobeOpener: isGlobeOpenerActive,
+    });
     return {
       segmentIndex: segIdx,
       segmentId: slot.segmentId,
@@ -2518,8 +2563,6 @@ export function renderFrameAtTime(
   ctx.fillStyle = botGrad;
   ctx.fillRect(0, botScrimY, width, botScrimH);
 
-  // P8 — data_chart : repli sur keyStatCard en attendant voxChart.ts (lot 3) ;
-  // sans keyStatCard, le plan reste un plein écran classique.
   // P4.2 3-second Decisive Stat Flashcard in classic-bottom upper-left stage (x: 64..460, y: 315..475)
   const classicStatRendered =
     keyStatCard && keyStatMotion.visible && keyStatMotion.alpha > 0
@@ -2704,6 +2747,19 @@ export function renderFrameAtTime(
     });
   }
 
+  // P1 — Hook Title Card on the first beat only (0–3.0 s); skipped when
+  // the hook text is empty or the globe opener owns the opening frame.
+  drawHookTitleCard(ctx, {
+    hookText: resolveHookTitleText(seg),
+    timeSec: clampedTime,
+    width,
+    height,
+    presetId: effectiveStylePreset,
+    styleTokens,
+    safeZone: sceneContext.safeZone,
+    isVoxClassic: effectiveStylePreset === "vox_classic",
+    skipWhenGlobeOpener: isGlobeOpenerActive,
+  });
   return {
     segmentIndex: segIdx,
     segmentId: slot.segmentId,
