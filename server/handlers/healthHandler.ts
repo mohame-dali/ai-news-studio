@@ -33,6 +33,42 @@ function checkBinaryAvailable(command: string, args: string[], timeoutMs = 2000)
   });
 }
 
+// Cache ffmpeg/ffprobe -version probes for 45 s: /api/ready is called
+// unauthenticated (and by the Docker healthcheck), and must not spawn
+// binaries on every request. Keyed by the resolved binary paths.
+const HEALTH_BINARY_PROBE_TTL_MS = 45_000;
+let cachedBinaryProbe: {
+  ffmpegBin: string;
+  ffprobeBin: string;
+  ffmpegAvailable: boolean;
+  ffprobeAvailable: boolean;
+  checkedAt: number;
+} | null = null;
+
+async function getCachedBinaryAvailability(
+  ffmpegBin: string,
+  ffprobeBin: string
+): Promise<{ ffmpegAvailable: boolean; ffprobeAvailable: boolean }> {
+  const now = Date.now();
+  if (
+    cachedBinaryProbe &&
+    cachedBinaryProbe.ffmpegBin === ffmpegBin &&
+    cachedBinaryProbe.ffprobeBin === ffprobeBin &&
+    now - cachedBinaryProbe.checkedAt < HEALTH_BINARY_PROBE_TTL_MS
+  ) {
+    return {
+      ffmpegAvailable: cachedBinaryProbe.ffmpegAvailable,
+      ffprobeAvailable: cachedBinaryProbe.ffprobeAvailable,
+    };
+  }
+  const [ffmpegAvailable, ffprobeAvailable] = await Promise.all([
+    checkBinaryAvailable(ffmpegBin, ['-version']),
+    checkBinaryAvailable(ffprobeBin, ['-version']),
+  ]);
+  cachedBinaryProbe = { ffmpegBin, ffprobeBin, ffmpegAvailable, ffprobeAvailable, checkedAt: now };
+  return { ffmpegAvailable, ffprobeAvailable };
+}
+
 function sanitizeUrlForStatus(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -100,9 +136,8 @@ export async function handleHealthRequest(
     const ffmpegBin = process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
     const ffprobeBin = resolveFfprobeExecutable(ffmpegBin);
 
-    const [ffmpegAvailable, ffprobeAvailable, kokoro] = await Promise.all([
-      checkBinaryAvailable(ffmpegBin, ['-version']),
-      checkBinaryAvailable(ffprobeBin, ['-version']),
+    const [{ ffmpegAvailable, ffprobeAvailable }, kokoro] = await Promise.all([
+      getCachedBinaryAvailability(ffmpegBin, ffprobeBin),
       probeKokoroAvailability().catch(() => ({
         available: false,
         mode: 'none' as const,

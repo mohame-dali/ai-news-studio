@@ -726,19 +726,59 @@ const EUROPEAN_NEIGHBOR_COUNTRIES = new Set([
   'se', 'dk', 'fi', 'at', 'ie', 'gr', 'eu', 'lu', 'cz', 'ro', 'hu', 'no',
 ]);
 
+// World News 402 is a daily-quota signal, not a permanent state: after this
+// cooldown the handler probes again instead of requiring a server restart.
+export const WORLD_NEWS_EXHAUSTED_COOLDOWN_MS = 60 * 60 * 1000;
+const MAX_PROVIDER_CACHE_ENTRIES = 256;
+
 let worldNewsQuotaState: {
   quotaUsed: number | null;
   quotaLeft: number | null;
   quotaRequest: number | null;
   exhausted: boolean;
+  exhaustedAt: number | null;
   updatedAt: string | null;
 } = {
   quotaUsed: null,
   quotaLeft: null,
   quotaRequest: null,
   exhausted: false,
+  exhaustedAt: null,
   updatedAt: null,
 };
+
+/** True while the World News quota is exhausted; auto-clears after the cooldown. */
+function isWorldNewsQuotaExhausted(nowMs: number = Date.now()): boolean {
+  if (!worldNewsQuotaState.exhausted) return false;
+  if (
+    worldNewsQuotaState.exhaustedAt !== null &&
+    nowMs - worldNewsQuotaState.exhaustedAt >= WORLD_NEWS_EXHAUSTED_COOLDOWN_MS
+  ) {
+    worldNewsQuotaState = {
+      ...worldNewsQuotaState,
+      exhausted: false,
+      exhaustedAt: null,
+      quotaLeft: null,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    return false;
+  }
+  return true;
+}
+
+/** Evict the oldest entry when a provider cache is at its cap (FIFO). */
+function setCappedCacheEntry<K, V>(
+  cache: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries: number = MAX_PROVIDER_CACHE_ENTRIES
+): void {
+  if (!cache.has(key) && cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
 
 const worldNewsSearchCache = new Map<
   string,
@@ -782,18 +822,27 @@ function updateQuotaFromHeaders(headers: Headers, status?: number) {
 
   const hasHeaderUpdate = quotaRequest !== null || quotaUsed !== null || quotaLeft !== null;
   if (hasHeaderUpdate || status === 402) {
+    const nextExhausted =
+      status === 402
+        ? true
+        : quotaLeft !== null
+          ? quotaLeft < 1
+          : worldNewsQuotaState.exhausted;
     worldNewsQuotaState = {
       quotaRequest: quotaRequest ?? worldNewsQuotaState.quotaRequest,
       quotaUsed: quotaUsed ?? worldNewsQuotaState.quotaUsed,
       quotaLeft: quotaLeft ?? (status === 402 ? 0 : worldNewsQuotaState.quotaLeft),
-      exhausted:
-        status === 402
-          ? true
-          : quotaLeft !== null
-            ? quotaLeft < 1
-            : worldNewsQuotaState.exhausted,
+      exhausted: nextExhausted,
+      // The first 402 starts the cooldown clock; later 402s do not extend it.
+      exhaustedAt:
+        nextExhausted && !worldNewsQuotaState.exhausted
+          ? Date.now()
+          : worldNewsQuotaState.exhaustedAt,
       updatedAt: new Date().toISOString(),
     };
+    if (!nextExhausted) {
+      worldNewsQuotaState.exhaustedAt = null;
+    }
   }
 }
 
@@ -950,7 +999,7 @@ async function fetchWorldNewsSearch(options: WorldNewsSearchOptions = {}): Promi
   }
 
   if (
-    worldNewsQuotaState.exhausted ||
+    isWorldNewsQuotaExhausted(now) ||
     (worldNewsQuotaState.quotaLeft !== null && worldNewsQuotaState.quotaLeft < 2)
   ) {
     return {
@@ -1078,7 +1127,7 @@ async function fetchWorldNewsSearch(options: WorldNewsSearchOptions = {}): Promi
       });
 
     const cachedAt = new Date().toISOString();
-    worldNewsSearchCache.set(cacheKey, {
+    setCappedCacheEntry(worldNewsSearchCache, cacheKey, {
       items: mappedItems,
       cachedAt,
       timestamp: Date.now(),
@@ -1105,7 +1154,7 @@ async function fetchWorldNewsSearch(options: WorldNewsSearchOptions = {}): Promi
 
 function canUseWorldNewsExtract(): boolean {
   if (!resolveWorldNewsApiKey()) return false;
-  if (worldNewsQuotaState.exhausted) return false;
+  if (isWorldNewsQuotaExhausted()) return false;
   if (worldNewsQuotaState.quotaLeft !== null && worldNewsQuotaState.quotaLeft < 5) return false;
   return true;
 }
@@ -1165,6 +1214,38 @@ async function extractArticleWithWorldNews(
     console.warn('[WorldNews Extract] Error:', sanitizeApiKeyLeak(String(err), apiKey));
     return { ok: false };
   }
+}
+
+// Successful /extract-news fallbacks are cached briefly: re-scraping the
+// same paywalled URL must not repeat both the origin fetch and the extract
+// fetch every time. The cache never bypasses the quota gate — callers check
+// canUseWorldNewsExtract() before consulting it.
+const WORLD_NEWS_EXTRACT_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_WORLD_NEWS_EXTRACT_CACHE_ENTRIES = 64;
+type WorldNewsExtractResult = Awaited<ReturnType<typeof extractArticleWithWorldNews>>;
+const worldNewsExtractCache = new Map<
+  string,
+  { result: WorldNewsExtractResult; timestamp: number }
+>();
+
+function getCachedWorldNewsExtract(cacheKey: string): WorldNewsExtractResult | null {
+  const entry = worldNewsExtractCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp >= WORLD_NEWS_EXTRACT_CACHE_TTL_MS) {
+    worldNewsExtractCache.delete(cacheKey);
+    return null;
+  }
+  return entry.result;
+}
+
+function setCachedWorldNewsExtract(cacheKey: string, result: WorldNewsExtractResult): void {
+  if (!result.ok || !result.text) return;
+  setCappedCacheEntry(
+    worldNewsExtractCache,
+    cacheKey,
+    { result, timestamp: Date.now() },
+    MAX_WORLD_NEWS_EXTRACT_CACHE_ENTRIES
+  );
 }
 
 const MEDIASTACK_BASE_URL = 'https://api.mediastack.com/v1/news';
@@ -1449,7 +1530,7 @@ export async function fetchMediastackNews(options: {
       });
 
     const cachedAt = new Date().toISOString();
-    mediastackSearchCache.set(cacheKey, {
+    setCappedCacheEntry(mediastackSearchCache, cacheKey, {
       items: mappedItems,
       cachedAt,
       timestamp: Date.now(),
@@ -1880,7 +1961,7 @@ export async function fetchGdeltCoverageContext(options: {
         },
       };
 
-      gdeltContextCache.set(cacheKey, {
+      setCappedCacheEntry(gdeltContextCache, cacheKey, {
         result: built,
         timestamp: Date.now(),
       });
@@ -2215,10 +2296,16 @@ export async function handleScrapingRequest(
             console.log(
               `[Scraper] HTTP ${response.status} on ${safeLogUrl} — attempting World News /extract-news fallback`
             );
-            const wnExtract = await extractFn(targetUrl, {
-              fetchImpl: deps?.fetchImpl,
-              lookupImpl: deps?.lookupImpl,
-            });
+            let wnExtract = getCachedWorldNewsExtract(cacheKey);
+            if (!wnExtract) {
+              wnExtract = await extractFn(targetUrl, {
+                fetchImpl: deps?.fetchImpl,
+                lookupImpl: deps?.lookupImpl,
+              });
+              if (wnExtract.ok && wnExtract.text && wnExtract.text.length >= 200) {
+                setCachedWorldNewsExtract(cacheKey, wnExtract);
+              }
+            }
             if (wnExtract.ok && wnExtract.text && wnExtract.text.length >= 200) {
               const wnParagraphs = wnExtract.text.split(/\n\s*\n/).filter(Boolean);
               const wnPublisher = wnExtract.publisher || parsedTarget.hostname.replace(/^www\./, '');
@@ -2563,10 +2650,16 @@ export async function handleScrapingRequest(
         console.log(
           `[Scraper] Local extraction < 200 chars (${content.length}) — trying World News /extract-news fallback`
         );
-        const wnExtract = await extractArticleWithWorldNews(targetUrl, {
-          fetchImpl: deps?.fetchImpl,
-          lookupImpl: deps?.lookupImpl,
-        });
+        let wnExtract = getCachedWorldNewsExtract(cacheKey);
+        if (!wnExtract) {
+          wnExtract = await extractArticleWithWorldNews(targetUrl, {
+            fetchImpl: deps?.fetchImpl,
+            lookupImpl: deps?.lookupImpl,
+          });
+          if (wnExtract.ok && wnExtract.text) {
+            setCachedWorldNewsExtract(cacheKey, wnExtract);
+          }
+        }
         if (
           wnExtract.ok &&
           wnExtract.text &&

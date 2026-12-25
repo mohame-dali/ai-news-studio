@@ -74,6 +74,68 @@ export function isAllowedMediaProxyHost(hostname: string): boolean {
   return isAllowedArchiveMediaHost(clean);
 }
 
+const MEDIA_PROXY_MAX_BYTES = 40 * 1024 * 1024;
+
+/** SVG is rejected by /api/media/proxy with 415 — never return it from search. */
+export function isSvgMediaUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  const clean = rawUrl.split('?')[0].split('#')[0].trim().toLowerCase();
+  return clean.endsWith('.svg') || clean.endsWith('.svgz');
+}
+
+export function isSvgMimeType(mimeType: unknown): boolean {
+  if (typeof mimeType !== 'string' || !mimeType) return false;
+  return mimeType.toLowerCase().split(';')[0].trim().startsWith('image/svg');
+}
+
+/**
+ * Write an already-fetched (safeFetch, byte-capped) body to the client in
+ * 64 KiB chunks, enforcing the byte cap on the bytes actually sent.
+ * safeFetch.ts still buffers the upstream body (SafeFetchResponse.body is a
+ * Buffer); true end-to-end streaming would need a streaming safeFetch API,
+ * which is outside this change. This removes the single res.end(body) write
+ * and guarantees no more than maxBytes is ever sent.
+ */
+function streamBufferedBodyToResponse(
+  res: ServerResponse,
+  body: Buffer,
+  maxBytes: number
+): boolean {
+  if (body.byteLength > maxBytes) return false;
+  let offset = 0;
+  while (offset < body.byteLength) {
+    const chunk = body.subarray(offset, Math.min(body.byteLength, offset + 64 * 1024));
+    offset += chunk.byteLength;
+    res.write(chunk);
+  }
+  res.end();
+  return true;
+}
+
+/** Atomic sync write: temp file (wx, 0600) + rename, temp removed on failure. */
+function writeFileAtomicSync(
+  targetPath: string,
+  data: Buffer | string,
+  encoding: BufferEncoding = 'utf8'
+): void {
+  const tmpPath = `${targetPath}.${crypto.randomUUID()}.tmp`;
+  try {
+    if (typeof data === 'string') {
+      fs.writeFileSync(tmpPath, data, { encoding, flag: 'wx', mode: 0o600 });
+    } else {
+      fs.writeFileSync(tmpPath, data, { flag: 'wx', mode: 0o600 });
+    }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure for a temp file that may not exist
+    }
+    throw err;
+  }
+}
+
 export const DEFAULT_PIXABAY_MEDIA_HOSTS = [
   'cdn.pixabay.com',
   'pixabay.com',
@@ -852,6 +914,15 @@ export function mapWikimediaPageToMediaItem(
   if (!info || !info.url) return null;
 
   const cleanUrl = String(info.url).split('?')[0].toLowerCase();
+  // SVG is rejected by /api/media/proxy (415): never surface it as a result,
+  // whether it arrives via the file extension, the MIME type, or the title.
+  if (
+    isSvgMediaUrl(info.url) ||
+    isSvgMimeType(typeof info.mime === 'string' ? info.mime : undefined) ||
+    (typeof page.title === 'string' && page.title.toLowerCase().endsWith('.svg'))
+  ) {
+    return null;
+  }
   const isSupported =
     cleanUrl.endsWith('.jpg') ||
     cleanUrl.endsWith('.jpeg') ||
@@ -976,7 +1047,8 @@ export async function searchWikimediaServer(
 
   const items: NormalizedMediaItem[] = pages
     .map((page: any) => mapWikimediaPageToMediaItem(page, retrievedAt, { commercialSafeOnly }))
-    .filter((item): item is NormalizedMediaItem => Boolean(item));
+    .filter((item): item is NormalizedMediaItem => Boolean(item))
+    .filter((item) => !isSvgMediaUrl(item.url) && !isSvgMediaUrl(item.thumbnail || ''));
 
   setCachedProviderResults(cacheKey, items);
   return { ok: true, items };
@@ -1173,7 +1245,9 @@ export async function searchWikimediaVideosServer(
 
   const retrievedAt = new Date().toISOString();
   const data = (await wikiRes.json()) as { query?: { pages?: Record<string, any> } };
-  const items = parseWikimediaVideosPayload(data, retrievedAt, { commercialSafeOnly });
+  const items = parseWikimediaVideosPayload(data, retrievedAt, { commercialSafeOnly }).filter(
+    (item) => !isSvgMediaUrl(item.url) && !isSvgMediaUrl(item.thumbnail || '')
+  );
 
   setCachedProviderResults(cacheKey, items);
   return { ok: true, items };
@@ -2327,6 +2401,8 @@ export function parsePixabayImagesPayload(
   for (const hit of data?.hits || []) {
     const rawUrl = hit.largeImageURL || hit.webformatURL;
     if (!isAllowedPixabayAssetUrl(rawUrl, allowedHosts)) continue;
+    // Pixabay vector/SVG assets are rejected by /api/media/proxy (415).
+    if (hit.type === 'vector/svg' || hit.type === 'vector' || isSvgMediaUrl(rawUrl)) continue;
 
     const width = typeof hit.imageWidth === 'number' ? hit.imageWidth : hit.webformatWidth;
     const height = typeof hit.imageHeight === 'number' ? hit.imageHeight : hit.webformatHeight;
@@ -2342,11 +2418,12 @@ export function parsePixabayImagesPayload(
       : [];
     const title = rawTagStr || 'Photographie Pixabay';
     const pixCategory =
-      hit.type === 'illustration' || hit.type === 'vector/svg' || hit.type === 'vector'
-        ? 'explanatory_illustration'
-        : 'thematic_stock';
+      hit.type === 'illustration' ? 'explanatory_illustration' : 'thematic_stock';
     const rawThumb = hit.previewURL || hit.webformatURL;
-    const thumbnail = isAllowedPixabayAssetUrl(rawThumb, allowedHosts) ? rawThumb : rawUrl;
+    const thumbnail =
+      isAllowedPixabayAssetUrl(rawThumb, allowedHosts) && !isSvgMediaUrl(rawThumb)
+        ? rawThumb
+        : rawUrl;
     const sourceUrl =
       typeof hit.pageURL === 'string' && /^https?:\/\//i.test(hit.pageURL)
         ? hit.pageURL
@@ -3068,7 +3145,7 @@ export async function handleMediaRequest(
         allowedPorts: [443],
         allowedHosts: proxyAllowedHosts,
         maxRedirects: 5,
-        maxBytes: 40 * 1024 * 1024,
+        maxBytes: MEDIA_PROXY_MAX_BYTES,
         timeoutMs: 25_000,
         perHopTimeoutMs: 10_000,
         ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
@@ -3105,6 +3182,10 @@ export async function handleMediaRequest(
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
       res.setHeader('Cache-Control', 'public, max-age=3600');
+      if (upstream.body.byteLength > MEDIA_PROXY_MAX_BYTES) {
+        sendJsonError(res, 502, 'Média distant trop volumineux.');
+        return true;
+      }
       res.setHeader('Content-Length', String(upstream.body.byteLength));
       const contentRange = upstream.headers.get('content-range');
       if (contentRange) {
@@ -3114,7 +3195,12 @@ export async function handleMediaRequest(
       if (acceptRanges) {
         res.setHeader('Accept-Ranges', acceptRanges);
       }
-      res.end(upstream.body);
+      if (!streamBufferedBodyToResponse(res, upstream.body, MEDIA_PROXY_MAX_BYTES)) {
+        // Headers were set above but not yet sent; drop the stale length
+        // before sending the JSON error body.
+        res.removeHeader('Content-Length');
+        sendJsonError(res, 502, 'Média distant trop volumineux.');
+      }
       return true;
     } catch (err) {
       if (err instanceof SafeFetchError) {
@@ -4229,9 +4315,14 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
 
     let sidecarJson: Record<string, unknown>;
     try {
-      sidecarJson = JSON.parse(
-        fs.readFileSync(sidecarEntry.realPath, 'utf8')
-      ) as Record<string, unknown>;
+      // Enforce the cap on the bytes actually read, not only on the earlier
+      // stat() — a file grown between stat() and read() is caught here.
+      const sidecarBytes = fs.readFileSync(sidecarEntry.realPath);
+      if (sidecarBytes.byteLength > MAX_CACHED_SIDECAR_READ_BYTES) {
+        sendCachedMediaError(res, 413, 'Fichier sidecar IA trop volumineux.');
+        return;
+      }
+      sidecarJson = JSON.parse(sidecarBytes.toString('utf8')) as Record<string, unknown>;
     } catch {
       sendCachedMediaError(res, 409, 'Métadonnées sidecar IA illisibles ou corrompues.');
       return;
@@ -4246,6 +4337,11 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
       imageBytes = fs.readFileSync(imageEntry.realPath);
     } catch {
       sendCachedMediaError(res, 404, 'Sidecar ou image générée introuvable.');
+      return;
+    }
+    // Same TOCTOU guard as above: cap the bytes actually read.
+    if (imageBytes.byteLength > MAX_CACHED_MEDIA_READ_BYTES) {
+      sendCachedMediaError(res, 413, 'Image générée trop volumineuse pour vérification.');
       return;
     }
     const actualSha = crypto.createHash('sha256').update(imageBytes).digest('hex').toLowerCase();
@@ -4297,7 +4393,33 @@ export function serveCachedMediaFile(rawName: string, res: ServerResponse): void
   res.setHeader('Content-Length', String(imageEntry.stat.size));
   res.setHeader('Cache-Control', 'public, max-age=86400');
 
+  // Re-check size just before streaming (the stat() above may be stale).
+  // Content-Length was already set above: drop it before any JSON error.
+  try {
+    if (fs.statSync(imageEntry.realPath).size > MAX_CACHED_MEDIA_READ_BYTES) {
+      res.removeHeader('Content-Length');
+      sendCachedMediaError(res, 413, 'Image générée trop volumineuse.');
+      return;
+    }
+  } catch {
+    res.removeHeader('Content-Length');
+    sendCachedMediaError(res, 404, 'Image générée introuvable.');
+    return;
+  }
   const stream = fs.createReadStream(imageEntry.realPath);
+  let streamedBytes = 0;
+  stream.on('data', (chunk: Buffer | string) => {
+    streamedBytes += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+    if (streamedBytes > MAX_CACHED_MEDIA_READ_BYTES) {
+      stream.destroy();
+      if (!res.headersSent) {
+        res.removeHeader('Content-Length');
+        sendCachedMediaError(res, 413, 'Image générée trop volumineuse.');
+      } else {
+        res.destroy();
+      }
+    }
+  });
   stream.on('error', () => {
     if (!res.headersSent) {
       sendCachedMediaError(res, 500, 'Erreur de lecture du média en cache.');
@@ -4976,7 +5098,6 @@ function saveCachedAiImageBuffer(params: {
     throw new Error('Chemin de stockage média non autorisé.');
   }
   const imageSha256 = crypto.createHash('sha256').update(params.bytes).digest('hex').toLowerCase();
-  fs.writeFileSync(resolved, params.bytes);
 
   const publicUrl = `/api/media/cached/${safeFilename}`;
   const sidecarUrl = `/api/media/cached/${safeFilename}.meta.json`;
@@ -5004,7 +5125,11 @@ function saveCachedAiImageBuffer(params: {
     documentaryCertificationAllowed: false,
     createdAt: new Date().toISOString(),
   };
-  fs.writeFileSync(`${resolved}.meta.json`, JSON.stringify(sidecarPayload, null, 2), 'utf8');
+  // Sidecar first (temp file + rename), then the image (temp file + rename):
+  // a crash before the image rename leaves at most a sidecar pointing at a
+  // not-yet-visible image (404), never a visible image without provenance.
+  writeFileAtomicSync(`${resolved}.meta.json`, JSON.stringify(sidecarPayload, null, 2), 'utf8');
+  writeFileAtomicSync(resolved, params.bytes);
 
   return {
     safeFilename,
