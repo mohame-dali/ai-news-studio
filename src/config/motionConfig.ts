@@ -24,6 +24,9 @@ export const motionConfig = {
     Sobre: { pop: false, colourHighlight: false },
     "Mouvement réduit": { pop: false, colourHighlight: true },
   },
+  // Limites de sous-titres globales : valeurs de repli UNIQUEMENT.
+  // La source de vérité est le `subtitle` de chaque preset éditorial
+  // (voir resolveSubtitleLimits) : les valeurs par preset priment toujours.
   maxSubtitleLines: 2,
   maxSubtitleCharactersPerLine: 30,
   logoMaxWidthSafeAreaRatio: 0.25,
@@ -574,6 +577,37 @@ export function getEditorialStyleTokens(
   preset?: EditorialStylePresetId | string | null
 ): EditorialStyleTokens {
   return editorialStylePresets[resolveEditorialStylePresetId(preset)];
+}
+
+export interface SubtitleLimits {
+  maxLines: number;
+  maxCharsPerLine: number;
+}
+
+/**
+ * Limites de sous-titres : source unique de vérité.
+ * Les valeurs du `subtitle` du preset éditorial priment toujours ; les
+ * valeurs globales (motionConfig.maxSubtitleLines /
+ * motionConfig.maxSubtitleCharactersPerLine) ne servent que de repli si un
+ * preset ne définit pas de valeur finie. Ne pas lire les globales
+ * directement dans le rendu : passer par ce résolveur.
+ */
+export function resolveSubtitleLimits(
+  preset?: EditorialStylePresetId | string | null
+): SubtitleLimits {
+  const tokens = getEditorialStyleTokens(preset);
+  const presetLines = tokens.subtitle.maxLines;
+  const presetChars = tokens.subtitle.maxCharsPerLine;
+  return {
+    maxLines:
+      typeof presetLines === "number" && Number.isFinite(presetLines) && presetLines > 0
+        ? Math.floor(presetLines)
+        : motionConfig.maxSubtitleLines,
+    maxCharsPerLine:
+      typeof presetChars === "number" && Number.isFinite(presetChars) && presetChars > 0
+        ? Math.floor(presetChars)
+        : motionConfig.maxSubtitleCharactersPerLine,
+  };
 }
 
 export function getDefaultTtsVoice(kokoroActive = false): string {

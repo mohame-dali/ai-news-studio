@@ -19,6 +19,7 @@ import {
   summarizeEditionExportBlockers,
 } from "@/lib/exportBlockers";
 import { fr } from "@/lib/i18n";
+import { getCaptionContrastWarning } from "@/lib/captionContrast";
 import {
   DEFAULT_EDITOR_PREVIEW_TOGGLES,
   getSafeZoneRect,
@@ -236,6 +237,17 @@ export const PreviewOutput: React.FC<Props> = ({
     [config?.player]
   );
 
+  // Avertissement de contraste des sous-titres (WCAG AA 4,5:1) :
+  // informatif uniquement, jamais un blocage d'export. Le style actif
+  // vient de la configuration du lecteur (repli : preset par défaut).
+  const captionContrastWarning = useMemo(
+    () =>
+      getCaptionContrastWarning(
+        (playerConfig as { stylePreset?: string | null } | undefined)?.stylePreset ?? null
+      ),
+    [playerConfig]
+  );
+
   return (
     <div className="sticky top-4 flex flex-col items-center w-full max-w-[480px] mx-auto">
       {error && !updating && !loading ? (
@@ -410,6 +422,15 @@ export const PreviewOutput: React.FC<Props> = ({
         />
       )}
 
+      {captionContrastWarning && (
+        <Alert
+          type="warning"
+          showIcon
+          className="mt-2 text-xs w-full"
+          title="Contraste des sous-titres à vérifier"
+          description={<div className="mt-1 text-[11px]">{captionContrastWarning}</div>}
+        />
+      )}
       {(downloadOpen || hasOpenedDownload) && (
         <Suspense
           fallback={

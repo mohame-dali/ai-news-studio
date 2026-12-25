@@ -3,6 +3,7 @@ import {
   getSafeZoneRect,
   motionConfig,
   resolveEditorialStylePresetId,
+  resolveSubtitleLimits,
   type EditorialStylePresetId,
   type MotionPreset,
   type SafeZoneRect,
@@ -119,6 +120,12 @@ export function drawKineticSubtitles(
 
   const tokens = getEditorialStyleTokens(stylePreset);
   const sub = tokens.subtitle;
+  // Limites de sous-titres : source unique de vérité = preset éditorial
+  // (resolveSubtitleLimits), jamais les globales de motionConfig et jamais
+  // un plancher arbitraire. Avant ce correctif, les deux chemins ci-dessous
+  // autorisaient jusqu'à 6 lignes (Math.max(sub.maxLines, 6)) alors que
+  // chaque preset déclare maxLines: 2 (5 pour e24-modern).
+  const subtitleLimits = resolveSubtitleLimits(stylePreset);
   const backgroundColor = options.backgroundColor ?? sub.backgroundColor;
   const textColor = options.textColor ?? sub.textColor;
   const highlightColor = options.highlightColor ?? sub.highlightColor;
@@ -376,7 +383,7 @@ export function drawKineticSubtitles(
       if (
         (fitsSubtitleBand || isLastScale) &&
         (allLines.length <= sub.maxLines || totalH <= maxSafeBoxHeight) &&
-        allLines.length <= Math.max(sub.maxLines, 6)
+        allLines.length <= subtitleLimits.maxLines
       ) {
         break;
       }
@@ -388,7 +395,7 @@ export function drawKineticSubtitles(
       sub.maxLines,
       Math.floor((maxSafeBoxHeight + lineGap) / Math.max(1, pillH + lineGap))
     );
-    const maxDisplayLines = Math.min(Math.max(sub.maxLines, 6), maxFitLinesByHeight);
+    const maxDisplayLines = Math.min(subtitleLimits.maxLines, maxFitLinesByHeight);
     let visibleLines = allLines;
     let wordOffsetBeforeWindow = 0;
 
@@ -590,7 +597,7 @@ export function drawKineticSubtitles(
     if (
       (fitsSubtitleBand || isLastScale) &&
       (allLines.length <= sub.maxLines || totalH <= maxSafeBoxHeight) &&
-      allLines.length <= Math.max(sub.maxLines, 6)
+      allLines.length <= subtitleLimits.maxLines
     ) {
       break;
     }
@@ -602,7 +609,7 @@ export function drawKineticSubtitles(
     sub.maxLines,
     Math.floor((maxSafeBoxHeight - padY * 2) / Math.max(1, lineHeight))
   );
-  const maxDisplayLines = Math.min(Math.max(sub.maxLines, 6), maxFitLinesByHeight);
+  const maxDisplayLines = Math.min(subtitleLimits.maxLines, maxFitLinesByHeight);
   let visibleLines = allLines;
   let wordOffsetBeforeWindow = 0;
 
