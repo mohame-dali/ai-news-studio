@@ -77,6 +77,10 @@ export interface BroadcastCraftReport {
     /** P5 — Plans dont le débit TTS mesuré dépasse 150 mots/min. */
     rushedBeatsCount: number;
     maxMeasuredWpm?: number;
+    /** P7 — Un plan répète l'accroche mot pour mot. */
+    repeatedHookBeat: boolean;
+    /** P7 — La conclusion ne reprend aucun mot porteur de l'accroche. */
+    missingHookCallback: boolean;
   };
   directives: BroadcastCraftDirective[];
 }
@@ -232,6 +236,37 @@ function normalizeForPhraseMatch(text: string): string {
     .replace(/[\u00A0\u202F]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** P7 — Mots grammaticaux français exclus de la comparaison accroche / conclusion. */
+const FRENCH_CONTENT_STOPWORDS = new Set([
+  "le", "la", "les", "de", "des", "du", "un", "une", "et", "est", "dans",
+  "pour", "que", "qui", "ce", "cet", "cette", "ces", "il", "ils", "elle",
+  "elles", "nous", "vous", "avec", "sur", "par", "au", "aux", "en", "ne",
+  "pas", "plus", "moins", "être", "avoir", "faire", "comme", "mais", "donc",
+  "car", "ou", "si", "son", "sa", "ses", "mon", "ma", "mes", "ton", "ta",
+  "tes", "notre", "votre", "leur", "leurs", "y", "à", "a", "ont", "sont",
+  "cest", "estce", "quand", "comment", "pourquoi", "où", "tout", "tous",
+  "toute", "toutes", "très", "aussi", "alors", "après", "avant", "chez",
+  "sans", "entre", "encore", "déjà", "ici", "là", "merci",
+]);
+
+/**
+ * P7 — Mots porteurs d'un texte (≥ 3 lettres, accents repliés, mots
+ * grammaticaux exclus) : servent à vérifier que la conclusion rappelle
+ * l'accroche au lieu de partir ailleurs.
+ */
+function contentWords(text: string): Set<string> {
+  const folded = text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "");
+  const words = folded.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const out = new Set<string>();
+  for (const w of words) {
+    if (w.length >= 3 && !FRENCH_CONTENT_STOPWORDS.has(w)) out.add(w);
+  }
+  return out;
 }
 
 export function splitFrenchBroadcastSentences(text: string): string[] {
@@ -486,6 +521,28 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     bannedOutroHits.length > 0 ||
     WEAK_OUTRO_PATTERNS.some((rx) => rx.test(closingSource));
 
+  // P7 — Verrouillage accroche / conclusion (avertissements, jamais de blocage).
+  const normalizedHookSentence = normalizeForPhraseMatch(hookFirstSentence);
+  let repeatedHookBeat = false;
+  for (const slot of cleanedSlots.slice(1)) {
+    const normalizedSlot = normalizeForPhraseMatch(slot);
+    const slotFirstSentence = splitFrenchBroadcastSentences(slot)[0] ?? slot;
+    if (
+      normalizedOpening.length > 0 &&
+      (normalizedSlot === normalizedOpening ||
+        normalizeForPhraseMatch(slotFirstSentence) === normalizedHookSentence)
+    ) {
+      repeatedHookBeat = true;
+      break;
+    }
+  }
+  const hookContent = contentWords(hookSource);
+  const closingContent = contentWords(closingSource);
+  let missingHookCallback = false;
+  if (hookContent.size > 0 && closingContent.size > 0) {
+    missingHookCallback = ![...hookContent].some((w) => closingContent.has(w));
+  }
+
   const directives: BroadcastCraftDirective[] = [];
 
   if (bannedIntroHits.length > 0) {
@@ -582,6 +639,22 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     });
   }
 
+  if (repeatedHookBeat) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: "Un plan répète l'accroche mot pour mot : reformulez-le ou coupez-le, la répétition fait décrocher le spectateur.",
+    });
+  }
+
+  if (missingHookCallback) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `La conclusion ne reprend aucun mot porteur de l'accroche (« ${hookFirstSentence} ») : rappelez la question de départ pour boucler le récit.`,
+    });
+  }
+
   if (weakOutroDetected) {
     directives.push({
       category: "realisation",
@@ -624,6 +697,8 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
       weakOutroDetected,
       rushedBeatsCount,
       ...(maxMeasuredWpm > 0 ? { maxMeasuredWpm: Math.round(maxMeasuredWpm * 10) / 10 } : {}),
+      repeatedHookBeat,
+      missingHookCallback,
     },
     directives,
   };

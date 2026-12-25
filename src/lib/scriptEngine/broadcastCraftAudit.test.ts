@@ -103,3 +103,52 @@ describe("P5 — débit TTS mesuré", () => {
     assert.equal(report.directing.maxMeasuredWpm, undefined);
   });
 });
+
+describe("P7 — verrouillage SEO et rappel de l'accroche", () => {
+  const HOOK = "Pourquoi le prix du pain augmente-t-il ?";
+  const BODY = "Les ménages paient leur facture chaque mois.";
+
+  it("signale un plan qui répète l'accroche mot pour mot", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: [HOOK, BODY, HOOK],
+      hookText: HOOK,
+      closingText: "Le prix du pain restera donc sous surveillance.",
+    });
+    assert.equal(report.directing.repeatedHookBeat, true);
+    assert.ok(
+      report.directives.some((d) => d.message.includes("mot pour mot")),
+      "aucun avertissement de répétition émis"
+    );
+  });
+
+  it("ne signale rien quand aucun plan ne répète l'accroche", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: [HOOK, BODY, "Le prix du pain restera donc sous surveillance."],
+      hookText: HOOK,
+      closingText: "Le prix du pain restera donc sous surveillance.",
+    });
+    assert.equal(report.directing.repeatedHookBeat, false);
+  });
+
+  it("signale une conclusion sans aucun mot porteur de l'accroche", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: [HOOK, BODY],
+      hookText: HOOK,
+      closingText: "Merci d'avoir regardé cette vidéo, à demain.",
+    });
+    assert.equal(report.directing.missingHookCallback, true);
+    assert.ok(
+      report.directives.some((d) => d.message.includes("aucun mot porteur")),
+      "aucun avertissement de rappel émis"
+    );
+  });
+
+  it("ne signale rien quand la conclusion reprend un mot de l'accroche", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: [HOOK, BODY],
+      hookText: HOOK,
+      closingText: "Le prix du pain restera donc sous surveillance.",
+    });
+    assert.equal(report.directing.missingHookCallback, false);
+  });
+});

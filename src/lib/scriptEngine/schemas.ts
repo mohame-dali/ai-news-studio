@@ -57,6 +57,8 @@ export const pass2ScriptSchema = z.object({
   selectedHookIndex: z.number().int().min(0).max(2),
   beats: z.array(pass2BeatSchema),
   closingSynthesis: z.string(),
+  /** P7 — Expression de recherche TikTok (optionnelle, rétro-compatible). */
+  searchKeyword: z.string().optional(),
 });
 
 /**

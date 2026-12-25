@@ -30,6 +30,8 @@ export interface BroadcastScriptResult {
     };
   }>;
   closingSynthesis: string;
+  /** P7 — Expression de recherche TikTok (optionnelle, rétro-compatible). */
+  searchKeyword?: string;
 }
 
 export async function generatePass2BroadcastScript(params: {
@@ -37,6 +39,8 @@ export async function generatePass2BroadcastScript(params: {
   ledger: FactLedgerResult;
   formatMode?: HybridEditorialFormatMode;
   stylePreset?: string;
+  /** P7 — Expression de recherche TikTok exacte à verrouiller dans l'ouverture. */
+  searchKeyword?: string;
   signal?: AbortSignal;
 }): Promise<BroadcastScriptResult> {
   const ledgerJson = JSON.stringify(params.ledger.claims, null, 2);
@@ -55,7 +59,11 @@ Règles strictes :
 - Zéro invention de faits, de chiffres, de dates ou d'acteurs absents du ledger.
 - Respecte la typographie française (« … », espace insécable avant : ; ! ?).
 - Fournis 3 variantes d'accroche (hook) distinctes (pattern_interrupt, tension_or_stakes, concrete_number_or_fact) et sélectionne la meilleure.
-- Chaque séquence (beat) doit comporter un onScreenHook (<= 6 mots, complémentaire sans répéter le texte parlé à l'identique), un spokenText (une seule idée claire par phrase), et un visualCue entièrement découplé (sans mots de format de broadcast comme vidéo/podcast).
+- Chaque séquence (beat) doit comporter un onScreenHook (<= 6 mots, complémentaire sans répéter le texte parlé à l'identique), un spokenText (une seule idée claire par phrase), et un visualCue entièrement découplé (sans mots de format de broadcast comme vidéo/podcast).${
+    params.searchKeyword?.trim()
+      ? `\n- Mot-clé de recherche (SEO TikTok) : « ${params.searchKeyword.trim().slice(0, 80)} » — la première phrase du script doit contenir exactement cette expression, sans la modifier ni la traduire.`
+      : ""
+  }
 ${BROADCAST_WRITING_CORE_RULES}
 ${voxInstructions}
 
@@ -106,5 +114,10 @@ Renvoie un objet JSON conforme au schéma.`;
         : undefined,
     })),
     closingSynthesis: String(data.closingSynthesis || ""),
+    ...(typeof data.searchKeyword === "string" && data.searchKeyword.trim()
+      ? { searchKeyword: data.searchKeyword.trim().slice(0, 80) }
+      : params.searchKeyword?.trim()
+        ? { searchKeyword: params.searchKeyword.trim().slice(0, 80) }
+        : {}),
   };
 }
