@@ -59,8 +59,8 @@ export interface TtsSpeechData {
   alignment?: SegmentAudioAlignment;
   mimeType: string;
   voice: string;
-  providerUsed?: "kokoro" | "msedge-tts";
-  engineUsed?: "edge" | "kokoro";
+  providerUsed?: "kokoro" | "msedge-tts" | "piper";
+  engineUsed?: "edge" | "kokoro" | "piper";
   fallbackUsed?: boolean;
   fallbackReason?: string;
   edgeCircuitOpen?: boolean;
@@ -103,7 +103,7 @@ export interface TtsVoiceOption {
   name: string;
   label?: string;
   gender: "Female" | "Male";
-  provider: "msedge-tts" | "kokoro";
+  provider: "msedge-tts" | "kokoro" | "piper";
   langCode?: string;
   available: boolean;
 }
@@ -157,6 +157,9 @@ export interface KokoroCircuitSummary {
 export async function fetchAvailableTtsVoices(): Promise<{
   voices: TtsVoiceOption[];
   allVoices: TtsVoiceOption[];
+  piperAvailable?: boolean;
+  piperConfigured?: boolean;
+  piperVoice?: string | null;
   kokoroAvailable: boolean;
   kokoroConfigured?: boolean;
   kokoroCircuit?: KokoroCircuitSummary | null;
@@ -169,6 +172,9 @@ export async function fetchAvailableTtsVoices(): Promise<{
     const payload = (await response.json()) as {
       voices?: TtsVoiceOption[];
       allVoices?: TtsVoiceOption[];
+      piperAvailable?: boolean;
+      piperConfigured?: boolean;
+      piperVoice?: string | null;
       kokoroAvailable?: boolean;
       kokoroConfigured?: boolean;
       kokoroCircuit?: KokoroCircuitSummary | null;
@@ -178,6 +184,9 @@ export async function fetchAvailableTtsVoices(): Promise<{
     return {
       voices,
       allVoices,
+      piperAvailable: Boolean(payload.piperAvailable),
+      piperConfigured: Boolean(payload.piperConfigured),
+      piperVoice: payload.piperVoice ?? null,
       kokoroAvailable: Boolean(payload.kokoroAvailable),
       kokoroConfigured:
         typeof payload.kokoroConfigured === "boolean"
@@ -557,7 +566,11 @@ export async function fetchEdgeTts(
         providerUsed: data.providerUsed,
         engineUsed:
           data.engineUsed ||
-          (data.providerUsed === "kokoro" ? "kokoro" : "edge"),
+          (data.providerUsed === "kokoro"
+            ? "kokoro"
+            : data.providerUsed === "piper"
+              ? "piper"
+              : "edge"),
         fallbackUsed: Boolean(data.fallbackUsed),
         fallbackReason: data.fallbackReason,
         edgeCircuitOpen: Boolean(data.edgeCircuitOpen),

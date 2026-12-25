@@ -11,6 +11,7 @@ import {
   probeKokoroAvailability,
   resolveKokoroConfiguredUrl,
 } from './ttsHandler.ts';
+import { probePiperAvailability } from './piperTts.ts';
 
 function resolveFfprobeExecutable(ffmpegPath: string): string {
   if (!ffmpegPath || ffmpegPath === 'ffmpeg') return 'ffprobe';
@@ -125,6 +126,7 @@ export async function handleHealthRequest(
       return true;
     }
 
+    const piper = probePiperAvailability();
     const kokoroConfigured =
       kokoro.mode !== 'none' ||
       Boolean(resolveKokoroConfiguredUrl() || process.env.KOKORO_PYTHON_PATH?.trim());
@@ -145,8 +147,12 @@ export async function handleHealthRequest(
           ffprobeAvailable,
         },
         tts: {
-          defaultProvider: 'msedge-tts',
+          defaultProvider: piper.configured ? 'piper' : 'msedge-tts',
           edgeCircuitOpen: edgeCircuit.isOpen,
+          piperConfigured: piper.configured,
+          piperAvailable: piper.available,
+          piperVoice: piper.voiceId,
+          ...(piper.reason ? { piperReason: piper.reason } : {}),
           kokoroConfigured,
           kokoroMode: kokoro.mode,
           kokoroAvailable: Boolean(kokoro.available),
@@ -260,6 +266,16 @@ export async function handleHealthRequest(
           edgeTts: {
             configured: true,
             status: edgeCircuit.isOpen ? 'unavailable' : 'not_tested',
+          },
+          piper: {
+            configured: piper.configured,
+            status: !piper.configured
+              ? 'disabled'
+              : piper.available
+                ? 'available'
+                : 'unavailable',
+            ...(piper.voiceId ? { voice: piper.voiceId } : {}),
+            ...(piper.reason ? { reason: piper.reason } : {}),
           },
           kokoro: {
             configured: kokoroConfigured,

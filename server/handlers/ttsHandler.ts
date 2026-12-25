@@ -14,6 +14,15 @@ import type {
 } from '../../src/types/index.ts';
 import { loadEnvFiles } from '../env.ts';
 import {
+  PiperTtsError,
+  getPiperEnvConfig,
+  getPiperModelVoiceId,
+  probePiperAvailability,
+  synthesizeWithPiperWav,
+  type PiperRunnerFn,
+  type PiperSpawnFn,
+} from './piperTts.ts';
+import {
   BadJsonBodyError,
   PayloadTooLargeError,
   enforcePerIpRateLimit,
@@ -42,7 +51,7 @@ export interface TtsVoiceOption {
   name: string;
   label: string;
   gender: 'Female' | 'Male';
-  provider: 'msedge-tts' | 'kokoro';
+  provider: 'msedge-tts' | 'kokoro' | 'piper';
   langCode?: string;
   available: boolean;
 }
@@ -55,8 +64,8 @@ export interface TtsCacheEntry {
   alignment?: SegmentAudioAlignment;
   mimeType: string;
   voice: string;
-  providerUsed: 'msedge-tts' | 'kokoro';
-  engineUsed?: 'edge' | 'kokoro';
+  providerUsed: 'msedge-tts' | 'kokoro' | 'piper';
+  engineUsed?: 'edge' | 'kokoro' | 'piper';
   fallbackUsed?: boolean;
   fallbackReason?: string;
   edgeCircuitOpen?: boolean;
@@ -368,7 +377,49 @@ if __name__ == "__main__":
     main()
 `.trim();
 
+const TTS_CACHE_MAX_ENTRIES = 150;
+const TTS_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const ttsCache = new Map<string, TtsCacheEntry>();
+const ttsCacheEntryBytes = new Map<string, number>();
+let ttsCacheTotalBytes = 0;
+
+function estimateTtsCacheEntryBytes(entry: TtsCacheEntry): number {
+  return Buffer.byteLength(entry.audioBase64 || '', 'utf8') + 1024;
+}
+
+function setTtsCacheEntry(key: string, entry: TtsCacheEntry): void {
+  const prevBytes = ttsCacheEntryBytes.get(key) ?? 0;
+  if (prevBytes > 0) {
+    ttsCacheTotalBytes -= prevBytes;
+    ttsCache.delete(key);
+    ttsCacheEntryBytes.delete(key);
+  }
+  const entryBytes = estimateTtsCacheEntryBytes(entry);
+  if (entryBytes > TTS_CACHE_MAX_BYTES) {
+    return;
+  }
+  while (
+    ttsCache.size >= TTS_CACHE_MAX_ENTRIES ||
+    (ttsCache.size > 0 && ttsCacheTotalBytes + entryBytes > TTS_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (!oldestKey) break;
+    ttsCacheTotalBytes -= ttsCacheEntryBytes.get(oldestKey) ?? 0;
+    ttsCache.delete(oldestKey);
+    ttsCacheEntryBytes.delete(oldestKey);
+  }
+  ttsCache.set(key, entry);
+  ttsCacheEntryBytes.set(key, entryBytes);
+  ttsCacheTotalBytes += entryBytes;
+}
+
+export function getTtsCacheStats(): { entries: number; totalBytes: number; maxBytes: number } {
+  return {
+    entries: ttsCache.size,
+    totalBytes: ttsCacheTotalBytes,
+    maxBytes: TTS_CACHE_MAX_BYTES,
+  };
+}
 
 export const EDGE_TTS_COOLDOWN_MS = 60_000;
 export const EDGE_TTS_MAX_CONCURRENCY = 2;
@@ -461,6 +512,8 @@ async function runWithKokoroMutex<T>(fn: () => Promise<T>): Promise<T> {
 
 export function resetTtsCacheForTesting(): void {
   ttsCache.clear();
+  ttsCacheEntryBytes.clear();
+  ttsCacheTotalBytes = 0;
 }
 
 export function resetEdgeTtsCircuitForTesting(): void {
@@ -2306,6 +2359,10 @@ export async function synthesizeSpeechServer(options: {
   fetchImpl?: typeof fetch;
   pythonRunner?: (pythonPath: string, text: string, voice: string) => Promise<Buffer>;
   edgeSynthesizer?: (cleanText: string, voice: string) => Promise<TtsCacheEntry>;
+  piperRunner?: PiperRunnerFn;
+  piperSpawnImpl?: PiperSpawnFn;
+  piperTimeoutMs?: number;
+  piperEnv?: NodeJS.ProcessEnv;
   nowFn?: () => number;
   edgeTimeoutMs?: number;
   edgeRetryDelayMs?: number;
@@ -2316,9 +2373,14 @@ export async function synthesizeSpeechServer(options: {
   const cleanText = cleanTextForTts(options.text || '');
   const rawVoice = (options.voice || '').trim();
   const useKokoro = isKokoroVoiceId(rawVoice);
+  const piperConfig = getPiperEnvConfig(options.piperEnv);
+  const usePiper = Boolean(piperConfig.modelPath && !useKokoro);
+  const piperVoiceId = piperConfig.modelPath ? getPiperModelVoiceId(piperConfig.modelPath) : null;
   const canonicalVoice = useKokoro
     ? normalizeKokoroVoiceId(rawVoice)
-    : normalizeEdgeVoiceId(rawVoice);
+    : usePiper && piperVoiceId
+      ? piperVoiceId
+      : normalizeEdgeVoiceId(rawVoice);
 
   if (!cleanText) {
     return {
@@ -2331,14 +2393,14 @@ export async function synthesizeSpeechServer(options: {
         alignmentSource: 'estimated',
         words: [],
       },
-      mimeType: useKokoro ? 'audio/wav' : 'audio/mp3',
+      mimeType: useKokoro || usePiper ? 'audio/wav' : 'audio/mp3',
       voice: canonicalVoice,
-      providerUsed: useKokoro ? 'kokoro' : 'msedge-tts',
-      engineUsed: useKokoro ? 'kokoro' : 'edge',
+      providerUsed: useKokoro ? 'kokoro' : usePiper ? 'piper' : 'msedge-tts',
+      engineUsed: useKokoro ? 'kokoro' : usePiper ? 'piper' : 'edge',
     };
   }
 
-  const cacheKey = `${canonicalVoice}:${cleanText}`;
+  const cacheKey = usePiper ? `piper:${canonicalVoice}:${cleanText}` : `${canonicalVoice}:${cleanText}`;
   const cached = ttsCache.get(cacheKey);
   if (cached) {
     return { ...cached, fromCache: true };
@@ -2386,7 +2448,41 @@ export async function synthesizeSpeechServer(options: {
 
   let resultPayload: TtsCacheEntry;
   let shouldCache = true;
-  if (useKokoro) {
+  if (usePiper && piperConfig.modelPath) {
+    // Do NOT silently fall back to cloud Edge TTS when PIPER_MODEL is pinned.
+    // CLI Piper emits no word boundaries (`rawBoundaries: []`), so estimated timings
+    // drive captions and Vox highlighterSweep synchronization.
+    const { wavBuffer, voiceId } = await synthesizeWithPiperWav({
+      text: cleanText,
+      modelPath: piperConfig.modelPath,
+      pythonPath: piperConfig.pythonPath,
+      timeoutMs: options.piperTimeoutMs,
+      spawnImpl: options.piperSpawnImpl,
+      runner: options.piperRunner,
+    });
+    const parsedDuration = parseWavDurationSeconds(wavBuffer);
+    const durationSec =
+      parsedDuration > 0
+        ? parsedDuration
+        : Math.max(0.5, Math.round((wavBuffer.length / 44100) * 100) / 100);
+    const estimated = validateAndNormalizeWordAlignment({
+      rawBoundaries: [],
+      cleanText,
+      audioDuration: durationSec,
+    });
+    resultPayload = {
+      audioBase64: `data:audio/wav;base64,${wavBuffer.toString('base64')}`,
+      durationSec: estimated.alignment.audioDuration,
+      words: estimated.words,
+      wordTimings: estimated.wordTimings,
+      alignment: estimated.alignment,
+      mimeType: 'audio/wav',
+      voice: voiceId,
+      providerUsed: 'piper',
+      engineUsed: 'piper',
+      fallbackUsed: false,
+    };
+  } else if (useKokoro) {
     try {
       resultPayload = await synthesizeWithKokoro(cleanText, canonicalVoice, {
         fetchImpl: options.fetchImpl,
@@ -2514,11 +2610,7 @@ export async function synthesizeSpeechServer(options: {
   }
 
   if (shouldCache) {
-    if (ttsCache.size > 150) {
-      const firstKey = ttsCache.keys().next().value;
-      if (firstKey) ttsCache.delete(firstKey);
-    }
-    ttsCache.set(cacheKey, resultPayload);
+    setTtsCacheEntry(cacheKey, resultPayload);
   }
 
   return resultPayload;
@@ -2536,18 +2628,21 @@ export async function handleTtsRequest(
       return true;
     }
     const kokoro = await probeKokoroAvailability();
+    const piper = probePiperAvailability();
     const edgeCircuit = getEdgeTtsCircuitStatus();
     const kokoroCircuit = getKokoroCircuitStatus();
-    const degraded = edgeCircuit.isOpen && (!kokoro.available || kokoroCircuit.isOpen);
+    const degraded =
+      !piper.available && edgeCircuit.isOpen && (!kokoro.available || kokoroCircuit.isOpen);
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(
       JSON.stringify({
         status: degraded ? 'degraded' : 'ok',
         degraded,
-        provider: 'msedge-tts',
-        defaultVoice: DEFAULT_EDGE_VOICE,
+        provider: piper.configured ? 'piper' : 'msedge-tts',
+        defaultVoice: piper.configured && piper.voiceId ? piper.voiceId : DEFAULT_EDGE_VOICE,
         kokoro,
+        piper,
         edgeCircuit: {
           open: edgeCircuit.isOpen,
           remainingMs: edgeCircuit.remainingMs,
@@ -2571,20 +2666,46 @@ export async function handleTtsRequest(
       return true;
     }
     const kokoro = await probeKokoroAvailability();
+    const piper = probePiperAvailability();
     const kokoroCircuit = getKokoroCircuitStatus();
     const kokoroReady = kokoro.available && !kokoroCircuit.isOpen;
     const kokoroOption: TtsVoiceOption = {
       ...KOKORO_VOICE_OPTION,
       available: kokoroReady,
     };
-    const voices = kokoroReady ? [...EDGE_VOICES, kokoroOption] : [...EDGE_VOICES];
+    const piperOption: TtsVoiceOption | null =
+      piper.configured && piper.voiceId
+        ? {
+            id: piper.voiceId,
+            name: `Piper (${piper.voiceId})`,
+            label: `Piper Local — ${piper.voiceId}`,
+            gender: 'Female',
+            provider: 'piper',
+            langCode: 'fr',
+            available: piper.available,
+          }
+        : null;
+    const voices = [
+      ...(piperOption && piperOption.available ? [piperOption] : []),
+      ...EDGE_VOICES,
+      ...(kokoroReady ? [kokoroOption] : []),
+    ];
+    const allVoices = [
+      ...(piperOption ? [piperOption] : []),
+      ...EDGE_VOICES,
+      kokoroOption,
+    ];
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(
       JSON.stringify({
-        defaultVoice: DEFAULT_EDGE_VOICE,
+        defaultVoice: piperOption && piperOption.available ? piperOption.id : DEFAULT_EDGE_VOICE,
         voices,
-        allVoices: [...EDGE_VOICES, kokoroOption],
+        allVoices,
+        piperAvailable: piper.available,
+        piperConfigured: piper.configured,
+        piperVoice: piper.voiceId,
+        piperReason: piper.reason ?? null,
         kokoroAvailable: kokoroReady,
         kokoroConfigured: kokoro.available,
         kokoroMode: kokoro.mode,
@@ -2643,6 +2764,18 @@ export async function handleTtsRequest(
     } catch (err: unknown) {
       if (err instanceof PayloadTooLargeError || err instanceof BadJsonBodyError) {
         sendJsonError(res, err.statusCode, err.message);
+        return true;
+      }
+      if (err instanceof PiperTtsError) {
+        res.statusCode = err.statusCode;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: err.code,
+            error: err.message,
+          })
+        );
         return true;
       }
       if (err instanceof TtsInvalidAudioError) {
