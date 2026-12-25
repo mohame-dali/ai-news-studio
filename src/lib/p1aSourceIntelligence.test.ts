@@ -25,8 +25,17 @@ import {
 const originalFetch = globalThis.fetch;
 const savedWorldNewsKey = process.env.WORLD_NEWS_API_KEY;
 
-function makeServer(cwd: string): Promise<{ server: http.Server; baseUrl: string }> {
-  const server = createAppServer({ distDir: path.join(cwd, "dist"), cwd });
+const publicDnsLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+
+function makeServer(
+  cwd: string,
+  opts?: { fetchImpl?: typeof fetch }
+): Promise<{ server: http.Server; baseUrl: string }> {
+  const server = createAppServer({
+    distDir: path.join(cwd, "dist"),
+    cwd,
+    ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl, lookupImpl: publicDnsLookup } : {}),
+  });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
@@ -56,7 +65,7 @@ describe("P1-A Source Depth, Source Independence & French Editorial Intelligence
     await fs.promises.mkdir(path.join(tmpDir, "dist"), { recursive: true });
     delete process.env.WORLD_NEWS_API_KEY;
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (urlStr.startsWith("http://127.0.0.1:")) {
         return originalFetch(input, init);
@@ -87,7 +96,7 @@ describe("P1-A Source Depth, Source Independence & French Editorial Intelligence
       return new Response("Not Found", { status: 404 });
     }) as typeof fetch;
 
-    const { server, baseUrl } = await makeServer(tmpDir);
+    const { server, baseUrl } = await makeServer(tmpDir, { fetchImpl: mockFetch });
     try {
       const res403 = await originalFetch(
         `${baseUrl}/api/scrape-url?url=${encodeURIComponent("https://example.com/abonnes-403")}`
@@ -287,7 +296,7 @@ describe("P1-A Source Depth, Source Independence & French Editorial Intelligence
       return new Response("Not Found", { status: 404 });
     };
 
-    const { server, baseUrl } = await makeServer(tmpDir);
+    const { server, baseUrl } = await makeServer(tmpDir, { fetchImpl: upstreamMockFetch as typeof fetch });
     try {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;

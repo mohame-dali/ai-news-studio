@@ -554,6 +554,10 @@ function inferMediaSource(media: MediaAssetType): string {
         return "NASA";
       case "pexels":
         return "Pexels";
+      case "internet_archive":
+        return "Internet Archive";
+      case "eu_av_portal":
+        return "Commission européenne (AV Portal)";
       case "dvids":
         return "DVIDS (U.S. DoD)";
       case "generated":
@@ -562,6 +566,10 @@ function inferMediaSource(media: MediaAssetType): string {
   }
   if (url.includes("nasa.gov")) return "NASA";
   if (url.includes("pexels.com")) return "Pexels";
+  if (url.includes("archive.org")) return "Internet Archive";
+  if (url.includes("audiovisual.ec.europa.eu") || url.includes("data.europa.eu")) {
+    return "Commission européenne (AV Portal)";
+  }
   if (url.includes("dvidshub.net")) return "DVIDS (U.S. DoD)";
   if (url.includes("wikimedia")) return "Wikimedia Commons";
   if (url.includes("openverse")) return "Openverse";

@@ -4,6 +4,7 @@ import {
   CheckCircleOutlined,
   DownloadOutlined,
   DownOutlined,
+  ExclamationCircleOutlined,
   ExperimentOutlined,
   FileProtectOutlined,
   FileTextOutlined,
@@ -374,10 +375,11 @@ export const DownloadModal: FC<Props> = ({
     [tabs, edition?.broadcastStyle]
   );
 
-  const buildCompleteBackupRecord = (): GenerationRecord => {
+  const buildCompleteBackupRecord = useCallback((): GenerationRecord => {
     const existing = generationId ? getGeneration(generationId) : null;
     const nowIso = new Date().toISOString();
-    const resolvedId = generationId || existing?.id || config?.projectId || `proj-${Date.now()}`;
+    const fallbackId = config?.projectId || "proj-local";
+    const resolvedId = generationId || existing?.id || fallbackId;
     return {
       id: resolvedId,
       projectId: existing?.projectId || config?.projectId || resolvedId,
@@ -394,11 +396,11 @@ export const DownloadModal: FC<Props> = ({
       editorialStatus,
       originalArticle: existing?.originalArticle || tabs[0]?.originalArticle,
     };
-  };
+  }, [generationId, config?.projectId, config.config, tabs, edition, processedManuscripts, editorialStatus]);
 
   const backupWarnings = useMemo(
     () => evaluateBackupComplianceWarnings(buildCompleteBackupRecord()),
-    [tabs, config?.config, edition, generationId, editorialStatus]
+    [buildCompleteBackupRecord]
   );
 
   const downloadAsJsonProject = (title: string) => {
@@ -863,7 +865,8 @@ export const DownloadModal: FC<Props> = ({
       const executionCheck = validateExportExecution({
         tabs: revalidatedTabs,
         exportType: values.exportType,
-        hasUnvalidatedRights: !freshMediaRights.canExport,
+        // Warn-only mode: keep editorial approval enforcement, surface rights gaps as warnings.
+        hasUnvalidatedRights: false,
         mediaRightsReason: freshMediaRights.blockingReasons[0],
         productionContext: config?.config,
       });
@@ -1631,6 +1634,28 @@ export const DownloadModal: FC<Props> = ({
         </section>
       )}
 
+      {blockerSummary.hasMediaRightsWarnings && (
+        <Alert
+          type="warning"
+          showIcon
+          className="mb-3 text-xs"
+          data-testid="media-rights-warning-banner"
+          title={`Export autorisé avec avertissement — ${blockerSummary.mediaRightsWarnings.length} média(x) à vérifier`}
+          description={
+            <div className="space-y-1 mt-1">
+              <div>
+                Les clips ci-dessous ne bloquent pas l&apos;export, mais vérifiez leurs droits avant publication publique.
+              </div>
+              <ul className="mb-0 pl-4 list-disc space-y-0.5 text-[11px]">
+                {blockerSummary.mediaRightsWarnings.slice(0, 5).map((w) => (
+                  <li key={w.id}>{w.message}</li>
+                ))}
+              </ul>
+            </div>
+          }
+        />
+      )}
+
       <Form
         id="download-export-form"
         form={downloadForm}
@@ -1638,7 +1663,7 @@ export const DownloadModal: FC<Props> = ({
         layout="vertical"
         initialValues={{
           title: defaultExportFilename,
-          exportType: isApproved && !hasUnvalidatedRights ? "Vertical" : "Projet AI News Studio",
+          exportType: isApproved ? "Vertical" : "Projet AI News Studio",
           logo: true,
           audio: true,
           voice: true,
@@ -1669,8 +1694,7 @@ export const DownloadModal: FC<Props> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {certifiedVideoTypes.map((t) => {
                   const isBlockedByApproval = !isApproved;
-                  const isBlockedByRights = hasUnvalidatedRights;
-                  const isExportRestricted = isBlockedByApproval || isBlockedByRights;
+                  const isExportRestricted = isBlockedByApproval;
                   return (
                     <Radio
                       key={t.name}
@@ -1681,12 +1705,12 @@ export const DownloadModal: FC<Props> = ({
                       <div className="w-full min-w-0">
                         <div className="font-semibold text-xs">{t.label}</div>
                         <div className="text-[11px] text-gray-500 leading-snug">{t.description}</div>
-                        {isBlockedByRights && (
-                          <div className="text-[10px] text-red-600 font-semibold mt-0.5 flex items-center gap-1">
-                            <LockOutlined /> Licence média non certifiée
+                        {hasUnvalidatedRights && !isBlockedByApproval && (
+                          <div className="text-[10px] text-amber-700 dark:text-amber-400 font-medium mt-0.5 flex items-center gap-1">
+                            <ExclamationCircleOutlined /> Droits à vérifier (export autorisé)
                           </div>
                         )}
-                        {isBlockedByApproval && !isBlockedByRights && (
+                        {isBlockedByApproval && (
                           <div className="text-[10px] text-orange-600 mt-0.5 flex items-center gap-1">
                             <LockOutlined /> {fr.editorial.approvalRequired}
                           </div>

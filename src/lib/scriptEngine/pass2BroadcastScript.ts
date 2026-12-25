@@ -6,6 +6,7 @@ import { requestOllamaJsonGenerate } from "@/services/ollamaClient";
 import { pass2ScriptSchema, toOllamaFormatSchema } from "./schemas";
 import type { FactLedgerResult } from "./pass1FactLedger";
 import type { HybridEditorialFormatMode } from "@/types";
+import { BROADCAST_WRITING_CORE_RULES } from "./newsroomStyleRules";
 
 export interface BroadcastScriptResult {
   hooks: Array<{ variant: "pattern_interrupt" | "tension_or_stakes" | "concrete_number_or_fact"; text: string }>;
@@ -52,9 +53,10 @@ Règles spécifiques au format Vox Explainer (${params.stylePreset}) :
 À partir UNIQUEMENT du grand livre de faits (ledger) certifié ci-dessous, rédige un script vidéo broadcast percutant.
 Règles strictes :
 - Zéro invention de faits, de chiffres, de dates ou d'acteurs absents du ledger.
-- Rédige en français parlé, naturel, rythmé, respectant la typographie française (« … », espace insécable avant : ; ! ?).
+- Respecte la typographie française (« … », espace insécable avant : ; ! ?).
 - Fournis 3 variantes d'accroche (hook) distinctes (pattern_interrupt, tension_or_stakes, concrete_number_or_fact) et sélectionne la meilleure.
 - Chaque séquence (beat) doit comporter un onScreenHook (<= 6 mots, complémentaire sans répéter le texte parlé à l'identique), un spokenText (une seule idée claire par phrase), et un visualCue entièrement découplé (sans mots de format de broadcast comme vidéo/podcast).
+${BROADCAST_WRITING_CORE_RULES}
 ${voxInstructions}
 
 Ledger de faits certifiés :

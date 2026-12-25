@@ -53,23 +53,78 @@ function parseBoolEnv(raw: string | undefined, defaultValue: boolean): boolean {
   return defaultValue;
 }
 
+export const SCRIPT_ENGINE_OVERRIDES_STORAGE_KEY = "ainews.scriptEngine.overrides.v1";
+
+export function readScriptEngineFlagOverrides(): Partial<ScriptEngineFlags> {
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
+      return {};
+    }
+    const raw = window.localStorage.getItem(SCRIPT_ENGINE_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Partial<ScriptEngineFlags> = {};
+    if (typeof parsed.enableRichnessDiagnostics === "boolean") {
+      out.enableRichnessDiagnostics = parsed.enableRichnessDiagnostics;
+    }
+    if (typeof parsed.enablePass3bPolish === "boolean") {
+      out.enablePass3bPolish = parsed.enablePass3bPolish;
+    }
+    if (typeof parsed.enableWikipediaContextEnrichment === "boolean") {
+      out.enableWikipediaContextEnrichment = parsed.enableWikipediaContextEnrichment;
+    }
+    if (typeof parsed.enableLanguageToolCheck === "boolean") {
+      out.enableLanguageToolCheck = parsed.enableLanguageToolCheck;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveScriptEngineFlagOverrides(overrides: Partial<ScriptEngineFlags>): void {
+  try {
+    if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
+      return;
+    }
+    const current = readScriptEngineFlagOverrides();
+    const next: Partial<ScriptEngineFlags> = {
+      ...current,
+      ...overrides,
+    };
+    window.localStorage.setItem(SCRIPT_ENGINE_OVERRIDES_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota or privacy-mode errors gracefully
+  }
+}
+
 export function getScriptEngineFlags(overrides?: Partial<ScriptEngineFlags>): ScriptEngineFlags {
+  const stored = readScriptEngineFlagOverrides();
   return {
     enableRichnessDiagnostics:
       typeof overrides?.enableRichnessDiagnostics === "boolean"
         ? overrides.enableRichnessDiagnostics
-        : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_DIAGNOSTICS"), true),
+        : typeof stored.enableRichnessDiagnostics === "boolean"
+          ? stored.enableRichnessDiagnostics
+          : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_DIAGNOSTICS"), true),
     enablePass3bPolish:
       typeof overrides?.enablePass3bPolish === "boolean"
         ? overrides.enablePass3bPolish
-        : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_PASS3B_POLISH"), false),
+        : typeof stored.enablePass3bPolish === "boolean"
+          ? stored.enablePass3bPolish
+          : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_PASS3B_POLISH"), false),
     enableWikipediaContextEnrichment:
       typeof overrides?.enableWikipediaContextEnrichment === "boolean"
         ? overrides.enableWikipediaContextEnrichment
-        : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_WIKIPEDIA_CONTEXT"), false),
+        : typeof stored.enableWikipediaContextEnrichment === "boolean"
+          ? stored.enableWikipediaContextEnrichment
+          : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_WIKIPEDIA_CONTEXT"), false),
     enableLanguageToolCheck:
       typeof overrides?.enableLanguageToolCheck === "boolean"
         ? overrides.enableLanguageToolCheck
-        : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_LANGUAGETOOL"), false),
+        : typeof stored.enableLanguageToolCheck === "boolean"
+          ? stored.enableLanguageToolCheck
+          : parseBoolEnv(readSafeClientEnv("VITE_SCRIPT_ENGINE_LANGUAGETOOL"), false),
   };
 }

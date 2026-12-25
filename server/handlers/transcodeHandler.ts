@@ -736,6 +736,17 @@ export function buildDraftWatermarkFilter(
   };
 }
 
+export const SERVER_BROADCAST_FINISH_FILTERS: Record<string, string> = {
+  documentary_sober:
+    'eq=contrast=1.04:brightness=-0.01:saturation=0.94,vignette=PI/5,noise=alls=4:allf=t+u,unsharp=3:3:0.35:3:3:0.0',
+  archival_cinema:
+    'eq=contrast=1.08:brightness=-0.02:saturation=0.82,vignette=PI/4,noise=alls=7:allf=t+u,unsharp=3:3:0.25:3:3:0.0',
+  breaking_direct:
+    'eq=contrast=1.06:brightness=0.00:saturation=1.03,vignette=PI/6,unsharp=5:5:0.45:5:5:0.0',
+  explainer_clean:
+    'eq=contrast=1.02:brightness=0.00:saturation=1.00,unsharp=3:3:0.2:3:3:0.0',
+};
+
 export function buildMuxFfmpegArgs(params: {
   framePattern: string;
   audioPath: string;
@@ -751,6 +762,7 @@ export function buildMuxFfmpegArgs(params: {
   transitionCueTimestampsSec?: number[];
   draftMode?: boolean;
   draftWatermarkFilter?: string | null;
+  broadcastFinishPresetId?: string | null;
 }): string[] {
   const normalizedFramePattern = normalizeFfmpegPath(params.framePattern);
   const normalizedAudioPath = normalizeFfmpegPath(params.audioPath);
@@ -817,6 +829,17 @@ export function buildMuxFfmpegArgs(params: {
   const videoFilters: string[] = [];
   if (needsEvenScale) {
     videoFilters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+  }
+  const finishFilter =
+    params.broadcastFinishPresetId &&
+    Object.prototype.hasOwnProperty.call(
+      SERVER_BROADCAST_FINISH_FILTERS,
+      params.broadcastFinishPresetId
+    )
+      ? SERVER_BROADCAST_FINISH_FILTERS[params.broadcastFinishPresetId]
+      : null;
+  if (finishFilter && !params.draftMode) {
+    videoFilters.push(finishFilter);
   }
   if (params.draftWatermarkFilter && params.draftWatermarkFilter.trim()) {
     videoFilters.push(params.draftWatermarkFilter.trim());
@@ -1308,6 +1331,7 @@ export async function muxFrameSequenceToMp4(params: {
   musicStartOffsetSec?: number;
   transitionCueTimestampsSec?: number[];
   draftMode?: boolean;
+  broadcastFinishPresetId?: string | null;
   timeoutMs?: number;
   sigkillDelayMs?: number;
   abortSignal?: AbortSignal;
@@ -1367,6 +1391,7 @@ export async function muxFrameSequenceToMp4(params: {
     transitionCueTimestampsSec: params.transitionCueTimestampsSec,
     draftMode: params.draftMode,
     draftWatermarkFilter: draftWatermark?.filter ?? null,
+    broadcastFinishPresetId: params.broadcastFinishPresetId ?? null,
   });
 
   console.log(`[FFmpeg Frame Mux] Running: ${ffmpegPath} (${params.fps} FPS)`);

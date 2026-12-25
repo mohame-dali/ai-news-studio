@@ -71,8 +71,17 @@ for (const k of ENV_KEYS) {
   savedEnv[k] = process.env[k];
 }
 
-function makeServer(cwd: string): Promise<{ server: http.Server; baseUrl: string }> {
-  const server = createAppServer({ distDir: path.join(cwd, "dist"), cwd });
+const publicDnsLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+
+function makeServer(
+  cwd: string,
+  opts?: { fetchImpl?: typeof fetch }
+): Promise<{ server: http.Server; baseUrl: string }> {
+  const server = createAppServer({
+    distDir: path.join(cwd, "dist"),
+    cwd,
+    ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl, lookupImpl: publicDnsLookup } : {}),
+  });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
@@ -229,7 +238,7 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
     const gdeltCalls: Array<{ url: string; at: number }> = [];
     let shouldDegrade = false;
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (urlStr.startsWith("http://127.0.0.1:")) {
         return originalFetch(input, init);
@@ -258,7 +267,7 @@ describe("P3 GDELT Context, Local Kokoro/ComfyUI Engines & Retention Controls", 
       return new Response("Not found", { status: 404 });
     }) as typeof fetch;
 
-    const { server, baseUrl } = await makeServer(tmpDir);
+    const { server, baseUrl } = await makeServer(tmpDir, { fetchImpl: mockFetch });
     try {
       // 1a. Initial query hits GDELT DOC 2.0
       const res1 = await originalFetch(

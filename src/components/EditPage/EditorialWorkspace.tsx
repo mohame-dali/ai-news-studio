@@ -69,8 +69,10 @@ import {
 import { formatDynamicSlotLabel } from "@/lib/editorialRules";
 import {
   buildSlotsFromSegments,
+  buildVisualSequenceFromSegments,
   evaluateScriptRichness,
 } from "@/lib/scriptEngine/scriptRichnessAdapter";
+import { auditBroadcastCraft } from "@/lib/scriptEngine/broadcastCraftAudit";
 import { createScriptSnapshot } from "@/lib/scriptFingerprint";
 import {
   evaluateScriptGenerationReadiness,
@@ -250,7 +252,10 @@ export const EditorialWorkspace: FC<Props> = ({
 
   const currentStatus: EditorialStatus = tab.editorialStatus || "under_review";
   const source: ArticleSourceData | undefined = tab.originalArticle;
-  const segments: SegmentType[] = tab.manuscript?.segments || [];
+  const segments: SegmentType[] = useMemo(
+    () => tab.manuscript?.segments ?? [],
+    [tab.manuscript?.segments]
+  );
   const hasValidScript = hasValidStoryScript(tab);
   const storyTitle = tab.manuscript?.meta?.title || "Article sans titre";
   const catMeta = tab.category ? CATEGORY_META[tab.category] : undefined;
@@ -329,13 +334,25 @@ export const EditorialWorkspace: FC<Props> = ({
   }, [tab]);
 
   const scriptRichnessSummary = useMemo(() => {
-    if (tab.sourceMetadata?.scriptRichness) {
-      return tab.sourceMetadata.scriptRichness;
+    const base = tab.sourceMetadata?.scriptRichness;
+    if (base) {
+      if (base.broadcastCraft || segments.length === 0) {
+        return base;
+      }
+      const spokenSlots = Object.values(buildSlotsFromSegments(segments));
+      return {
+        ...base,
+        broadcastCraft: auditBroadcastCraft({
+          spokenSlots,
+          visualSequence: buildVisualSequenceFromSegments(segments),
+        }),
+      };
     }
-    const segs = tab.manuscript?.segments;
-    if (!segs || segs.length === 0) return undefined;
-    return evaluateScriptRichness(buildSlotsFromSegments(segs));
-  }, [tab.sourceMetadata?.scriptRichness, tab.manuscript?.segments]);
+    if (segments.length === 0) return undefined;
+    return evaluateScriptRichness(buildSlotsFromSegments(segments), {
+      visualSequence: buildVisualSequenceFromSegments(segments),
+    });
+  }, [tab.sourceMetadata, segments]);
 
   const scrollToSegmentControl = (segmentIndex: number) => {
     if (typeof document === "undefined") return;
@@ -1363,6 +1380,106 @@ export const EditorialWorkspace: FC<Props> = ({
                         <li key={`sr-lint-${idx}`}>{issue.message}</li>
                       ))}
                     </ul>
+                  )}
+                  {scriptRichnessSummary.broadcastCraft && (
+                    <div
+                      data-testid="broadcast-craft-panel"
+                      className="pt-2 mt-1 border-t border-emerald-100 dark:border-emerald-900/40 space-y-1.5"
+                    >
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                        Diagnostic éditorial, humain &amp; réalisation
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-gray-200/80 dark:divide-gray-700/80 border border-gray-200/80 dark:border-gray-700/80 rounded bg-white/90 dark:bg-gray-900/40 text-[10px]">
+                        <div className="px-2 py-1.5">
+                          <div className="text-gray-500 dark:text-gray-400">Phrases ≤ 20 mots</div>
+                          <div
+                            className={`font-semibold tabular-nums ${
+                              scriptRichnessSummary.broadcastCraft.oralWriting.totalSentences > 0 &&
+                              scriptRichnessSummary.broadcastCraft.oralWriting.shortSentenceRatio < 0.65
+                                ? "text-amber-700 dark:text-amber-400"
+                                : "text-gray-800 dark:text-gray-100"
+                            }`}
+                          >
+                            {Math.round(
+                              scriptRichnessSummary.broadcastCraft.oralWriting.shortSentenceRatio * 100
+                            )}{" "}
+                            % (moy. {scriptRichnessSummary.broadcastCraft.oralWriting.avgSentenceWords})
+                          </div>
+                        </div>
+                        <div className="px-2 py-1.5">
+                          <div className="text-gray-500 dark:text-gray-400">Accroche</div>
+                          <div
+                            className={`font-semibold tabular-nums ${
+                              scriptRichnessSummary.broadcastCraft.directing.hookTooSlow
+                                ? "text-amber-700 dark:text-amber-400"
+                                : "text-gray-800 dark:text-gray-100"
+                            }`}
+                          >
+                            ~{scriptRichnessSummary.broadcastCraft.directing.hookEstimatedSec} s (
+                            {scriptRichnessSummary.broadcastCraft.directing.hookWordCount} mots)
+                          </div>
+                        </div>
+                        <div className="px-2 py-1.5">
+                          <div className="text-gray-500 dark:text-gray-400">Voix passive</div>
+                          <div
+                            className={`font-semibold tabular-nums ${
+                              scriptRichnessSummary.broadcastCraft.oralWriting.passiveVoiceMatches.length > 0
+                                ? "text-amber-700 dark:text-amber-400"
+                                : "text-gray-800 dark:text-gray-100"
+                            }`}
+                          >
+                            {scriptRichnessSummary.broadcastCraft.oralWriting.passiveVoiceMatches.length}
+                          </div>
+                        </div>
+                        <div className="px-2 py-1.5">
+                          <div className="text-gray-500 dark:text-gray-400">Angle humain</div>
+                          <div
+                            className={`font-semibold ${
+                              scriptRichnessSummary.broadcastCraft.humanAngle.institutionalOnlyRisk
+                                ? "text-amber-700 dark:text-amber-400"
+                                : scriptRichnessSummary.broadcastCraft.humanAngle.hasConcreteHumanAnchor
+                                  ? "text-emerald-700 dark:text-emerald-400"
+                                  : "text-gray-600 dark:text-gray-300"
+                            }`}
+                          >
+                            {scriptRichnessSummary.broadcastCraft.humanAngle.hasConcreteHumanAnchor
+                              ? `Présent (${scriptRichnessSummary.broadcastCraft.humanAngle.matchedAnchors
+                                  .slice(0, 2)
+                                  .join(", ")})`
+                              : scriptRichnessSummary.broadcastCraft.humanAngle.institutionalOnlyRisk
+                                ? "Risque abstrait"
+                                : "Absent"}
+                          </div>
+                        </div>
+                      </div>
+                      {scriptRichnessSummary.broadcastCraft.directives.length > 0 ? (
+                        <ul className="mb-0 pl-0 list-none space-y-1 text-[10px]">
+                          {scriptRichnessSummary.broadcastCraft.directives.slice(0, 5).map((dir, idx) => (
+                            <li
+                              key={`bc-dir-${idx}`}
+                              className={`border-l-2 pl-2 py-0.5 ${
+                                dir.severity === "warning"
+                                  ? "border-amber-500 text-gray-800 dark:text-gray-200"
+                                  : "border-gray-300 dark:border-gray-600 text-gray-600 dark:text-gray-300"
+                              }`}
+                            >
+                              <span className="font-semibold uppercase mr-1 text-[9px] text-gray-500 dark:text-gray-400">
+                                {dir.category === "oralite"
+                                  ? "Oralité"
+                                  : dir.category === "humain"
+                                    ? "Humain"
+                                    : "Réalisation"}
+                              </span>
+                              {dir.message}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                          Structure orale, ancrage humain et rythme visuel conformes aux repères de base.
+                        </div>
+                      )}
+                    </div>
                   )}
                   {scriptRichnessSummary.backgroundContext && scriptRichnessSummary.backgroundContext.length > 0 && (
                     <div className="pt-1 border-t border-emerald-100 dark:border-emerald-900/40 text-[10px] text-gray-600 dark:text-gray-300">

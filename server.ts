@@ -5,6 +5,7 @@ import path from 'node:path';
 import { URL, pathToFileURL } from 'node:url';
 import { loadEnvFiles } from './server/env.ts';
 import { handleApiRequest } from './server/apiRouter.ts';
+import type { DnsLookupFn } from './server/safeFetch.ts';
 import { shutdownKokoroWorkerForTesting } from './server/handlers/ttsHandler.ts';
 import { ensureOllamaRunning } from './server/lib/ollamaProcessManager.ts';
 
@@ -34,6 +35,8 @@ const MIME_TYPES: Record<string, string> = {
 export interface AppServerOptions {
   distDir?: string;
   cwd?: string;
+  fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupFn;
 }
 
 function sendFileResponse(
@@ -86,7 +89,13 @@ export function createAppServer(options: AppServerOptions = {}): http.Server {
       res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
 
-      const handledApi = await handleApiRequest(req, res);
+      const handledApi = await handleApiRequest(
+        req,
+        res,
+        options.fetchImpl || options.lookupImpl
+          ? { fetchImpl: options.fetchImpl, lookupImpl: options.lookupImpl }
+          : undefined
+      );
       if (handledApi) return;
 
       const method = req.method || 'GET';

@@ -72,6 +72,7 @@ export const EditionTray: FC<Props> = ({
 }) => {
   const [ollamaHealth, setOllamaHealth] = useState<OllamaHealthStatus | null>(null);
   const [checkingOllama, setCheckingOllama] = useState(true);
+  const [todayDateFr] = useState(() => new Date().toLocaleDateString("fr-FR"));
 
   const refreshOllamaHealth = async () => {
     setCheckingOllama(true);
@@ -84,7 +85,15 @@ export const EditionTray: FC<Props> = ({
   };
 
   useEffect(() => {
-    void refreshOllamaHealth();
+    let active = true;
+    void checkOllamaHealth(2000).then((status) => {
+      if (!active) return;
+      setOllamaHealth(status);
+      setCheckingOllama(false);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const categorySummary = useMemo(() => {
@@ -183,7 +192,7 @@ export const EditionTray: FC<Props> = ({
           <Input.TextArea
             value={editionTitle}
             onChange={(e) => onEditionTitleChange(e.target.value)}
-            placeholder={`Édition du ${new Date().toLocaleDateString("fr-FR")}`}
+            placeholder={`Édition du ${todayDateFr}`}
             autoSize={{ minRows: 1, maxRows: 2 }}
             disabled={generating}
           />

@@ -13,13 +13,21 @@ import { handleYouTubeRequest } from './handlers/youtubeHandler.ts';
 import { handleFinanceRequest } from './handlers/financeHandler.ts';
 import { handleScriptContextRequest } from './handlers/scriptContextHandler.ts';
 
+import type { DnsLookupFn } from './safeFetch.ts';
+
+export interface ApiRouterDeps {
+  fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupFn;
+}
+
 /**
  * Shared Node HTTP API router used by both Vite dev middleware (`plugins/*`)
  * and the standalone production server (`server.ts`).
  */
 export async function handleApiRequest(
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  deps?: ApiRouterDeps
 ): Promise<boolean> {
   if (!req.url) return false;
   loadEnvFiles();
@@ -29,13 +37,18 @@ export async function handleApiRequest(
     return false;
   }
 
+  const networkDeps =
+    deps?.fetchImpl || deps?.lookupImpl
+      ? { fetchImpl: deps.fetchImpl, lookupImpl: deps.lookupImpl }
+      : undefined;
+
   if (await handleHealthRequest(req, res)) return true;
-  if (await handleNewsRequest(req, res)) return true;
-  if (await handleScrapingRequest(req, res)) return true;
+  if (await handleNewsRequest(req, res, networkDeps)) return true;
+  if (await handleScrapingRequest(req, res, networkDeps)) return true;
   if (await handleTtsRequest(req, res)) return true;
-  if (await handleMediaRequest(req, res)) return true;
+  if (await handleMediaRequest(req, res, networkDeps)) return true;
   if (await handleFinanceRequest(req, res)) return true;
-  if (await handleScriptContextRequest(req, res)) return true;
+  if (await handleScriptContextRequest(req, res, networkDeps)) return true;
   if (await handleExportAuthRequest(req, res)) return true;
   if (await handleTranscodeRequest(req, res)) return true;
   if (await handleOllamaProxyRequest(req, res)) return true;

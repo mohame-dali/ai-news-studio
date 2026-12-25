@@ -9,6 +9,7 @@ import {
   SaveOutlined,
   SettingOutlined,
   ShareAltOutlined,
+  SlidersOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
 import { Tab, useGlobalState } from "@/state/globalState";
@@ -28,6 +29,7 @@ import EditionStoryNav from "./EditionStoryNav";
 
 const LazyEditConfig = lazy(() => import("./EditConfig"));
 const LazyAddFetchedArticle = lazy(() => import("./AddFetchedArticle"));
+const LazyLocalEnginesSettingsModal = lazy(() => import("./LocalEnginesSettingsModal"));
 import {
   type StoragePersistenceState,
   type StoragePersistenceStatus,
@@ -115,6 +117,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   );
   const [openArticleModal, setOpenArticleModal] = useState(false);
   const [hasOpenedArticleModal, setHasOpenedArticleModal] = useState(false);
+  const [localSettingsOpen, setLocalSettingsOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [pendingExportReturn, setPendingExportReturn] = useState<{
     storyId?: string;
@@ -344,7 +347,49 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
     saveDebounceTimerRef.current = window.setTimeout(() => {
       flushPendingSave();
     }, 500);
-  }, [tabs, config?.config, generationId, setTabs, form]);
+  }, [tabs, config?.config, generationId, setTabs, form, message]);
+
+  // Editor keyboard shortcuts (strictly ignore typing inside editable controls)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isEditable =
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(target?.isContentEditable);
+
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        flushPendingSave();
+        message.success("Projet enregistré localement.");
+        return;
+      }
+
+      if (isEditable || !event.altKey) return;
+
+      if (event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        setLocalSettingsOpen((prev) => !prev);
+        return;
+      }
+
+      if (tabs.length <= 1) return;
+      if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        const delta = event.key === "ArrowRight" ? 1 : -1;
+        const activeIdx = selectedTabKey
+          ? Math.max(0, findTabIndexByTarget(tabs, selectedTabKey))
+          : 0;
+        const nextIdx = (activeIdx + delta + tabs.length) % tabs.length;
+        setCurrentTabIndex(nextIdx);
+        setSelectedTabKey(getTabStoryId(tabs[nextIdx], nextIdx));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tabs, selectedTabKey, setCurrentTabIndex, message]);
 
   // Keep AntD Form timing and approval fields in sync when PreviewOutput / DownloadModal update tabs
   useEffect(() => {
@@ -1387,11 +1432,22 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                 {fr.navigation.share}
               </Button>
             </Tooltip>
+            <Tooltip title="Moteurs locaux, options françaises et raccourcis clavier (Alt+S)">
+              <Button
+                icon={<SlidersOutlined />}
+                onClick={() => setLocalSettingsOpen(true)}
+                className="whitespace-nowrap shrink-0"
+                data-testid="open-local-engines-settings"
+              >
+                Moteurs locaux
+              </Button>
+            </Tooltip>
             <Tooltip title={editTheme ? fr.navigation.backToSegments : fr.navigation.themeConfig}>
               <Button
                 type={editTheme ? "primary" : "default"}
                 icon={<SettingOutlined />}
                 onClick={() => setEditTheme(!editTheme)}
+                className="whitespace-nowrap shrink-0"
               >
                 {editTheme ? fr.navigation.editingTheme : fr.navigation.themeConfig}
               </Button>
@@ -1680,6 +1736,14 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
             open={openArticleModal}
             setOpen={setOpenArticleModal}
             onChange={handleAddArticle}
+          />
+        </Suspense>
+      )}
+      {localSettingsOpen && (
+        <Suspense fallback={null}>
+          <LazyLocalEnginesSettingsModal
+            open={localSettingsOpen}
+            onClose={() => setLocalSettingsOpen(false)}
           />
         </Suspense>
       )}

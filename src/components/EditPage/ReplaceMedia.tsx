@@ -98,6 +98,8 @@ const PROVIDER_LABELS: Record<MediaProviderId, { label: string; color: string }>
   wikimedia: { label: "Wikimedia", color: "blue" },
   nasa: { label: "NASA", color: "volcano" },
   pexels: { label: "Pexels", color: "cyan" },
+  internet_archive: { label: "Archive.org", color: "gold" },
+  eu_av_portal: { label: "AV UE", color: "geekblue" },
   dvids: { label: "DVIDS (U.S. DoD)", color: "geekblue" },
   generated: { label: "Génération IA", color: "gold" },
 };
@@ -512,11 +514,21 @@ export const ReplaceMedia: React.FC<Props> = ({
           }));
         }
       } else if (effectiveProviderFilter === "wikimedia") {
-        const raw = await searchWikimediaMedia(cleanQuery, 12);
-        results =
-          mediaTypeFilter === "all"
-            ? raw
-            : raw.filter((item) => item.type === mediaTypeFilter);
+        if (mediaTypeFilter === "video") {
+          const res = await searchUnifiedMedia(cleanQuery, {
+            providers: ["wikimedia"],
+            type: "video",
+            limit: 12,
+          });
+          results = res.items;
+          mergeStatus(res.providers);
+        } else {
+          const raw = await searchWikimediaMedia(cleanQuery, 12);
+          results =
+            mediaTypeFilter === "all"
+              ? raw
+              : raw.filter((item) => item.type === mediaTypeFilter);
+        }
       } else if (effectiveProviderFilter === "nasa") {
         const res = await searchUnifiedMedia(cleanQuery, {
           providers: ["nasa"],
@@ -535,6 +547,24 @@ export const ReplaceMedia: React.FC<Props> = ({
           results = res.items;
           mergeStatus(res.providers);
         }
+      } else if (effectiveProviderFilter === "internet_archive") {
+        if (mediaTypeFilter !== "image") {
+          const res = await searchUnifiedMedia(cleanQuery, {
+            providers: ["internet_archive"],
+            type: "video",
+            limit: 12,
+          });
+          results = res.items;
+          mergeStatus(res.providers);
+        }
+      } else if (effectiveProviderFilter === "eu_av_portal") {
+        const res = await searchUnifiedMedia(cleanQuery, {
+          providers: ["eu_av_portal"],
+          type: mediaTypeFilter,
+          limit: 12,
+        });
+        results = res.items;
+        mergeStatus(res.providers);
       }
 
       setSearchResults(results);
@@ -1360,12 +1390,18 @@ export const ReplaceMedia: React.FC<Props> = ({
                     "europeana",
                     "openverse",
                     "wikimedia",
+                    "internet_archive",
                     "nasa",
+                    "eu_av_portal",
                     "pexels",
                   ] as Exclude<MediaProviderId, "generated" | "dvids">[]
                 ).map((prov) => {
                   const isAvailable =
-                    prov === "nasa" ? providerStatus.nasa !== false : Boolean(providerStatus[prov]);
+                    prov === "nasa" ||
+                    prov === "internet_archive" ||
+                    prov === "eu_av_portal"
+                      ? providerStatus[prov] !== false
+                      : Boolean(providerStatus[prov]);
                   return (
                     <Tag
                       key={prov}
@@ -1410,7 +1446,9 @@ export const ReplaceMedia: React.FC<Props> = ({
                   { label: "Europeana", value: "europeana" },
                   { label: "Openverse", value: "openverse" },
                   { label: "Wikimedia", value: "wikimedia" },
+                  { label: "Archive.org", value: "internet_archive" },
                   { label: "NASA", value: "nasa" },
+                  { label: "AV UE", value: "eu_av_portal" },
                   { label: "Pexels", value: "pexels" },
                   {
                     label: "DVIDS (bientôt)",
@@ -1460,14 +1498,16 @@ export const ReplaceMedia: React.FC<Props> = ({
 
             {providerFilter !== "all" &&
               providerFilter !== "dvids" &&
-              !(providerFilter === "nasa"
-                ? providerStatus.nasa !== false
+              !(providerFilter === "nasa" ||
+              providerFilter === "internet_archive" ||
+              providerFilter === "eu_av_portal"
+                ? providerStatus[providerFilter] !== false
                 : Boolean(providerStatus[providerFilter])) && (
                 <Alert
                   type="info"
                   showIcon
                   className="text-xs"
-                  title={`Clé serveur non configurée pour ${PROVIDER_LABELS[providerFilter].label}. Openverse, Wikimedia Commons et NASA restent immédiatement disponibles.`}
+                  title={`Clé serveur non configurée pour ${PROVIDER_LABELS[providerFilter].label}. Openverse, Wikimedia Commons, Internet Archive, NASA et le portail UE restent immédiatement disponibles.`}
                 />
               )}
 

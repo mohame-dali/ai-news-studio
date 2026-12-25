@@ -16,6 +16,7 @@ import {
 } from "@/scenes/vox/voxTokens";
 import { drawVoxDocumentCard, isHighlightSpanGrounded } from "@/scenes/vox/voxDocumentCard";
 import { drawVoxCutoutPhoto } from "@/scenes/vox/voxCutoutPhoto";
+import { drawVoxLowerThird } from "@/scenes/vox/voxLowerThird";
 import { renderFrameAtTime } from "@/scenes/renderFrameAtTime";
 import { createSceneGeometryCache } from "@/scenes/registry";
 import { getSocialSafeZoneGrid } from "@/scenes/renderSpec";
@@ -305,3 +306,50 @@ test("Vox Explainer Modes — 9:16 & 16:9 safe zones, P0-A cutout guard & render
     }
   }
 });
+
+test("Vox Explainer Modes — French lower-third safe-zone containment & localized disclosure badge", () => {
+  assert.equal(voxModernTokens.theme.disclosureBadge.text, "Vérifié & sourcé");
+
+  // Empty title returns invisible empty bounds
+  const emptyRec = createRecordingCtx();
+  const emptyBounds = drawVoxLowerThird({
+    ctx: emptyRec.ctx,
+    width: 1080,
+    height: 1920,
+    title: "   ",
+    progress: 0.5,
+    presetId: "vox_modern",
+  });
+  assert.equal(emptyBounds.visible, false);
+
+  for (const presetId of ["vox_classic", "vox_modern"] as const) {
+    for (const vp of [
+      { width: 1080, height: 1920, label: "9:16" },
+      { width: 1920, height: 1080, label: "16:9" },
+    ]) {
+      const grid = getSocialSafeZoneGrid(vp.width, vp.height);
+      const recA = createRecordingCtx();
+      const recB = createRecordingCtx();
+      const args = {
+        width: vp.width,
+        height: vp.height,
+        title: "Claire Martin",
+        subtitle: "Économiste — Observatoire des prix",
+        kicker: "Analyse",
+        progress: 0.45,
+        presetId,
+      };
+      const bA = drawVoxLowerThird({ ctx: recA.ctx, ...args });
+      const bB = drawVoxLowerThird({ ctx: recB.ctx, ...args });
+      assert.equal(bA.visible, true);
+      assert.ok(
+        bA.bottom <= grid.subtitleZone.top,
+        `Lower-third overlapped subtitleZone in ${presetId} ${vp.label}`
+      );
+      assert.deepEqual(bA, bB, `Non-deterministic lower-third bounds in ${presetId} ${vp.label}`);
+      assert.deepEqual(recA.ops, recB.ops, `Non-deterministic lower-third in ${presetId} ${vp.label}`);
+      assert.ok(recA.drawnTexts.some((t) => t.includes("ANALYSE")));
+    }
+  }
+});
+

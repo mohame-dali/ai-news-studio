@@ -45,6 +45,8 @@ export interface MediaProviderStatus {
   unsplash: boolean;
   europeana: boolean;
   pexels?: boolean;
+  internet_archive?: boolean;
+  eu_av_portal?: boolean;
   dvids?: boolean;
   generated?: boolean;
 }
@@ -147,6 +149,8 @@ const PROVIDER_DISPLAY_NAMES: Record<MediaProviderId, string> = {
   wikimedia: "Wikimedia Commons",
   nasa: "NASA",
   pexels: "Pexels",
+  internet_archive: "Internet Archive",
+  eu_av_portal: "Commission européenne (AV Portal)",
   dvids: "DVIDS",
   generated: "Reconstitution visuelle (IA)",
 };
@@ -173,6 +177,15 @@ function inferProviderFromResult(item: Partial<MediaResult>): MediaProviderId {
   if (src.includes("pexels") || url.includes("pexels.com")) return "pexels";
   if (src.includes("pixabay") || url.includes("pixabay.com")) return "pixabay";
   if (src.includes("unsplash") || url.includes("unsplash.com")) return "unsplash";
+  if (src.includes("internet archive") || url.includes("archive.org")) return "internet_archive";
+  if (
+    src.includes("av portal") ||
+    src.includes("commission européenne") ||
+    url.includes("audiovisual.ec.europa.eu") ||
+    url.includes("data.europa.eu")
+  ) {
+    return "eu_av_portal";
+  }
   if (src.includes("europeana") || url.includes("europeana.eu")) return "europeana";
   if (src.includes("openverse") || url.includes("openverse")) return "openverse";
   return "wikimedia";

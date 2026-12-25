@@ -5,6 +5,8 @@ import { Socket } from "node:net";
 import {
   getScriptEngineFlags,
   readSafeClientEnv,
+  saveScriptEngineFlagOverrides,
+  SCRIPT_ENGINE_OVERRIDES_STORAGE_KEY,
 } from "./scriptEngine/featureFlags";
 import {
   runPostPass2ScriptPipeline,
@@ -15,7 +17,10 @@ import {
   fetchFrenchWikipediaBackground,
   resetWikipediaClientCacheForTesting,
 } from "./scriptEngine/contextEnricher";
-import { checkLanguageToolViaServer } from "./scriptEngine/frenchStyleRulesLinter";
+import {
+  checkLanguageToolViaServer,
+  lintFrenchTextRules,
+} from "./scriptEngine/frenchStyleRulesLinter";
 import {
   handleScriptContextRequest,
   resetScriptContextCachesForTesting,
@@ -509,3 +514,63 @@ test("6. Server LanguageTool endpoint enforces loopback-only URLs and fails open
   assert.equal(browserLtUrl, "http://127.0.0.1:3000/api/context/languagetool");
   assert.equal(issues.length, 1);
 });
+
+test("7. Deepened French style rules detect anglicisms, long sentences, typography spacing, accented duplicates, and stay stateless", () => {
+  const sample =
+    "Cette mesure impactante doit solutionner un challenge majeur dans le secteur digital: cela fait sens? Également également, il faut monter en haut.";
+  const firstRun = lintFrenchTextRules(sample);
+  const secondRun = lintFrenchTextRules(sample);
+
+  assert.equal(firstRun.passed, false);
+  assert.deepEqual(
+    firstRun.issues.map((i) => i.ruleId),
+    secondRun.issues.map((i) => i.ruleId),
+    "Repeated lint calls must remain stateless without /g lastIndex flakiness"
+  );
+  assert.ok(firstRun.issues.some((i) => i.ruleId === "french-anglicism"));
+  assert.ok(firstRun.issues.some((i) => i.ruleId === "french-typography-spacing"));
+  assert.ok(firstRun.issues.some((i) => i.ruleId === "duplicate-consecutive-word"));
+  assert.ok(firstRun.issues.some((i) => i.ruleId === "french-pleonasm"));
+
+  // Long spoken sentence > 34 words
+  const longSentence =
+    "Aujourd'hui le ministère français de l'économie a présenté devant les députés un nouveau plan pluriannuel destiné à accompagner la transformation industrielle des régions rurales tout en réduisant sensiblement la facture énergétique des petites entreprises locales dès l'année prochaine.";
+  const longReport = lintFrenchTextRules(longSentence);
+  assert.ok(longReport.issues.some((i) => i.ruleId === "long-spoken-sentence"));
+
+  // URLs and clock times must NOT trigger French typography spacing warning
+  const cleanBroadcast =
+    "La conférence débute à 14:30 sur https://www.info.gouv.fr/actualites et dure une heure.";
+  const cleanReport = lintFrenchTextRules(cleanBroadcast);
+  assert.ok(!cleanReport.issues.some((i) => i.ruleId === "french-typography-spacing"));
+
+  // localStorage override precedence (when window.localStorage is present)
+  const store = new Map<string, string>();
+  const origWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    },
+  };
+  try {
+    saveScriptEngineFlagOverrides({ enablePass3bPolish: true, enableWikipediaContextEnrichment: true });
+    assert.ok(store.has(SCRIPT_ENGINE_OVERRIDES_STORAGE_KEY));
+    const resolved = getScriptEngineFlags();
+    assert.equal(resolved.enablePass3bPolish, true);
+    assert.equal(resolved.enableWikipediaContextEnrichment, true);
+    assert.equal(resolved.enableLanguageToolCheck, false);
+    // Explicit override always wins over localStorage
+    const explicit = getScriptEngineFlags({ enablePass3bPolish: false });
+    assert.equal(explicit.enablePass3bPolish, false);
+  } finally {
+    if (origWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  }
+});
+

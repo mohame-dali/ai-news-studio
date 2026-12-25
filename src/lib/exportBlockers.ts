@@ -56,10 +56,15 @@ export interface InformativeEditorialNote {
   detail?: string;
 }
 
+export type MediaRightsMode = "strict" | "warn_only";
+
 export interface EditionExportBlockerSummary {
   canExportCertified: boolean;
   gate: EditionGateEvaluation;
   mediaRights: EditionMediaRightsEvaluation;
+  mediaRightsMode: MediaRightsMode;
+  hasMediaRightsWarnings: boolean;
+  mediaRightsWarnings: ExportBlockerItem[];
   blockers: ExportBlockerItem[];
   informativeNotes: InformativeEditorialNote[];
   headline: string;
@@ -256,11 +261,14 @@ export function summarizeEditionExportBlockers(params: {
   productionContext?: ApprovalProductionContext | Config | null;
   gate?: EditionGateEvaluation;
   mediaRights?: EditionMediaRightsEvaluation;
+  mediaRightsMode?: MediaRightsMode;
 }): EditionExportBlockerSummary {
   const safeTabs = Array.isArray(params.tabs) ? params.tabs : [];
   const gate = params.gate ?? evaluateEditionGate(safeTabs, params.productionContext);
   const mediaRights = params.mediaRights ?? evaluateEditionMediaRights(safeTabs);
+  const mediaRightsMode: MediaRightsMode = params.mediaRightsMode ?? "warn_only";
   const blockers: ExportBlockerItem[] = [];
+  const mediaRightsWarnings: ExportBlockerItem[] = [];
   const informativeNotes: InformativeEditorialNote[] = [];
 
   if (safeTabs.length === 0) {
@@ -428,7 +436,7 @@ export function summarizeEditionExportBlockers(params: {
   }
 
   for (const item of mediaRights.blockingIssues) {
-    blockers.push({
+    const entry: ExportBlockerItem = {
       id: `rights-${item.storyId}-${item.segmentId}`,
       kind: "media_rights",
       severity: "blocking",
@@ -441,15 +449,25 @@ export function summarizeEditionExportBlockers(params: {
       message: `${safeTabs.length > 1 ? `Sujet #${item.storyOrder} · ` : ""}Séquence ${item.globalSegmentIndex} (${item.segmentTitle}) : ${item.source} · ${item.license} — ${item.reason}`,
       actionLabel: `Séquence #${item.globalSegmentIndex}`,
       actionTarget: "open_segment_rights",
-    });
+    };
+    mediaRightsWarnings.push(entry);
+    if (mediaRightsMode === "strict") {
+      blockers.push(entry);
+    }
   }
 
-  const canExportCertified = gate.canExport && mediaRights.canExport;
+  const hasMediaRightsWarnings = mediaRightsWarnings.length > 0;
+  const canExportCertified =
+    mediaRightsMode === "warn_only"
+      ? gate.canExport
+      : gate.canExport && mediaRights.canExport;
   const headline = canExportCertified
-    ? "Tous les verrous de publication certifiée sont levés."
-    : !mediaRights.canExport && !gate.canExport
+    ? hasMediaRightsWarnings
+      ? `Export autorisé avec ${mediaRightsWarnings.length} avertissement(s) droits médias.`
+      : "Tous les verrous de publication certifiée sont levés."
+    : !mediaRights.canExport && !gate.canExport && mediaRightsMode === "strict"
       ? `Export certifié bloqué : ${blockers.length} verrou(x) (validation éditoriale et droits médias)`
-      : !mediaRights.canExport
+      : !mediaRights.canExport && mediaRightsMode === "strict"
         ? `Export certifié bloqué : droits médias non certifiés (${mediaRights.blockingIssues.length})`
         : gate.totalCount > 1
           ? `Export certifié bloqué : ${gate.validCount}/${gate.totalCount} ${gate.validCount > 1 ? "sujets validés" : "sujet validé"}`
@@ -459,6 +477,9 @@ export function summarizeEditionExportBlockers(params: {
     canExportCertified,
     gate,
     mediaRights,
+    mediaRightsMode,
+    hasMediaRightsWarnings,
+    mediaRightsWarnings,
     blockers,
     informativeNotes,
     headline,

@@ -281,7 +281,7 @@ export const voxModernTokens: EditorialStyleTokens = {
       badgeText: "#F8FAFC",
     },
     disclosureBadge: {
-      text: "Fact-checked",
+      text: "Vérifié & sourcé",
       background: "#0F172A",
       border: "#FACC15",
       foreground: "#F8FAFC",

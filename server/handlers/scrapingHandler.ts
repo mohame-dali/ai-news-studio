@@ -810,7 +810,8 @@ async function waitUntilWorldNewsDispatchAllowed(): Promise<void> {
 async function fetchWorldNewsRateLimited(
   url: string,
   apiKey: string,
-  timeoutMs = 12000
+  timeoutMs = 12000,
+  networkDeps?: { fetchImpl?: typeof fetch; lookupImpl?: DnsLookupFn }
 ): Promise<SafeFetchResponse> {
   const run = worldNewsRateLimitQueue.then(async () => {
     await waitUntilWorldNewsDispatchAllowed();
@@ -827,6 +828,8 @@ async function fetchWorldNewsRateLimited(
       maxBytes: 4 * 1024 * 1024,
       timeoutMs,
       perHopTimeoutMs: timeoutMs,
+      ...(networkDeps?.fetchImpl ? { fetchImpl: networkDeps.fetchImpl } : {}),
+      ...(networkDeps?.lookupImpl ? { lookupImpl: networkDeps.lookupImpl } : {}),
       onBeforeDispatch: async () => {
         if (dispatched) return;
         await waitUntilWorldNewsDispatchAllowed();
@@ -901,6 +904,8 @@ interface WorldNewsSearchOptions {
   sourceCountry?: string;
   number?: number;
   forceRefresh?: boolean;
+  fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupFn;
 }
 
 async function fetchWorldNewsSearch(options: WorldNewsSearchOptions = {}): Promise<{
@@ -969,7 +974,10 @@ async function fetchWorldNewsSearch(options: WorldNewsSearchOptions = {}): Promi
   if (sourceCountry) searchUrl.searchParams.set('source-country', sourceCountry);
 
   try {
-    const response = await fetchWorldNewsRateLimited(searchUrl.toString(), apiKey, 12000);
+    const response = await fetchWorldNewsRateLimited(searchUrl.toString(), apiKey, 12000, {
+      fetchImpl: options.fetchImpl,
+      lookupImpl: options.lookupImpl,
+    });
 
     if (response.status === 402) {
       return {
@@ -1102,7 +1110,10 @@ function canUseWorldNewsExtract(): boolean {
   return true;
 }
 
-async function extractArticleWithWorldNews(targetUrl: string): Promise<{
+async function extractArticleWithWorldNews(
+  targetUrl: string,
+  networkDeps?: { fetchImpl?: typeof fetch; lookupImpl?: DnsLookupFn }
+): Promise<{
   ok: boolean;
   title?: string;
   text?: string;
@@ -1121,7 +1132,7 @@ async function extractArticleWithWorldNews(targetUrl: string): Promise<{
   endpoint.searchParams.set('analyze', 'false');
 
   try {
-    const response = await fetchWorldNewsRateLimited(endpoint.toString(), apiKey, 15000);
+    const response = await fetchWorldNewsRateLimited(endpoint.toString(), apiKey, 15000, networkDeps);
     if (!response.ok) {
       console.warn(`[WorldNews Extract] HTTP ${response.status} for ${redactUrlForLog(targetUrl)}`);
       return { ok: false };
@@ -1270,6 +1281,8 @@ export async function fetchMediastackNews(options: {
   languages?: string;
   limit?: number;
   forceRefresh?: boolean;
+  fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupFn;
 } = {}): Promise<{
   ok: boolean;
   configured: boolean;
@@ -1338,6 +1351,8 @@ export async function fetchMediastackNews(options: {
       maxBytes: 4 * 1024 * 1024,
       timeoutMs: 12_000,
       perHopTimeoutMs: 12_000,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
     });
 
     // Record every outbound authenticated Mediastack call against the monthly quota
@@ -1977,12 +1992,15 @@ export function loadConfiguredSources(
 export async function fetchFeedLimited(
   url: string,
   maxBytes = 2 * 1024 * 1024,
-  timeoutMs = 8000
+  timeoutMs = 8000,
+  networkDeps?: { fetchImpl?: typeof fetch; lookupImpl?: DnsLookupFn }
 ): Promise<string> {
   const res = await fetchWithValidatedRedirects(url, {
     maxBytes,
     timeoutMs,
     maxRedirects: 5,
+    ...(networkDeps?.fetchImpl ? { fetchImpl: networkDeps.fetchImpl } : {}),
+    ...(networkDeps?.lookupImpl ? { lookupImpl: networkDeps.lookupImpl } : {}),
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -2018,6 +2036,8 @@ interface ScrapeFetchOutcome {
 
 interface ScrapingHandlerDeps {
   fetchUrlFn?: typeof fetchWithValidatedRedirects;
+  fetchImpl?: typeof fetch;
+  lookupImpl?: DnsLookupFn;
   nowFn?: () => number;
   canUseWorldNewsExtractFn?: () => boolean;
   worldNewsExtractFn?: typeof extractArticleWithWorldNews;
@@ -2148,6 +2168,8 @@ export async function handleScrapingRequest(
           maxBytes: 5 * 1024 * 1024,
           timeoutMs: 15000,
           maxRedirects: 5,
+          ...(deps?.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+          ...(deps?.lookupImpl ? { lookupImpl: deps.lookupImpl } : {}),
           headers: {
             'User-Agent':
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -2193,7 +2215,10 @@ export async function handleScrapingRequest(
             console.log(
               `[Scraper] HTTP ${response.status} on ${safeLogUrl} — attempting World News /extract-news fallback`
             );
-            const wnExtract = await extractFn(targetUrl);
+            const wnExtract = await extractFn(targetUrl, {
+              fetchImpl: deps?.fetchImpl,
+              lookupImpl: deps?.lookupImpl,
+            });
             if (wnExtract.ok && wnExtract.text && wnExtract.text.length >= 200) {
               const wnParagraphs = wnExtract.text.split(/\n\s*\n/).filter(Boolean);
               const wnPublisher = wnExtract.publisher || parsedTarget.hostname.replace(/^www\./, '');
@@ -2538,7 +2563,10 @@ export async function handleScrapingRequest(
         console.log(
           `[Scraper] Local extraction < 200 chars (${content.length}) — trying World News /extract-news fallback`
         );
-        const wnExtract = await extractArticleWithWorldNews(targetUrl);
+        const wnExtract = await extractArticleWithWorldNews(targetUrl, {
+          fetchImpl: deps?.fetchImpl,
+          lookupImpl: deps?.lookupImpl,
+        });
         if (
           wnExtract.ok &&
           wnExtract.text &&
@@ -2617,7 +2645,10 @@ export async function handleScrapingRequest(
         sendJsonError(res, err.statusCode, err.message);
         return true;
       }
-      console.error('[Scraper] Unexpected scrape error:', err);
+      console.error(
+        '[Scraper] Unexpected scrape error:',
+        err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+      );
       sendJsonError(res, 500, "Erreur d'extraction web sur le serveur.");
     }
     return true;
@@ -2983,6 +3014,8 @@ export async function handleScrapingRequest(
       sourceCountry,
       number: count,
       forceRefresh,
+      ...(deps?.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps?.lookupImpl ? { lookupImpl: deps.lookupImpl } : {}),
     });
 
     const groupedItems = wnResult.items.length > 0 ? groupSimilarNews(wnResult.items, 0.4) : [];
@@ -3033,6 +3066,8 @@ export async function handleScrapingRequest(
       languages,
       limit,
       forceRefresh,
+      ...(deps?.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps?.lookupImpl ? { lookupImpl: deps.lookupImpl } : {}),
     });
 
     const groupedItems = msResult.items.length > 0 ? groupSimilarNews(msResult.items, 0.4) : [];
@@ -3094,6 +3129,8 @@ export async function handleScrapingRequest(
       ...(maxRecords ? { maxRecords } : {}),
       timeoutMs: gdeltTimeoutMs,
       forceRefresh,
+      ...(deps?.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps?.lookupImpl ? { lookupImpl: deps.lookupImpl } : {}),
     });
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -3139,7 +3176,10 @@ export async function handleScrapingRequest(
 
       const feedResults = await Promise.allSettled(
         enabledSources.map(async (src) => {
-          const xml = await fetchFeedLimited(src.url, 2 * 1024 * 1024, 8000);
+          const xml = await fetchFeedLimited(src.url, 2 * 1024 * 1024, 8000, {
+            fetchImpl: deps?.fetchImpl,
+            lookupImpl: deps?.lookupImpl,
+          });
           const feed = await parser.parseString(xml);
           const srcCategory = normalizeNewsCategory(src.category || src.region);
           const items: RawNewsItem[] = (feed.items || []).map((item, idx) => {
@@ -3221,6 +3261,8 @@ export async function handleScrapingRequest(
         language: 'fr',
         number: 25,
         forceRefresh: false,
+        ...(deps?.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        ...(deps?.lookupImpl ? { lookupImpl: deps.lookupImpl } : {}),
       });
       if (wnRes.items.length > 0) {
         mergedRawItems = [...rssRawItems, ...wnRes.items];

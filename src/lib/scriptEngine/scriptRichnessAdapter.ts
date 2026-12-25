@@ -40,6 +40,12 @@ import {
   PASS3B_POLISH_THRESHOLDS,
   type ScriptEngineFlags,
 } from "./featureFlags";
+import {
+  auditBroadcastCraft,
+  type BroadcastCraftReport,
+  type BroadcastVisualBeatInput,
+} from "./broadcastCraftAudit";
+import type { NewsroomStyleProfile } from "./newsroomStyleRules";
 
 export interface ScriptRichnessReport {
   wordCount: number;
@@ -66,6 +72,7 @@ export interface ScriptRichnessReport {
   editorialNotesCount: number;
   backgroundContextUsed?: boolean;
   backgroundContext?: WikipediaSummaryResult[];
+  broadcastCraft?: BroadcastCraftReport;
 }
 
 export interface EvaluateScriptRichnessOptions {
@@ -74,6 +81,11 @@ export interface EvaluateScriptRichnessOptions {
   polishOutcome?: Pick<Pass3bPolishOutcome, "triggered" | "applied" | "rejectedReason"> | null;
   backgroundContext?: WikipediaSummaryResult[];
   extraStyleIssues?: StyleLintIssue[];
+  visualSequence?: BroadcastVisualBeatInput[];
+  spokenSlots?: string[];
+  hookText?: string;
+  closingText?: string;
+  profileId?: NewsroomStyleProfile;
 }
 
 export function evaluateScriptRichness(
@@ -121,6 +133,14 @@ export function evaluateScriptRichness(
         }))
       : undefined;
 
+  const broadcastCraft = auditBroadcastCraft({
+    spokenSlots: options.spokenSlots ?? slotTexts,
+    hookText: options.hookText,
+    closingText: options.closingText,
+    visualSequence: options.visualSequence,
+    profileId: options.profileId,
+  });
+
   return {
     wordCount: lexical.wordCount,
     sentenceCount: lexical.sentenceCount,
@@ -147,6 +167,7 @@ export function evaluateScriptRichness(
     ...(backgroundContext
       ? { backgroundContextUsed: true, backgroundContext }
       : {}),
+    broadcastCraft,
   };
 }
 
@@ -175,6 +196,45 @@ export function buildSlotsFromSegments(
     slots[key] = spoken;
   });
   return slots;
+}
+
+export function buildVisualSequenceFromSegments(
+  segments: Array<{
+    type?: string;
+    graphicMode?: string;
+    text?: string;
+    texts?: Array<{ text?: string; displayText?: string }>;
+    audioDuration?: number;
+    start?: number;
+    end?: number;
+    slotType?: string;
+    scene?: { type?: string };
+    visualRequirement?: { recommendedScene?: { type?: string } };
+  }>
+): BroadcastVisualBeatInput[] {
+  return segments.map((seg) => {
+    const spoken = (seg.text || seg.texts?.[0]?.displayText || seg.texts?.[0]?.text || "").trim();
+    const wordCount = spoken ? (spoken.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)?.length ?? 0) : 0;
+    const computedDuration =
+      typeof seg.audioDuration === "number" && seg.audioDuration > 0
+        ? seg.audioDuration
+        : typeof seg.end === "number" && typeof seg.start === "number" && seg.end > seg.start
+          ? seg.end - seg.start
+          : undefined;
+    const visualType =
+      seg.scene?.type ||
+      seg.visualRequirement?.recommendedScene?.type ||
+      (seg.graphicMode && seg.graphicMode !== "none" ? seg.graphicMode : undefined) ||
+      seg.type ||
+      "documentary";
+
+    return {
+      visualType,
+      wordCount,
+      durationSec: computedDuration,
+      label: seg.slotType,
+    };
+  });
 }
 
 export async function runPostPass2ScriptPipeline(params: {
@@ -253,12 +313,28 @@ export async function runPostPass2ScriptPipeline(params: {
     }
   }
 
+  const spokenOnlySlots = [
+    finalScript.hooks[finalScript.selectedHookIndex]?.text,
+    ...finalScript.beats.map((b) => b.spokenText),
+    finalScript.closingSynthesis,
+  ].filter((t): t is string => Boolean(t && t.trim()));
+
+  const visualSequence: BroadcastVisualBeatInput[] = finalScript.beats.map((b) => ({
+    visualType: b.visualCue?.visualType || "documentary",
+    wordCount: b.spokenText ? (b.spokenText.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)?.length ?? 0) : 0,
+    label: b.role,
+  }));
+
   const richnessReport = evaluateScriptRichness(slots, {
     flags,
     driftAudit,
     polishOutcome,
     extraStyleIssues,
     backgroundContext,
+    spokenSlots: spokenOnlySlots,
+    visualSequence,
+    hookText: finalScript.hooks[finalScript.selectedHookIndex]?.text || spokenOnlySlots[0],
+    closingText: finalScript.closingSynthesis || spokenOnlySlots[spokenOnlySlots.length - 1],
   });
 
   return {

@@ -34,6 +34,8 @@ const PROVIDER_SOURCE_LABELS: Record<MediaAsset["provider"], string> = {
   unsplash: "Unsplash",
   europeana: "Europeana",
   openverse: "Openverse",
+  internet_archive: "Internet Archive",
+  eu_av_portal: "Commission européenne (AV Portal)",
   dvids: "DVIDS (U.S. DoD)",
   generated: "Reconstitution visuelle (IA)",
 };

@@ -71,8 +71,17 @@ function makeSegment(overrides: Partial<SegmentType> = {}): SegmentType {
   };
 }
 
-function makeServer(cwd: string): Promise<{ server: http.Server; baseUrl: string }> {
-  const server = createAppServer({ distDir: path.join(cwd, "dist"), cwd });
+const publicDnsLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+
+function makeServer(
+  cwd: string,
+  opts?: { fetchImpl?: typeof fetch }
+): Promise<{ server: http.Server; baseUrl: string }> {
+  const server = createAppServer({
+    distDir: path.join(cwd, "dist"),
+    cwd,
+    ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl, lookupImpl: publicDnsLookup } : {}),
+  });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
@@ -101,9 +110,7 @@ describe("P3.3-B2 — Evidence-Aware Multi-Provider Media Intelligence", () => {
     process.env.EUROPEANA_API_KEY = "test-europeana-key";
     delete process.env.UNSPLASH_ACCESS_KEY;
 
-    const { server, baseUrl } = await makeServer(tmpDir);
-
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (u.startsWith("http://127.0.0.1:")) {
         return originalFetch(input, init);
@@ -189,6 +196,8 @@ describe("P3.3-B2 — Evidence-Aware Multi-Provider Media Intelligence", () => {
       }
       throw new Error(`Unexpected upstream URL: ${u}`);
     }) as typeof fetch;
+
+    const { server, baseUrl } = await makeServer(tmpDir, { fetchImpl: mockFetch });
 
     try {
       // Rewrite relative /api calls to temp server baseUrl

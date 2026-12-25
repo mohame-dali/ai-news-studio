@@ -278,7 +278,7 @@ export const PreviewOutput: React.FC<Props> = ({
 
       {!isApproved && blockerSummary.blockers.length > 0 && (
         <Alert
-          type={blockerSummary.mediaRights.canExport ? "warning" : "error"}
+          type="warning"
           title={blockerSummary.headline}
           description={
             <div className="space-y-1.5 mt-1 text-xs">
@@ -314,6 +314,39 @@ export const PreviewOutput: React.FC<Props> = ({
           }
           showIcon
           className="mt-3 text-xs w-full"
+        />
+      )}
+      {blockerSummary.hasMediaRightsWarnings && (
+        <Alert
+          type="warning"
+          showIcon
+          className="mt-2 text-xs w-full"
+          title={`Droits à vérifier : ${blockerSummary.mediaRightsWarnings.length} média(x) — export autorisé avec avertissement`}
+          description={
+            <ul className="space-y-0.5 mt-1 text-[11px] mb-0 pl-0 list-none">
+              {blockerSummary.mediaRightsWarnings.slice(0, 3).map((w) => (
+                <li key={w.id} className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate">{w.message}</span>
+                  {onJumpToBlocker && (
+                    <Button
+                      size="small"
+                      type="link"
+                      className="!px-1 !h-auto shrink-0 text-[11px]"
+                      onClick={() =>
+                        onJumpToBlocker({
+                          storyId: w.storyId,
+                          segmentId: w.segmentId,
+                          actionTarget: w.actionTarget,
+                        })
+                      }
+                    >
+                      {w.actionLabel}
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          }
         />
       )}
 

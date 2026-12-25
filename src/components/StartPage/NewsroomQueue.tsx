@@ -452,8 +452,8 @@ export const NewsroomQueue: FC<Props> = ({
             </Tag>
           </Tooltip>
           {cachedAt && (
-            <Typography.Text type="secondary" className="text-xs">
-              Cache : {Math.max(0, Math.floor((Date.now() - new Date(cachedAt).getTime()) / 60000))} min
+            <Typography.Text type="secondary" className="text-xs tabular-nums">
+              Cache : {formatDateFr(cachedAt)}
             </Typography.Text>
           )}
           <Button

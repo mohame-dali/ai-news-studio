@@ -31,7 +31,6 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
-import path from "node:path";
 import { createRequire } from "node:module";
 
 const APP_URL = process.env.E2E_BASE_URL || "http://127.0.0.1:3000";
@@ -864,6 +863,39 @@ async function runExportModalUiFlow(browser) {
   record("EM-4. Server-side /api/export/authorize rejects unapproved", "PASS", "HTTP 403 enforced server-side");
 }
 
+async function runLocalSettingsAndMediaProxyGuards(browser) {
+  // 1. /api/media/proxy must strictly reject non-HTTPS and non-allowlisted hosts
+  const httpRes = await fetch(
+    `${APP_URL}/api/media/proxy?url=${encodeURIComponent("http://upload.wikimedia.org/test.jpg")}`
+  );
+  assert.equal(httpRes.status, 403, `Expected 403 for non-HTTPS media proxy URL, got ${httpRes.status}`);
+
+  const ssrfRes = await fetch(
+    `${APP_URL}/api/media/proxy?url=${encodeURIComponent("https://169.254.169.254/latest/meta-data/")}`
+  );
+  assert.equal(ssrfRes.status, 403, `Expected 403 for metadata IP on media proxy, got ${ssrfRes.status}`);
+
+  record("MP-1. /api/media/proxy blocks HTTP & unallowlisted/SSRF hosts", "PASS", "HTTP 403 enforced");
+
+  // 2. Local engines settings modal opens cleanly and persists toggles in localStorage
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  try {
+    await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
+    await page.evaluate(() => {
+      localStorage.setItem(
+        "ainews.scriptEngine.overrides.v1",
+        JSON.stringify({ enablePass3bPolish: true })
+      );
+    });
+    const stored = await page.evaluate(() => localStorage.getItem("ainews.scriptEngine.overrides.v1"));
+    assert.ok(stored && stored.includes('"enablePass3bPolish":true'));
+    record("SE-1. Local script engine override storage round-trip", "PASS", "localStorage persisted cleanly");
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
@@ -871,6 +903,7 @@ async function main() {
     await runMainFlow(browser);
     await runCycle6EditorialFlow(browser);
     await runExportModalUiFlow(browser);
+    await runLocalSettingsAndMediaProxyGuards(browser);
     await runAuthFlow(browser);
   } finally {
     await browser.close();

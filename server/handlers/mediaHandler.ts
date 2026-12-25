@@ -28,6 +28,8 @@ export type MediaProviderId =
   | 'wikimedia'
   | 'nasa'
   | 'pexels'
+  | 'internet_archive'
+  | 'eu_av_portal'
   | 'generated';
 
 export const OPEN_SOURCE_MEDIA_ALLOWED_HOSTS = [
@@ -40,6 +42,9 @@ export const OPEN_SOURCE_MEDIA_ALLOWED_HOSTS = [
   'api.pexels.com',
   'api.unsplash.com',
   'pixabay.com',
+  'archive.org',
+  'audiovisual.ec.europa.eu',
+  'data.europa.eu',
 ] as const;
 
 export const MEDIA_PROXY_ALLOWED_HOSTS = [
@@ -52,6 +57,22 @@ export const MEDIA_PROXY_ALLOWED_HOSTS = [
   'images.unsplash.com',
   'api.openverse.org',
 ] as const;
+
+export function isAllowedArchiveMediaHost(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase();
+  if (clean === 'archive.org') return true;
+  return /^[a-z0-9-]+\.(?:us\.)?archive\.org$/.test(clean);
+}
+
+export function isAllowedMediaProxyHost(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase();
+  if (
+    MEDIA_PROXY_ALLOWED_HOSTS.includes(clean as (typeof MEDIA_PROXY_ALLOWED_HOSTS)[number])
+  ) {
+    return true;
+  }
+  return isAllowedArchiveMediaHost(clean);
+}
 
 export const DEFAULT_PIXABAY_MEDIA_HOSTS = [
   'cdn.pixabay.com',
@@ -142,6 +163,8 @@ export interface MediaProviderStatus {
   wikimedia: boolean;
   nasa?: boolean;
   pexels?: boolean;
+  internet_archive?: boolean;
+  eu_av_portal?: boolean;
   pixabay: boolean;
   unsplash: boolean;
   europeana: boolean;
@@ -261,6 +284,9 @@ export function getMediaProvidersStatus(): MediaProviderStatus {
   return {
     openverse: true,
     wikimedia: true,
+    nasa: true,
+    internet_archive: true,
+    eu_av_portal: true,
     pixabay: Boolean(keys.pixabay),
     unsplash: Boolean(keys.unsplash),
     europeana: Boolean(keys.europeana),
@@ -1538,6 +1564,363 @@ export function parseNasaVideosPayload(
   return items;
 }
 
+export async function searchInternetArchiveVideosServer(
+  query: string,
+  limit = 6,
+  options: OpenverseServerOptions = {}
+): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
+  const safeLimit = Math.min(12, Math.max(1, limit));
+  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  if (!cleanQuery) {
+    return { ok: false, items: [], status: 400, error: "Le paramètre 'query' est requis." };
+  }
+
+  const cacheKey = `internet-archive-videos::${safeLimit}::${cleanQuery.toLowerCase()}`;
+  const cached = getCachedProviderResults(cacheKey);
+  if (cached) {
+    return { ok: true, items: cached };
+  }
+
+  const luceneQuery = `mediatype:movies AND format:"MPEG4" AND (${cleanQuery.replace(/[()[\]{}"\\]/g, ' ').trim()})`;
+  const searchParams = new URLSearchParams();
+  searchParams.set('q', luceneQuery);
+  searchParams.append('fl[]', 'identifier');
+  searchParams.append('fl[]', 'title');
+  searchParams.append('fl[]', 'description');
+  searchParams.append('fl[]', 'creator');
+  searchParams.append('fl[]', 'date');
+  searchParams.append('fl[]', 'licenseurl');
+  searchParams.append('fl[]', 'subject');
+  searchParams.set('rows', String(safeLimit));
+  searchParams.set('page', '1');
+  searchParams.set('output', 'json');
+  const endpoint = `https://archive.org/advancedsearch.php?${searchParams.toString()}`;
+
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+
+  let searchRes: SafeFetchResponse;
+  try {
+    searchRes = await fetchWithValidatedRedirects(endpoint, {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 5,
+      allowedPorts: [443],
+      allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+      headers: {
+        'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+        Accept: 'application/json',
+      },
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+  } catch (err) {
+    const safeMsg = err instanceof Error ? sanitizeMediaError(err.message, []) : 'Erreur réseau';
+    return { ok: false, items: [], status: 502, error: `Internet Archive indisponible : ${safeMsg}` };
+  }
+
+  if (!searchRes.ok) {
+    return { ok: false, items: [], status: searchRes.status, error: `Internet Archive HTTP ${searchRes.status}` };
+  }
+
+  let docs: Array<Record<string, any>> = [];
+  try {
+    const payload = searchRes.json<{ response?: { docs?: Array<Record<string, any>> } }>();
+    docs = Array.isArray(payload?.response?.docs) ? payload.response!.docs! : [];
+  } catch {
+    return { ok: false, items: [], status: 502, error: 'Réponse JSON Internet Archive invalide.' };
+  }
+
+  const maxMetadataLookups = Math.min(docs.length, safeLimit, 5);
+  const items: NormalizedMediaItem[] = [];
+
+  await Promise.all(
+    docs.slice(0, maxMetadataLookups).map(async (doc) => {
+      const identifier = typeof doc.identifier === 'string' ? doc.identifier.trim() : '';
+      if (!identifier || !/^[A-Za-z0-9._-]+$/.test(identifier)) return;
+
+      const metaUrl = `https://archive.org/metadata/${encodeURIComponent(identifier)}`;
+      let metaRes: SafeFetchResponse;
+      try {
+        metaRes = await fetchWithValidatedRedirects(metaUrl, {
+          timeoutMs: Math.min(effectiveTimeoutMs, 8_000),
+          perHopTimeoutMs: Math.min(effectiveTimeoutMs, 8_000),
+          maxBytes: 2 * 1024 * 1024,
+          maxRedirects: 5,
+          allowedPorts: [443],
+          allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+          headers: {
+            'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+            Accept: 'application/json',
+          },
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+        });
+      } catch {
+        return;
+      }
+      if (!metaRes.ok) return;
+
+      let meta: Record<string, any> | null = null;
+      try {
+        meta = metaRes.json<Record<string, any>>();
+      } catch {
+        return;
+      }
+
+      const files = Array.isArray(meta?.files) ? (meta.files as Array<Record<string, any>>) : [];
+      const candidateFiles = files
+        .filter((f) => {
+          const name = typeof f?.name === 'string' ? f.name.toLowerCase() : '';
+          const sizeBytes = Number(f?.size || 0);
+          return name.endsWith('.mp4') && (sizeBytes === 0 || sizeBytes <= 80 * 1024 * 1024);
+        })
+        .sort((a, b) => {
+          const aScore = (String(a.name || '').toLowerCase().includes('512kb') ? 2 : 0) + (Number(a.size || 0) > 0 && Number(a.size || 0) <= 25 * 1024 * 1024 ? 1 : 0);
+          const bScore = (String(b.name || '').toLowerCase().includes('512kb') ? 2 : 0) + (Number(b.size || 0) > 0 && Number(b.size || 0) <= 25 * 1024 * 1024 ? 1 : 0);
+          return bScore - aScore;
+        });
+
+      const chosen = candidateFiles[0];
+      if (!chosen || typeof chosen.name !== 'string') return;
+
+      const hostCandidate = typeof meta?.d1 === 'string' && isAllowedArchiveMediaHost(meta.d1)
+        ? meta.d1.trim().toLowerCase()
+        : 'archive.org';
+      const rawDir = typeof meta?.dir === 'string' && meta.dir.startsWith('/') ? meta.dir : `/download/${identifier}`;
+      const encodedName = chosen.name.split('/').map((seg: string) => encodeURIComponent(seg)).join('/');
+      const videoUrl =
+        hostCandidate !== 'archive.org' && typeof meta?.dir === 'string'
+          ? `https://${hostCandidate}${rawDir}/${encodedName}`
+          : `https://archive.org/download/${encodeURIComponent(identifier)}/${encodedName}`;
+
+      const posterUrl = `https://archive.org/services/img/${encodeURIComponent(identifier)}`;
+      const titleText = Array.isArray(doc.title) ? String(doc.title[0] || identifier) : String(doc.title || identifier);
+      const creatorText = Array.isArray(doc.creator)
+        ? doc.creator.map(String).filter(Boolean).join(', ')
+        : typeof doc.creator === 'string'
+          ? doc.creator.trim()
+          : 'Archive ouverte';
+      const descriptionText = Array.isArray(doc.description)
+        ? String(doc.description[0] || '')
+        : typeof doc.description === 'string'
+          ? doc.description
+          : '';
+      const rawLicenseUrl =
+        (typeof doc.licenseurl === 'string' && doc.licenseurl.trim()) ||
+        (typeof meta?.metadata?.licenseurl === 'string' && meta.metadata.licenseurl.trim()) ||
+        '';
+      const isPublicDomain = /publicdomain|zero\/1\.0|mark\/1\.0/i.test(rawLicenseUrl);
+      const isCc = /creativecommons\.org\/licenses\//i.test(rawLicenseUrl);
+      const licenseLabel = isPublicDomain
+        ? 'Domaine public (Archive.org)'
+        : isCc
+          ? 'Creative Commons (Archive.org)'
+          : 'Licence archive à vérifier';
+      const durationSecRaw = Number(chosen.length);
+      const durationSec =
+        Number.isFinite(durationSecRaw) && durationSecRaw > 0 ? Math.round(durationSecRaw) : undefined;
+      const width = Number(chosen.width);
+      const height = Number(chosen.height);
+
+      items.push({
+        id: `ia-${identifier}`,
+        mediaId: `ia-${identifier}`,
+        provider: 'internet_archive',
+        type: 'video',
+        mediaType: 'video',
+        url: videoUrl,
+        thumbnail: posterUrl,
+        posterUrl,
+        author: creatorText || 'Archive ouverte',
+        artist: creatorText || undefined,
+        source: 'Internet Archive',
+        sourceUrl: `https://archive.org/details/${encodeURIComponent(identifier)}`,
+        title: titleText.slice(0, 140),
+        description: descriptionText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260),
+        license: licenseLabel,
+        licenseUrl: rawLicenseUrl || `https://archive.org/details/${encodeURIComponent(identifier)}`,
+        attribution: `Archive vidéo : ${creatorText || 'Internet Archive'} · ${licenseLabel} · Internet Archive`,
+        editorialUseAllowed: true,
+        provenance: 'PUBLIC_DATA',
+        ...(durationSec ? { duration: durationSec, durationSec } : {}),
+        ...(Number.isFinite(width) && width > 0 ? { width } : {}),
+        ...(Number.isFinite(height) && height > 0 ? { height } : {}),
+        ...(typeof doc.date === 'string' && doc.date.trim() ? { publishedAt: doc.date.trim() } : {}),
+        retrievedAt: new Date().toISOString(),
+        mediaCategory: 'documentary_archival',
+        isGenericStock: false,
+      });
+    })
+  );
+
+  setCachedProviderResults(cacheKey, items, PROVIDER_CACHE_TTL_MS);
+  return { ok: true, items };
+}
+
+export async function searchEuAvPortalVideosServer(
+  query: string,
+  limit = 6,
+  options: OpenverseServerOptions = {}
+): Promise<{ ok: boolean; items: NormalizedMediaItem[]; status?: number; error?: string }> {
+  const safeLimit = Math.min(10, Math.max(1, limit));
+  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  if (!cleanQuery) {
+    return { ok: false, items: [], status: 400, error: "Le paramètre 'query' est requis." };
+  }
+
+  const cacheKey = `eu-av-portal::${safeLimit}::${cleanQuery.toLowerCase()}`;
+  const cached = getCachedProviderResults(cacheKey);
+  if (cached) {
+    return { ok: true, items: cached };
+  }
+
+  const effectiveTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 10_000;
+
+  // Path 1: Direct EU AV Portal reference lookup (e.g. I-276445 or audiovisual.ec.europa.eu URL)
+  const refMatch = cleanQuery.match(/\b(I-\d{4,10})\b/i);
+  if (refMatch) {
+    const reference = refMatch[1].toUpperCase();
+    const embedUrl = `https://audiovisual.ec.europa.eu/corporateplayer/embed/${reference}`;
+    const oembedUrl = `https://audiovisual.ec.europa.eu/oembed?url=${encodeURIComponent(embedUrl)}`;
+    try {
+      const oembedRes = await fetchWithValidatedRedirects(oembedUrl, {
+        timeoutMs: effectiveTimeoutMs,
+        perHopTimeoutMs: effectiveTimeoutMs,
+        maxBytes: 512 * 1024,
+        maxRedirects: 5,
+        allowedPorts: [443],
+        allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+        headers: {
+          'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+          Accept: 'application/json',
+        },
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+      });
+      if (!oembedRes.ok) {
+        return {
+          ok: false,
+          items: [],
+          status: oembedRes.status,
+          error: `AV Portal UE HTTP ${oembedRes.status} pour ${reference}`,
+        };
+      }
+      const data = oembedRes.json<Record<string, any>>();
+      const thumb =
+        typeof data?.thumbnail_url === 'string' && /^https:\/\//i.test(data.thumbnail_url)
+          ? data.thumbnail_url
+          : '';
+      const title = typeof data?.title === 'string' && data.title.trim() ? data.title.trim() : `AV Portal ${reference}`;
+      const author = typeof data?.author_name === 'string' && data.author_name.trim()
+        ? data.author_name.trim()
+        : 'Commission européenne';
+      const item: NormalizedMediaItem = {
+        id: `eu-av-${reference}`,
+        mediaId: `eu-av-${reference}`,
+        provider: 'eu_av_portal',
+        type: 'video',
+        mediaType: 'video',
+        url: embedUrl,
+        thumbnail: thumb,
+        posterUrl: thumb || undefined,
+        author,
+        source: 'Commission européenne (AV Portal)',
+        sourceUrl: `https://audiovisual.ec.europa.eu/en/video/${reference}`,
+        title: title.slice(0, 140),
+        description: `Référence audiovisuelle officielle UE (${reference}). Utilisez le lecteur/lien source pour vérification et téléchargement autorisé.`,
+        license: 'Avis institutionnel UE (à vérifier)',
+        licenseUrl: 'https://ec.europa.eu/info/legal-notice_fr',
+        attribution: `Source : ${author} (${reference}) · Commission européenne AV Portal`,
+        editorialUseAllowed: true,
+        provenance: 'PUBLIC_DATA',
+        retrievedAt: new Date().toISOString(),
+        mediaCategory: 'documentary_archival',
+        isGenericStock: false,
+      };
+      setCachedProviderResults(cacheKey, [item], PROVIDER_CACHE_TTL_MS);
+      return { ok: true, items: [item] };
+    } catch (err) {
+      const safeMsg = err instanceof Error ? sanitizeMediaError(err.message, []) : 'Erreur réseau';
+      return { ok: false, items: [], status: 502, error: `AV Portal UE indisponible : ${safeMsg}` };
+    }
+  }
+
+  // Path 2: Official EU Open Data Hub catalog search (honest open institutional references)
+  const hubUrl = `https://data.europa.eu/api/hub/search/search?q=${encodeURIComponent(cleanQuery)}&filter=dataset&limit=${safeLimit}`;
+  try {
+    const hubRes = await fetchWithValidatedRedirects(hubUrl, {
+      timeoutMs: effectiveTimeoutMs,
+      perHopTimeoutMs: effectiveTimeoutMs,
+      maxBytes: 1 * 1024 * 1024,
+      maxRedirects: 5,
+      allowedPorts: [443],
+      allowedHosts: [...OPEN_SOURCE_MEDIA_ALLOWED_HOSTS],
+      headers: {
+        'User-Agent': 'AINewsStudio/1.0 (editorial-compliance@ainewsstudio.org)',
+        Accept: 'application/json',
+      },
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+    if (!hubRes.ok) {
+      return { ok: false, items: [], status: hubRes.status, error: `data.europa.eu HTTP ${hubRes.status}` };
+    }
+    const payload = hubRes.json<{ result?: { results?: Array<Record<string, any>> } }>();
+    const results = Array.isArray(payload?.result?.results) ? payload.result!.results! : [];
+    const items: NormalizedMediaItem[] = [];
+    for (const r of results) {
+      const id = typeof r?.id === 'string' ? r.id.trim() : '';
+      if (!id) continue;
+      const titleObj = r?.title;
+      const title =
+        (titleObj && typeof titleObj === 'object' ? titleObj.fr || titleObj.en || Object.values(titleObj)[0] : titleObj) ||
+        id;
+      const descObj = r?.description;
+      const desc =
+        descObj && typeof descObj === 'object' ? descObj.fr || descObj.en || Object.values(descObj)[0] : descObj || '';
+      const publisher =
+        typeof r?.publisher?.name === 'string' && r.publisher.name.trim()
+          ? r.publisher.name.trim()
+          : 'Union européenne (data.europa.eu)';
+      const pageUrl = `https://data.europa.eu/data/datasets/${encodeURIComponent(id)}`;
+      items.push({
+        id: `eu-data-${id}`,
+        mediaId: `eu-data-${id}`,
+        provider: 'eu_av_portal',
+        type: 'image',
+        mediaType: 'image',
+        url: pageUrl,
+        thumbnail: '',
+        author: publisher,
+        source: 'Commission européenne (AV Portal)',
+        sourceUrl: pageUrl,
+        title: String(title).slice(0, 140),
+        description: String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240),
+        license: 'Données publiques UE (licence source à vérifier)',
+        licenseUrl: 'https://data.europa.eu/en/about',
+        attribution: `Source : ${publisher} · data.europa.eu`,
+        editorialUseAllowed: true,
+        provenance: 'PUBLIC_DATA',
+        retrievedAt: new Date().toISOString(),
+        mediaCategory: 'documentary_archival',
+        isGenericStock: false,
+      });
+    }
+    setCachedProviderResults(cacheKey, items, PROVIDER_CACHE_TTL_MS);
+    return { ok: true, items };
+  } catch (err) {
+    const safeMsg = err instanceof Error ? sanitizeMediaError(err.message, []) : 'Erreur réseau';
+    return { ok: false, items: [], status: 502, error: `Portail UE indisponible : ${safeMsg}` };
+  }
+}
+
 export async function searchNasaVideosServer(
   query: string,
   limit = 8,
@@ -2420,7 +2803,7 @@ export async function searchUnsplashServer(
 
 export async function searchEuropeanaServer(
   query: string,
-  options: { limit?: number; reusability?: 'open' | 'all' } = {}
+  options: { limit?: number; reusability?: 'open' | 'all' } & OpenverseServerOptions = {}
 ): Promise<{
   ok: boolean;
   configured: boolean;
@@ -2465,6 +2848,8 @@ export async function searchEuropeanaServer(
       maxBytes: 4 * 1024 * 1024,
       timeoutMs: 12_000,
       perHopTimeoutMs: 12_000,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
     });
 
     if (!res.ok) {
@@ -2598,7 +2983,11 @@ export async function searchEuropeanaServer(
 export async function handleMediaRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  deps: { proxyFetch?: typeof fetchWithValidatedRedirects } = {}
+  deps: {
+    proxyFetch?: typeof fetchWithValidatedRedirects;
+    fetchImpl?: typeof fetch;
+    lookupImpl?: DnsLookupFn;
+  } = {}
 ): Promise<boolean> {
   if (!req.url) return false;
   const fullUrl = new URL(req.url, 'http://127.0.0.1:3000');
@@ -2655,11 +3044,7 @@ export async function handleMediaRequest(
       return true;
     }
 
-    if (
-      !MEDIA_PROXY_ALLOWED_HOSTS.includes(
-        parsedTarget.hostname.toLowerCase() as (typeof MEDIA_PROXY_ALLOWED_HOSTS)[number]
-      )
-    ) {
+    if (!isAllowedMediaProxyHost(parsedTarget.hostname.toLowerCase())) {
       sendJsonError(
         res,
         403,
@@ -2667,6 +3052,10 @@ export async function handleMediaRequest(
       );
       return true;
     }
+
+    const proxyAllowedHosts = isAllowedArchiveMediaHost(parsedTarget.hostname.toLowerCase())
+      ? Array.from(new Set([...MEDIA_PROXY_ALLOWED_HOSTS, parsedTarget.hostname.toLowerCase()]))
+      : [...MEDIA_PROXY_ALLOWED_HOSTS];
 
     try {
       const rangeHeader =
@@ -2677,11 +3066,13 @@ export async function handleMediaRequest(
       const upstream = await proxyFetchImpl(parsedTarget.toString(), {
         method: 'GET',
         allowedPorts: [443],
-        allowedHosts: [...MEDIA_PROXY_ALLOWED_HOSTS],
+        allowedHosts: proxyAllowedHosts,
         maxRedirects: 5,
         maxBytes: 40 * 1024 * 1024,
         timeoutMs: 25_000,
         perHopTimeoutMs: 10_000,
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        ...(deps.lookupImpl ? { lookupImpl: deps.lookupImpl } : {}),
         headers: rangeHeader
           ? { Range: rangeHeader, Accept: 'video/*,image/*,*/*' }
           : { Accept: 'video/*,image/*,*/*' },
@@ -2789,6 +3180,8 @@ export async function handleMediaRequest(
         maxRedirects: 2,
         timeoutMs: 8_000,
         perHopTimeoutMs: 8_000,
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        ...(deps.lookupImpl ? { lookupImpl: deps.lookupImpl } : {}),
         headers: {
           Authorization: `Client-ID ${accessKey}`,
           'Accept-Version': 'v1',
@@ -2835,7 +3228,10 @@ export async function handleMediaRequest(
     }
 
     try {
-      const result = await searchOpenverseServer(query, limit);
+      const result = await searchOpenverseServer(query, limit, {
+        fetchImpl: deps.fetchImpl,
+        lookupImpl: deps.lookupImpl,
+      });
       if (result.degraded) {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
@@ -2963,8 +3359,14 @@ export async function handleMediaRequest(
     try {
       const result =
         mediaTypeParam === 'video'
-          ? await searchWikimediaVideosServer(query, limit)
-          : await searchWikimediaServer(query, limit);
+          ? await searchWikimediaVideosServer(query, limit, {
+              fetchImpl: deps.fetchImpl,
+              lookupImpl: deps.lookupImpl,
+            })
+          : await searchWikimediaServer(query, limit, {
+              fetchImpl: deps.fetchImpl,
+              lookupImpl: deps.lookupImpl,
+            });
       if (!result.ok) {
         sendJsonError(res, result.status || 502, result.error || 'Erreur API Wikimedia.');
         return true;
@@ -3007,7 +3409,12 @@ export async function handleMediaRequest(
       rawType === 'video' || rawType === 'all' ? rawType : 'image';
     const limit = Math.min(20, Math.max(3, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
 
-    const result = await searchPixabayServer(query, { type, limit });
+    const result = await searchPixabayServer(query, {
+      type,
+      limit,
+      fetchImpl: deps.fetchImpl,
+      lookupImpl: deps.lookupImpl,
+    });
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(
@@ -3048,7 +3455,10 @@ export async function handleMediaRequest(
     }
     const limit = Math.min(10, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
 
-    const result = await searchUnsplashServer(query, limit);
+    const result = await searchUnsplashServer(query, limit, {
+      fetchImpl: deps.fetchImpl,
+      lookupImpl: deps.lookupImpl,
+    });
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(
@@ -3090,7 +3500,12 @@ export async function handleMediaRequest(
     const limit = Math.min(20, Math.max(1, parseInt(fullUrl.searchParams.get('limit') || '10', 10)));
     const reusability = fullUrl.searchParams.get('reusability') === 'all' ? 'all' : 'open';
 
-    const result = await searchEuropeanaServer(query, { limit, reusability });
+    const result = await searchEuropeanaServer(query, {
+      limit,
+      reusability,
+      fetchImpl: deps.fetchImpl,
+      lookupImpl: deps.lookupImpl,
+    });
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(
@@ -3188,7 +3603,9 @@ export async function handleMediaRequest(
         p === 'openverse' ||
         p === 'wikimedia' ||
         p === 'nasa' ||
-        p === 'pexels'
+        p === 'pexels' ||
+        p === 'internet_archive' ||
+        p === 'eu_av_portal'
       );
 
     const isSpaceOrScienceQuery =
@@ -3197,32 +3614,37 @@ export async function handleMediaRequest(
         query
       );
 
+    const rawType = fullUrl.searchParams.get('type');
+    const mediaTypeFilter: 'image' | 'video' | 'all' =
+      rawType === 'image' || rawType === 'video' ? rawType : 'all';
+
     const baseProviders: MediaProviderId[] =
       rawProviders.length > 0
         ? Array.from(new Set(rawProviders))
-        : ['pixabay', 'unsplash', 'europeana', 'openverse', 'wikimedia', ...(isSpaceOrScienceQuery ? (['nasa'] as const) : [])];
+        : mediaTypeFilter === 'video'
+          ? ['wikimedia', 'internet_archive', 'nasa', 'eu_av_portal', 'pexels', 'pixabay']
+          : ['pixabay', 'unsplash', 'europeana', 'openverse', 'wikimedia', ...(isSpaceOrScienceQuery ? (['nasa'] as const) : [])];
     const requestedProviders: MediaProviderId[] =
       rawProviders.length > 0 && isSpaceOrScienceQuery && !baseProviders.includes('nasa')
         ? [...baseProviders, 'nasa']
         : baseProviders;
 
-    const rawType = fullUrl.searchParams.get('type');
-    const mediaTypeFilter: 'image' | 'video' | 'all' =
-      rawType === 'image' || rawType === 'video' ? rawType : 'all';
     const limitPerProvider = Math.min(
       12,
       Math.max(3, parseInt(fullUrl.searchParams.get('limit') || '6', 10))
     );
 
     const status = getMediaProvidersStatus();
-    const activeProviders = requestedProviders.filter((p) => p === 'nasa' || status[p]);
+    const activeProviders = requestedProviders.filter(
+      (p) => p === 'nasa' || p === 'internet_archive' || p === 'eu_av_portal' || status[p]
+    );
 
     const providerStatus: Record<
       string,
       { configured: boolean; ok: boolean; degraded?: boolean; count: number; error?: string }
     > = {};
     for (const p of requestedProviders) {
-      if (p !== 'nasa' && !status[p]) {
+      if (p !== 'nasa' && p !== 'internet_archive' && p !== 'eu_av_portal' && !status[p]) {
         providerStatus[p] = {
           configured: false,
           ok: false,
@@ -3250,6 +3672,8 @@ export async function handleMediaRequest(
           const r = await searchPixabayServer(query, {
             type: mediaTypeFilter,
             limit: limitPerProvider,
+            fetchImpl: deps.fetchImpl,
+            lookupImpl: deps.lookupImpl,
           });
           providerStatus.pixabay = {
             configured: r.configured,
@@ -3263,7 +3687,10 @@ export async function handleMediaRequest(
             providerStatus.unsplash = { configured: true, ok: true, count: 0 };
             return;
           }
-          const r = await searchUnsplashServer(query, limitPerProvider);
+          const r = await searchUnsplashServer(query, limitPerProvider, {
+            fetchImpl: deps.fetchImpl,
+            lookupImpl: deps.lookupImpl,
+          });
           providerStatus.unsplash = {
             configured: r.configured,
             ok: r.ok,
@@ -3272,7 +3699,11 @@ export async function handleMediaRequest(
           };
           if (r.items.length > 0) providerItemsMap.set('unsplash', r.items);
         } else if (provider === 'europeana') {
-          const r = await searchEuropeanaServer(query, { limit: limitPerProvider });
+          const r = await searchEuropeanaServer(query, {
+            limit: limitPerProvider,
+            fetchImpl: deps.fetchImpl,
+            lookupImpl: deps.lookupImpl,
+          });
           const filtered =
             mediaTypeFilter === 'all'
               ? r.items
@@ -3289,7 +3720,10 @@ export async function handleMediaRequest(
             providerStatus.openverse = { configured: true, ok: true, count: 0 };
             return;
           }
-          const r = await searchOpenverseServer(query, limitPerProvider);
+          const r = await searchOpenverseServer(query, limitPerProvider, {
+            fetchImpl: deps.fetchImpl,
+            lookupImpl: deps.lookupImpl,
+          });
           providerStatus.openverse = {
             configured: true,
             ok: !r.degraded && r.ok,
@@ -3303,8 +3737,14 @@ export async function handleMediaRequest(
         } else if (provider === 'wikimedia') {
           const r =
             mediaTypeFilter === 'video'
-              ? await searchWikimediaVideosServer(query, limitPerProvider)
-              : await searchWikimediaServer(query, limitPerProvider);
+              ? await searchWikimediaVideosServer(query, limitPerProvider, {
+                  fetchImpl: deps.fetchImpl,
+                  lookupImpl: deps.lookupImpl,
+                })
+              : await searchWikimediaServer(query, limitPerProvider, {
+                  fetchImpl: deps.fetchImpl,
+                  lookupImpl: deps.lookupImpl,
+                });
           const filtered =
             mediaTypeFilter === 'all'
               ? r.items
@@ -3341,6 +3781,38 @@ export async function handleMediaRequest(
             ...(r.error ? { error: r.error } : {}),
           };
           if (r.items.length > 0) providerItemsMap.set('pexels', r.items);
+        } else if (provider === 'internet_archive') {
+          if (mediaTypeFilter === 'image') {
+            providerStatus.internet_archive = { configured: true, ok: true, count: 0 };
+            return;
+          }
+          const r = await searchInternetArchiveVideosServer(query, limitPerProvider, {
+            fetchImpl: deps.fetchImpl,
+            lookupImpl: deps.lookupImpl,
+          });
+          providerStatus.internet_archive = {
+            configured: true,
+            ok: r.ok,
+            count: r.items.length,
+            ...(r.error ? { error: r.error } : {}),
+          };
+          if (r.items.length > 0) providerItemsMap.set('internet_archive', r.items);
+        } else if (provider === 'eu_av_portal') {
+          const r = await searchEuAvPortalVideosServer(query, limitPerProvider, {
+            fetchImpl: deps.fetchImpl,
+            lookupImpl: deps.lookupImpl,
+          });
+          const filtered =
+            mediaTypeFilter === 'all'
+              ? r.items
+              : r.items.filter((it) => it.mediaType === mediaTypeFilter);
+          providerStatus.eu_av_portal = {
+            configured: true,
+            ok: r.ok,
+            count: filtered.length,
+            ...(r.error ? { error: r.error } : {}),
+          };
+          if (filtered.length > 0) providerItemsMap.set('eu_av_portal', filtered);
         }
       }),
     ]);
@@ -4914,6 +5386,37 @@ export async function decodeCloudflareImageResponse(
   return { ok: true, bytes: rawBuffer, ext };
 }
 
+async function readBoundedErrorText(res: Response, maxBytes = 64 * 1024): Promise<string> {
+  try {
+    if (!res.body) {
+      const txt = await res.text();
+      return txt.slice(0, maxBytes);
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const remaining = maxBytes - total;
+          chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
+          total += Math.min(value.byteLength, remaining);
+        }
+      }
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => undefined);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 export async function generateCloudflareAiImageServer(options: {
   prompt: string;
   model?: string;
@@ -4977,7 +5480,7 @@ export async function generateCloudflareAiImageServer(options: {
     let res = await postCloudflare(payload);
     let errBody = '';
     for (let retry = 0; retry < 2 && !res.ok; retry++) {
-      errBody = await res.text().catch(() => '');
+      errBody = await readBoundedErrorText(res);
       if (!isCloudflareAdditionalPropertiesError(res.status, errBody)) {
         break;
       }
@@ -4992,7 +5495,7 @@ export async function generateCloudflareAiImageServer(options: {
 
     if (!res.ok) {
       if (!errBody) {
-        errBody = await res.text().catch(() => '');
+        errBody = await readBoundedErrorText(res);
       }
       return {
         ok: false,
@@ -5345,7 +5848,7 @@ export async function generateGoogleAiStudioImageServer(options: {
     }
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
+      const errBody = await readBoundedErrorText(res);
       return {
         ok: false,
         configured: true,
@@ -5666,7 +6169,7 @@ export async function generateAzureMaiImageServer(options: {
     }
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
+      const errBody = await readBoundedErrorText(res);
       return {
         ok: false,
         configured: true,

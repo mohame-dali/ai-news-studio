@@ -579,6 +579,42 @@ export const editorialIntelligenceBundleSchema = z.object({
 });
 export type EditorialIntelligenceBundle = z.infer<typeof editorialIntelligenceBundleSchema>;
 
+export const broadcastCraftReportSchema = z.object({
+  oralWriting: z.object({
+    totalSentences: z.number().int().nonnegative(),
+    shortSentenceRatio: z.number(),
+    avgSentenceWords: z.number(),
+    longSentencesCount: z.number().int().nonnegative(),
+    passiveVoiceMatches: z.array(z.string()),
+    bannedIntroHits: z.array(z.string()),
+    bannedOutroHits: z.array(z.string()),
+  }),
+  humanAngle: z.object({
+    hasConcreteHumanAnchor: z.boolean(),
+    matchedAnchors: z.array(z.string()),
+    institutionalOnlyRisk: z.boolean(),
+  }),
+  directing: z.object({
+    hookWordCount: z.number().int().nonnegative(),
+    hookEstimatedSec: z.number(),
+    hookTooSlow: z.boolean(),
+    maxConsecutiveSameVisual: z.number().int().nonnegative(),
+    repeatedVisualType: z.string().optional(),
+    monotonousVisualRun: z.boolean(),
+    longStaticBeatsCount: z.number().int().nonnegative(),
+    weakOutroDetected: z.boolean(),
+  }),
+  directives: z.array(
+    z.object({
+      category: z.enum(["oralite", "humain", "realisation"]),
+      severity: z.enum(["warning", "info"]),
+      message: z.string(),
+    })
+  ),
+});
+
+export type BroadcastCraftReportMetadata = z.infer<typeof broadcastCraftReportSchema>;
+
 export const scriptRichnessReportSchema = z.object({
   wordCount: z.number().int().nonnegative(),
   sentenceCount: z.number().int().nonnegative(),
@@ -627,6 +663,7 @@ export const scriptRichnessReportSchema = z.object({
       })
     )
     .optional(),
+  broadcastCraft: broadcastCraftReportSchema.optional(),
 });
 
 export type ScriptRichnessReportMetadata = z.infer<typeof scriptRichnessReportSchema>;
@@ -654,6 +691,8 @@ export const mediaProviderIdEnum = z.enum([
   "wikimedia",
   "nasa",
   "pexels",
+  "internet_archive",
+  "eu_av_portal",
   "dvids",
   "generated",
 ]);
@@ -1543,9 +1582,31 @@ export const colorsSchema = z.object({
   }),
 });
 
+export const broadcastFinishPresetIdEnum = z.enum([
+  "documentary_sober",
+  "archival_cinema",
+  "breaking_direct",
+  "explainer_clean",
+]);
+
+export type BroadcastFinishPresetId = z.infer<typeof broadcastFinishPresetIdEnum>;
+
+export const broadcastFinishConfigSchema = z.object({
+  presetId: broadcastFinishPresetIdEnum.default("documentary_sober"),
+  showChapterRail: z.boolean().optional(),
+  showTickerStrip: z.boolean().optional(),
+  showSourceStamp: z.boolean().optional(),
+  enableFilmGrain: z.boolean().optional(),
+  enableMicroDrift: z.boolean().optional(),
+  tickerHeadline: z.string().optional(),
+});
+
+export type BroadcastFinishConfig = z.infer<typeof broadcastFinishConfigSchema>;
+
 export const playerSchema = z.object({
   stylePreset: editorialStylePresetIdEnum.optional(),
   editorialLayoutMode: editorialLayoutModeEnum.optional(),
+  broadcastFinish: broadcastFinishConfigSchema.optional(),
   assetBaseUrl: z.string().optional(),
   logo: z.string().optional(),
   channelLogoUrl: z.string().optional(),

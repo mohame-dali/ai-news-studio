@@ -74,6 +74,7 @@ import { drawVoxCutoutPhoto } from "@/scenes/vox/voxCutoutPhoto";
 import { drawVoxDocumentCard } from "@/scenes/vox/voxDocumentCard";
 import { drawVoxPaperBackground } from "@/scenes/vox/voxTextures";
 import { isVoxStylePreset, resolveVoxGraphicProgress } from "@/scenes/vox/voxTokens";
+import { drawBroadcastFinishOverlays } from "@/scenes/broadcastFinish";
 import type { OfflineMapSceneSpec, SceneGeometryCache, SceneRenderContext } from "@/scenes/types";
 import type { TtsWord } from "@/services/ttsService";
 import type {
@@ -2039,6 +2040,20 @@ export function renderFrameAtTime(
       ctx.drawImage(brandLogoImage, logoX, logoY, logoW, logoH);
     }
 
+    if (playerConfig?.broadcastFinish) {
+      const lastSegEnd =
+        timelineSpec.segments[timelineSpec.segments.length - 1]?.end ?? 1;
+      const totalDur = Math.max(0.001, lastSegEnd);
+      const fpsSafe = Math.max(1, fps || DEFAULT_RENDER_FPS);
+      drawBroadcastFinishOverlays(ctx, width, height, playerConfig.broadcastFinish, {
+        globalProgress: Math.max(0, Math.min(1, clampedTime / totalDur)),
+        timeSec: clampedTime,
+        frameIndex: Math.round(clampedTime * fpsSafe),
+        sourceLabel: effectiveSplitAttr || undefined,
+        isVertical: height > width,
+      });
+    }
+
     return {
       segmentIndex: segIdx,
       segmentId: slot.segmentId,
@@ -2532,6 +2547,25 @@ export function renderFrameAtTime(
       text: legalBadge,
       subtitleBox: renderedSubtitleBox,
       subtitlePlacement: seg.style || "bottom",
+    });
+  }
+
+  if (playerConfig?.broadcastFinish) {
+    const lastSegEnd =
+      timelineSpec.segments[timelineSpec.segments.length - 1]?.end ?? 1;
+    const totalDur = Math.max(0.001, lastSegEnd);
+    const fpsSafe = Math.max(1, fps || DEFAULT_RENDER_FPS);
+    const stampLabel = hasPhotoAttribution
+      ? legalBadge
+      : sceneHasFramedOverlay
+        ? legalBadge || sceneAttributionText
+        : "";
+    drawBroadcastFinishOverlays(ctx, width, height, playerConfig.broadcastFinish, {
+      globalProgress: Math.max(0, Math.min(1, clampedTime / totalDur)),
+      timeSec: clampedTime,
+      frameIndex: Math.round(clampedTime * fpsSafe),
+      sourceLabel: stampLabel || undefined,
+      isVertical: height > width,
     });
   }
 

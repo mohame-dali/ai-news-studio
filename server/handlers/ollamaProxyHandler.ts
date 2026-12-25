@@ -388,6 +388,7 @@ export async function handleOllamaProxyRequest(
       const healthRes = await fetchFn(`${baseUrl}/api/tags`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        redirect: 'manual',
         signal: AbortSignal.timeout(1500),
       });
       if (!healthRes.ok) {
@@ -534,6 +535,7 @@ export async function handleOllamaProxyRequest(
       method,
       headers,
       body: bodyBuffer && bodyBuffer.length > 0 ? new Uint8Array(bodyBuffer) : undefined,
+      redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     };
 

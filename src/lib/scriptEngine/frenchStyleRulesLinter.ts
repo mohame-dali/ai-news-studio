@@ -18,31 +18,66 @@ export interface StyleLintReport {
 }
 
 const PLEONASMS_PATTERNS: Array<{ pattern: RegExp; message: string }> = [
-  { pattern: /\bmonter\s+en\s+haut\b/gi, message: "Pléonasme : 'monter en haut' (préférer 'monter')." },
-  { pattern: /\bdescendre\s+en\s+bas\b/gi, message: "Pléonasme : 'descendre en bas' (préférer 'descendre')." },
-  { pattern: /\bprévoir\s+à\s+l['’]avance\b/gi, message: "Pléonasme : 'prévoir à l'avance' (préférer 'prévoir')." },
-  { pattern: /\bau\s+jour\s+d['’]aujourd['’]hui\b/gi, message: "Pléonasme : 'au jour d'aujourd'hui' (préférer 'aujourd'hui')." },
-  { pattern: /\bpartir\s+de\s+zéro\s+à\s+partir\b/gi, message: "Pléonasme redondant." },
-  { pattern: /\bune\s+fois\s+que\s+c['’]est\s+fait\b/gi, message: "Formulation lourde." },
+  { pattern: /\bmonter\s+en\s+haut\b/i, message: "Pléonasme : 'monter en haut' (préférer 'monter')." },
+  { pattern: /\bdescendre\s+en\s+bas\b/i, message: "Pléonasme : 'descendre en bas' (préférer 'descendre')." },
+  { pattern: /\bprévoir\s+à\s+l['’]avance\b/i, message: "Pléonasme : 'prévoir à l'avance' (préférer 'prévoir')." },
+  { pattern: /\bau\s+jour\s+d['’]aujourd['’]hui\b/i, message: "Pléonasme : 'au jour d'aujourd'hui' (préférer 'aujourd'hui')." },
+  { pattern: /\bpartir\s+de\s+zéro\s+à\s+partir\b/i, message: "Pléonasme redondant." },
+  { pattern: /\bune\s+fois\s+que\s+c['’]est\s+fait\b/i, message: "Formulation lourde." },
 ];
 
 const BLOATED_NOMINALIZATIONS: Array<{ pattern: RegExp; replacement: string; message: string }> = [
   {
-    pattern: /\bprocéder\s+à\s+la\s+vérification\s+de\b/gi,
+    pattern: /\bprocéder\s+à\s+la\s+vérification\s+de\b/i,
     replacement: "vérifier",
     message: "Nominalisation lourde ('procéder à la vérification de' -> 'vérifier').",
   },
   {
-    pattern: /\bmener\s+une\s+enquête\s+sur\b/gi,
+    pattern: /\bmener\s+une\s+enquête\s+sur\b/i,
     replacement: "enquêter sur",
     message: "Nominalisation alourdie.",
   },
   {
-    pattern: /\bprendre\s+la\s+décision\s+de\b/gi,
+    pattern: /\bprendre\s+la\s+décision\s+de\b/i,
     replacement: "décider de",
     message: "Préférer le verbe direct.",
   },
 ];
+
+const FRENCH_ANGLICISMS: Array<{ pattern: RegExp; replacement: string; message: string }> = [
+  {
+    pattern: /\bfaire\s+(?:du\s+)?sens\b/i,
+    replacement: "avoir du sens",
+    message: "Anglicisme : « faire sens » (préférer « avoir du sens »).",
+  },
+  {
+    pattern: /\bimpactant(?:e|s|es)?\b/i,
+    replacement: "marquant",
+    message: "Anglicisme fréquent : « impactant » (préférer « marquant » ou « déterminant »).",
+  },
+  {
+    pattern: /\bsolutionner\b/i,
+    replacement: "résoudre",
+    message: "Préférer « résoudre » à « solutionner ».",
+  },
+  {
+    pattern: /\b(?:un|le|des|les)\s+challenges?\b/i,
+    replacement: "défi",
+    message: "Anglicisme : « challenge » (préférer « défi » ou « enjeu »).",
+  },
+  {
+    pattern: /\b(?:une|la|des|les)\s+updates?\b/i,
+    replacement: "mise à jour",
+    message: "Anglicisme : « update » (préférer « mise à jour »).",
+  },
+  {
+    pattern: /\b(?:monde|transformation|outil|secteur|marché)\s+digital(?:e|s|es)?\b/i,
+    replacement: "numérique",
+    message: "Anglicisme : en français journalistique, préférer « numérique » à « digital ».",
+  },
+];
+
+const MAX_SPOKEN_SENTENCE_WORDS = 34;
 
 export function lintFrenchTextRules(text: string): StyleLintReport {
   if (!text) return { issues: [], passed: true, checkedCount: 0 };
@@ -69,11 +104,51 @@ export function lintFrenchTextRules(text: string): StyleLintReport {
     }
   }
 
-  // Check duplicate consecutive words
+  for (const ang of FRENCH_ANGLICISMS) {
+    if (ang.pattern.test(text)) {
+      issues.push({
+        ruleId: "french-anglicism",
+        message: ang.message,
+        severity: "info",
+        snippet: ang.replacement,
+      });
+    }
+  }
+
+  // Spoken broadcast pacing: flag overly long sentences (> 34 words)
+  const sentences = text
+    .split(/[.!?…]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const sentence of sentences) {
+    const wordCount = sentence.split(/\s+/).filter(Boolean).length;
+    if (wordCount > MAX_SPOKEN_SENTENCE_WORDS) {
+      issues.push({
+        ruleId: "long-spoken-sentence",
+        message: `Phrase longue pour la voix off (${wordCount} mots ; viser ≤ ${MAX_SPOKEN_SENTENCE_WORDS}).`,
+        severity: "warning",
+        snippet: `${sentence.slice(0, 80)}${sentence.length > 80 ? "…" : ""}`,
+      });
+    }
+  }
+
+  // French high-punctuation typography spacing (ignore URLs and clock times like 12:30)
+  const sanitizedForPunct = text
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/\b\d{1,2}:\d{2}\b/g, " ");
+  if (/[\p{L}\p{N}][;!?]/u.test(sanitizedForPunct) || /[\p{L}]:(?=\s|$)/u.test(sanitizedForPunct)) {
+    issues.push({
+      ruleId: "french-typography-spacing",
+      message: "Typographie française : insérer une espace insécable avant « : », « ; », « ! » et « ? ».",
+      severity: "info",
+    });
+  }
+
+  // Check duplicate consecutive words (Unicode-safe for French accents)
   const words = text.toLowerCase().split(/\s+/);
   for (let i = 0; i < words.length - 1; i++) {
-    const w1 = words[i].replace(/[^\w]/g, "");
-    const w2 = words[i + 1].replace(/[^\w]/g, "");
+    const w1 = words[i].replace(/[^\p{L}\p{N}]/gu, "");
+    const w2 = words[i + 1].replace(/[^\p{L}\p{N}]/gu, "");
     if (w1.length > 2 && w1 === w2) {
       issues.push({
         ruleId: "duplicate-consecutive-word",

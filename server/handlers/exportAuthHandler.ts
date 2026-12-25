@@ -64,7 +64,10 @@ export async function handleExportAuthRequest(
       sendJsonError(res, err.statusCode, err.message);
       return true;
     }
-    console.error('[Export Auth Handler Error]:', err);
+    console.error(
+      '[Export Auth Handler Error]:',
+      err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+    );
     sendJsonError(res, 500, 'Erreur lors de la vérification d’autorisation d’export.');
     return true;
   }

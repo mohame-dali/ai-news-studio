@@ -1,0 +1,485 @@
+/**
+ * AI News Studio — Broadcast Craft Audit (Pure, Browser-Safe, Deterministic)
+ *
+ * Evaluates a French news script against measurable newsroom standards:
+ * - "Écrire pour l'oreille" (franceinfo / AFP): short active sentences, zero passive heaviness, no JT clichés
+ * - Human angle without fabrication: concrete everyday anchors grounded in facts (not abstract institutional prose)
+ * - Short-form vertical directing (Reuters / Brut / HugoDécrypte / BBC): fast 3s hook, pattern interrupts,
+ *   no static long beats (> 5 s without cut), and sharp anti-climax outro.
+ */
+
+import {
+  NEWSROOM_STYLE_PROFILES,
+  type NewsroomStyleProfile,
+} from "./newsroomStyleRules";
+
+/** Matches FINGERPRINT_LEGACY_WPS (2.5 words/sec) for deterministic pacing estimates. */
+export const BROADCAST_CRAFT_WPS = 2.5;
+export const HOOK_MAX_WORDS = 14;
+export const SHORT_SENTENCE_MAX_WORDS = 20;
+export const LONG_SENTENCE_MIN_WORDS = 29;
+export const STATIC_BEAT_MAX_SEC = 5.0;
+
+export interface BroadcastVisualBeatInput {
+  visualType?: string;
+  wordCount?: number;
+  durationSec?: number;
+  label?: string;
+}
+
+export interface BroadcastCraftDirective {
+  category: "oralite" | "humain" | "realisation";
+  severity: "warning" | "info";
+  message: string;
+}
+
+export interface BroadcastCraftReport {
+  oralWriting: {
+    totalSentences: number;
+    shortSentenceRatio: number;
+    avgSentenceWords: number;
+    longSentencesCount: number;
+    passiveVoiceMatches: string[];
+    bannedIntroHits: string[];
+    bannedOutroHits: string[];
+  };
+  humanAngle: {
+    hasConcreteHumanAnchor: boolean;
+    matchedAnchors: string[];
+    institutionalOnlyRisk: boolean;
+  };
+  directing: {
+    hookWordCount: number;
+    hookEstimatedSec: number;
+    hookTooSlow: boolean;
+    maxConsecutiveSameVisual: number;
+    repeatedVisualType?: string;
+    monotonousVisualRun: boolean;
+    longStaticBeatsCount: number;
+    weakOutroDetected: boolean;
+  };
+  directives: BroadcastCraftDirective[];
+}
+
+export interface AuditBroadcastCraftInput {
+  spokenSlots: string[];
+  hookText?: string;
+  closingText?: string;
+  visualSequence?: BroadcastVisualBeatInput[];
+  profileId?: NewsroomStyleProfile;
+}
+
+const WORD_REGEX = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
+
+const FRENCH_ABBREVIATIONS = new Set([
+  "m",
+  "mme",
+  "mlle",
+  "dr",
+  "pr",
+  "me",
+  "st",
+  "ste",
+  "etc",
+  "p",
+  "pp",
+  "vol",
+  "ch",
+  "fig",
+  "env",
+  "cf",
+  "av",
+  "ap",
+  "n",
+  "no",
+]);
+
+const UNIVERSAL_BANNED_INTROS = [
+  "bonjour à tous",
+  "bienvenue dans ce journal",
+  "bienvenue dans cette vidéo",
+  "aujourd'hui nous allons voir",
+  "voici les actualités",
+  "dans cette vidéo",
+  "dans ce format",
+  "dans cette explication",
+];
+
+const UNIVERSAL_BANNED_OUTROS = [
+  "en conclusion",
+  "en résumé",
+  "ainsi s'achève ce sujet",
+  "n'oubliez pas de vous abonner",
+  "abonnez-vous",
+  "merci d'avoir regardé",
+  "à bientôt",
+  "voilà c'est tout",
+  "c'était tout pour aujourd'hui",
+];
+
+const WEAK_OUTRO_PATTERNS: RegExp[] = [
+  /\breste\s+à\s+voir\b/i,
+  /\bl['’]avenir\s+nous\s+(?:le\s+)?dira\b/i,
+  /\baffaire\s+à\s+suivre\b/i,
+  /\bce\s+dossier\s+n['’]a\s+pas\s+fini\b/i,
+  /\bon\s+verra\s+bien\b/i,
+];
+
+// Stateless regex patterns (no persistent /g lastIndex bugs via matchAll with fresh regex or local copy)
+const PASSIVE_AGENT_PATTERN =
+  /\b(?:a\s+été|ont\s+été|avait\s+été|avaient\s+été|est|sont|sera|seront|fut|furent)\s+(?:[a-zàâäéèêëîïôöùûüÿç]+(?:é|ée|és|ées|i|ie|is|ies|u|ue|us|ues|t|te|ts|tes))\s+par\b/gi;
+
+const IMPERSONAL_PASSIVE_PATTERN =
+  /\bil\s+(?:a\s+été|est|sera|fut)\s+(?:décidé|annoncé|indiqué|confirmé|constaté|rappelé|noté|souligné|prévu|estimé|acté)\s+(?:que|qu['’]|de|d['’]|par)\b/gi;
+
+const HUMAN_ANCHOR_TERMS: Array<{ label: string; regex: RegExp }> = [
+  { label: "foyers", regex: /\bfoyers?\b/i },
+  { label: "familles", regex: /\bfamilles?\b/i },
+  { label: "ménages", regex: /\bménages?\b/i },
+  { label: "salariés", regex: /\bsalariés?\b/i },
+  { label: "travailleurs", regex: /\btravailleurs?\b|\btravailleuses?\b/i },
+  { label: "employés", regex: /\bemployés?\b/i },
+  { label: "étudiants", regex: /\bétudiants?\b|\bétudiantes?\b/i },
+  { label: "retraités", regex: /\bretraités?\b|\bretraitées?\b/i },
+  { label: "usagers", regex: /\busagers?\b|\busagères?\b/i },
+  { label: "voyageurs", regex: /\bvoyageurs?\b|\bvoyageuses?\b/i },
+  { label: "automobilistes", regex: /\bautomobilistes?\b/i },
+  { label: "locataires", regex: /\blocataires?\b/i },
+  { label: "propriétaires", regex: /\bpropriétaires?\b/i },
+  { label: "consommateurs", regex: /\bconsommateurs?\b|\bconsommatrices?\b/i },
+  { label: "patients", regex: /\bpatients?\b|\bpatientes?\b/i },
+  { label: "élèves", regex: /\bélèves?\b/i },
+  { label: "parents", regex: /\bparents?\b/i },
+  { label: "habitants", regex: /\bhabitants?\b|\bhabitantes?\b/i },
+  { label: "commerçants", regex: /\bcommerçants?\b|\bcommerçantes?\b/i },
+  { label: "agriculteurs", regex: /\bagriculteurs?\b|\bagricultrices?\b/i },
+  { label: "facture", regex: /\bfactures?\b/i },
+  { label: "pouvoir d'achat", regex: /\bpouvoir\s+d['’]achat\b/i },
+  { label: "salaire", regex: /\bsalaires?\b/i },
+  { label: "loyer", regex: /\bloyers?\b/i },
+  { label: "logement", regex: /\blogements?\b/i },
+  { label: "transport", regex: /\btransports?\b|\bmétro\b|\btrains?\b|\bbus\b/i },
+  { label: "école", regex: /\bécoles?\b|\blycées?\b|\bcollèges?\b|\buniversités?\b/i },
+  { label: "hôpital", regex: /\bhôpitaux\b|\bhôpital\b|\bsoins?\b/i },
+  { label: "emploi", regex: /\bemplois?\b|\bchômage\b|\bembauches?\b|\blicenciements?\b/i },
+  { label: "retraite", regex: /\bretraites?\b|\bpensions?\b/i },
+  { label: "panier / courses", regex: /\bcourses\b|\bpanier\b|\bsupermarchés?\b/i },
+  { label: "énergie / carburant", regex: /\bélectricité\b|\bgaz\b|\bcarburants?\b|\bessence\b/i },
+  { label: "impôts / taxes", regex: /\bimpôts?\b|\btaxes?\b|\bcotisations?\b/i },
+  { label: "quotidien", regex: /\bquotidien\b|\bconcrètement\b/i },
+  { label: "adresse directe", regex: /\bpour\s+vous\b|\bvotre\s+(?:facture|loyer|salaire|budget|quotidien|impôt|retraite|trajet)\b/i },
+];
+
+const INSTITUTIONAL_TERM_REGEXES: RegExp[] = [
+  /\bministères?\b/i,
+  /\bgouvernements?\b/i,
+  /\bparlements?\b/i,
+  /\bcommissions?\b/i,
+  /\bassemblée\b/i,
+  /\bsénat\b/i,
+  /\bdécrets?\b/i,
+  /\binstitutions?\b/i,
+  /\bautorités?\b/i,
+  /\bconseils?\b/i,
+  /\badministrations?\b/i,
+  /\bexécutif\b/i,
+  /\bcommuniqués?\b/i,
+  /\brapports?\b/i,
+  /\bnégociations?\b/i,
+  /\btraités?\b/i,
+  /\bprotocoles?\b/i,
+  /\bdéclaration\s+officielle\b/i,
+  /\bsommet\b/i,
+  /\bagences?\b/i,
+];
+
+function countWords(text: string): number {
+  const matches = text.match(WORD_REGEX);
+  return matches ? matches.length : 0;
+}
+
+function normalizeForPhraseMatch(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[’‘]/g, "'")
+    .replace(/[\u00A0\u202F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function splitFrenchBroadcastSentences(text: string): string[] {
+  const cleaned = text.replace(/[\u00A0\u202F]/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+
+  const sentences: string[] = [];
+  let start = 0;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch !== "." && ch !== "!" && ch !== "?" && ch !== "…") continue;
+
+    // Skip decimal points (e.g. 1.5)
+    if (ch === "." && i > 0 && i + 1 < cleaned.length && /\d/.test(cleaned[i - 1]) && /\d/.test(cleaned[i + 1])) {
+      continue;
+    }
+
+    // Skip French abbreviations like "M.", "Mme.", "Dr.", "etc."
+    if (ch === ".") {
+      const before = cleaned.slice(Math.max(0, i - 8), i);
+      const tokenMatch = before.match(/([a-zàâäéèêëîïôöùûüÿç]+)$/i);
+      const abbr = tokenMatch?.[1].toLowerCase();
+      if (abbr && FRENCH_ABBREVIATIONS.has(abbr)) {
+        const after = cleaned.slice(i + 1);
+        const endsWithEtcSentence = abbr === "etc" && /^\s+\p{Lu}/u.test(after);
+        if (!endsWithEtcSentence) {
+          continue;
+        }
+      }
+      // Collapse ellipsis "..."
+      if (cleaned[i + 1] === ".") continue;
+    }
+
+    const nextChar = cleaned[i + 1];
+    if (nextChar !== undefined && !/\s|["»”)]/.test(nextChar)) {
+      continue;
+    }
+
+    const candidate = cleaned.slice(start, i + 1).trim();
+    if (countWords(candidate) > 0) {
+      sentences.push(candidate);
+    }
+    start = i + 1;
+  }
+
+  const trailing = cleaned.slice(start).trim();
+  if (countWords(trailing) > 0) {
+    sentences.push(trailing);
+  }
+
+  return sentences;
+}
+
+function collectPassiveMatches(text: string): string[] {
+  const matches = new Set<string>();
+  const normalized = text.replace(/[\u00A0\u202F]/g, " ").replace(/\s+/g, " ");
+
+  for (const m of normalized.matchAll(new RegExp(PASSIVE_AGENT_PATTERN.source, "gi"))) {
+    matches.add(m[0].trim());
+  }
+  for (const m of normalized.matchAll(new RegExp(IMPERSONAL_PASSIVE_PATTERN.source, "gi"))) {
+    matches.add(m[0].trim());
+  }
+
+  return Array.from(matches).slice(0, 6);
+}
+
+function collectPhraseHits(normalizedText: string, phrases: string[]): string[] {
+  const hits: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of phrases) {
+    const p = normalizeForPhraseMatch(raw);
+    if (!p || seen.has(p)) continue;
+    if (normalizedText.includes(p)) {
+      seen.add(p);
+      hits.push(raw);
+    }
+  }
+  return hits;
+}
+
+function normalizeVisualType(raw?: string): string {
+  const v = (raw || "").trim().toLowerCase();
+  return v || "documentary";
+}
+
+export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastCraftReport {
+  const profileSpec = input.profileId ? NEWSROOM_STYLE_PROFILES[input.profileId] : NEWSROOM_STYLE_PROFILES.neutre_jt;
+  const cleanedSlots = input.spokenSlots.map((s) => (s || "").trim()).filter(Boolean);
+  const fullText = cleanedSlots.join(" ").trim();
+  const totalWords = countWords(fullText);
+
+  const sentences = cleanedSlots.flatMap((slot) => splitFrenchBroadcastSentences(slot));
+  const totalSentences = sentences.length;
+  const sentenceWordCounts = sentences.map(countWords);
+  const shortCount = sentenceWordCounts.filter((w) => w <= SHORT_SENTENCE_MAX_WORDS).length;
+  const longSentencesCount = sentenceWordCounts.filter((w) => w >= LONG_SENTENCE_MIN_WORDS).length;
+  const shortSentenceRatio =
+    totalSentences > 0 ? Number((shortCount / totalSentences).toFixed(2)) : 0;
+  const avgSentenceWords =
+    totalSentences > 0
+      ? Number((sentenceWordCounts.reduce((a, b) => a + b, 0) / totalSentences).toFixed(1))
+      : 0;
+
+  const passiveVoiceMatches = collectPassiveMatches(fullText);
+
+  const hookSource = (input.hookText ?? cleanedSlots[0] ?? "").trim();
+  const closingSource = (input.closingText ?? cleanedSlots[cleanedSlots.length - 1] ?? "").trim();
+  const normalizedOpening = normalizeForPhraseMatch(hookSource);
+  const normalizedClosing = normalizeForPhraseMatch(closingSource);
+
+  const introCatalog = [...UNIVERSAL_BANNED_INTROS, ...profileSpec.bannedIntros];
+  const outroCatalog = [...UNIVERSAL_BANNED_OUTROS, ...profileSpec.bannedOutros];
+
+  const bannedIntroHits = collectPhraseHits(normalizedOpening, introCatalog);
+  const bannedOutroHits = collectPhraseHits(normalizedClosing, outroCatalog);
+
+  const matchedAnchors = HUMAN_ANCHOR_TERMS.filter((term) => term.regex.test(fullText)).map(
+    (term) => term.label
+  );
+  const institutionalTermCount = INSTITUTIONAL_TERM_REGEXES.filter((rx) => rx.test(fullText)).length;
+  const hasConcreteHumanAnchor = matchedAnchors.length > 0;
+  const institutionalOnlyRisk =
+    totalWords >= 25 && !hasConcreteHumanAnchor && institutionalTermCount >= 2;
+
+  const hookFirstSentence = splitFrenchBroadcastSentences(hookSource)[0] ?? hookSource;
+  const hookWordCount = countWords(hookFirstSentence);
+  const hookEstimatedSec = Number((hookWordCount / BROADCAST_CRAFT_WPS).toFixed(1));
+  const hookTooSlow = hookWordCount > HOOK_MAX_WORDS;
+
+  const visualSequence = input.visualSequence ?? [];
+  let maxConsecutiveSameVisual = visualSequence.length > 0 ? 1 : 0;
+  let repeatedVisualType: string | undefined;
+  let currentRun = 0;
+  let prevType = "";
+
+  let longStaticBeatsCount = 0;
+  for (const beat of visualSequence) {
+    const vType = normalizeVisualType(beat.visualType);
+    if (vType === prevType) {
+      currentRun += 1;
+    } else {
+      prevType = vType;
+      currentRun = 1;
+    }
+    if (currentRun > maxConsecutiveSameVisual) {
+      maxConsecutiveSameVisual = currentRun;
+      if (currentRun >= 2) {
+        repeatedVisualType = vType;
+      }
+    }
+
+    const estimatedDuration =
+      typeof beat.durationSec === "number" && beat.durationSec > 0
+        ? beat.durationSec
+        : (beat.wordCount ?? 0) / BROADCAST_CRAFT_WPS;
+    if (estimatedDuration > STATIC_BEAT_MAX_SEC) {
+      longStaticBeatsCount += 1;
+    }
+  }
+
+  const monotonousVisualRun = maxConsecutiveSameVisual >= 2;
+  const weakOutroDetected =
+    bannedOutroHits.length > 0 ||
+    WEAK_OUTRO_PATTERNS.some((rx) => rx.test(closingSource));
+
+  const directives: BroadcastCraftDirective[] = [];
+
+  if (bannedIntroHits.length > 0) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `Entrée molle détectée (« ${bannedIntroHits[0]} ») : supprimez toute salutation et attaquez directement par le fait ou l'enjeu.`,
+    });
+  }
+
+  if (hookTooSlow) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `Accroche trop lente (${hookWordCount} mots, ~${hookEstimatedSec} s) : visez ≤ ${HOOK_MAX_WORDS} mots (3 à 4 s max) pour retenir le spectateur.`,
+    });
+  }
+
+  if (totalSentences > 0 && shortSentenceRatio < 0.65) {
+    directives.push({
+      category: "oralite",
+      severity: "warning",
+      message: `Oralité faible : seulement ${Math.round(shortSentenceRatio * 100)} % des phrases font ≤ ${SHORT_SENTENCE_MAX_WORDS} mots (moyenne ${avgSentenceWords}). Coupez en phrases courtes sujet-verbe-complément.`,
+    });
+  }
+
+  if (longSentencesCount > 0) {
+    directives.push({
+      category: "oralite",
+      severity: "warning",
+      message: `${longSentencesCount} phrase${longSentencesCount > 1 ? "s" : ""} dépasse${longSentencesCount > 1 ? "nt" : ""} 28 mots : à l'oreille, le spectateur décroche dès la deuxième subordonnée.`,
+    });
+  }
+
+  if (passiveVoiceMatches.length > 0) {
+    directives.push({
+      category: "oralite",
+      severity: "info",
+      message: `Voix passive détectée (${passiveVoiceMatches.slice(0, 2).map((m) => `« ${m} »`).join(", ")}) : passez à la voix active pour rendre le récit plus direct.`,
+    });
+  }
+
+  if (institutionalOnlyRisk) {
+    directives.push({
+      category: "humain",
+      severity: "warning",
+      message: "Angle trop institutionnel : aucun impact humain ou quotidien concret n'apparaît. Reliez les faits aux personnes concernées présentes dans les sources (sans rien inventer).",
+    });
+  } else if (totalWords >= 25 && !hasConcreteHumanAnchor) {
+    directives.push({
+      category: "humain",
+      severity: "info",
+      message: "Aucun repère concret du quotidien détecté (ménages, salariés, facture, transport, emploi…) : précisez ce que cela change réellement si les sources le permettent.",
+    });
+  }
+
+  if (monotonousVisualRun && repeatedVisualType) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `${maxConsecutiveSameVisual} plans consécutifs utilisent le même type visuel (« ${repeatedVisualType} ») : variez le support visuel pour créer une rupture de rythme.`,
+    });
+  }
+
+  if (longStaticBeatsCount > 0) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `${longStaticBeatsCount} plan${longStaticBeatsCount > 1 ? "s" : ""} dépasse${longStaticBeatsCount > 1 ? "nt" : ""} ${STATIC_BEAT_MAX_SEC} s sans coupe : découpez ou ajoutez des plans de coupe B-roll toutes les 2 à 4 s.`,
+    });
+  }
+
+  if (weakOutroDetected) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message:
+        bannedOutroHits.length > 0
+          ? `Formule de fin à éviter (« ${bannedOutroHits[0]} ») : terminez net sur un enjeu ouvert, une conséquence ou un rappel de l'accroche.`
+          : "Chute évasive détectée : remplacez-la par un fait concret, une échéance ou une question ouverte ancrée dans les sources.",
+    });
+  }
+
+  return {
+    oralWriting: {
+      totalSentences,
+      shortSentenceRatio,
+      avgSentenceWords,
+      longSentencesCount,
+      passiveVoiceMatches,
+      bannedIntroHits,
+      bannedOutroHits,
+    },
+    humanAngle: {
+      hasConcreteHumanAnchor,
+      matchedAnchors,
+      institutionalOnlyRisk,
+    },
+    directing: {
+      hookWordCount,
+      hookEstimatedSec,
+      hookTooSlow,
+      maxConsecutiveSameVisual,
+      ...(repeatedVisualType ? { repeatedVisualType } : {}),
+      monotonousVisualRun,
+      longStaticBeatsCount,
+      weakOutroDetected,
+    },
+    directives,
+  };
+}

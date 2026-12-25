@@ -52,8 +52,17 @@ for (const key of ENV_KEYS) {
   savedEnv[key] = process.env[key];
 }
 
-function makeServer(cwd: string): Promise<{ server: http.Server; baseUrl: string }> {
-  const server = createAppServer({ distDir: path.join(cwd, "dist"), cwd });
+const publicDnsLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+
+function makeServer(
+  cwd: string,
+  opts?: { fetchImpl?: typeof fetch }
+): Promise<{ server: http.Server; baseUrl: string }> {
+  const server = createAppServer({
+    distDir: path.join(cwd, "dist"),
+    cwd,
+    ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl, lookupImpl: publicDnsLookup } : {}),
+  });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
@@ -116,7 +125,7 @@ describe("P2 News Discovery, Normalized Media Providers & Rights Compliance", ()
     const upstreamCalls: Array<{ url: string; at: number; apiKeyHeader?: string | null }> = [];
     let quotaLeft = 40;
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (urlStr.startsWith("http://127.0.0.1:")) {
         return originalFetch(input, init);
@@ -195,7 +204,7 @@ describe("P2 News Discovery, Normalized Media Providers & Rights Compliance", ()
       return new Response("Not Found", { status: 404 });
     }) as typeof fetch;
 
-    const { server, baseUrl } = await makeServer(tmpDir);
+    const { server, baseUrl } = await makeServer(tmpDir, { fetchImpl: mockFetch });
     try {
       // 1a. First /api/news/worldnews request hits upstream with x-api-key header
       const res1 = await originalFetch(`${baseUrl}/api/news/worldnews?language=fr`);
@@ -306,7 +315,7 @@ describe("P2 News Discovery, Normalized Media Providers & Rights Compliance", ()
     const mediastackCalls: string[] = [];
     let shouldFailUpstream = false;
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (urlStr.startsWith("http://127.0.0.1:")) {
         return originalFetch(input, init);
@@ -348,7 +357,7 @@ describe("P2 News Discovery, Normalized Media Providers & Rights Compliance", ()
       return new Response("Not Found", { status: 404 });
     }) as typeof fetch;
 
-    const { server, baseUrl } = await makeServer(tmpDir);
+    const { server, baseUrl } = await makeServer(tmpDir, { fetchImpl: mockFetch });
     try {
       // 2a. /api/news/trending MUST NEVER auto-poll Mediastack
       const trendingRes = await originalFetch(`${baseUrl}/api/news/trending`);
@@ -467,7 +476,7 @@ describe("P2 News Discovery, Normalized Media Providers & Rights Compliance", ()
 
     const unsplashDownloads: string[] = [];
 
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (urlStr.startsWith("http://127.0.0.1:")) {
         return originalFetch(input, init);
@@ -634,26 +643,15 @@ describe("P2 News Discovery, Normalized Media Providers & Rights Compliance", ()
       return new Response("Not Found", { status: 404 });
     }) as typeof fetch;
 
-    const { server, baseUrl } = await makeServer(tmpDir);
+    const { server, baseUrl } = await makeServer(tmpDir, { fetchImpl: mockFetch });
     try {
       // Proxy relative /api/* calls from client mediaService directly to our standalone server
-      const serverAwareFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-        if (urlStr.startsWith("/")) {
-          return originalFetch(`${baseUrl}${urlStr}`, init);
-        }
-        return originalFetch(input, init);
-      }) as typeof fetch;
-
-      // Save custom wrapper only for direct /api/ calls while keeping upstream mock for Node fetch?
-      // Note: both client & server share globalThis.fetch in Node, so keep upstream routing intact!
-      const prevFetch = globalThis.fetch;
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (urlStr.startsWith("/api/")) {
-          return serverAwareFetch(urlStr, init);
+          return originalFetch(`${baseUrl}${urlStr}`, init);
         }
-        return prevFetch(input, init);
+        return mockFetch(input, init);
       }) as typeof fetch;
 
       // 3a. Providers status endpoint
