@@ -41,7 +41,8 @@ export interface TtsWord {
 }
 
 export interface RawEdgeWordBoundary {
-  text: string;
+  text?: string;
+  word?: string;
   offsetSec: number;
   durationSec: number;
 }
@@ -379,20 +380,72 @@ if __name__ == "__main__":
 
 const TTS_CACHE_MAX_ENTRIES = 150;
 const TTS_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+// TTL du cache TTS : 1 heure. La TTL est ancrée à l'insertion (pas glissante) ;
+// la lecture ne fait que rafraîchir l'ordre LRU, pas l'échéance.
+const TTS_CACHE_TTL_MS = 60 * 60 * 1000;
 const ttsCache = new Map<string, TtsCacheEntry>();
 const ttsCacheEntryBytes = new Map<string, number>();
+const ttsCacheEntryAt = new Map<string, number>();
 let ttsCacheTotalBytes = 0;
 
 function estimateTtsCacheEntryBytes(entry: TtsCacheEntry): number {
-  return Buffer.byteLength(entry.audioBase64 || '', 'utf8') + 1024;
+  const jsonBytes = (value: unknown): number => {
+    try {
+      return Buffer.byteLength(JSON.stringify(value ?? []), 'utf8');
+    } catch {
+      return 0;
+    }
+  };
+  // L'audio domine, mais les métadonnées de synchronisation (mots, timings,
+  // alignement) comptent aussi : sinon le plafond de 64 Mo est sous-estimé.
+  return (
+    Buffer.byteLength(entry.audioBase64 || '', 'utf8') +
+    jsonBytes(entry.words) +
+    jsonBytes(entry.wordTimings) +
+    jsonBytes(entry.alignment) +
+    Buffer.byteLength(`${entry.voice || ''}${entry.mimeType || ''}`, 'utf8') +
+    1024
+  );
+}
+
+function pruneExpiredTtsCacheEntries(nowMs: number): void {
+  for (const [key, cachedAt] of ttsCacheEntryAt) {
+    if (nowMs - cachedAt > TTS_CACHE_TTL_MS) {
+      ttsCacheTotalBytes -= ttsCacheEntryBytes.get(key) ?? 0;
+      ttsCache.delete(key);
+      ttsCacheEntryBytes.delete(key);
+      ttsCacheEntryAt.delete(key);
+    }
+  }
+}
+
+function getTtsCacheEntry(key: string, nowMs: number = Date.now()): TtsCacheEntry | undefined {
+  const cachedAt = ttsCacheEntryAt.get(key);
+  if (cachedAt === undefined) return undefined;
+  const entry = ttsCache.get(key);
+  if (!entry || nowMs - cachedAt > TTS_CACHE_TTL_MS) {
+    if (entry) ttsCacheTotalBytes -= ttsCacheEntryBytes.get(key) ?? 0;
+    ttsCache.delete(key);
+    ttsCacheEntryBytes.delete(key);
+    ttsCacheEntryAt.delete(key);
+    return undefined;
+  }
+  // LRU : rafraîchir l'ordre d'insertion à la lecture (la TTL reste ancrée
+  // à l'insertion, elle n'est pas prolongée ici).
+  ttsCache.delete(key);
+  ttsCache.set(key, entry);
+  return entry;
 }
 
 function setTtsCacheEntry(key: string, entry: TtsCacheEntry): void {
+  const nowMs = Date.now();
+  pruneExpiredTtsCacheEntries(nowMs);
   const prevBytes = ttsCacheEntryBytes.get(key) ?? 0;
   if (prevBytes > 0) {
     ttsCacheTotalBytes -= prevBytes;
     ttsCache.delete(key);
     ttsCacheEntryBytes.delete(key);
+    ttsCacheEntryAt.delete(key);
   }
   const entryBytes = estimateTtsCacheEntryBytes(entry);
   if (entryBytes > TTS_CACHE_MAX_BYTES) {
@@ -407,9 +460,11 @@ function setTtsCacheEntry(key: string, entry: TtsCacheEntry): void {
     ttsCacheTotalBytes -= ttsCacheEntryBytes.get(oldestKey) ?? 0;
     ttsCache.delete(oldestKey);
     ttsCacheEntryBytes.delete(oldestKey);
+    ttsCacheEntryAt.delete(oldestKey);
   }
   ttsCache.set(key, entry);
   ttsCacheEntryBytes.set(key, entryBytes);
+  ttsCacheEntryAt.set(key, nowMs);
   ttsCacheTotalBytes += entryBytes;
 }
 
@@ -439,6 +494,7 @@ export const KOKORO_WARM_TIMEOUT_MIN_MS = 5_000;
 export const KOKORO_WARM_TIMEOUT_DEFAULT_MS = 30_000;
 export const KOKORO_WARM_TIMEOUT_MAX_MS = 120_000;
 export const KOKORO_STDERR_TAIL_MAX_CHARS = 500;
+export const KOKORO_WORKER_STDOUT_MAX_CHARS = 1024 * 1024;
 
 const edgeCircuitState: {
   openUntil: number;
@@ -513,6 +569,7 @@ async function runWithKokoroMutex<T>(fn: () => Promise<T>): Promise<T> {
 export function resetTtsCacheForTesting(): void {
   ttsCache.clear();
   ttsCacheEntryBytes.clear();
+  ttsCacheEntryAt.clear();
   ttsCacheTotalBytes = 0;
 }
 
@@ -1247,10 +1304,14 @@ export function validateAndNormalizeWordAlignment(options: {
   const validatedCues: WordCue[] = [];
 
   for (const raw of rawBoundaries) {
-    if (!raw || typeof raw.text !== 'string') {
+    // Accepter `.word` comme repli de `.text` (comme toWordTimingSpans) :
+    // une liste de limites au format `.word` seul ne doit pas perdre
+    // silencieusement tous les timings réels.
+    const rawText = typeof raw?.text === 'string' ? raw.text : typeof raw?.word === 'string' ? raw.word : undefined;
+    if (!rawText) {
       return buildEstimatedSegmentAlignment(cleanText, safeDuration);
     }
-    const word = raw.text.trim();
+    const word = rawText.trim();
     if (!word) {
       return buildEstimatedSegmentAlignment(cleanText, safeDuration);
     }
@@ -1777,10 +1838,14 @@ export function spawnPersistentKokoroWorker(
     );
   }
   const command = isWindowsBatch ? process.env.ComSpec || 'cmd.exe' : pythonPath;
-  const args = isWindowsBatch ? ['/d', '/c', pythonPath, scriptPath] : [scriptPath];
+  // Même forme d'appel que le chemin one-shot : '/d', '/s', '/c' avec les
+  // chemins entre guillemets et windowsVerbatimArguments, sinon un chemin
+  // contenant un espace (ex. `C:\Program Files\...`) est découpé par cmd.exe.
+  const args = isWindowsBatch ? ['/d', '/s', '/c', `""${pythonPath}" "${scriptPath}""`] : [scriptPath];
 
   const child = spawn(command, args, {
     shell: false,
+    windowsVerbatimArguments: isWindowsBatch,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: buildKokoroWorkerEnv(),
   });
@@ -1816,6 +1881,11 @@ export function spawnPersistentKokoroWorker(
 
   child.stdout?.on('data', (chunk: Buffer) => {
     worker.stdoutBuffer += chunk.toString('utf8');
+    if (worker.stdoutBuffer.length > KOKORO_WORKER_STDOUT_MAX_CHARS) {
+      // Une ligne sans fin démesurée ne doit pas faire croître le tampon
+      // sans borne : on ne garde que la queue, comme pour stderrTail.
+      worker.stdoutBuffer = worker.stdoutBuffer.slice(-KOKORO_WORKER_STDOUT_MAX_CHARS);
+    }
     let newlineIdx = worker.stdoutBuffer.indexOf('\n');
     while (newlineIdx !== -1) {
       const line = worker.stdoutBuffer.slice(0, newlineIdx).trim();
@@ -2401,7 +2471,7 @@ export async function synthesizeSpeechServer(options: {
   }
 
   const cacheKey = usePiper ? `piper:${canonicalVoice}:${cleanText}` : `${canonicalVoice}:${cleanText}`;
-  const cached = ttsCache.get(cacheKey);
+  const cached = getTtsCacheEntry(cacheKey);
   if (cached) {
     return { ...cached, fromCache: true };
   }
@@ -2426,6 +2496,7 @@ export async function synthesizeSpeechServer(options: {
       validateAndNormalizeWordAlignment({
         rawBoundaries: (edgeRes.words || []).map((w) => ({
           text: w.text,
+          word: (w as { word?: string }).word,
           offsetSec: w.offsetSec,
           durationSec: w.durationSec,
         })),
@@ -2504,6 +2575,10 @@ export async function synthesizeSpeechServer(options: {
           edgeFn,
           edgeExecOptions
         );
+        // Comme pour le repli Edge -> Kokoro : ne pas mettre en cache l'audio
+        // Edge sous la clé de voix Kokoro, sinon les requêtes suivantes pour
+        // cette voix Kokoro renverraient de l'audio Edge sans réessayer Kokoro.
+        shouldCache = false;
         resultPayload = normalizeEdgePayload(fallback, {
           voice: normalizeEdgeVoiceId(fallback.voice),
           fallbackUsed: true,
