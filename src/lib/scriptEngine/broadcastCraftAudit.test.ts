@@ -66,3 +66,40 @@ describe("P8 — variété de mise en page", () => {
     assert.equal(report.directing.repeatedLayoutType, "classic-bottom");
   });
 });
+
+describe("P5 — débit TTS mesuré", () => {
+  it("signale un plan au-delà de 150 mots/min mesurés", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      visualSequence: [
+        { visualType: "documentary", wordCount: 30, durationSec: 12, measuredDurationSec: 10, label: "Plan 1" },
+      ],
+    });
+    assert.equal(report.directing.rushedBeatsCount, 1);
+    assert.equal(report.directing.maxMeasuredWpm, 180);
+    assert.ok(
+      report.directives.some((d) => d.message.includes("150 mots/min")),
+      "aucun avertissement de débit émis"
+    );
+  });
+
+  it("ne signale rien à 150 mots/min ou moins", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      visualSequence: [
+        { visualType: "documentary", wordCount: 25, durationSec: 10, measuredDurationSec: 10 },
+      ],
+    });
+    assert.equal(report.directing.rushedBeatsCount, 0);
+    assert.equal(report.directing.maxMeasuredWpm, 150);
+  });
+
+  it("ignore les plans sans durée TTS mesurée", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      visualSequence: [beat("map", 3), beat("documentary", 3)],
+    });
+    assert.equal(report.directing.rushedBeatsCount, 0);
+    assert.equal(report.directing.maxMeasuredWpm, undefined);
+  });
+});

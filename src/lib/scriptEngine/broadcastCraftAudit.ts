@@ -23,12 +23,17 @@ export const STATIC_BEAT_MAX_SEC = 5.0;
 export const LAYOUT_VARIETY_WINDOW_SEC = 15.0;
 /** P8 — Durée maximale d'une même mise en page dans les 15 premières secondes. */
 export const LAYOUT_VARIETY_MAX_SEC = 5.0;
+/** P5 — Débit maximal mesuré : au-delà de 150 mots/min (2,5 mots/s), la voix TTS débite. */
+export const MAX_MEASURED_WPM = 150;
+export const MAX_MEASURED_WPS = 2.5;
 
 export interface BroadcastVisualBeatInput {
   /** P8 — `visualType` Pass 2 (`visualCue.visualType`) du plan. */
   visualType?: string;
   wordCount?: number;
   durationSec?: number;
+  /** P5 — Durée TTS mesurée du plan (secondes), quand elle est connue. */
+  measuredDurationSec?: number;
   label?: string;
 }
 
@@ -69,6 +74,9 @@ export interface BroadcastCraftReport {
     longLayoutRunType?: string;
     longStaticBeatsCount: number;
     weakOutroDetected: boolean;
+    /** P5 — Plans dont le débit TTS mesuré dépasse 150 mots/min. */
+    rushedBeatsCount: number;
+    maxMeasuredWpm?: number;
   };
   directives: BroadcastCraftDirective[];
 }
@@ -405,6 +413,12 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
   };
 
   let longStaticBeatsCount = 0;
+  // P5 — Débit mesuré : on compare la durée TTS réelle de chaque plan à son
+  // nombre de mots. Au-delà de 150 mots/min (2,5 mots/s), la voix débite et
+  // le spectateur décroche : avertissement non bloquant, jamais un blocage.
+  let rushedBeatsCount = 0;
+  let maxMeasuredWpm = 0;
+  let rushedBeatLabel: string | undefined;
   for (const beat of visualSequence) {
     const vType = normalizeVisualType(beat.visualType);
     if (vType === prevType) {
@@ -426,6 +440,19 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
         : (beat.wordCount ?? 0) / BROADCAST_CRAFT_WPS;
     if (estimatedDuration > STATIC_BEAT_MAX_SEC) {
       longStaticBeatsCount += 1;
+    }
+
+    if (
+      typeof beat.measuredDurationSec === "number" &&
+      beat.measuredDurationSec > 0 &&
+      (beat.wordCount ?? 0) > 0
+    ) {
+      const measuredWpm = (beat.wordCount ?? 0) / (beat.measuredDurationSec / 60);
+      if (measuredWpm > maxMeasuredWpm) maxMeasuredWpm = measuredWpm;
+      if (measuredWpm > MAX_MEASURED_WPM) {
+        rushedBeatsCount += 1;
+        rushedBeatLabel = rushedBeatLabel ?? beat.label ?? undefined;
+      }
     }
 
     const beatLayout = resolveBeatLayoutMode(vType, editionLayoutMode);
@@ -547,6 +574,14 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     });
   }
 
+  if (rushedBeatsCount > 0) {
+    directives.push({
+      category: "oralite",
+      severity: "warning",
+      message: `Débit TTS trop rapide : ${rushedBeatsCount} plan${rushedBeatsCount > 1 ? "s" : ""} dépasse${rushedBeatsCount > 1 ? "nt" : ""} ${MAX_MEASURED_WPM} mots/min (max ${Math.round(maxMeasuredWpm)} mots/min${rushedBeatLabel ? `, plan « ${rushedBeatLabel} »` : ""}) : ralentissez la voix ou coupez le texte du plan.`,
+    });
+  }
+
   if (weakOutroDetected) {
     directives.push({
       category: "realisation",
@@ -587,6 +622,8 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
       ...(longLayoutRunType ? { longLayoutRunType } : {}),
       longStaticBeatsCount,
       weakOutroDetected,
+      rushedBeatsCount,
+      ...(maxMeasuredWpm > 0 ? { maxMeasuredWpm: Math.round(maxMeasuredWpm * 10) / 10 } : {}),
     },
     directives,
   };
