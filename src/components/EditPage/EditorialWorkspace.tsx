@@ -51,6 +51,7 @@ import {
 import {
   DEFAULT_EDITORIAL_STYLE_PRESET,
   editorialStylePresets,
+  resolveEditorialFormatPreset,
   type EditorialStylePresetId,
 } from "@/config/motionConfig";
 import { fr } from "@/lib/i18n";
@@ -296,10 +297,15 @@ export const EditorialWorkspace: FC<Props> = ({
       tab.sources?.length || 0,
       (tab.externalSources?.length || 0) + (tab.originalArticle ? 1 : 0)
     );
+    // P10 — Durée cible du preset de format (EXPLICATION_150S : 150 s).
+    const formatPreset = tab.manuscript?.meta?.editorialFormat
+      ? resolveEditorialFormatPreset(tab.manuscript.meta.editorialFormat)
+      : undefined;
     return evaluateScriptQuality(segments, source, tab.sourceMetadata?.facts, {
       isSensitive: Boolean(tab.isSensitive || tab.manuscript?.meta?.isSensitive),
       broadcastStyle: resolvedStyle,
-      targetDurationSec: resolvedStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+      targetDurationSec:
+        resolvedStyle === "ONE_MINUTE_BRIEF" ? 60 : formatPreset?.targetDurationSec,
       sourceCount: resolvedSourceCount,
     });
   }, [
@@ -719,7 +725,14 @@ export const EditorialWorkspace: FC<Props> = ({
         const durSummary = estimateEditionDurationSummary({
           tabs: [tab],
           broadcastStyle,
-          targetDurationSec: broadcastStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+          // P10 — Durée cible du preset de format (EXPLICATION_150S : 150 s).
+          targetDurationSec:
+            broadcastStyle === "ONE_MINUTE_BRIEF"
+              ? 60
+              : tab.manuscript?.meta?.editorialFormat
+                ? resolveEditorialFormatPreset(tab.manuscript.meta.editorialFormat)
+                    .targetDurationSec
+                : undefined,
         });
         return (
           <div className="mt-2.5 pt-2 border-t border-gray-100 dark:border-gray-800 space-y-2">

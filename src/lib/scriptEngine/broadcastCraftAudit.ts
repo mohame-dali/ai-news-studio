@@ -34,6 +34,12 @@ export interface BroadcastVisualBeatInput {
   durationSec?: number;
   /** P5 — Durée TTS mesurée du plan (secondes), quand elle est connue. */
   measuredDurationSec?: number;
+  /**
+   * P10 — Rôle narratif du plan (ex. `"HOOK"`, `"RE_HOOK"`) issu de Pass 2.
+   * L'appelant mappe le rôle du beat ; sans rôle, la vérification de
+   * re-accroche ne peut pas juger et reste silencieuse.
+   */
+  role?: string;
   label?: string;
 }
 
@@ -81,6 +87,14 @@ export interface BroadcastCraftReport {
     repeatedHookBeat: boolean;
     /** P7 — La conclusion ne reprend aucun mot porteur de l'accroche. */
     missingHookCallback: boolean;
+    /**
+     * P10 — Plus long intervalle sans re-accroche (secondes) au-delà de
+     * `rehookIntervalSec` : `true` quand un format long (EXPLICATION_150S,
+     * 30 s) laisse passer plus de `rehookIntervalSec` sans plan HOOK /
+     * RE_HOOK. Sans `rehookIntervalSec` ou sans rôle de plan : `false`.
+     */
+    missingRehook: boolean;
+    maxHookGapSec?: number;
   };
   directives: BroadcastCraftDirective[];
 }
@@ -98,6 +112,14 @@ export interface AuditBroadcastCraftInput {
    * `broadcast-split` (édition en écran partagé, là où la variété compte).
    */
   editionLayoutMode?: "broadcast-split" | "classic-bottom";
+  /**
+   * P10 — Intervalle de re-accroche du preset de format (secondes).
+   * `EXPLICATION_150S` : 30 s. L'appelant le passe via
+   * `getPresetRehookIntervalSec(resolveEditorialFormatPreset(format))`
+   * (`src/config/motionConfig.ts`). Absent : aucune vérification de
+   * re-accroche (les formats courts n'en ont pas besoin).
+   */
+  rehookIntervalSec?: number;
 }
 
 const WORD_REGEX = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
@@ -448,6 +470,9 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
   };
 
   let longStaticBeatsCount = 0;
+  // P10 — Re-accroche : on retient le début de chaque plan HOOK / RE_HOOK
+  // pour mesurer ensuite le plus long intervalle sans relance.
+  const hookBeatStartTimes: number[] = [];
   // P5 — Débit mesuré : on compare la durée TTS réelle de chaque plan à son
   // nombre de mots. Au-delà de 150 mots/min (2,5 mots/s), la voix débite et
   // le spectateur décroche : avertissement non bloquant, jamais un blocage.
@@ -506,6 +531,10 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     }
     const beatStartSec = elapsedSec;
     const beatEndSec = elapsedSec + estimatedDuration;
+    const beatRole = (beat.role ?? "").trim().toUpperCase();
+    if (beatRole === "HOOK" || beatRole === "RE_HOOK") {
+      hookBeatStartTimes.push(beatStartSec);
+    }
     currentLayoutOverlapSec += Math.max(
       0,
       Math.min(beatEndSec, LAYOUT_VARIETY_WINDOW_SEC) -
@@ -541,6 +570,29 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
   let missingHookCallback = false;
   if (hookContent.size > 0 && closingContent.size > 0) {
     missingHookCallback = ![...hookContent].some((w) => closingContent.has(w));
+  }
+
+  // P10 — Re-accroche (EXPLICATION_150S : 30 s) : un format long ne tient
+  // que si une nouvelle question relance l'attention régulièrement.
+  // Intervalle mesuré entre les débuts des plans HOOK / RE_HOOK et jusqu'à
+  // la fin de l'édition ; avertissement non bloquant, jamais un blocage.
+  // Sans `rehookIntervalSec` ou sans aucun plan HOOK / RE_HOOK : pas de
+  // verdict (l'appelant ne connaît pas le format ou ne mappe pas les rôles).
+  const rehookIntervalSec = input.rehookIntervalSec;
+  let missingRehook = false;
+  let maxHookGapSec: number | undefined;
+  if (
+    typeof rehookIntervalSec === "number" &&
+    rehookIntervalSec > 0 &&
+    hookBeatStartTimes.length > 0
+  ) {
+    const hookEnds = [...hookBeatStartTimes, elapsedSec];
+    let maxGap = 0;
+    for (let i = 1; i < hookEnds.length; i++) {
+      maxGap = Math.max(maxGap, hookEnds[i] - hookEnds[i - 1]);
+    }
+    maxHookGapSec = Math.round(maxGap * 10) / 10;
+    missingRehook = maxGap > rehookIntervalSec;
   }
 
   const directives: BroadcastCraftDirective[] = [];
@@ -655,6 +707,18 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     });
   }
 
+  if (
+    missingRehook &&
+    typeof rehookIntervalSec === "number" &&
+    typeof maxHookGapSec === "number"
+  ) {
+    directives.push({
+      category: "realisation",
+      severity: "warning",
+      message: `Aucune re-accroche pendant ${maxHookGapSec} s (intervalle cible : ${rehookIntervalSec} s) : ajoutez une nouvelle question ou un rebondissement pour relancer l'attention.`,
+    });
+  }
+
   if (weakOutroDetected) {
     directives.push({
       category: "realisation",
@@ -699,6 +763,8 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
       ...(maxMeasuredWpm > 0 ? { maxMeasuredWpm: Math.round(maxMeasuredWpm * 10) / 10 } : {}),
       repeatedHookBeat,
       missingHookCallback,
+      missingRehook,
+      ...(maxHookGapSec !== undefined ? { maxHookGapSec } : {}),
     },
     directives,
   };

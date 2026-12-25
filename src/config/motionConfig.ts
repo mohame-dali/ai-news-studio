@@ -95,6 +95,22 @@ export const motionConfig = {
       defaultMotionPreset: "Actu",
       maxWordsPerSegment: 24,
     },
+    EXPLICATION_150S: {
+      id: "EXPLICATION_150S",
+      label: "Explication 150 s",
+      description: "Explication approfondie avec cartes et documents (120–180 s) — format hebdomadaire",
+      minDurationSec: 120,
+      maxDurationSec: 180,
+      targetDurationSec: 150,
+      // Re-accroche toutes les 30 s : l'explication longue ne tient que
+      // si une nouvelle question relance l'attention régulièrement.
+      rehookIntervalSec: 30,
+      // Informatif uniquement : TikTok Creator Rewards exige >= 60 s,
+      // mais ce seuil ne bloque jamais l'export.
+      tiktokRewardsMinDurationSec: 60,
+      defaultMotionPreset: "vox_classic",
+      maxWordsPerSegment: 24,
+    },
     LE_JOUR_EN_CLAIR: {
       id: "LE_JOUR_EN_CLAIR",
       label: "Le Jour en Clair",
@@ -576,6 +592,53 @@ export function getEditorialStyleTokens(
   preset?: EditorialStylePresetId | string | null
 ): EditorialStyleTokens {
   return editorialStylePresets[resolveEditorialStylePresetId(preset)];
+}
+
+/**
+ * P10 — Résout un preset de format éditorial par son identifiant
+ * (`tab.manuscript.meta.editorialFormat`). Identifiant inconnu ou absent :
+ * repli sur le format quotidien `ACTU_65S`. C'est le point d'entrée
+ * consommateur du registre `editorialFormatPresets` : `editionBuilder` et
+ * `EditorialWorkspace` en tirent la durée cible au lieu d'un `60` codé en dur.
+ */
+export function resolveEditorialFormatPreset(
+  id?: string | null
+): EditorialFormatPreset {
+  const candidate = (id ?? "").trim();
+  if (
+    candidate &&
+    Object.prototype.hasOwnProperty.call(motionConfig.editorialFormatPresets, candidate)
+  ) {
+    return motionConfig.editorialFormatPresets[
+      candidate as EditorialFormatPresetId
+    ];
+  }
+  return motionConfig.editorialFormatPresets.ACTU_65S;
+}
+
+/**
+ * P10 — Intervalle de re-accroche d'un preset (secondes), ou `undefined`
+ * si le preset n'en définit pas (seul `EXPLICATION_150S` en définit un :
+ * 30 s). L'audit de réalisation (`broadcastCraftAudit`) le consomme via
+ * son entrée `rehookIntervalSec`.
+ */
+export function getPresetRehookIntervalSec(
+  preset?: EditorialFormatPreset | string | null
+): number | undefined {
+  const resolved =
+    typeof preset === "string" || preset === undefined || preset === null
+      ? resolveEditorialFormatPreset(preset)
+      : preset;
+  if (
+    resolved &&
+    "rehookIntervalSec" in resolved &&
+    typeof resolved.rehookIntervalSec === "number" &&
+    Number.isFinite(resolved.rehookIntervalSec) &&
+    resolved.rehookIntervalSec > 0
+  ) {
+    return resolved.rehookIntervalSec;
+  }
+  return undefined;
 }
 
 export interface SubtitleLimits {

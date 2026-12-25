@@ -152,3 +152,58 @@ describe("P7 — verrouillage SEO et rappel de l'accroche", () => {
     assert.equal(report.directing.missingHookCallback, false);
   });
 });
+
+describe("P10 — re-accroche (EXPLICATION_150S, 30 s)", () => {
+  it("signale un intervalle sans re-accroche au-delà de 30 s", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      rehookIntervalSec: 30,
+      visualSequence: [
+        { ...beat("documentary", 5), role: "HOOK" },
+        beat("documentary", 20),
+        beat("documentary", 20),
+      ],
+    });
+    assert.equal(report.directing.missingRehook, true);
+    assert.equal(report.directing.maxHookGapSec, 45);
+    assert.ok(
+      report.directives.some((d) => d.message.includes("re-accroche")),
+      "aucun avertissement de re-accroche émis"
+    );
+  });
+
+  it("ne signale rien quand un RE_HOOK relance avant 30 s", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      rehookIntervalSec: 30,
+      visualSequence: [
+        { ...beat("documentary", 5), role: "HOOK" },
+        beat("documentary", 20),
+        { ...beat("documentary", 5), role: "RE_HOOK" },
+        beat("documentary", 20),
+      ],
+    });
+    assert.equal(report.directing.missingRehook, false);
+    assert.equal(report.directing.maxHookGapSec, 25);
+  });
+
+  it("reste silencieux sans rehookIntervalSec ou sans rôle de plan", () => {
+    const withoutInterval = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      visualSequence: [
+        { ...beat("documentary", 5), role: "HOOK" },
+        beat("documentary", 40),
+      ],
+    });
+    assert.equal(withoutInterval.directing.missingRehook, false);
+    assert.equal(withoutInterval.directing.maxHookGapSec, undefined);
+
+    const withoutRoles = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      rehookIntervalSec: 30,
+      visualSequence: [beat("documentary", 5), beat("documentary", 40)],
+    });
+    assert.equal(withoutRoles.directing.missingRehook, false);
+    assert.equal(withoutRoles.directing.maxHookGapSec, undefined);
+  });
+});

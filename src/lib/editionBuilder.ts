@@ -46,6 +46,7 @@ import {
   UNVERIFIED_CLAIM_DISCLOSURE_FR,
 } from "@/lib/editorialIntelligence";
 import { evaluateScriptQuality } from "@/lib/editorialVerifier";
+import { resolveEditorialFormatPreset } from "@/config/motionConfig";
 import { isCompleteFrenchSentence } from "@/lib/frenchSentenceUtils";
 import { applyEditionMediaDeduplication } from "@/lib/mediaIntelligence";
 import { selectPreferredClusterArticle } from "@/lib/sourceIntelligence";
@@ -419,6 +420,11 @@ function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
       (tab.manuscript?.meta?.editorialFormat === "ACTU_60S"
         ? "ONE_MINUTE_BRIEF"
         : undefined);
+  // P10 — Durée cible du preset de format (EXPLICATION_150S : 150 s) au lieu
+  // d'un `60` codé en dur ; sans format, pas de cible (comportement inchangé).
+  const tabFormatPreset = tab.manuscript?.meta?.editorialFormat
+    ? resolveEditorialFormatPreset(tab.manuscript.meta.editorialFormat)
+    : undefined;
     const tabSourceCount = Math.max(
       tab.sources?.length || 0,
       (tab.externalSources?.length || 0) + (tab.originalArticle ? 1 : 0)
@@ -430,7 +436,8 @@ function calibrateOneMinuteBriefTabs(tabs: Tab[]): Tab[] {
       {
         isSensitive: Boolean(tab.isSensitive),
         broadcastStyle: tabBroadcastStyle,
-        targetDurationSec: tabBroadcastStyle === "ONE_MINUTE_BRIEF" ? 60 : undefined,
+        targetDurationSec:
+          tabBroadcastStyle === "ONE_MINUTE_BRIEF" ? 60 : tabFormatPreset?.targetDurationSec,
         sourceCount: tabSourceCount,
       }
     );

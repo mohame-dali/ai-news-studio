@@ -948,6 +948,10 @@ export const editorialFormatIdEnum = z.enum([
   "ACTU_60S",
   "ACTU_DECODEE",
   "HISTOIRE_ACTU",
+  // P10 — ACTU_65S existait dans motionConfig mais pas dans cet enum :
+  // le format quotidien n'était pas un identifiant de format valide.
+  "ACTU_65S",
+  "EXPLICATION_150S",
   "LE_JOUR_EN_CLAIR",
 ]);
 export type EditorialFormatId = z.infer<typeof editorialFormatIdEnum>;
