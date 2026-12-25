@@ -1103,19 +1103,44 @@ export async function parseFrameSequenceStreamToWorkDir(
   let audioPath = '';
   let ext = 'jpg';
 
+  // Persistent stream-error state for the ANFS frame-sequence streams.
+  // audioStream / frameStream are used strictly sequentially (audio is
+  // closed before the first frame stream is created), so a single slot is
+  // enough and is reset on creation and on close. One persistent listener
+  // per stream (attached at creation) means an error that fires between
+  // writes — e.g. disk full, file deleted — is recorded instead of being
+  // emitted with no listener and crashing the process.
+  let streamError: Error | null = null;
+  const attachStreamErrorListener = (ws: fs.WriteStream): void => {
+    streamError = null;
+    ws.on('error', (err: Error) => {
+      if (!streamError) streamError = err;
+    });
+  };
+
   const closeWriteStream = (ws: fs.WriteStream | null) =>
     new Promise<void>((resolve, reject) => {
       if (!ws) {
         resolve();
         return;
       }
+      if (streamError) {
+        const err = streamError;
+        streamError = null;
+        // Free the descriptor; the recorded error is the rejection reason.
+        ws.destroy();
+        reject(err);
+        return;
+      }
       const onError = (err: Error) => {
         ws.removeListener('error', onError);
+        streamError = null;
         reject(err);
       };
       ws.on('error', onError);
       ws.end(() => {
         ws.removeListener('error', onError);
+        streamError = null;
         resolve();
       });
     });
@@ -1124,6 +1149,13 @@ export async function parseFrameSequenceStreamToWorkDir(
     new Promise<void>((resolve, reject) => {
       if (buf.length === 0) {
         resolve();
+        return;
+      }
+      // Fail fast if the persistent listener already recorded an error.
+      if (streamError) {
+        const err = streamError;
+        streamError = null;
+        reject(err);
         return;
       }
       const onError = (err: Error) => {
@@ -1136,11 +1168,17 @@ export async function parseFrameSequenceStreamToWorkDir(
         ws.removeListener('drain', onDrain);
         resolve();
       };
+      // Attach the per-write 'error' listener BEFORE ws.write(buf): the
+      // previous code only attached it in the back-pressure branch, so
+      // the fast path (write() === true) resolved with no listener at
+      // all. The listener is removed on settle, so it cannot accumulate
+      // and MaxListenersExceededWarning cannot be triggered by it.
+      ws.once('error', onError);
       if (ws.write(buf)) {
+        ws.removeListener('error', onError);
         resolve();
       } else {
         ws.once('drain', onDrain);
-        ws.once('error', onError);
       }
     });
 
@@ -1183,6 +1221,7 @@ export async function parseFrameSequenceStreamToWorkDir(
           ext = getFrameExtension(header.frameFormat);
           audioPath = assertConfinedPath(workDir, path.join(workDir, 'audio.wav'));
           audioStream = fs.createWriteStream(audioPath);
+          attachStreamErrorListener(audioStream);
           audioRemaining = header.audioByteLength;
           stage = 'audio';
           keepLooping = true;
@@ -1213,6 +1252,7 @@ export async function parseFrameSequenceStreamToWorkDir(
             path.join(workDir, `frame-${String(frameIndex).padStart(6, '0')}.${ext}`)
           );
           frameStream = fs.createWriteStream(frameFile);
+          attachStreamErrorListener(frameStream);
           stage = 'frame_data';
           keepLooping = true;
         } else if (stage === 'frame_data') {
@@ -1496,10 +1536,12 @@ export async function concatMp4SegmentsWithLoudnorm(params: {
     normalizeFfmpegPath(params.outputPath),
   ];
 
+  // Narrow loudnorm-NaN detection: only NaN/+-Inf evidence triggers the
+  // finite-safe retry. A generic "Error encoding a frame: Invalid
+  // argument" (EINVAL) can come from unrelated encoder failures and must
+  // not be misclassified as a loudnorm NaN failure.
   const isLoudnormNanFailure = (stderr: string): boolean =>
-    /(?:near\)\s*NaN|NaN\/[+-]?Inf|Qavg:\s*nan|Error encoding a frame:\s*Invalid argument)/i.test(
-      stderr
-    );
+    /(?:near\)\s*NaN|NaN\/[+-]?Inf|Qavg:\s*nan|loudnorm[^\n]*NaN)/i.test(stderr);
 
   console.log(
     `[FFmpeg Batch Concat] Assembling ${params.segmentPaths.length} segments with ${EXPORT_LOUDNORM_FILTER}`
@@ -1782,6 +1824,23 @@ async function pruneExpiredBatchSessions(nowMs = Date.now()): Promise<void> {
     }
   }
 }
+
+// Periodic pruning so abandoned batch sessions do not accumulate in
+// %TEMP% when no further transcode request arrives to trigger the
+// request-driven prune in handleTranscodeRequest(). Unref'd so the
+// interval never keeps the server (or a test process) alive on its own.
+const BATCH_SESSION_PRUNE_INTERVAL_MS = 5 * 60 * 1000;
+let batchSessionPruneRunning = false;
+const batchSessionPruneInterval = setInterval(() => {
+  if (batchSessionPruneRunning) return;
+  batchSessionPruneRunning = true;
+  void pruneExpiredBatchSessions()
+    .catch(() => undefined)
+    .finally(() => {
+      batchSessionPruneRunning = false;
+    });
+}, BATCH_SESSION_PRUNE_INTERVAL_MS);
+batchSessionPruneInterval.unref();
 
 export async function resetTranscodeBatchSessionsForTesting(): Promise<void> {
   const ids = Array.from(activeBatchSessions.keys());
