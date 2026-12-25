@@ -71,6 +71,7 @@ import {
 } from "@/scenes/renderSpec";
 import { resolveSubBeatState } from "@/scenes/subBeatTimeline";
 import { seekVideoDeterministically } from "@/scenes/videoFrameSampler";
+import { drawVoxChart, resolveChartDataForSegment, type VoxChartKind } from "@/scenes/vox/voxChart";
 import { drawVoxCutoutPhoto } from "@/scenes/vox/voxCutoutPhoto";
 import { drawVoxDocumentCard } from "@/scenes/vox/voxDocumentCard";
 import { drawVoxLowerThird } from "@/scenes/vox/voxLowerThird";
@@ -139,6 +140,10 @@ export interface RenderFrameResult {
     rendered: boolean;
     alpha: number;
     rect: KeyStatFlashcardRect | null;
+  };
+  voxChartRender?: {
+    rendered: boolean;
+    kind: VoxChartKind | null;
   };
 }
 
@@ -2315,6 +2320,7 @@ export function renderFrameAtTime(
         alpha: splitStatRendered ? keyStatMotion.alpha : 0,
         rect: splitStatRendered ? keyStatRect : null,
       },
+      voxChartRender: { rendered: false, kind: null },
     };
   }
 
@@ -2662,10 +2668,32 @@ export function renderFrameAtTime(
   ctx.fillStyle = botGrad;
   ctx.fillRect(0, botScrimY, width, botScrimH);
 
-  // P8 — data_chart : repli sur keyStatCard en attendant voxChart.ts (lot 3) ;
-  // sans keyStatCard, le plan reste un plein écran classique.
+  // P4 — data_chart : graphique animé vérifié (voxChart) quand les données
+  // sourcées existent ; sinon repli sur keyStatCard (P8). Sans keyStatCard,
+  // le plan reste un plein écran classique.
+  const verifiedChartData =
+    segmentVisualType === "data_chart"
+      ? resolveChartDataForSegment({
+          keyStatCard: keyStatCard ?? null,
+          pressCard: enrichedSegment.directorCue?.pressCard ?? null,
+          sourceDate: slot.sourceDate ?? null,
+          resolvedScene,
+        })
+      : null;
+  const classicChartRendered = verifiedChartData
+    ? drawVoxChart({
+        ctx,
+        data: verifiedChartData,
+        rect: socialGrid.primaryStage,
+        segmentTime: segTime,
+        segmentDuration: segDuration,
+        presetId: effectiveStylePreset,
+        stylePreset: effectiveStylePreset,
+      })
+    : false;
   // P4.2 3-second Decisive Stat Flashcard in classic-bottom upper-left stage (x: 64..460, y: 315..475)
   const classicStatRendered =
+    !classicChartRendered &&
     keyStatCard && keyStatMotion.visible && keyStatMotion.alpha > 0
       ? drawKeyStatFlashcard(ctx, {
           card: keyStatCard,
@@ -2881,6 +2909,11 @@ export function renderFrameAtTime(
       rendered: classicStatRendered,
       alpha: classicStatRendered ? keyStatMotion.alpha : 0,
       rect: classicStatRendered ? keyStatRect : null,
+    },
+    voxChartRender: {
+      rendered: classicChartRendered,
+      kind:
+        classicChartRendered && verifiedChartData ? verifiedChartData.kind : null,
     },
   };
 }
