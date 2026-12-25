@@ -3,11 +3,12 @@
  */
 
 import type { EditorialStylePresetId, EditorialStyleTokens } from "@/config/motionConfig";
+import { VOX_CLASSIC_STEPPED_FPS } from "./voxTiming";
 
 export type VoxPresetId = "vox_classic" | "vox_modern";
 
 /** Quantizes graphic animation time to N fps for classic vintage poster/print feel, leaving camera continuous. */
-export function quantizeGraphicTime(t: number, fps = 12): number {
+export function quantizeGraphicTime(t: number, fps = VOX_CLASSIC_STEPPED_FPS): number {
   if (fps <= 0) return t;
   return Math.floor(t * fps) / fps;
 }
@@ -122,7 +123,7 @@ export function resolveHookTitleText(segment: {
 
 /**
  * Resolves graphic overlay progress:
- * - vox_classic: quantized strictly to 12 fps for vintage tactile print feel
+ * - vox_classic: quantized strictly to VOX_CLASSIC_STEPPED_FPS for vintage tactile print feel
  * - vox_modern (and others): continuous, zero frame-stepping
  */
 export function resolveVoxGraphicProgress(
@@ -133,7 +134,7 @@ export function resolveVoxGraphicProgress(
   const safeDur = Math.max(0.1, Number.isFinite(segmentDuration) ? segmentDuration : 1);
   const safeTime = Math.max(0, Number.isFinite(segmentTime) ? segmentTime : 0);
   const effectiveTime =
-    presetId === "vox_classic" ? quantizeGraphicTime(safeTime, 12) : safeTime;
+    presetId === "vox_classic" ? quantizeGraphicTime(safeTime, VOX_CLASSIC_STEPPED_FPS) : safeTime;
   return Math.max(0, Math.min(1, effectiveTime / safeDur));
 }
 

@@ -9,6 +9,10 @@ import type { SafeZoneRect } from "../types";
 import { drawHighlighterSweepText } from "./highlighterSweep";
 import { drawHalftoneAccentBanner } from "./voxTextures";
 import { resolveVoxGraphicProgress } from "./voxTokens";
+import {
+  VOX_CLASSIC_STEPPED_FPS,
+  highlightSweepWindowProgress,
+} from "./voxTiming";
 
 export interface VoxDocumentCardProps {
   ctx: CanvasRenderingContext2D;
@@ -102,12 +106,13 @@ export function drawVoxDocumentCard(props: VoxDocumentCardProps): {
     ? 'Georgia, Cambria, "Times New Roman", serif'
     : 'Inter, system-ui, -apple-system, sans-serif';
 
-  // Quantize graphic overlay strictly at 12 fps for vox_classic; keep vox_modern continuous
+  // Quantize graphic overlay strictly at VOX_CLASSIC_STEPPED_FPS for vox_classic; keep vox_modern continuous
   const graphicProgress =
     typeof segmentTime === "number" && typeof segmentDuration === "number"
       ? resolveVoxGraphicProgress(segmentTime, segmentDuration, presetId)
       : isClassic
-        ? Math.floor(Math.max(0, Math.min(1, progress)) * 12) / 12
+        ? Math.floor(Math.max(0, Math.min(1, progress)) * VOX_CLASSIC_STEPPED_FPS) /
+          VOX_CLASSIC_STEPPED_FPS
         : Math.max(0, Math.min(1, progress));
 
   // Position strictly inside safe stage so captions and top chrome never overlap in 9:16 or 16:9
@@ -234,7 +239,13 @@ export function drawVoxDocumentCard(props: VoxDocumentCardProps): {
   cursorY += Math.max(8, Math.round(cardH * 0.03));
 
   const grounded = isHighlightSpanGrounded(highlightSpan, excerptClean, exactExcerpt);
-  const sweepProgress = Math.max(0, Math.min(1, (graphicProgress - 0.15) / 0.5));
+  // Balayage de surlignage Vox : 0,3 s (VOX_HIGHLIGHT_SWEEP_DURATION_SECONDS),
+  // converti en unités de progression via la durée du segment ; sans durée
+  // connue, highlightSweepWindowProgress conserve la fenêtre historique de 0,5.
+  const sweepProgress = Math.max(
+    0,
+    Math.min(1, (graphicProgress - 0.15) / highlightSweepWindowProgress(segmentDuration)),
+  );
   let highlightApplied = false;
 
   if (excerptClean && cursorY + excerptFontSize <= bottomLimit) {
