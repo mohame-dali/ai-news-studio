@@ -11,6 +11,7 @@ import {
   ensureOllamaRunning,
   resolveOllamaBaseUrl,
   shouldAutoStartOllama,
+  validateOllamaBaseUrl,
   type EnsureOllamaOptions,
   type EnsureOllamaResult,
 } from '../lib/ollamaProcessManager.ts';
@@ -72,10 +73,38 @@ export function resolveOllamaMaxResponseBytes(
 /**
  * Reads an upstream Response body with a strict byte ceiling, cancelling the stream
  * immediately on overflow so a runaway Ollama payload cannot exhaust server RAM.
+ * When readTimeoutMs is provided, each reader.read() is raced against that
+ * timeout (derived from the request deadline by callers), so a stalled body
+ * cannot hang the handler even if the fetch AbortSignal fails to abort it.
  */
+async function readWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  readTimeoutMs?: number
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!readTimeoutMs || !Number.isFinite(readTimeoutMs) || readTimeoutMs <= 0) {
+    return reader.read();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('Délai dépassé lors de la lecture de la réponse Ollama.');
+          err.name = 'TimeoutError';
+          reject(err);
+        }, readTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function readBoundedResponseBuffer(
   upstreamRes: Response,
-  maxBytes: number
+  maxBytes: number,
+  readTimeoutMs?: number
 ): Promise<Buffer> {
   const clHeader = upstreamRes.headers?.get?.('content-length');
   if (typeof clHeader === 'string' && clHeader.trim()) {
@@ -95,7 +124,7 @@ export async function readBoundedResponseBuffer(
 
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithTimeout(reader, readTimeoutMs);
         if (done) break;
         if (!value || value.byteLength === 0) continue;
         totalBytes += value.byteLength;
@@ -105,6 +134,9 @@ export async function readBoundedResponseBuffer(
         }
         chunks.push(value);
       }
+    } catch (err) {
+      await reader.cancel('Lecture de la réponse Ollama annulée.').catch(() => undefined);
+      throw err;
     } finally {
       reader.releaseLock();
     }
@@ -353,7 +385,13 @@ export async function handleOllamaProxyRequest(
     return true;
   }
 
-  const baseUrl = resolveOllamaBaseUrl();
+  const env = deps.env ?? process.env;
+  const baseUrlValidation = validateOllamaBaseUrl(resolveOllamaBaseUrl(env), env);
+  if (!baseUrlValidation.ok || !baseUrlValidation.baseUrl) {
+    sendJsonError(res, 403, baseUrlValidation.error || 'URL de base Ollama non autorisée.');
+    return true;
+  }
+  const baseUrl = baseUrlValidation.baseUrl;
   const ensureOllamaFn = deps.ensureOllamaFn ?? ensureOllamaRunning;
   const fetchFn = deps.fetchFn ?? globalThis.fetch;
 
@@ -369,7 +407,6 @@ export async function handleOllamaProxyRequest(
     return true;
   }
 
-  const env = deps.env ?? process.env;
   const maxResponseBytes =
     typeof deps.maxResponseBytes === 'number' && Number.isFinite(deps.maxResponseBytes) && deps.maxResponseBytes > 0
       ? Math.floor(deps.maxResponseBytes)
@@ -377,7 +414,11 @@ export async function handleOllamaProxyRequest(
 
   const method = (req.method || 'GET').toUpperCase();
 
-  // Internal Studio pre-flight health check (never proxies arbitrary paths)
+  // Internal Studio pre-flight health check (never proxies arbitrary paths).
+  // Contrat de santé : HTTP 200 est conservé même hors ligne, avec
+  // { ok: false, reachable: false, status: 'offline' } dans le corps.
+  // Les appelants existants (UI, smoke) testent ok/reachable, pas le statut
+  // HTTP ; passer à 503 casserait ces appelants. Ne pas changer sans eux.
   if (normalizedSubPath === '/api/health') {
     if (method !== 'GET') {
       sendJsonError(res, 405, 'Méthode non autorisée. Utilisez GET.');
@@ -408,7 +449,8 @@ export async function handleOllamaProxyRequest(
       }
       const healthBuf = await readBoundedResponseBuffer(
         healthRes,
-        Math.min(maxResponseBytes, 512 * 1024)
+        Math.min(maxResponseBytes, 512 * 1024),
+        1500
       );
       const data = JSON.parse(healthBuf.toString('utf8')) as {
         models?: Array<{ name?: string }>;
@@ -543,7 +585,9 @@ export async function handleOllamaProxyRequest(
     try {
       upstreamRes = await fetchFn(targetUrl, requestInit);
     } catch (upstreamErr) {
-      if (isConnectionFailure(upstreamErr)) {
+      // Seules les requêtes GET idempotentes sont rejouées : rejouer un
+      // POST /api/generate ou /api/chat exécuterait la génération deux fois.
+      if (isConnectionFailure(upstreamErr) && method === 'GET') {
         const recovery = await ensureOllamaFn({ baseUrl });
         if (!recovery.running) {
           sendOllamaUnavailableJson(res, baseUrl, recovery.error);
@@ -559,7 +603,7 @@ export async function handleOllamaProxyRequest(
     }
 
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
-    const responseBuffer = await readBoundedResponseBuffer(upstreamRes, maxResponseBytes);
+    const responseBuffer = await readBoundedResponseBuffer(upstreamRes, maxResponseBytes, timeoutMs);
 
     res.statusCode = upstreamRes.status;
     res.setHeader('Content-Type', contentType);
