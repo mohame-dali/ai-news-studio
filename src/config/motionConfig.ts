@@ -589,9 +589,10 @@ export function getDefaultTtsVoice(kokoroActive = false): string {
  *   (motionConfig.safeZones, via getSafeZoneRect) dans l'aperçu de l'éditeur.
  *   Il s'agit d'un repère visuel non bloquant : aucun contrôle d'export
  *   dur (notamment aucune règle publicitaire Meta 14 % / 35 %) n'est ajouté.
- * Câblage UI : l'interface d'aperçu de l'éditeur doit lire
- * DEFAULT_EDITOR_PREVIEW_TOGGLES (ou resolveEditorPreviewToggles) comme
- * valeurs par défaut ; le câblage des interrupteurs dans l'UI reste à faire.
+ * Câblage UI : src/components/EditPage/Preview/PreviewOutput.tsx —
+ * bascules de session « Couper le son de l'aperçu » / « Afficher les zones
+ * de sécurité » (état local, jamais persisté) ; VideofyPlayer reçoit
+ * `muted` quand l'aperçu est coupé.
  */
 export interface EditorPreviewToggles {
   mutePreview: boolean;

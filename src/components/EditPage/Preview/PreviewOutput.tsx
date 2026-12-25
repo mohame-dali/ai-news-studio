@@ -10,7 +10,7 @@ import ErrorCard from "./ErrorCard";
 import LoadingCard from "./LoadingCard";
 import { useGlobalState } from "@/state/globalState";
 import { DesktopOutlined, MobileOutlined, DownloadOutlined, SyncOutlined } from "@ant-design/icons";
-import { App, Button, Segmented, Spin, Tooltip, Alert } from "antd";
+import { App, Button, Segmented, Spin, Switch, Tooltip, Alert } from "antd";
 import { revalidateApprovedTabs, updateGenerationData } from "@/lib/storage";
 
 const LazyDownloadModal = lazy(() => import("./DownloadModal"));
@@ -19,6 +19,11 @@ import {
   summarizeEditionExportBlockers,
 } from "@/lib/exportBlockers";
 import { fr } from "@/lib/i18n";
+import {
+  DEFAULT_EDITOR_PREVIEW_TOGGLES,
+  getSafeZoneRect,
+  type EditorPreviewToggles,
+} from "@/config/motionConfig";
 
 interface Props {
   tabs: Tab[];
@@ -47,6 +52,10 @@ export const PreviewOutput: React.FC<Props> = ({
   const [internalDownloadOpen, setInternalDownloadOpen] = useState(false);
   const [hasOpenedDownload, setHasOpenedDownload] = useState(false);
   const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
+  // Bascules d'aperçu — état de session uniquement, jamais persisté dans le projet.
+  const [previewToggles, setPreviewToggles] = useState<EditorPreviewToggles>({
+    ...DEFAULT_EDITOR_PREVIEW_TOGGLES,
+  });
 
   const downloadOpen =
     typeof controlledDownloadOpen === "boolean"
@@ -202,6 +211,23 @@ export const PreviewOutput: React.FC<Props> = ({
     fetchData();
   }, [fetchData]);
 
+  // Rectangle des zones sûres du studio (motionConfig.safeZones, via
+  // getSafeZoneRect), exprimé en pourcentages pour suivre la taille affichée
+  // du lecteur. Aperçu uniquement : aucun blocage d'export, aucune règle
+  // publicitaire Meta 14 % / 35 %.
+  const safeZoneOverlayStyle = useMemo<React.CSSProperties | null>(() => {
+    if (!previewToggles.safeZoneOverlay) return null;
+    const canvasWidth = previewType === "Vertical" ? 1080 : 1920;
+    const canvasHeight = previewType === "Vertical" ? 1920 : 1080;
+    const rect = getSafeZoneRect(canvasWidth, canvasHeight);
+    return {
+      left: `${(rect.left / canvasWidth) * 100}%`,
+      top: `${(rect.top / canvasHeight) * 100}%`,
+      width: `${(rect.width / canvasWidth) * 100}%`,
+      height: `${(rect.height / canvasHeight) * 100}%`,
+    };
+  }, [previewToggles.safeZoneOverlay, previewType]);
+
   const playerConfig = useMemo(
     () => ({
       ...config?.player,
@@ -226,6 +252,7 @@ export const PreviewOutput: React.FC<Props> = ({
             defaultVoice={config?.people?.default?.voice}
             editionKey={generationId}
             refreshKey={previewRefreshKey}
+            muted={previewToggles.mutePreview}
             onAudioBuffersMeasured={handleAudioBuffersMeasured}
             style={{
               maxHeight: previewType === "Vertical" ? "75vh" : "50vh",
@@ -233,6 +260,16 @@ export const PreviewOutput: React.FC<Props> = ({
               aspectRatio: previewType === "Vertical" ? "9/16" : "16/9",
             }}
           />
+
+          {safeZoneOverlayStyle && (
+            <div aria-hidden="true" className="z-20 pointer-events-none absolute inset-0 rounded-xl">
+              <div className="absolute border-2 border-dashed border-yellow-400" style={safeZoneOverlayStyle}>
+                <span className="absolute -top-5 left-0 text-[10px] font-semibold text-yellow-300 bg-black/70 px-1.5 py-0.5 rounded whitespace-nowrap">
+                  Zone de sécurité
+                </span>
+              </div>
+            </div>
+          )}
 
           {(loading || updating) && (
             <div className="z-30 absolute inset-0 flex justify-center items-center bg-black/60 backdrop-blur-xs rounded-xl">
@@ -256,6 +293,29 @@ export const PreviewOutput: React.FC<Props> = ({
             onChange={(value) => setPreviewType(value as "Vertical" | "Horizontal")}
           />
         </Tooltip>
+
+        <div className="flex items-center gap-4">
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <Switch
+              size="small"
+              checked={previewToggles.mutePreview}
+              onChange={(checked) =>
+                setPreviewToggles((prev) => ({ ...prev, mutePreview: checked }))
+              }
+            />
+            Couper le son de l&apos;aperçu
+          </label>
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <Switch
+              size="small"
+              checked={previewToggles.safeZoneOverlay}
+              onChange={(checked) =>
+                setPreviewToggles((prev) => ({ ...prev, safeZoneOverlay: checked }))
+              }
+            />
+            Afficher les zones de sécurité
+          </label>
+        </div>
 
         <Button
           onClick={() => void updatePreview()}

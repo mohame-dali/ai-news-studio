@@ -59,6 +59,8 @@ interface Props {
   style?: React.CSSProperties;
   voice?: boolean;
   backgroundMusic?: boolean;
+  /** Son coupé par la bascule « Couper le son de l'aperçu » de l'éditeur. */
+  muted?: boolean;
   disabledLogo?: boolean;
   onAudioBuffersMeasured?: (buffersBySegmentId: Record<string, AudioBufferLike>) => void;
 }
@@ -74,12 +76,17 @@ export const VideofyPlayer: React.FC<Props> = ({
   style,
   voice = true,
   backgroundMusic = true,
+  muted,
   disabledLogo = false,
   onAudioBuffersMeasured,
 }) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [isMuted, setIsMuted] = useState(false);
+  // `muted` contrôlé par l'aperçu de l'éditeur ; sinon, le bouton muet
+  // interne du lecteur garde la main.
+  const [internalMuted, setInternalMuted] = useState(false);
+  const isMuted = muted ?? internalMuted;
+  const isMuteControlled = typeof muted === "boolean";
   const [assetRevision, setAssetRevision] = useState(0);
 
   // Segment-level TTS & custom voiceover caches
@@ -1284,11 +1291,18 @@ export const VideofyPlayer: React.FC<Props> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setIsMuted(!isMuted)}
+            onClick={() => setInternalMuted(!isMuted)}
+            disabled={isMuteControlled}
             className={`p-1 cursor-pointer ${
               isMuted ? "text-red-400" : "text-gray-300 hover:text-white"
             }`}
-            title={isMuted ? "Activer le son" : "Couper le son"}
+            title={
+              isMuteControlled
+                ? "Son coupé depuis les bascules d'aperçu"
+                : isMuted
+                  ? "Activer le son"
+                  : "Couper le son"
+            }
           >
             <SoundOutlined />
           </button>
