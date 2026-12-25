@@ -430,6 +430,93 @@ export function resolveBroadcastSplitTier1Mode(params: {
   if (params.hasDocumentaryMedia) return "media";
   return "editorial-card";
 }
+/**
+ * P8 — Vocabulaire visuel Pass 2, partagé par le moteur de rendu.
+ * Les valeurs sont celles émises par `generatePass2BroadcastScript`
+ * (`visualCue.visualType`) ; le rendu ne les invente pas.
+ */
+export type Pass2VisualType =
+  | "documentary"
+  | "vector_scene"
+  | "data_chart"
+  | "map"
+  | "quote_card"
+  | "kinetic_typography";
+
+const PASS2_VISUAL_TYPES: ReadonlySet<string> = new Set([
+  "documentary",
+  "vector_scene",
+  "data_chart",
+  "map",
+  "quote_card",
+  "kinetic_typography",
+]);
+
+/**
+ * P8 — Re-dérive le `visualType` Pass 2 d'un segment au moment du rendu.
+ * Le `visualType` n'est pas persisté sur les segments aujourd'hui : on le
+ * re-dérive des signaux dont le rendu dispose déjà (type de scène résolue
+ * + `directorCue`). Si un pipeline futur persiste `visualType` sur le
+ * segment, il est lu en priorité (lecture défensive, aucun champ nouveau
+ * n'est exigé). Fonction pure et déterministe (P0-C).
+ */
+export function resolveSegmentVisualType(params: {
+  segment?: SegmentType | null;
+  resolvedSceneType?: NewsSceneSpec["type"] | null;
+  directorCue?: SegmentType["directorCue"];
+}): Pass2VisualType {
+  const explicit = (params.segment as { visualType?: unknown } | null | undefined)
+    ?.visualType;
+  if (typeof explicit === "string" && PASS2_VISUAL_TYPES.has(explicit)) {
+    return explicit as Pass2VisualType;
+  }
+  switch (params.resolvedSceneType) {
+    case "offline-map":
+      return "map";
+    case "quote":
+      return "quote_card";
+    case "kinetic-type":
+      return "kinetic_typography";
+    case "big-number":
+      return "data_chart";
+    case "layered-illustration":
+      return "vector_scene";
+    default:
+      break;
+  }
+  const cue = params.directorCue;
+  if (cue?.keyStatCard) return "data_chart";
+  if (cue?.pullQuote) return "quote_card";
+  if (cue?.mapFocus || cue?.geoAnchor) return "map";
+  return "documentary";
+}
+
+/**
+ * P8 — Mise en page par plan (`visualType` -> `EditorialLayoutMode`).
+ * `map`, `quote_card`, `data_chart`, `kinetic_typography` et `vector_scene`
+ * passent en plein écran (`classic-bottom`) : la carte, la citation, le
+ * chiffre clé et la scène vectorielle occupent toute la scène au lieu
+ * d'être compressés dans l'étage supérieur du `broadcast-split`.
+ * `documentary` conserve la mise en page de l'édition (écran partagé si
+ * l'édition est en `broadcast-split`). Déterministe (P0-C).
+ */
+export function resolveSegmentLayoutMode(
+  visualType: Pass2VisualType,
+  editionLayoutMode: EditorialLayoutMode
+): EditorialLayoutMode {
+  switch (visualType) {
+    case "map":
+    case "quote_card":
+    case "data_chart":
+    case "kinetic_typography":
+    case "vector_scene":
+      return "classic-bottom";
+    case "documentary":
+    default:
+      return editionLayoutMode;
+  }
+}
+
 
 export interface SimpleRect {
   left: number;
@@ -1059,6 +1146,18 @@ export function renderFrameAtTime(
   const resolvedScene = rawResolvedScene
     ? sanitizeSceneForCaptionParity(rawResolvedScene, cleanCaption)
     : null;
+  // P8 — Mise en page par plan : le `visualType` du plan décide de la mise
+  // en page de ce segment (plein écran pour carte / citation / chiffre /
+  // typographie cinétique / scène vectorielle, écran partagé sinon).
+  const segmentVisualType = resolveSegmentVisualType({
+    segment: seg,
+    resolvedSceneType: resolvedScene?.type ?? null,
+    directorCue: seg.directorCue,
+  });
+  const segmentLayoutMode = resolveSegmentLayoutMode(
+    segmentVisualType,
+    effectiveLayoutMode
+  );
   const sceneMediaSpec =
     resolvedScene?.type === "offline-map" || resolvedScene?.type === "layered-illustration"
       ? resolvedScene
@@ -1247,13 +1346,13 @@ export function renderFrameAtTime(
     activeStoryProgress,
     worldRoundupHeadlines,
     worldRoundupDate,
-    editorialLayoutMode: effectiveLayoutMode,
+    editorialLayoutMode: segmentLayoutMode,
     brandLogoLeftX: computedBrandLogoLeftX,
   });
 
   const keyStatCard = enrichedSegment.directorCue?.keyStatCard;
   const keyStatMotion = computeKeyStatFlashcardMotion(progress);
-  const keyStatRect = getKeyStatFlashcardRect(width, height, effectiveLayoutMode);
+  const keyStatRect = getKeyStatFlashcardRect(width, height, segmentLayoutMode);
   const captionLanguage =
     (parentManuscript?.meta as { language?: string } | undefined)?.language ?? null;
   const extractLocationTerms = (
@@ -1367,7 +1466,7 @@ export function renderFrameAtTime(
     );
   };
 
-  if (effectiveLayoutMode === "broadcast-split") {
+  if (segmentLayoutMode === "broadcast-split") {
     const splitGrid = getBroadcastSplitGrid(width, height, sceneContext.safeZone);
     const subBeat = resolveSubBeatState(seg, segTime, { durationSec: segDuration });
 
@@ -2563,6 +2662,8 @@ export function renderFrameAtTime(
   ctx.fillStyle = botGrad;
   ctx.fillRect(0, botScrimY, width, botScrimH);
 
+  // P8 — data_chart : repli sur keyStatCard en attendant voxChart.ts (lot 3) ;
+  // sans keyStatCard, le plan reste un plein écran classique.
   // P4.2 3-second Decisive Stat Flashcard in classic-bottom upper-left stage (x: 64..460, y: 315..475)
   const classicStatRendered =
     keyStatCard && keyStatMotion.visible && keyStatMotion.alpha > 0
