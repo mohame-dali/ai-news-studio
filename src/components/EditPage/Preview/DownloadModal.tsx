@@ -6,6 +6,7 @@ import {
   DownOutlined,
   ExclamationCircleOutlined,
   ExperimentOutlined,
+  FileImageOutlined,
   FileProtectOutlined,
   FileTextOutlined,
   LoadingOutlined,
@@ -61,6 +62,21 @@ import {
   detectSyntheticVoice,
   extractFirstSentence,
 } from "@/lib/aiActDisclosure";
+import {
+  buildCoverFilename,
+  buildCoverHeadline,
+  COVER_FRAME_HEIGHT,
+  COVER_FRAME_WIDTH,
+  COVER_PREVIEW_HEIGHT,
+  COVER_PREVIEW_WIDTH,
+  downloadCoverFramePng,
+  drawCoverPreviewInto,
+  renderCoverFrame,
+  resolveCoverBadgeLabel,
+  resolveCoverExportMode,
+} from "@/lib/coverFrame";
+import { getEditorialStyleTokens, resolveEditorialStylePresetId } from "@/config/motionConfig";
+import { resolveHookTitleText, resolveHookTitleTokens } from "@/scenes/vox/voxTokens";
 import type { Tab } from "@/types";
 
 export { resolveTikTokMetadataFacts, buildExportFilenameSlug, shouldResetModalMetadata };
@@ -173,6 +189,7 @@ export const DownloadModal: FC<Props> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const activeDownloadUrlRef = useRef<string | null>(null);
+  const coverPreviewRef = useRef<HTMLCanvasElement | null>(null);
   const exportAbortControllerRef = useRef<AbortController | null>(null);
   const activeBatchSessionRef = useRef<{
     batchId: string;
@@ -400,6 +417,27 @@ export const DownloadModal: FC<Props> = ({
     };
   }, [metadataScript, metadataFacts, metadataSources, tiktokMetadata, aiActDisclosure.text]);
 
+  // Image de couverture (P3) : accroche, rubrique et jetons de style
+  // résolus à partir des mêmes sources que le rendu (jamais inventés).
+  const coverInputs = useMemo(() => {
+    const firstSegment = processedManuscripts[0]?.segments?.[0];
+    const hookText = firstSegment ? resolveHookTitleText(firstSegment) : "";
+    const fallbackTitle =
+      tiktokMetadata?.title ||
+      edition?.editionTitle ||
+      processedManuscripts[0]?.meta?.title ||
+      "";
+    const presetId = resolveEditorialStylePresetId(undefined, config?.config?.player);
+    const styleTokens = getEditorialStyleTokens(presetId);
+    return {
+      headline: buildCoverHeadline(hookText, fallbackTitle),
+      badgeLabel: resolveCoverBadgeLabel(edition?.broadcastStyle),
+      tokens: resolveHookTitleTokens(presetId, styleTokens),
+      mode: resolveCoverExportMode(isApproved),
+      disclosureText: aiActDisclosure.text,
+    };
+  }, [processedManuscripts, tiktokMetadata?.title, edition?.editionTitle, edition?.broadcastStyle, config?.config?.player, isApproved, aiActDisclosure.text]);
+
   useEffect(() => {
     if (!open) return;
     if (blockerSummary.canExportCertified) {
@@ -410,6 +448,19 @@ export const DownloadModal: FC<Props> = ({
       setPostSyncWarning(null);
     }
   }, [open, blockerSummary.canExportCertified, downloadForm]);
+
+  // Aperçu de la couverture : rendu 1080x1920 hors écran, recadrage
+  // grille 3:4 (120x160) pour vérifier la lisibilité avant téléchargement.
+  useEffect(() => {
+    if (!open) return;
+    const preview = coverPreviewRef.current;
+    if (!preview) return;
+    const full = document.createElement("canvas");
+    full.width = COVER_FRAME_WIDTH;
+    full.height = COVER_FRAME_HEIGHT;
+    if (!renderCoverFrame(full, coverInputs)) return;
+    drawCoverPreviewInto(preview, full);
+  }, [open, coverInputs]);
 
   const durationSummary = useMemo(
     () =>
@@ -650,6 +701,37 @@ export const DownloadModal: FC<Props> = ({
       cues,
     });
     message.success(`Sous-titres ${format.toUpperCase()} téléchargés (.${format})`);
+  };
+
+  // Image de couverture (P3) : export PNG 1080x1920 depuis le canvas,
+  // sans dépendance serveur. P0-A : sans validation, seul le brouillon
+  // filigrané est exporté ; le mode certifié exige `isApproved`.
+  const handleExportCoverFrame = async () => {
+    if (!processedManuscripts || processedManuscripts.length === 0) {
+      message.warning("Aucun contenu disponible pour générer l'image de couverture.");
+      return;
+    }
+    const full = document.createElement("canvas");
+    full.width = COVER_FRAME_WIDTH;
+    full.height = COVER_FRAME_HEIGHT;
+    if (!renderCoverFrame(full, coverInputs)) {
+      message.error("Impossible de générer l'image de couverture.");
+      return;
+    }
+    const filename = buildCoverFilename(
+      selectedTitle || edition?.editionTitle || processedManuscripts[0]?.meta?.title,
+      coverInputs.mode
+    );
+    const downloaded = await downloadCoverFramePng(full, filename);
+    if (!downloaded) {
+      message.error("Impossible de générer l'image de couverture (.png).");
+      return;
+    }
+    if (coverInputs.mode === "brouillon") {
+      message.warning("Image de couverture brouillon téléchargée (.png, filigrane « BROUILLON NON CERTIFIÉ »). Export certifié après validation (P0-A).");
+    } else {
+      message.success("Image de couverture certifiée téléchargée (1080×1920, .png)");
+    }
   };
 
   const handleDownload = async (values: FormType) => {
@@ -1871,6 +1953,42 @@ export const DownloadModal: FC<Props> = ({
               Télécharger .vtt
             </Button>
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-start justify-between gap-3 p-2.5 mb-3 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
+          <div className="flex items-start gap-3 min-w-0">
+            <canvas
+              ref={coverPreviewRef}
+              width={COVER_PREVIEW_WIDTH}
+              height={COVER_PREVIEW_HEIGHT}
+              className="rounded border border-gray-300 dark:border-gray-600 bg-black shrink-0"
+              aria-label="Aperçu de l'image de couverture (recadrage grille 3:4)"
+            />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+                Image de couverture (1080×1920)
+              </div>
+              <p className="text-[11px] text-gray-600 dark:text-gray-400 mb-1">
+                Titre, sujet et rubrique placés dans la zone sûre centrale 1080×1080 (lisible en grille 1:1 et 3:4). L’aperçu montre le recadrage grille 3:4 de TikTok.
+              </p>
+              <p className="text-[11px] text-gray-600 dark:text-gray-400 mb-0 truncate">
+                « {coverInputs.headline} » — {coverInputs.badgeLabel}
+              </p>
+              {!isApproved && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1 mb-0">
+                  Brouillon non certifié : filigrane « BROUILLON NON CERTIFIÉ » et suffixe _BROUILLON. L’export certifié exige la validation (P0-A).
+                </p>
+              )}
+            </div>
+          </div>
+          <Button
+            size="small"
+            icon={<FileImageOutlined />}
+            disabled={!processedManuscripts.length || isProcessing}
+            onClick={() => void handleExportCoverFrame()}
+          >
+            Télécharger la couverture (.png)
+          </Button>
         </div>
 
         <section className="mb-3 border-t border-gray-200 dark:border-gray-700 pt-3" aria-labelledby="tiktok-metadata-heading">
