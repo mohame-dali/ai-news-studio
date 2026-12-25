@@ -3,14 +3,17 @@ import type { GenerationRecord } from "./storage";
 import { evaluateEditionGate } from "./editorialGate";
 import { evaluateEditionMediaRights } from "./renderedMedia";
 
+import type { TrackerItem } from "./topicTracker";
+
 export const IDB_DB_NAME = "videofy_news_studio_db";
-export const IDB_DB_VERSION = 1;
+export const IDB_DB_VERSION = 2;
 
 export const STORE_GENERATIONS = "generations";
 export const STORE_PROJECTS = "projects";
 export const STORE_AUDIO_BLOBS = "audioBlobs";
 export const STORE_MEDIA_CACHE = "mediaCache";
 export const STORE_RIGHTS_AUDITS = "rightsAudits";
+export const STORE_TRACKER_ITEMS = "trackerItems";
 
 export const MEDIA_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -43,6 +46,7 @@ export interface ProjectBackupEnvelope {
   exportedAt: string;
   complianceWarnings?: string[];
   generation: GenerationRecord;
+  trackerItems?: TrackerItem[];
 }
 
 const memoryFallbackStores = {
@@ -51,6 +55,7 @@ const memoryFallbackStores = {
   audioBlobs: new Map<string, StoredAudioRecord>(),
   mediaCache: new Map<string, StoredMediaCacheRecord>(),
   rightsAudits: new Map<string, StoredRightsAuditRecord>(),
+  trackerItems: new Map<string, TrackerItem>(),
 };
 
 export interface IdbWriteResult {
@@ -94,6 +99,7 @@ export function clearIndexedDbMemoryFallback(): void {
   memoryFallbackStores.audioBlobs.clear();
   memoryFallbackStores.mediaCache.clear();
   memoryFallbackStores.rightsAudits.clear();
+  memoryFallbackStores.trackerItems.clear();
 }
 
 export function openStudioDatabase(): Promise<IDBDatabase | null> {
@@ -125,6 +131,9 @@ export function openStudioDatabase(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_RIGHTS_AUDITS)) {
           db.createObjectStore(STORE_RIGHTS_AUDITS, { keyPath: "auditKey" });
+        }
+        if (!db.objectStoreNames.contains(STORE_TRACKER_ITEMS)) {
+          db.createObjectStore(STORE_TRACKER_ITEMS, { keyPath: "id" });
         }
       };
       request.onsuccess = () => {
@@ -465,6 +474,55 @@ export async function getAllRightsAuditRecords(): Promise<StoredRightsAuditRecor
   return Array.from(merged.values());
 }
 
+export async function idbGetAllTrackerItems(): Promise<TrackerItem[]> {
+  const fromDb = await idbGetAll<TrackerItem>(STORE_TRACKER_ITEMS);
+  const merged = new Map<string, TrackerItem>();
+  for (const item of memoryFallbackStores.trackerItems.values()) {
+    merged.set(item.id, item);
+  }
+  for (const item of fromDb) {
+    if (item && typeof item.id === "string") {
+      merged.set(item.id, item);
+      memoryFallbackStores.trackerItems.set(item.id, item);
+    }
+  }
+  return Array.from(merged.values());
+}
+
+export async function idbSaveTrackerItem(item: TrackerItem): Promise<void> {
+  memoryFallbackStores.trackerItems.set(item.id, item);
+  await idbPut(STORE_TRACKER_ITEMS, item);
+}
+
+export async function idbDeleteTrackerItem(id: string): Promise<void> {
+  memoryFallbackStores.trackerItems.delete(id);
+  await idbDelete(STORE_TRACKER_ITEMS, id);
+}
+
+export async function idbSaveAllTrackerItems(items: TrackerItem[]): Promise<void> {
+  memoryFallbackStores.trackerItems.clear();
+  for (const item of items) {
+    memoryFallbackStores.trackerItems.set(item.id, item);
+  }
+  const db = await openStudioDatabase();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_TRACKER_ITEMS, "readwrite");
+      const store = tx.objectStore(STORE_TRACKER_ITEMS);
+      store.clear();
+      for (const item of items) {
+        store.put(item);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 const SENSITIVE_KEY_PATTERN =
   /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|credentials|private[_-]?key|client[_-]?secret|bearer|authorization|studio[_-]?access[_-]?token|export[_-]?auth[_-]?secret|export[_-]?authorization|ollama[_-]?api[_-]?key|gemini[_-]?api[_-]?key|openai[_-]?api[_-]?key)$/i;
 
@@ -521,7 +579,10 @@ export function evaluateBackupComplianceWarnings(record: GenerationRecord): stri
   return warnings;
 }
 
-export function serializeGenerationBackup(record: GenerationRecord): string {
+export function serializeGenerationBackup(
+  record: GenerationRecord,
+  trackerItems?: TrackerItem[]
+): string {
   const sanitized = sanitizeGenerationForBackup(record);
   const complianceWarnings = evaluateBackupComplianceWarnings(sanitized);
   const envelope: ProjectBackupEnvelope = {
@@ -530,6 +591,9 @@ export function serializeGenerationBackup(record: GenerationRecord): string {
     exportedAt: new Date().toISOString(),
     ...(complianceWarnings.length > 0 ? { complianceWarnings } : {}),
     generation: sanitized,
+    ...(Array.isArray(trackerItems) && trackerItems.length > 0
+      ? { trackerItems: sanitizeBackupValue(trackerItems) as TrackerItem[] }
+      : {}),
   };
   return JSON.stringify(envelope, null, 2);
 }

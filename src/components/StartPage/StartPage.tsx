@@ -94,11 +94,16 @@ type FormType = {
 interface Props {
   onNavigateToEditor: (generationId: string) => void;
   onNavigateToUiLab?: () => void;
+  onNavigateToTracker?: () => void;
 }
 
 const MAX_EDITION_STORIES = 5;
 
-export const StartPage: FC<Props> = ({ onNavigateToEditor, onNavigateToUiLab }) => {
+export const StartPage: FC<Props> = ({
+  onNavigateToEditor,
+  onNavigateToUiLab,
+  onNavigateToTracker,
+}) => {
   const { message } = App.useApp();
   const [form] = Form.useForm<FormType>();
   const [loading, setLoading] = useState(false);
@@ -1086,6 +1091,18 @@ export const StartPage: FC<Props> = ({ onNavigateToEditor, onNavigateToUiLab }) 
         <Paragraph className="text-base sm:text-lg text-gray-600 dark:text-gray-400">
           Composez votre édition quotidienne française (~5 sujets vérifiés) ou générez un sujet vidéo à l&apos;unité.
         </Paragraph>
+        {onNavigateToTracker && (
+          <div className="mt-2">
+            <Button
+              type="link"
+              onClick={onNavigateToTracker}
+              data-testid="start-tracker-link"
+              className="whitespace-nowrap shrink-0 font-medium"
+            >
+              Suivi éditorial et TikTok
+            </Button>
+          </div>
+        )}
       </div>
 
       {storageFailure && !storageFailure.ok && (

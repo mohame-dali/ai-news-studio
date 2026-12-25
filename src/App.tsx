@@ -6,14 +6,18 @@ import { hydrateStorageFromIndexedDb, initializeStorage } from "./lib/storage";
 
 const LazyEditPage = lazy(() => import("./components/EditPage/EditPage"));
 const LazyUiLabPage = lazy(() => import("./components/UiLab/UiLabPage"));
+const LazyTopicTrackerPage = lazy(() => import("./components/Tracker/TopicTrackerPage"));
 
 function resolvePageFromLocation(): {
-  page: "start" | "edit" | "ui-lab";
+  page: "start" | "edit" | "ui-lab" | "tracker";
   generationId: string | null;
 } {
   const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
   if (path === "ui-lab") {
     return { page: "ui-lab", generationId: null };
+  }
+  if (path === "tracker") {
+    return { page: "tracker", generationId: null };
   }
   const searchParams = new URLSearchParams(window.location.search);
   const genParam = searchParams.get("generation") || path;
@@ -24,7 +28,7 @@ function resolvePageFromLocation(): {
 }
 
 export function App() {
-  const [currentPage, setCurrentPage] = useState<"start" | "edit" | "ui-lab">("start");
+  const [currentPage, setCurrentPage] = useState<"start" | "edit" | "ui-lab" | "tracker">("start");
   const [currentGenerationId, setCurrentGenerationId] = useState<string>("arctic-climate-summit");
 
   useEffect(() => {
@@ -60,6 +64,11 @@ export function App() {
     window.history.pushState({}, "", "/ui-lab");
   };
 
+  const navigateToTracker = () => {
+    setCurrentPage("tracker");
+    window.history.pushState({}, "", "/tracker");
+  };
+
   return (
     <ConfigProvider
       theme={{
@@ -78,7 +87,21 @@ export function App() {
             <StartPage
               onNavigateToEditor={navigateToEditor}
               onNavigateToUiLab={navigateToUiLab}
+              onNavigateToTracker={navigateToTracker}
             />
+          ) : currentPage === "tracker" ? (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center min-h-[50vh]">
+                  <Spin size="large" />
+                </div>
+              }
+            >
+              <LazyTopicTrackerPage
+                onNavigateHome={navigateToStart}
+                onNavigateToEditor={navigateToEditor}
+              />
+            </Suspense>
           ) : currentPage === "ui-lab" ? (
             <Suspense
               fallback={

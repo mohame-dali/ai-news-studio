@@ -896,6 +896,47 @@ async function runLocalSettingsAndMediaProxyGuards(browser) {
   }
 }
 
+async function runTopicTrackerFlow(browser) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    await page.goto(APP_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector('[data-testid="start-tracker-link"]', { timeout: 15000 });
+    await page.locator('[data-testid="start-tracker-link"]').click();
+    await page.waitForURL(/\/tracker$/, { timeout: 10000 });
+    await page.waitForSelector('[data-testid="tracker-new-btn"]', { timeout: 10000 });
+
+    // Create a new topic row
+    await page.locator('[data-testid="tracker-new-btn"]').click();
+    await page.waitForSelector('.ant-modal input[placeholder*="Accord européen"]', { timeout: 10000 });
+    await page.locator('.ant-modal input[placeholder*="Accord européen"]').fill("E2E Sujet Énergie 2026");
+    await page.locator('.ant-modal input[placeholder*="tiktok.com"]').fill("https://www.tiktok.com/@ainews/video/987654321");
+    await page.getByRole("button", { name: /^Ajouter$/ }).click();
+
+    await page.waitForSelector('text=E2E Sujet Énergie 2026', { timeout: 10000 });
+    const countTodo = await page.locator('[data-testid="tracker-count-a_faire"]').innerText();
+    assert.equal(countTodo.trim(), "1", "À faire counter should equal 1 after creation");
+
+    // Update status inline to Script prêt
+    await page.locator('[data-testid^="tracker-status-select-"]').first().click();
+    await page.locator(".ant-select-dropdown .ant-select-item-option", { hasText: "Script prêt" }).click();
+    await page.waitForTimeout(300);
+    const countScript = await page.locator('[data-testid="tracker-count-script_pret"]').innerText();
+    assert.equal(countScript.trim(), "1", "Script prêt counter should equal 1 after inline update");
+
+    // Verify persistence across reload
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector('text=E2E Sujet Énergie 2026', { timeout: 10000 });
+    assert.equal(pageErrors.length, 0, `Uncaught page errors on /tracker: ${pageErrors.join("; ")}`);
+    record("TR-1. /tracker UI renders, creates & updates topic row", "PASS", "Row persisted across reload with 0 errors");
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
@@ -904,6 +945,7 @@ async function main() {
     await runCycle6EditorialFlow(browser);
     await runExportModalUiFlow(browser);
     await runLocalSettingsAndMediaProxyGuards(browser);
+    await runTopicTrackerFlow(browser);
     await runAuthFlow(browser);
   } finally {
     await browser.close();
