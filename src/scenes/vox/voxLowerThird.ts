@@ -58,6 +58,11 @@ function clampSingleLine(
   return `${out}…`;
 }
 
+// Live wiring: renderFrameAtTime.ts calls this for full-frame Vox "quote"
+// scenes (speaker + sourceLabel identification, anchored above the
+// subtitle zone). Broadcast-split does not use it: its lower viewport
+// already carries the speaker/source via the document card and the
+// attribution pill, with no free band above the subtitles.
 export function drawVoxLowerThird(props: VoxLowerThirdProps): VoxLowerThirdBounds {
   const { ctx, width, height, presetId } = props;
   const cleanTitle = (props.title || "").trim();

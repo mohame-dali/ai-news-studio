@@ -2,7 +2,7 @@
  * AI News Studio — Deterministic Procedural Textures for Vox Explainers (Paper grain, halftone, grid, hatch)
  */
 
-export function drawVoxPaperBackground(
+function drawVoxPaperBackgroundProcedural(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
@@ -126,6 +126,72 @@ export function drawVoxPaperBackground(
   }
 
   ctx.restore();
+}
+
+/**
+ * Cached paper background: the texture is fully static for a given
+ * (width, height, preset) — no time or random input (P0-C) — so it is
+ * rendered once into an offscreen canvas and reused. renderFrameAtTime
+ * calls drawVoxPaperBackground up to 3x per broadcast-split frame
+ * (full canvas + upper + lower viewports); without this cache each call
+ * rebuilt gradients and procedural grids. Bounded to 4 entries (FIFO);
+ * a cache miss (or a non-DOM environment) falls back to the procedural
+ * draw, so behaviour is identical with or without the cache.
+ */
+const VOX_PAPER_CACHE_MAX_ENTRIES = 4;
+const voxPaperBackgroundCache = new Map<string, HTMLCanvasElement>();
+
+function getCachedVoxPaperBackgroundCanvas(
+  width: number,
+  height: number,
+  presetId: string
+): HTMLCanvasElement | null {
+  const safeW = Math.max(1, Math.round(width));
+  const safeH = Math.max(1, Math.round(height));
+  const key = `${safeW}x${safeH}:${presetId}`;
+  const cached = voxPaperBackgroundCache.get(key);
+  if (cached) {
+    // Refresh recency so the most-used sizes survive eviction.
+    voxPaperBackgroundCache.delete(key);
+    voxPaperBackgroundCache.set(key, cached);
+    return cached;
+  }
+  try {
+    if (typeof document === "undefined") return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = safeW;
+    canvas.height = safeH;
+    const offCtx = canvas.getContext("2d");
+    if (!offCtx) return null;
+    drawVoxPaperBackgroundProcedural(offCtx, safeW, safeH, presetId);
+    voxPaperBackgroundCache.set(key, canvas);
+    while (voxPaperBackgroundCache.size > VOX_PAPER_CACHE_MAX_ENTRIES) {
+      const oldest = voxPaperBackgroundCache.keys().next().value;
+      if (oldest === undefined) break;
+      voxPaperBackgroundCache.delete(oldest);
+    }
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
+export function drawVoxPaperBackground(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  presetId: string
+): void {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const cached = getCachedVoxPaperBackgroundCanvas(safeW, safeH, presetId);
+  if (cached) {
+    ctx.save();
+    ctx.drawImage(cached, 0, 0, safeW, safeH);
+    ctx.restore();
+    return;
+  }
+  drawVoxPaperBackgroundProcedural(ctx, safeW, safeH, presetId);
 }
 
 export function drawHalftoneAccentBanner(

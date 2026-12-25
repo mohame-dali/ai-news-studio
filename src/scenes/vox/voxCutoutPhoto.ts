@@ -92,8 +92,10 @@ export function drawVoxCutoutPhoto(props: VoxCutoutPhotoProps): {
     : getSocialSafeZoneGrid(width, height, safeZone).primaryStage;
 
   const isCompact = stage.height < 420 || stage.width < 520;
-  const cardW = Math.max(180, Math.min(stage.width * 0.92, isCompact ? stage.width * 0.96 : 900));
-  const cardH = Math.max(160, Math.min(stage.height * 0.92, isCompact ? stage.height * 0.94 : 620));
+  // Minimum floors are clamped to the stage itself (see voxDocumentCard):
+  // a stage narrower than 180px / shorter than 160px no longer overflows.
+  const cardW = Math.max(Math.min(180, stage.width), Math.min(stage.width * 0.92, isCompact ? stage.width * 0.96 : 900));
+  const cardH = Math.max(Math.min(160, stage.height), Math.min(stage.height * 0.92, isCompact ? stage.height * 0.94 : 620));
   const cardX = stage.left + (stage.width - cardW) / 2;
   const cardY = stage.top + (stage.height - cardH) / 2;
 

@@ -72,6 +72,7 @@ import { resolveSubBeatState } from "@/scenes/subBeatTimeline";
 import { seekVideoDeterministically } from "@/scenes/videoFrameSampler";
 import { drawVoxCutoutPhoto } from "@/scenes/vox/voxCutoutPhoto";
 import { drawVoxDocumentCard } from "@/scenes/vox/voxDocumentCard";
+import { drawVoxLowerThird } from "@/scenes/vox/voxLowerThird";
 import { drawVoxPaperBackground } from "@/scenes/vox/voxTextures";
 import { isVoxStylePreset, resolveVoxGraphicProgress } from "@/scenes/vox/voxTokens";
 import { drawBroadcastFinishOverlays } from "@/scenes/broadcastFinish";
@@ -2213,6 +2214,7 @@ export function renderFrameAtTime(
           segmentTime: segTime,
           segmentDuration: segDuration,
           safeZone: sceneContext.safeZone,
+          fitInsideSafeZone: true,
         });
         drewClassicMedia = cutout.drewImage;
         if (drewClassicMedia) {
@@ -2338,6 +2340,7 @@ export function renderFrameAtTime(
           segmentDuration: segDuration,
           presetId: effectiveStylePreset,
           safeZone: sceneContext.safeZone,
+          fitInsideSafeZone: true,
         });
         renderBroadcastOverlayChrome(
           ctx,
@@ -2348,6 +2351,37 @@ export function renderFrameAtTime(
               provenance: isActiveAiMedia ? "AI_RECONSTRUCTION" : "ORIGINAL_GRAPHIC",
             }
         );
+        // Vox lower third: only for "quote" scenes, where the speaker is a
+        // real person to identify (title = speaker, subtitle = source).
+        // The bar anchors itself above the subtitle zone, so it never
+        // covers the kinetic subtitles drawn later. Other Vox scenes
+        // already carry their identification on the document card /
+        // cutout footer, so no lower third is drawn for them; the
+        // broadcast-split layout is intentionally not wired either —
+        // its lower viewport already shows the document card and the
+        // attribution pill, with no free band above the subtitles.
+        if (
+          isVoxStyle &&
+          resolvedScene?.type === "quote" &&
+          resolvedScene.speaker
+        ) {
+          drawVoxLowerThird({
+            ctx,
+            width,
+            height,
+            title: resolvedScene.speaker,
+            subtitle:
+              resolvedScene.sourceLabel && resolvedScene.sourceLabel !== resolvedScene.speaker
+                ? resolvedScene.sourceLabel
+                : undefined,
+            kicker: "CITATION",
+            progress: voxGraphicProgress,
+            presetId: effectiveStylePreset,
+            safeZone: sceneContext.safeZone,
+            segmentTime: segTime,
+            segmentDuration: segDuration,
+          });
+        }
       } else {
         renderVisualSceneFrame(
           ctx,
