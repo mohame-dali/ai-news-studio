@@ -22,18 +22,21 @@ import {
 } from "@ant-design/icons";
 import {
   TRACKER_FORMAT_OPTIONS,
+  TRACKER_SERIES_OPTIONS,
   TRACKER_STATUS_LABELS,
   TRACKER_STATUS_ORDER,
   TRACKER_STYLE_OPTIONS,
   computeTrackerCounts,
   deleteTrackerItem,
   exportTrackerItemsToCsv,
+  getUnansweredQuestionWarning,
   hydrateTrackerFromIndexedDb,
   loadTrackerItems,
   parseTrackerBackupJsonWithReport,
   replaceAllTrackerItems,
   saveTrackerItem,
   serializeTrackerBackupJson,
+  subscribeTrackerChanges,
   syncTrackerWithSavedEditions,
   updateTrackerItemStatus,
   validateTiktokUrl,
@@ -63,6 +66,8 @@ interface TrackerFormValues {
   publishedAt?: string;
   tiktokUrl?: string;
   notes?: string;
+  seriesName?: string;
+  episodeNumber?: number | string;
 }
 
 function downloadTextFile(filename: string, content: string, mimeType: string): void {
@@ -128,7 +133,51 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
     };
   }, []);
 
+  // Cross-tab invalidation: when another tab changes the tracker (save,
+  // status, delete, import, sync), re-hydrate from IndexedDB/localStorage
+  // instead of trusting this tab's in-memory cache. The subscription
+  // coalesces notifications, so a hydrate round-trip cannot ping-pong.
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeTrackerChanges(() => {
+      void hydrateTrackerFromIndexedDb().then((hydrated) => {
+        if (active) setItems(hydrated);
+      });
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
   const counts = useMemo(() => computeTrackerCounts(items), [items]);
+
+  // Non-blocking editorial warning: for items linked to an edition, compare
+  // the opening segment (headline) with the closing segment of the linked
+  // generation's manuscript (`tab.manuscript.segments[].text`). A question
+  // headline whose closing shares no content word with it is flagged —
+  // as a warning only, never as an export blocker.
+  const scriptWarnings = useMemo(() => {
+    const warnings = new Map<string, string>();
+    for (const item of items) {
+      if (!item.editionId) continue;
+      try {
+        const gen = getGeneration(item.editionId);
+        const tab = gen?.data?.find(
+          (t) => (t?.manuscript?.segments?.length ?? 0) > 0
+        );
+        const segments = tab?.manuscript?.segments ?? [];
+        if (segments.length < 2) continue;
+        const headline = (segments[0].text || "").trim();
+        const closing = (segments[segments.length - 1].text || "").trim();
+        const warning = getUnansweredQuestionWarning(headline, closing);
+        if (warning) warnings.set(item.id, warning);
+      } catch {
+        // Generation not loaded in this tab — no warning is shown.
+      }
+    }
+    return warnings;
+  }, [items]);
 
   const savedProjects = modalOpen ? getProjectList() : [];
 
@@ -144,6 +193,7 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
         item.notes.toLowerCase().includes(q) ||
         item.stylePreset.toLowerCase().includes(q) ||
         item.format.toLowerCase().includes(q) ||
+        (item.seriesName?.toLowerCase().includes(q) ?? false) ||
         (item.editionId?.toLowerCase().includes(q) ?? false)
       );
     });
@@ -158,6 +208,8 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
       stylePreset: "e24-modern",
       status: "a_faire",
       notes: "",
+      seriesName: undefined,
+      episodeNumber: undefined,
     });
     setModalOpen(true);
   };
@@ -175,6 +227,8 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
       publishedAt: item.publishedAt,
       tiktokUrl: item.tiktokUrl,
       notes: item.notes,
+      seriesName: item.seriesName,
+      episodeNumber: item.episodeNumber,
     });
     setModalOpen(true);
   };
@@ -193,6 +247,11 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
         publishedAt: values.publishedAt,
         tiktokUrl: values.tiktokUrl,
         notes: values.notes ?? "",
+        seriesName: values.seriesName,
+        episodeNumber:
+          values.episodeNumber === undefined || values.episodeNumber === ""
+            ? undefined
+            : Number(values.episodeNumber),
       });
       setItems(loadTrackerItems());
       setModalOpen(false);
@@ -585,6 +644,14 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
                           <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
                             {item.title}
                           </div>
+                          {item.seriesName && (
+                            <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {item.seriesName}
+                              {item.episodeNumber !== undefined
+                                ? ` · Épisode ${item.episodeNumber}`
+                                : ""}
+                            </div>
+                          )}
                           {(item.notes || item.editionId) && (
                             <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
                               {item.editionId ? (
@@ -594,6 +661,11 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
                                 <span aria-hidden="true"> · </span>
                               ) : null}
                               {item.notes || null}
+                            </div>
+                          )}
+                          {scriptWarnings.get(item.id) && (
+                            <div className="text-xs text-amber-700 dark:text-amber-400 mt-1">
+                              {scriptWarnings.get(item.id)}
                             </div>
                           )}
                         </td>
@@ -735,6 +807,19 @@ export const TopicTrackerPage: React.FC<TopicTrackerPageProps> = ({
                   label: p.name || p.id,
                 }))}
               />
+            </Form.Item>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Form.Item name="seriesName" label="Rubrique / série (optionnel)">
+              <Select
+                allowClear
+                placeholder="Aucune série"
+                options={TRACKER_SERIES_OPTIONS}
+              />
+            </Form.Item>
+            <Form.Item name="episodeNumber" label="Numéro d’épisode (optionnel)">
+              <Input type="number" min={1} step={1} placeholder="Ex. : 12" />
             </Form.Item>
           </div>
 

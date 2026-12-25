@@ -31,6 +31,10 @@ export interface TrackerItem {
   tiktokUrl?: string;
   notes: string;
   updatedAt: string;
+  /** Optional repeatable rubric, e.g. « Le chiffre du jour ». */
+  seriesName?: string;
+  /** Optional episode number within the series (1-based). */
+  episodeNumber?: number;
 }
 
 export interface TrackerCounts {
@@ -76,6 +80,193 @@ export const TRACKER_FORMAT_OPTIONS: Array<{ value: TrackerFormat; label: string
   { value: "9:16", label: "9:16 (TikTok / Vertical)" },
   { value: "16:9", label: "16:9 (Horizontal)" },
 ];
+
+/** Repeatable editorial rubrics. `seriesName` stays free-form in the
+ *  model — these are the suggested values offered by the UI. */
+export const TRACKER_SERIES_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "Le chiffre du jour", label: "Le chiffre du jour" },
+  { value: "Vrai ou faux ?", label: "Vrai ou faux ?" },
+  { value: "En 60 secondes", label: "En 60 secondes" },
+];
+
+/**
+ * Cross-tab invalidation + deletion tombstones.
+ *
+ * Two open tabs share localStorage, so tombstones live there (same store
+ * as the tracker mirror) and are also broadcast: a `BroadcastChannel`
+ * message for tabs that support it, plus a `storage` event (fired in
+ * other tabs whenever localStorage changes). Mutations call
+ * `notifyTrackerChanged()`; `subscribeTrackerChanges()` coalesces
+ * notifications (250 ms) so a hydrate round-trip cannot ping-pong.
+ * Tombstones are pruned after 90 days and capped at 500 entries.
+ */
+export const STORAGE_KEY_TRACKER_TOMBSTONES =
+  "videofy_topic_tracker_tombstones_v1";
+const STORAGE_KEY_TRACKER_SYNC = "videofy_topic_tracker_sync_v1";
+const TRACKER_SYNC_CHANNEL = "videofy_topic_tracker_sync";
+const MAX_TRACKER_TOMBSTONES = 500;
+const TRACKER_TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+export interface TrackerTombstone {
+  id: string;
+  deletedAt: string;
+}
+
+let trackerBroadcastChannel: BroadcastChannel | null = null;
+
+function getTrackerBroadcastChannel(): BroadcastChannel | null {
+  if (
+    typeof globalThis === "undefined" ||
+    typeof (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel !==
+      "function"
+  ) {
+    return null;
+  }
+  if (!trackerBroadcastChannel) {
+    try {
+      trackerBroadcastChannel = new (
+        globalThis as { BroadcastChannel: typeof BroadcastChannel }
+      ).BroadcastChannel(TRACKER_SYNC_CHANNEL);
+    } catch {
+      return null;
+    }
+  }
+  return trackerBroadcastChannel;
+}
+
+export function notifyTrackerChanged(): void {
+  const at = new Date().toISOString();
+  try {
+    getTrackerBroadcastChannel()?.postMessage({ type: "tracker-changed", at });
+  } catch {
+    // BroadcastChannel unavailable — the storage event below still notifies.
+  }
+  try {
+    if (typeof globalThis !== "undefined" && "localStorage" in globalThis) {
+      globalThis.localStorage.setItem(STORAGE_KEY_TRACKER_SYNC, at);
+    }
+  } catch {
+    // Storage unavailable — in-memory state is unaffected.
+  }
+}
+
+/** Subscribe to tracker changes made in other tabs. Returns an unsubscribe. */
+export function subscribeTrackerChanges(onChange: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const schedule = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      onChange();
+    }, 250);
+  };
+  const channel = getTrackerBroadcastChannel();
+  const onMessage = (event: MessageEvent) => {
+    const type = (event?.data as { type?: unknown } | null)?.type;
+    if (type === "tracker-changed" || type === "tracker-deleted") schedule();
+  };
+  channel?.addEventListener("message", onMessage);
+  const onStorage = (event: StorageEvent) => {
+    if (
+      event.key === STORAGE_KEY_TRACKER ||
+      event.key === STORAGE_KEY_TRACKER_TOMBSTONES ||
+      event.key === STORAGE_KEY_TRACKER_SYNC
+    ) {
+      schedule();
+    }
+  };
+  if (
+    typeof globalThis !== "undefined" &&
+    typeof (globalThis as { addEventListener?: unknown }).addEventListener ===
+      "function"
+  ) {
+    (globalThis as unknown as Window).addEventListener("storage", onStorage);
+  }
+  return () => {
+    if (timer) clearTimeout(timer);
+    channel?.removeEventListener("message", onMessage);
+    if (
+      typeof globalThis !== "undefined" &&
+      typeof (globalThis as { removeEventListener?: unknown })
+        .removeEventListener === "function"
+    ) {
+      (globalThis as unknown as Window).removeEventListener(
+        "storage",
+        onStorage
+      );
+    }
+  };
+}
+
+export function loadTrackerTombstones(): TrackerTombstone[] {
+  if (typeof globalThis === "undefined" || !("localStorage" in globalThis)) {
+    return [];
+  }
+  try {
+    const raw = globalThis.localStorage.getItem(STORAGE_KEY_TRACKER_TOMBSTONES);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const cutoff = Date.now() - TRACKER_TOMBSTONE_TTL_MS;
+    const valid: TrackerTombstone[] = [];
+    for (const candidate of parsed) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const obj = candidate as Partial<TrackerTombstone>;
+      if (typeof obj.id !== "string" || !obj.id.trim()) continue;
+      const deletedAt = new Date(obj.deletedAt ?? "");
+      if (Number.isNaN(deletedAt.getTime())) continue;
+      if (deletedAt.getTime() < cutoff) continue;
+      valid.push({ id: obj.id.trim(), deletedAt: deletedAt.toISOString() });
+    }
+    return valid.slice(0, MAX_TRACKER_TOMBSTONES);
+  } catch {
+    return [];
+  }
+}
+
+function saveTrackerTombstones(tombstones: TrackerTombstone[]): void {
+  if (typeof globalThis === "undefined" || !("localStorage" in globalThis)) {
+    return;
+  }
+  try {
+    globalThis.localStorage.setItem(
+      STORAGE_KEY_TRACKER_TOMBSTONES,
+      JSON.stringify(tombstones.slice(0, MAX_TRACKER_TOMBSTONES))
+    );
+  } catch {
+    // Quota / disabled localStorage — in-memory + IndexedDB state remains.
+  }
+}
+
+function getTrackerTombstoneMap(): Map<string, string> {
+  return new Map(
+    loadTrackerTombstones().map((t) => [t.id, t.deletedAt] as const)
+  );
+}
+
+function recordTrackerDeletion(id: string): void {
+  const tombstones = loadTrackerTombstones().filter((t) => t.id !== id);
+  tombstones.unshift({ id, deletedAt: new Date().toISOString() });
+  saveTrackerTombstones(tombstones);
+}
+
+function clearTrackerTombstone(id: string): void {
+  const tombstones = loadTrackerTombstones().filter((t) => t.id !== id);
+  saveTrackerTombstones(tombstones);
+}
+
+function applyTombstones(items: TrackerItem[]): TrackerItem[] {
+  const tombstones = getTrackerTombstoneMap();
+  if (tombstones.size === 0) return items;
+  return items.filter((item) => !tombstones.has(item.id));
+}
+
+function trackerListsEqual(a: TrackerItem[], b: TrackerItem[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every(
+    (item, i) => item.id === b[i].id && item.updatedAt === b[i].updatedAt
+  );
+}
 
 let memoryTrackerCache: TrackerItem[] | null = null;
 let localTrackerIdCounter = 0;
@@ -217,6 +408,26 @@ export function normalizeTrackerItemInput(
     typeof input.editionId === "string" && input.editionId.trim()
       ? input.editionId.trim()
       : undefined;
+  // Optional series fields — backward compatible: items without them keep
+  // working, and invalid values are dropped instead of failing the row.
+  const seriesName =
+    typeof input.seriesName === "string" && input.seriesName.trim()
+      ? input.seriesName.trim().slice(0, 80)
+      : undefined;
+  let episodeNumber: number | undefined;
+  if (
+    typeof input.episodeNumber === "number" &&
+    Number.isInteger(input.episodeNumber) &&
+    input.episodeNumber >= 1
+  ) {
+    episodeNumber = input.episodeNumber;
+  } else if (
+    typeof input.episodeNumber === "string" &&
+    /^\d+$/.test(input.episodeNumber.trim())
+  ) {
+    const parsed = Number(input.episodeNumber.trim());
+    if (parsed >= 1) episodeNumber = parsed;
+  }
   const plannedDate = normalizeIsoDateOnly(input.plannedDate);
   let publishedAt = normalizeIsoDateOnly(input.publishedAt);
   if (status === "publie_tiktok" && !publishedAt) {
@@ -230,6 +441,8 @@ export function normalizeTrackerItemInput(
         : generateTrackerId(),
     title,
     ...(editionId ? { editionId } : {}),
+    ...(seriesName ? { seriesName } : {}),
+    ...(episodeNumber !== undefined ? { episodeNumber } : {}),
     format,
     stylePreset,
     status,
@@ -272,7 +485,8 @@ function readLocalStorageItems(): TrackerItem[] {
         }
       }
     }
-    return sortTrackerItems(valid);
+    // A deletion recorded in another tab must never resurrect on load.
+    return sortTrackerItems(applyTombstones(valid));
   } catch {
     return [];
   }
@@ -292,13 +506,35 @@ function writeLocalStorageItems(items: TrackerItem[]): void {
 export function loadTrackerItems(): TrackerItem[] {
   if (memoryTrackerCache === null) {
     memoryTrackerCache = readLocalStorageItems();
+  } else {
+    // Self-heal a stale in-memory cache against tombstones recorded by
+    // another tab since this tab last loaded.
+    const pruned = applyTombstones(memoryTrackerCache);
+    if (pruned.length !== memoryTrackerCache.length) {
+      memoryTrackerCache = sortTrackerItems(pruned);
+      writeLocalStorageItems(memoryTrackerCache);
+    }
   }
   return [...memoryTrackerCache];
 }
 
 export async function hydrateTrackerFromIndexedDb(): Promise<TrackerItem[]> {
-  const fromLocal = loadTrackerItems();
-  const fromDb = await idbGetAllTrackerItems();
+  // Read localStorage fresh (not the in-memory cache): another tab may have
+  // changed it since this tab last loaded, and that change is exactly what
+  // cross-tab invalidation must pick up.
+  const fromLocal = readLocalStorageItems();
+  const fromDbRaw = await idbGetAllTrackerItems();
+  const tombstones = getTrackerTombstoneMap();
+  // Purge tombstoned copies from IndexedDB so a deleted item can never be
+  // resurrected from the database on a later hydrate.
+  for (const rawItem of fromDbRaw) {
+    if (rawItem && typeof rawItem.id === "string" && tombstones.has(rawItem.id)) {
+      void idbDeleteTrackerItem(rawItem.id);
+    }
+  }
+  const fromDb = fromDbRaw.filter(
+    (item) => item && typeof item.id === "string" && !tombstones.has(item.id)
+  );
   if (fromDb.length === 0 && fromLocal.length === 0) {
     return [];
   }
@@ -325,9 +561,15 @@ export async function hydrateTrackerFromIndexedDb(): Promise<TrackerItem[]> {
       merged.set(normalized.id, normalized);
     }
   }
-  const sorted = sortTrackerItems(Array.from(merged.values()));
+  const sorted = sortTrackerItems(applyTombstones(Array.from(merged.values())));
+  // Only rewrite localStorage when the merged list actually changed: an
+  // unconditional write would fire a storage event in other tabs on every
+  // hydrate and ping-pong between tabs.
+  const previous = memoryTrackerCache ?? [];
   memoryTrackerCache = sorted;
-  writeLocalStorageItems(sorted);
+  if (!trackerListsEqual(previous, sorted)) {
+    writeLocalStorageItems(sorted);
+  }
   if (fromDb.length < sorted.length) {
     await idbSaveAllTrackerItems(sorted);
   }
@@ -341,6 +583,8 @@ export function saveTrackerItem(
     ...input,
     updatedAt: new Date().toISOString(),
   });
+  // Explicitly (re)creating an item lifts its deletion tombstone.
+  clearTrackerTombstone(normalized.id);
   const current = loadTrackerItems();
   const next = sortTrackerItems([
     normalized,
@@ -349,6 +593,7 @@ export function saveTrackerItem(
   memoryTrackerCache = next;
   writeLocalStorageItems(next);
   void idbSaveTrackerItem(normalized);
+  notifyTrackerChanged();
   return normalized;
 }
 
@@ -374,6 +619,7 @@ export function updateTrackerItemStatus(
   memoryTrackerCache = next;
   writeLocalStorageItems(next);
   void idbSaveTrackerItem(updated);
+  notifyTrackerChanged();
   return updated;
 }
 
@@ -382,21 +628,35 @@ export function deleteTrackerItem(id: string): boolean {
   const next = current.filter((item) => item.id !== id);
   if (next.length === current.length) return false;
   memoryTrackerCache = next;
+  // Record the deletion before persisting, so a concurrent hydrate in
+  // another tab cannot re-merge the item from IndexedDB.
+  recordTrackerDeletion(id);
   writeLocalStorageItems(next);
   void idbDeleteTrackerItem(id);
+  notifyTrackerChanged();
   return true;
 }
 
 export function replaceAllTrackerItems(items: TrackerItem[]): TrackerItem[] {
+  const tombstones = getTrackerTombstoneMap();
   const deduped = new Map<string, TrackerItem>();
   for (const item of items) {
     const normalized = normalizeTrackerItemInput(item);
+    const deletedAt = tombstones.get(normalized.id);
+    if (deletedAt) {
+      // A tombstoned item is only resurrected by strictly newer data
+      // (e.g. an explicit re-import of a newer backup); otherwise the
+      // deletion stands.
+      if (normalized.updatedAt.localeCompare(deletedAt) <= 0) continue;
+      clearTrackerTombstone(normalized.id);
+    }
     deduped.set(normalized.id, normalized);
   }
   const sorted = sortTrackerItems(Array.from(deduped.values()));
   memoryTrackerCache = sorted;
   writeLocalStorageItems(sorted);
   void idbSaveAllTrackerItems(sorted);
+  notifyTrackerChanged();
   return [...sorted];
 }
 
@@ -460,6 +720,7 @@ export function syncTrackerWithSavedEditions(
   memoryTrackerCache = next;
   writeLocalStorageItems(next);
   void idbSaveAllTrackerItems(next);
+  notifyTrackerChanged();
   return { items: [...next], addedCount: added.length };
 }
 
@@ -487,6 +748,8 @@ export function exportTrackerItemsToCsv(items: TrackerItem[]): string {
     "ID Édition",
     "Format",
     "Style",
+    "Série",
+    "Épisode",
     "Statut",
     "Date prévue",
     "Date de publication",
@@ -503,6 +766,8 @@ export function exportTrackerItemsToCsv(items: TrackerItem[]): string {
         item.editionId ?? "",
         item.format,
         item.stylePreset,
+        item.seriesName ?? "",
+        item.episodeNumber !== undefined ? String(item.episodeNumber) : "",
         TRACKER_STATUS_LABELS[item.status],
         item.plannedDate ?? "",
         item.publishedAt ?? "",
@@ -596,4 +861,127 @@ export function parseTrackerBackupJsonWithReport(
 
 export function parseTrackerBackupJson(rawJson: string): TrackerItem[] {
   return parseTrackerBackupJsonWithReport(rawJson).items;
+}
+
+/**
+ * Non-blocking editorial warning: a script that opens with a question
+ * headline should answer it in its closing line.
+ *
+ * Headline / closing source, verified in `src/lib/scriptEngine/`:
+ * `BroadcastScriptResult` — `hooks[selectedHookIndex].text` is the opening
+ * headline and `closingSynthesis` (fallback: the `CLOSING` beat's
+ * `spokenText`) is the closing line. The linked generation's manuscript
+ * (`tab.manuscript.segments[].text`) has the same shape: first segment =
+ * opening, last segment = closing.
+ *
+ * This is a warning only — it never blocks an export (P0-A gates are the
+ * only export blockers). The check is a keyword-overlap heuristic: if the
+ * closing shares no content word (≥ 3 letters, stopwords removed) with the
+ * question headline, the headline is treated as unanswered.
+ */
+const FRENCH_QUESTION_STARTERS = [
+  "est-ce que",
+  "est-ce qu",
+  "pourquoi",
+  "comment",
+  "qu'est-ce",
+  "qui ",
+  "quoi ",
+  "où ",
+  "quand ",
+  "lequel",
+  "laquelle",
+  "lesquels",
+  "lesquelles",
+  "combien",
+  "est-il",
+  "est-elle",
+  "est-ce",
+  "peut-on",
+  "doit-on",
+  "faut-il",
+  "va-t-on",
+  "quels ",
+  "quelles ",
+];
+
+const FRENCH_CONTENT_STOPWORDS = new Set([
+  "les", "des", "une", "est", "sont", "dans", "pour", "avec", "sur", "aux",
+  "mais", "cette", "ces", "qui", "que", "quoi", "dont", "plus", "nous",
+  "vous", "ils", "elles", "elle", "son", "ses", "leur", "leurs", "tout",
+  "tous", "toute", "toutes", "comme", "entre", "sans", "sous", "chez",
+  "alors", "donc", "car", "avez", "avons", "ont", "sera", "seront", "peut",
+  "peuvent", "doit", "faut", "faire", "dire", "voir",
+]);
+
+function tokenizeFrenchContent(text: string): string[] {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 3 && !FRENCH_CONTENT_STOPWORDS.has(token));
+}
+
+export function getUnansweredQuestionWarning(
+  headline?: string | null,
+  closing?: string | null
+): string | null {
+  const head = (headline ?? "").trim();
+  if (!head) return null;
+  const headLower = head.toLowerCase();
+  const isQuestion =
+    head.endsWith("?") ||
+    FRENCH_QUESTION_STARTERS.some((starter) => headLower.startsWith(starter));
+  if (!isQuestion) return null;
+  const shortHead = head.length > 80 ? `${head.slice(0, 80)}…` : head;
+  const close = (closing ?? "").trim();
+  if (!close) {
+    return `Attention : l’accroche pose une question (« ${shortHead} ») mais la conclusion est absente. Vérifiez que la dernière phrase répond bien à la question avant de publier.`;
+  }
+  const headTokens = new Set(tokenizeFrenchContent(head));
+  const answered = tokenizeFrenchContent(close).some((token) =>
+    headTokens.has(token)
+  );
+  if (answered) return null;
+  return `Attention : l’accroche pose une question (« ${shortHead} ») que la conclusion ne semble pas résoudre. Vérifiez que la dernière phrase répond bien à la question avant de publier.`;
+}
+
+/** Minimal structural shape of a Pass 2 broadcast script — no import of
+ *  `scriptEngine` (which pulls in the Ollama client) is needed here. */
+export interface BroadcastScriptQuestionInput {
+  hooks?: Array<{ text?: string | null } | null> | null;
+  selectedHookIndex?: number | null;
+  beats?: Array<{ role?: string | null; spokenText?: string | null } | null> | null;
+  closingSynthesis?: string | null;
+}
+
+export function checkBroadcastScriptQuestionAnswered(
+  script: BroadcastScriptQuestionInput | null | undefined
+): string | null {
+  if (!script) return null;
+  const hooks = Array.isArray(script.hooks) ? script.hooks : [];
+  const selected =
+    typeof script.selectedHookIndex === "number"
+      ? hooks[script.selectedHookIndex]
+      : undefined;
+  const beats = (Array.isArray(script.beats) ? script.beats : []).filter(
+    (beat): beat is { role?: string | null; spokenText?: string | null } =>
+      Boolean(beat)
+  );
+  const hookBeat = beats.find((beat) => beat.role === "HOOK");
+  const headline = (
+    selected?.text ??
+    hookBeat?.spokenText ??
+    beats[0]?.spokenText ??
+    ""
+  ).trim();
+  const closingBeats = beats.filter((beat) => beat.role === "CLOSING");
+  const closing = (
+    script.closingSynthesis ??
+    closingBeats[closingBeats.length - 1]?.spokenText ??
+    beats[beats.length - 1]?.spokenText ??
+    ""
+  ).trim();
+  return getUnansweredQuestionWarning(headline, closing);
 }
