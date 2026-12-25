@@ -33,9 +33,9 @@ const FR_METRIC_STOPWORDS = new Set([
   "encore", "deja", "bien", "tres", "comme", "meme", "dont", "chez", "hors", "jusqu",
   "soit", "environ", "pres", "depuis", "pendant", "notamment", "egalement", "finalement",
   "desormais", "maintenant", "aujourd", "hier", "demain", "rapport", "etude", "chiffre",
-  "chiffres", "montant", "total", "niveau", "valeur", "point", "points", "france", "francais",
+  "chiffres", "montant", "total", "niveau", "valeur", "point", "points", "francais",
   "francaise", "etat", "pays", "gouvernement", "ministre", "ministere", "assemblee",
-  "deputes", "senat", "senateurs", "europe", "europeen", "europeenne", "monde", "paris",
+  "deputes", "senat", "senateurs", "europeen", "europeenne",
   "union", "commission", "agence", "source", "sources", "annonce", "estime", "indique",
   "prevoit", "prevu", "prevue", "fixe", "fixee", "atteint", "atteinte", "passe", "reste",
   "grimpe", "recule", "progresse", "augmente", "diminue", "baisse", "hausse", "recul",
@@ -142,7 +142,8 @@ function normalizeUnitAndScale(rawUnit: string): NormalizedUnitAndScale | null {
 }
 
 function parseFrenchNumber(raw: string): number | null {
-  const cleaned = raw.replace(/[\s\u00a0\u202f]+/g, "").replace(",", ".");
+  // Le moins Unicode U+2212 (« −5 ») n'est pas le tiret ASCII : le convertir.
+  const cleaned = raw.replace(/\u2212/g, "-").replace(/[\s\u00a0\u202f]+/g, "").replace(",", ".");
   const value = Number(cleaned);
   return Number.isFinite(value) ? value : null;
 }
@@ -165,13 +166,23 @@ function hasDisjointYears(a: Set<string>, b: Set<string>): boolean {
   return true;
 }
 
+// Sigles économiques de 3 lettres conservés comme jetons métriques : sans eux,
+// « PIB 2,1 % » et « PIB 2,8 % » ne partagent aucun jeton et la contradiction
+// passe inaperçue.
+const FR_ECONOMIC_ACRONYMS = new Set(["pib", "rsa", "tva", "bce"]);
+
 function tokenizeClauseForMetrics(text: string): Set<string> {
   const tokens = text
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .split(/[^a-z0-9]+/)
-    .filter((tok) => tok.length >= 4 && !/^\d+$/.test(tok) && !FR_METRIC_STOPWORDS.has(tok));
+    .filter(
+      (tok) =>
+        (tok.length >= 4 || FR_ECONOMIC_ACRONYMS.has(tok)) &&
+        !/^\d+$/.test(tok) &&
+        !FR_METRIC_STOPWORDS.has(tok)
+    );
   return new Set(tokens);
 }
 
@@ -236,7 +247,7 @@ function valuesAreEquivalent(a: number, b: number): boolean {
 // Note: lowercase bare "m" is excluded to avoid false matches like "50 m" (mètres) or "22 mois";
 // uppercase "M" is accepted as a bare million shorthand only via explicit check inside normalizeUnitAndScale.
 const NUMERIC_CLAIM_RE =
-  /([+-]?\d{1,3}(?:[\s\u00a0\u202f]\d{3})*(?:[.,]\d+)?|[+-]?\d+(?:[.,]\d+)?)\s*(milliards?\s+(?:d['’]\s*euros?|de\s+dollars?|de\s+livres?)|millions?\s+(?:d['’]\s*euros?|de\s+dollars?|de\s+livres?)|mds?\s*(?:€|euros?|eur|\$|dollars?|usd|£|livres?|gbp)|m\s*(?:€|euros?|eur|\$|dollars?|usd|£|livres?|gbp)|pour\s+cent|pourcentage|pourcent|%|milliards?|millions?|mds?|M|euros?|eur|€|dollars?|usd|\$|livres?|gbp|£)(?![a-zA-ZÀ-ÖØ-öø-ÿ])/gi;
+  /([+\-\u2212]?\d{1,3}(?:[\s\u00a0\u202f]\d{3})*(?:[.,]\d+)?|[+\-\u2212]?\d+(?:[.,]\d+)?)\s*(milliards?\s+(?:d['’]\s*euros?|de\s+dollars?|de\s+livres?)|millions?\s+(?:d['’]\s*euros?|de\s+dollars?|de\s+livres?)|mds?\s*(?:€|euros?|eur|\$|dollars?|usd|£|livres?|gbp)|m\s*(?:€|euros?|eur|\$|dollars?|usd|£|livres?|gbp)|pour\s+cent|pourcentage|pourcent|%|milliards?|millions?|mds?|M|euros?|eur|€|dollars?|usd|\$|livres?|gbp|£)(?![a-zA-ZÀ-ÖØ-öø-ÿ])/gi;
 
 function extractNumericClaimsFromBeats(beats: BroadcastScriptResult["beats"]): ExtractedNumericClaim[] {
   const extracted: ExtractedNumericClaim[] = [];
@@ -303,6 +314,17 @@ function extractNumericClaimsFromBeats(beats: BroadcastScriptResult["beats"]): E
   return extracted;
 }
 
+// Jetons géographiques : si deux claims portent chacun un pays / une zone
+// différente, ce ne sont pas deux valeurs du même indicateur — même si elles
+// partagent un jeton métrique générique (« déficit »). Retirer « france » /
+// « paris » / « europe » / « monde » des stop-words ne suffit pas à lui seul,
+// car le jeton partagé « déficit » déclencherait quand même le signalement.
+const FR_GEOGRAPHY_TOKENS = new Set([
+  "france", "paris", "europe", "monde", "allemagne", "espagne", "italie",
+  "belgique", "suisse", "autriche", "royaume", "etats", "unis", "chine",
+  "japon", "russie", "ukraine", "canada", "bresil", "inde", "lyon", "marseille",
+]);
+
 function detectNumericContradictions(beats: BroadcastScriptResult["beats"]): string[] {
   const claims = extractNumericClaimsFromBeats(beats);
   const seenKeys = new Set<string>();
@@ -320,6 +342,13 @@ function detectNumericContradictions(beats: BroadcastScriptResult["beats"]): str
         a.claimIds.size > 0 && b.claimIds.size > 0 && hasTokenOverlap(a.claimIds, b.claimIds);
       const sharedTokens = [...a.metricTokens].filter((t) => b.metricTokens.has(t));
       if (!sharedClaim && sharedTokens.length === 0) continue;
+
+      // Pays / zones distincts des deux côtés : pas le même indicateur.
+      const geoA = [...a.metricTokens].filter((t) => FR_GEOGRAPHY_TOKENS.has(t));
+      const geoB = [...b.metricTokens].filter((t) => FR_GEOGRAPHY_TOKENS.has(t));
+      if (geoA.length > 0 && geoB.length > 0 && !geoA.some((t) => geoB.includes(t))) {
+        continue;
+      }
 
       const pair = [a.raw, b.raw].sort().join(" vs ");
       const key = `${a.baseUnit}::${pair}`;
@@ -349,15 +378,15 @@ export function auditScriptDriftAndCompliance(params: {
   const temporalWarnings: string[] = [];
   const deductions: Array<{ reason: string; points: number }> = [];
 
-  const fullScriptText = params.script.beats.map((b) => b.spokenText).join(" ");
+  const fullScriptText = params.script.beats.map((b) => b.spokenText || "").join(" ");
 
   // 1. Hedging & Paraphrase Inflation Check
   const ledgerHedgings = new Map(params.ledger.claims.map((c) => [c.id, c.hedging]));
   for (const beat of params.script.beats) {
-    for (const claimId of beat.usedClaimIds) {
+    for (const claimId of beat.usedClaimIds || []) {
       const originalHedging = ledgerHedgings.get(claimId);
       if (originalHedging && originalHedging !== "confirmed") {
-        if (!/\b(?:selon|pourrait|serait|envisage|rapporte|allegue)\b/i.test(beat.spokenText)) {
+        if (!/\b(?:selon|pourrait|serait|envisage|rapporte|allegue)\b/i.test(beat.spokenText || "")) {
           factualDriftFlags.push(`paraphrase_inflation: le claim ${claimId} était ${originalHedging} mais présenté comme certitude.`);
         }
       }
@@ -409,7 +438,7 @@ export function auditScriptDriftAndCompliance(params: {
   if (params.script.beats.length < 3) {
     deductions.push({ reason: "Nombre de séquences insuffisant pour un format structuré", points: 20 });
   }
-  const emptyBeats = params.script.beats.filter((b) => !b.spokenText.trim()).length;
+  const emptyBeats = params.script.beats.filter((b) => !(b.spokenText || "").trim()).length;
   if (emptyBeats > 0) {
     deductions.push({ reason: `${emptyBeats} séquence(s) vide(s) dans le script`, points: 25 });
   }

@@ -233,7 +233,10 @@ export function isWeakTrailingWord(token: string): boolean {
 }
 
 function endsWithSentencePunctuation(token: string): boolean {
-  return /[.!?;:—–؟؛]$/u.test(token.trim());
+  // « ; » et « : » sont des pauses en typographie française, pas des fins de
+  // phrase : elles gardent le bonus de pause (endsWithPausePunctuation), pas
+  // le bonus de fin de phrase (+130/+140).
+  return /[.!?—–؟]$/u.test(token.trim());
 }
 
 function endsWithPausePunctuation(token: string): boolean {
@@ -416,8 +419,11 @@ function splitLandscapeLines(
   }
   if (cur) wrapped.push(cur);
 
+  // Ne jamais tronquer silencieusement : si le texte déborde, renvoyer
+  // toutes les lignes avec fits: false pour que l'appelant ne prenne pas
+  // ce découpage comme valide — les mots restent visibles dans cue.text.
   return {
-    lines: wrapped.slice(0, maxLines),
+    lines: wrapped,
     fits:
       wrapped.length <= maxLines &&
       wrapped.every((ln) => ln.length <= maxCharsPerLine),
@@ -656,7 +662,9 @@ export function chunkCaptionWords(
       // Also penalize breaking right after a single short word unless forced
       if (candidateTokens.length < 3 && tailRemaining > 0) score -= 95;
 
-      if (score >= bestScore) {
+      // Même règle de départage que la branche verticale (>) : à score
+      // égal, le candidat le plus court / le plus tôt gagne.
+      if (score > bestScore) {
         bestScore = score;
         bestEnd = end;
         bestLines = fit.lines;

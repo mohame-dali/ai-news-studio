@@ -14,7 +14,27 @@ import { analyzeFrenchLexicalMetrics } from "./lexicalMetricsFr";
 import { auditScriptDriftAndCompliance } from "./scriptDriftAudit";
 import { PASS3B_POLISH_THRESHOLDS } from "./featureFlags";
 
-const SPOKEN_VIGILANCE_RE = /^\s*point\s+de\s+vigilance\s*[:–—-]\s*/i;
+// "Point de vigilance" peut être injecté n'importe où dans une phrase, pas
+// seulement en début de texte : la détection ne doit donc pas être ancrée (^).
+const SPOKEN_VIGILANCE_RE = /point\s+de\s+vigilance\s*[:–—-]\s*/i;
+const SPOKEN_VIGILANCE_RE_GLOBAL = /point\s+de\s+vigilance\s*[:–—-]\s*/gi;
+// Limites de sécurité pour le prompt : un script / ledger trop long tronquerait
+// sinon la sortie LLM (num_predict fixe) et produirait invalid_llm_payload.
+const MAX_PROMPT_SCRIPT_CHARS = 12_000;
+const MAX_PROMPT_LEDGER_CHARS = 8_000;
+const VALID_BEAT_ROLES = new Set([
+  "HOOK",
+  "WHAT_HAPPENED",
+  "WHY_HOW",
+  "CONCRETE_IMPACT",
+  "RE_HOOK",
+  "CLOSING",
+]);
+
+function truncateForPrompt(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  return `${value.slice(0, maxChars)}\n[… tronqué pour le prompt : ${value.length - maxChars} caractères omis …]`;
+}
 const HEDGING_MARKER_RE =
   /\b(?:selon|d['’]apr[eè]s|pourrait|pourraient|devrait|devraient|serait|seraient|aurait|auraient|pr[eé]sum[eé]|all[eé]gu[eé]|estim[eé]|conditionnel|[eé]ventuel(?:le|s|les)?|soup[cç]onn[eé]|susceptible|si\s+confirme|sous\s+r[eé]serve|annonc[eé]\s+comme|selon\s+des\s+sources)\b/i;
 
@@ -28,7 +48,7 @@ export interface Pass3bPolishOutcome {
 export function stripSpokenVigilanceInjection(text: string): string {
   if (!text) return text;
   if (!SPOKEN_VIGILANCE_RE.test(text)) return text;
-  return text.replace(SPOKEN_VIGILANCE_RE, "").trim();
+  return text.replace(SPOKEN_VIGILANCE_RE_GLOBAL, " ").replace(/\s{2,}/g, " ").trim();
 }
 
 function collectNumericTokens(text: string): Set<string> {
@@ -62,6 +82,18 @@ function verifyPolishIntegrity(
   const nonConfirmedClaimIds = new Set(
     ledger.claims.filter((c) => c.hedging !== "confirmed").map((c) => c.id)
   );
+
+  // 0. Le polissage ne doit ni ajouter ni supprimer de séquence, ni changer
+  //    le rôle d'une séquence existante.
+  if (polished.beats.length !== original.beats.length) {
+    return `beat_count_changed:${original.beats.length}->${polished.beats.length}`;
+  }
+  for (let i = 0; i < original.beats.length; i++) {
+    const polRole = polished.beats[i]?.role;
+    if (!VALID_BEAT_ROLES.has(polRole as string) || polRole !== original.beats[i]?.role) {
+      return `beat_role_changed:${i}`;
+    }
+  }
 
   // 1. All original claim IDs must be preserved across beats
   const originalClaimIds = new Set(original.beats.flatMap((b) => b.usedClaimIds || []));
@@ -103,10 +135,12 @@ function verifyPolishIntegrity(
     const hasNonConfirmedClaim = (origBeat.usedClaimIds || []).some((id) =>
       nonConfirmedClaimIds.has(id)
     );
-    const origHasHedging = HEDGING_MARKER_RE.test(origBeat.spokenText);
+    const origHasHedging = HEDGING_MARKER_RE.test(origBeat.spokenText || "");
     if (origHasHedging || hasNonConfirmedClaim) {
       const polBeat = polished.beats[i];
-      if (!polBeat || (origHasHedging && !HEDGING_MARKER_RE.test(polBeat.spokenText))) {
+      // Exiger le hedging dans les deux cas : un claim non confirmé sans
+      // marqueur d'origine doit en gagner un, pas seulement le conserver.
+      if (!polBeat || !HEDGING_MARKER_RE.test(polBeat.spokenText || "")) {
         return `hedging_dropped_beat_${i}`;
       }
     }
@@ -154,7 +188,7 @@ export async function polishPass3bScriptWithReport(params: {
 
   const hasOverlap =
     duplication.some((d) => d.isFlagged) ||
-    ngrams.repeated3Grams.length > PASS3B_POLISH_THRESHOLDS.repeated3GramsCount ||
+    ngrams.repeated3Grams.length >= PASS3B_POLISH_THRESHOLDS.repeated3GramsCount ||
     crossesLexicalThreshold;
 
   if (!hasOverlap) {
@@ -170,10 +204,10 @@ Règles impératives :
 4. Vocabulaire français varié, actif, sans clichés d'IA.
 
 Script original à polir :
-${JSON.stringify(params.script, null, 2)}
+${truncateForPrompt(JSON.stringify(params.script, null, 2), MAX_PROMPT_SCRIPT_CHARS)}
 
 Ledger de faits certifiés :
-${JSON.stringify(params.ledger.claims, null, 2)}
+${truncateForPrompt(JSON.stringify(params.ledger.claims, null, 2), MAX_PROMPT_LEDGER_CHARS)}
 
 Renvoie l'objet JSON complet mis à jour au même format BroadcastScriptResult.`;
 
@@ -242,12 +276,15 @@ Renvoie l'objet JSON complet mis à jour au même format BroadcastScriptResult.`
       script: polishedScript,
     });
 
-    if (audit.factualDriftFlags.length > 0) {
+    if (audit.factualDriftFlags.length > 0 || audit.contradictionsDetected.length > 0) {
       return {
         script: params.script,
         triggered: true,
         applied: false,
-        rejectedReason: `factual_drift:${audit.factualDriftFlags[0]}`,
+        rejectedReason:
+          audit.factualDriftFlags.length > 0
+            ? `factual_drift:${audit.factualDriftFlags[0]}`
+            : `numeric_contradiction:${audit.contradictionsDetected[0]}`,
       };
     }
 

@@ -26,6 +26,65 @@ export interface FetchWikipediaBackgroundOptions {
 
 const wikipediaCache = new Map<string, { result: WikipediaSummaryResult; expiresAt: number }>();
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache
+const MAX_WIKIPEDIA_CACHE_ENTRIES = 50;
+const MAX_WIKIPEDIA_RESPONSE_BYTES = 512 * 1024; // même plafond que le backend
+
+function pruneWikipediaCache(now: number): void {
+  for (const [key, entry] of wikipediaCache) {
+    if (entry.expiresAt <= now) wikipediaCache.delete(key);
+  }
+  while (wikipediaCache.size >= MAX_WIKIPEDIA_CACHE_ENTRIES) {
+    const oldestKey = wikipediaCache.keys().next().value;
+    if (!oldestKey) break;
+    wikipediaCache.delete(oldestKey);
+  }
+}
+
+/**
+ * Lit une réponse JSON en appliquant le plafond d'octets côté client : flux
+ * borné quand res.body est disponible, sinon Content-Length vérifié. Les
+ * doubles de test sans flux ni en-tête passent par res.json() (chemin
+ * fail-open, jamais en production avec une Response réelle).
+ */
+async function readBoundedJsonPayload(res: Response): Promise<unknown> {
+  const contentLength = res.headers?.get("content-length");
+  if (contentLength && /^\d+$/.test(contentLength.trim())) {
+    if (Number(contentLength.trim()) > MAX_WIKIPEDIA_RESPONSE_BYTES) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  const body = res.body as unknown as { getReader?: () => ReadableStreamDefaultReader<Uint8Array> } | null;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    let result = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_WIKIPEDIA_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            return null;
+          }
+          result += decoder.decode(value, { stream: true });
+        }
+      }
+      result += decoder.decode();
+      return JSON.parse(result) as unknown;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  if (contentLength && /^\d+$/.test(contentLength.trim())) {
+    return (await res.json()) as unknown;
+  }
+  // Double de test sans flux : pas de plafond applicable, fail-open.
+  return (await res.json()) as unknown;
+}
 
 export function resetWikipediaClientCacheForTesting(): void {
   wikipediaCache.clear();
@@ -54,8 +113,9 @@ export async function fetchFrenchWikipediaBackground(
   if (!query || query.length < 3 || query.length > 120) return null;
 
   const cacheKey = query.toLowerCase();
-  const cached = wikipediaCache.get(cacheKey);
   const now = Date.now();
+  pruneWikipediaCache(now);
+  const cached = wikipediaCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
     return cached.result;
   }
@@ -76,7 +136,7 @@ export async function fetchFrenchWikipediaBackground(
     });
 
     if (!res.ok) return null;
-    const payload = (await res.json()) as {
+    const payload = (await readBoundedJsonPayload(res)) as {
       ok?: boolean;
       enabled?: boolean;
       result?: {
@@ -86,7 +146,11 @@ export async function fetchFrenchWikipediaBackground(
         sourceType?: string;
         retrievedAt?: string;
       } | null;
-    };
+    } | null;
+    if (!payload) return null;
+    // Le backend peut désactiver explicitement l'enrichissement : respecter
+    // ok / enabled au lieu de les ignorer.
+    if (payload.ok === false || payload.enabled === false) return null;
 
     const raw = payload?.result;
     if (!raw || typeof raw.extract !== "string" || raw.extract.trim().length < 30) {
@@ -101,10 +165,12 @@ export async function fetchFrenchWikipediaBackground(
           ? raw.pageUrl
           : `https://fr.wikipedia.org/wiki/${encodeURIComponent(query.replace(/\s+/g, "_"))}`,
       sourceType: "background_context",
-      retrievedAt: typeof raw.retrievedAt === "string" ? raw.retrievedAt : new Date(now).toISOString(),
+      retrievedAt: typeof raw.retrievedAt === "string" ? raw.retrievedAt : new Date().toISOString(),
     };
 
-    wikipediaCache.set(cacheKey, { result, expiresAt: now + CACHE_TTL_MS });
+    const storedAt = Date.now();
+    pruneWikipediaCache(storedAt);
+    wikipediaCache.set(cacheKey, { result, expiresAt: storedAt + CACHE_TTL_MS });
     return result;
   } catch {
     return null;

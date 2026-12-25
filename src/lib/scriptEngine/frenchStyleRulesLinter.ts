@@ -22,7 +22,6 @@ const PLEONASMS_PATTERNS: Array<{ pattern: RegExp; message: string }> = [
   { pattern: /\bdescendre\s+en\s+bas\b/i, message: "Pléonasme : 'descendre en bas' (préférer 'descendre')." },
   { pattern: /\bprévoir\s+à\s+l['’]avance\b/i, message: "Pléonasme : 'prévoir à l'avance' (préférer 'prévoir')." },
   { pattern: /\bau\s+jour\s+d['’]aujourd['’]hui\b/i, message: "Pléonasme : 'au jour d'aujourd'hui' (préférer 'aujourd'hui')." },
-  { pattern: /\bpartir\s+de\s+zéro\s+à\s+partir\b/i, message: "Pléonasme redondant." },
   { pattern: /\bune\s+fois\s+que\s+c['’]est\s+fait\b/i, message: "Formulation lourde." },
 ];
 
@@ -115,8 +114,11 @@ export function lintFrenchTextRules(text: string): StyleLintReport {
     }
   }
 
-  // Spoken broadcast pacing: flag overly long sentences (> 34 words)
+  // Spoken broadcast pacing: flag overly long sentences (> 34 words).
+  // Les abréviations (M., Dr., Mme. …) ne terminent pas une phrase : leur
+  // point est neutralisé avant le découpage pour éviter les faux positifs.
   const sentences = text
+    .replace(/\b(M|Mme|Mlle|Dr|Pr|St|Me|Mgr)\./g, "$1")
     .split(/[.!?…]+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -144,24 +146,37 @@ export function lintFrenchTextRules(text: string): StyleLintReport {
     });
   }
 
-  // Check duplicate consecutive words (Unicode-safe for French accents)
-  const words = text.toLowerCase().split(/\s+/);
-  for (let i = 0; i < words.length - 1; i++) {
-    const w1 = words[i].replace(/[^\p{L}\p{N}]/gu, "");
-    const w2 = words[i + 1].replace(/[^\p{L}\p{N}]/gu, "");
-    if (w1.length > 2 && w1 === w2) {
-      issues.push({
-        ruleId: "duplicate-consecutive-word",
-        message: `Mot consécutif dupliqué : '${w1}'`,
-        severity: "error",
-      });
+  // Check duplicate consecutive words (Unicode-safe for French accents).
+  // Uniquement à l'intérieur d'une même phrase : « … fin. Fin … » n'est pas
+  // une duplication, c'est une reprise en début de phrase.
+  for (const sentence of sentences) {
+    const words = sentence.toLowerCase().split(/\s+/);
+    for (let i = 0; i < words.length - 1; i++) {
+      const w1 = words[i].replace(/[^\p{L}\p{N}]/gu, "");
+      const w2 = words[i + 1].replace(/[^\p{L}\p{N}]/gu, "");
+      if (w1.length > 2 && w1 === w2) {
+        issues.push({
+          ruleId: "duplicate-consecutive-word",
+          message: `Mot consécutif dupliqué : '${w1}'`,
+          severity: "error",
+        });
+      }
     }
   }
+
+  // checkedCount compte les règles réellement exécutées, pas la longueur du
+  // texte : un groupe de motifs + découpage des phrases + typographie +
+  // détection des doublons.
+  const checkedCount =
+    PLEONASMS_PATTERNS.length +
+    BLOATED_NOMINALIZATIONS.length +
+    FRENCH_ANGLICISMS.length +
+    3;
 
   return {
     issues,
     passed: issues.filter((i) => i.severity === "error").length === 0,
-    checkedCount: text.length,
+    checkedCount,
   };
 }
 
@@ -216,6 +231,11 @@ async function readBoundedTextResponse(res: Response, maxBytes: number): Promise
     }
   }
   if (!res.body) {
+    // Sans flux, on ne peut pas appliquer le plafond sans tout mettre en
+    // mémoire. On n'accepte res.text() que si l'en-tête Content-Length (déjà
+    // vérifié ci-dessus) garantit que le corps tient dans le plafond ; sinon
+    // refus fail-open.
+    if (!contentLength || !/^\d+$/.test(contentLength.trim())) return null;
     const text = await res.text();
     return new TextEncoder().encode(text).byteLength <= maxBytes ? text : null;
   }
@@ -311,6 +331,10 @@ export async function checkLanguageToolViaServer(
   if (!flags.enableLanguageToolCheck || !text?.trim()) return [];
 
   const base = (options?.apiBase || "").replace(/\/+$/, "");
+  // Une apiBase explicite doit être loopback (même garde SSRF que
+  // checkLanguageToolOptional) ; une base vide donne un endpoint relatif
+  // same-origin, autorisé.
+  if (base && !isLoopbackUrl(base)) return [];
   const endpoint = `${base}/api/context/languagetool`;
   const fetchFn = options?.fetchImpl || (typeof fetch === "function" ? fetch : undefined);
   if (!fetchFn) return [];
@@ -322,10 +346,16 @@ export async function checkLanguageToolViaServer(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: text.slice(0, 20_000) }),
+      redirect: "manual",
       signal: controller.signal,
     });
+    // Rejeter toute redirection : un loopback ne doit pas rebondir vers une
+    // cible arbitraire.
+    if (res.status >= 300 && res.status < 400) return [];
     if (!res.ok) return [];
-    const data = (await res.json()) as { issues?: StyleLintIssue[] };
+    const rawBody = await readBoundedTextResponse(res, MAX_LANGUAGETOOL_RESPONSE_BYTES);
+    if (!rawBody) return [];
+    const data = JSON.parse(rawBody) as { issues?: StyleLintIssue[] };
     return Array.isArray(data?.issues) ? data.issues : [];
   } catch {
     return [];

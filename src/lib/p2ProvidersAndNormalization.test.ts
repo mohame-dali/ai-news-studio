@@ -685,6 +685,11 @@ describe("P2 News Discovery, Normalized Media Providers & Rights Compliance", ()
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ downloadLocation: "https://evil.example.com/photos/u-501/download" }),
       });
+      // Statut 400 intentionnel (vérifié dans server/handlers/mediaHandler.ts) :
+      // le handler /api/media/unsplash/download rejette lui-même en 400 toute
+      // downloadLocation hors api.unsplash.com/photos/* AVANT tout appel
+      // safeFetch — le 403 de SafeFetchError pour un hôte interdit ne peut
+      // donc pas être atteint ici. Ne pas « corriger » en 403.
       assert.equal(ssrfBadHost.status, 400);
 
       // 3d. Europeana rights classification (open vs non-commercial/in-copyright)
