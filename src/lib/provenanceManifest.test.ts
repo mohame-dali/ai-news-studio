@@ -11,9 +11,13 @@ import type { SegmentMediaRightsEvaluation } from "./renderedMedia";
 import {
   buildProvenanceFilename,
   buildProvenanceManifest,
+  normalizeProvenanceMediaTopic,
+  resolveEditionDigitalSourceType,
+  resolveSegmentDigitalSourceType,
   resolveSegmentProvenanceDate,
   resolveSegmentProvenanceType,
   resolveTtsEngineForVoice,
+  toProvenanceClaimReview,
   type ProvenanceManifestInput,
 } from "./provenanceManifest";
 
@@ -85,7 +89,7 @@ describe("buildProvenanceManifest — sidecar non signé", () => {
       method: null,
       note: "Sidecar de provenance local non signé : aucune signature cryptographique C2PA n'est appliquée à ce fichier.",
     });
-    assert.equal(manifest.schemaVersion, 1);
+    assert.equal(manifest.schemaVersion, 2);
     assert.equal(manifest.format, "ai-news-studio-provenance");
   });
 
@@ -275,5 +279,226 @@ describe("buildProvenanceFilename", () => {
       buildProvenanceFilename(null, { exportedAt: "2026-12-26T00:30:00.000Z" }),
       "edition-provenance-2026-12-26T00-30-00-000Z.json"
     );
+  });
+});
+
+describe("buildProvenanceManifest — compatibilité ascendante (1e)", () => {
+  it("construit un manifeste sans claims ni iptc : tableaux vides, source inconnue", () => {
+    const manifest = buildProvenanceManifest(manifestInput());
+    assert.deepEqual(manifest.claimReviews, []);
+    assert.deepEqual(manifest.iptc, {
+      mediaTopics: [],
+      digitalSourceType: null,
+    });
+    // L'ancien appelant (sans claims / iptc) garde la même forme pour le reste.
+    assert.equal(manifest.c2paSigned, false);
+    assert.equal(manifest.segments[0]?.digitalSourceType, null);
+  });
+});
+
+describe("claimReviews — ClaimReview JSON-LD (1e)", () => {
+  it("mappe une affirmation complète : texte, auteur, note, date, URL source", () => {
+    const manifest = buildProvenanceManifest(
+      manifestInput({
+        claims: [
+          {
+            claim: "La France a remporté la compétition.",
+            claimant: "Chaîne Exemple",
+            rating: "false",
+            date: "2026-12-20T10:00:00.000Z",
+            sourceUrl: "https://exemple.fr/article",
+            reviewer: "Cellule vérification",
+          },
+        ],
+      })
+    );
+    assert.equal(manifest.claimReviews.length, 1);
+    assert.deepEqual(manifest.claimReviews[0], {
+      "@context": "https://schema.org",
+      "@type": "ClaimReview",
+      claimReviewed: "La France a remporté la compétition.",
+      author: { "@type": "Organization", name: "Cellule vérification" },
+      reviewRating: {
+        "@type": "Rating",
+        ratingValue: 1,
+        bestRating: 5,
+        worstRating: 1,
+        alternateName: "Faux",
+      },
+      datePublished: "2026-12-20T10:00:00.000Z",
+      url: "https://exemple.fr/article",
+      itemReviewed: {
+        "@type": "Claim",
+        author: { "@type": "Organization", name: "Chaîne Exemple" },
+        datePublished: "2026-12-20T10:00:00.000Z",
+        appearance: "https://exemple.fr/article",
+      },
+    });
+  });
+
+  it("mappe l'échelle d'évaluation (5 points, libellés français)", () => {
+    const cases = [
+      ["true", 5, "Vrai"],
+      ["mostly-true", 4, "Plutôt vrai"],
+      ["mixture", 3, "Partiellement vrai"],
+      ["mostly-false", 2, "Plutôt faux"],
+      ["false", 1, "Faux"],
+    ] as const;
+    for (const [rating, ratingValue, alternateName] of cases) {
+      const entry = toProvenanceClaimReview({ claim: "Affirmation.", rating });
+      assert.deepEqual(entry?.reviewRating, {
+        "@type": "Rating",
+        ratingValue,
+        bestRating: 5,
+        worstRating: 1,
+        alternateName,
+      });
+    }
+    // Libellé personnalisé prioritaire.
+    const custom = toProvenanceClaimReview({
+      claim: "Affirmation.",
+      rating: "mixture",
+      ratingLabel: "Contexte manquant",
+    });
+    assert.equal(custom?.reviewRating?.alternateName, "Contexte manquant");
+  });
+
+  it("n'émet aucune note pour une affirmation non vérifiée, et ignore les affirmations vides", () => {
+    const unverified = toProvenanceClaimReview({ claim: "Affirmation.", rating: "unverified" });
+    assert.equal(unverified?.reviewRating, null);
+    assert.equal(unverified?.claimReviewed, "Affirmation.");
+    assert.equal(toProvenanceClaimReview({ claim: "   " }), null);
+    assert.equal(toProvenanceClaimReview({ claim: "" }), null);
+
+    const manifest = buildProvenanceManifest(
+      manifestInput({
+        claims: [
+          { claim: "   " },
+          { claim: "Affirmation gardée.", rating: "unverified" },
+        ],
+      })
+    );
+    assert.equal(manifest.claimReviews.length, 1);
+    assert.equal(manifest.claimReviews[0]?.claimReviewed, "Affirmation gardée.");
+    assert.equal(manifest.claimReviews[0]?.reviewRating, null);
+    assert.equal(manifest.claimReviews[0]?.author, null);
+    assert.equal(manifest.claimReviews[0]?.url, null);
+  });
+});
+
+describe("iptc — Video Metadata Hub (1e)", () => {
+  it("normalise un sujet média : code -> URI canonique et QCode medtop", () => {
+    assert.deepEqual(
+      normalizeProvenanceMediaTopic({ code: "11000000", name: "politics and government" }),
+      {
+        code: "medtop:11000000",
+        name: "politics and government",
+        uri: "http://cv.iptc.org/newscodes/mediatopic/11000000",
+      }
+    );
+    // URI complète acceptée telle quelle, code déduit.
+    assert.deepEqual(
+      normalizeProvenanceMediaTopic({
+        uri: "http://cv.iptc.org/newscodes/mediatopic/20000574",
+        name: "election",
+      }),
+      {
+        code: "medtop:20000574",
+        name: "election",
+        uri: "http://cv.iptc.org/newscodes/mediatopic/20000574",
+      }
+    );
+    // Entrée invalide : aucun sujet inventé.
+    assert.equal(normalizeProvenanceMediaTopic({ code: "abc" }), null);
+    assert.equal(normalizeProvenanceMediaTopic({}), null);
+    assert.equal(
+      normalizeProvenanceMediaTopic({ uri: "https://exemple.fr/sujet" }),
+      null
+    );
+  });
+
+  it("porte les sujets médias du manifeste, en ne gardant que les entrées valides", () => {
+    const manifest = buildProvenanceManifest(
+      manifestInput({
+        iptc: {
+          mediaTopics: [
+            { code: "11000000", name: "politics and government" },
+            { code: "invalide" },
+          ],
+        },
+      })
+    );
+    assert.deepEqual(manifest.iptc.mediaTopics, [
+      {
+        code: "medtop:11000000",
+        name: "politics and government",
+        uri: "http://cv.iptc.org/newscodes/mediatopic/11000000",
+      },
+    ]);
+  });
+
+  it("dérive le type de source numérique par segment, sans deviner l'archive", () => {
+    assert.equal(resolveSegmentDigitalSourceType("AI_RECONSTRUCTION"), "trainedAlgorithmicMedia");
+    assert.equal(resolveSegmentDigitalSourceType("MAP"), "algorithmicMedia");
+    assert.equal(resolveSegmentDigitalSourceType("CHART"), "algorithmicMedia");
+    assert.equal(resolveSegmentDigitalSourceType("ARCHIVAL"), null);
+
+    const manifest = buildProvenanceManifest(
+      manifestInput({
+        segments: [
+          rightsSegment({ segmentId: "seg-ia", isAiReconstruction: true }),
+          rightsSegment({ segmentId: "seg-carte", mediaType: "map", renderedMedia: { type: "map" } as never }),
+          rightsSegment({ segmentId: "seg-archive", mediaType: "image" }),
+        ],
+      })
+    );
+    assert.deepEqual(
+      manifest.segments.map((s) => [s.segmentId, s.digitalSourceType]),
+      [
+        ["seg-ia", "trainedAlgorithmicMedia"],
+        ["seg-carte", "algorithmicMedia"],
+        ["seg-archive", null],
+      ]
+    );
+    // Édition hétérogène : aucun type unique au niveau de l'édition.
+    assert.equal(manifest.iptc.digitalSourceType, null);
+  });
+
+  it("résume le type de source de l'édition quand il est uniforme, sinon null", () => {
+    assert.deepEqual(resolveEditionDigitalSourceType(["algorithmicMedia", "algorithmicMedia"]), "algorithmicMedia");
+    assert.equal(
+      resolveEditionDigitalSourceType(["trainedAlgorithmicMedia", "algorithmicMedia"]),
+      null
+    );
+    // Un seul segment connu ne suffit pas : un segment à la source
+    // inconnue (archive) empêche tout résumé au niveau de l'édition.
+    assert.equal(
+      resolveEditionDigitalSourceType(["trainedAlgorithmicMedia", null]),
+      null
+    );
+    assert.equal(resolveEditionDigitalSourceType([null, null]), null);
+    assert.equal(resolveEditionDigitalSourceType([]), null);
+
+    const uniform = buildProvenanceManifest(
+      manifestInput({
+        segments: [
+          rightsSegment({ segmentId: "seg-carte", mediaType: "map", renderedMedia: { type: "map" } as never }),
+          rightsSegment({ segmentId: "seg-graphique", mediaType: "graphic-number", renderedMedia: null }),
+        ],
+      })
+    );
+    assert.deepEqual(uniform.iptc.digitalSourceType, {
+      code: "algorithmicMedia",
+      uri: "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicMedia",
+    });
+
+    // La surcharge explicite de l'appelant est prioritaire sur le résumé.
+    const override = buildProvenanceManifest(
+      manifestInput({ iptc: { digitalSourceType: "digitalCapture" } })
+    );
+    assert.deepEqual(override.iptc.digitalSourceType, {
+      code: "digitalCapture",
+      uri: "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+    });
   });
 });
