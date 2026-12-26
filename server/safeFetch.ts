@@ -60,6 +60,39 @@ const FORBIDDEN_HOSTNAMES = new Set([
 ]);
 const FORBIDDEN_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.onion', '.arpa'];
 
+/**
+ * Domaines exclus de l'ingestion automatisée (audit 2026-12-26).
+ * AFP Factuel et Le Monde / Les Décodeurs interdisent l'extraction
+ * automatisée dans leurs conditions d'utilisation : référence humaine
+ * uniquement (lien + citation courte), jamais de scraping, de RSS
+ * ni de HTML. Le contrôle vit ici, dans le point de passage unique
+ * de toutes les sorties HTTP (`validateUrlSyntaxAndHost`), donc il
+ * couvre aussi les cibles de redirection.
+ */
+export const BLOCKED_INGESTION_HOSTNAMES = new Set([
+  'factuel.afp.com',
+  'afp.com',
+  'afpforum.com',
+  'lemonde.fr',
+]);
+
+function isBlockedIngestionHost(cleanHost: string): boolean {
+  return (
+    BLOCKED_INGESTION_HOSTNAMES.has(cleanHost) ||
+    [...BLOCKED_INGESTION_HOSTNAMES].some((host) => cleanHost.endsWith(`.${host}`))
+  );
+}
+
+export function isBlockedIngestionUrl(rawUrl: string): boolean {
+  let hostname = '';
+  try {
+    hostname = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, '');
+  } catch {
+    return false;
+  }
+  return isBlockedIngestionHost(hostname);
+}
+
 function isPublicUnicastRange(range: string): boolean {
   return range === 'unicast';
 }
@@ -247,6 +280,14 @@ function validateUrlSyntaxAndHost(
     FORBIDDEN_HOST_SUFFIXES.some((suffix) => cleanHost.endsWith(suffix))
   ) {
     throw new SafeFetchError('Hôte local ou interne non autorisé.', 403, 'FORBIDDEN_HOST');
+  }
+
+  if (isBlockedIngestionHost(cleanHost)) {
+    throw new SafeFetchError(
+      'Domaine exclu de l’ingestion automatisée (AFP Factuel / Le Monde : référence humaine uniquement).',
+      403,
+      'BLOCKED_INGESTION_HOST'
+    );
   }
 
   if (options.allowedHosts && options.allowedHosts.length > 0) {

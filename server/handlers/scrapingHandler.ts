@@ -10,12 +10,20 @@ import {
   SafeFetchError,
   type DnsLookupFn,
   type SafeFetchResponse,
+  BLOCKED_INGESTION_HOSTNAMES,
   fetchWithValidatedRedirects,
+  isBlockedIngestionUrl,
   isUrlForbidden,
   validateOutboundUrl,
 } from '../safeFetch.ts';
 
-export { isUrlForbidden, validateOutboundUrl, fetchWithValidatedRedirects };
+export {
+  BLOCKED_INGESTION_HOSTNAMES,
+  fetchWithValidatedRedirects,
+  isBlockedIngestionUrl,
+  isUrlForbidden,
+  validateOutboundUrl,
+};
 import {
   BadJsonBodyError,
   PayloadTooLargeError,
