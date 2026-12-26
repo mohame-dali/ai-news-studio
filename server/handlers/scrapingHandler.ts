@@ -1179,6 +1179,13 @@ async function extractArticleWithWorldNews(
   pubdate?: string;
   publisher?: string;
 }> {
+  // Point de passage obligé de l'extraction tierce : la blocklist n'est
+  // jamais contrôlée côté World News (l'URL cible n'est qu'un ?url=),
+  // donc c'est ici qu'elle doit être appliquée, pour chaque appelant.
+  if (isBlockedIngestionUrl(targetUrl)) {
+    return { ok: false };
+  }
+
   const apiKey = resolveWorldNewsApiKey();
   if (!apiKey || !canUseWorldNewsExtract()) {
     return { ok: false };
@@ -2235,6 +2242,19 @@ export async function handleScrapingRequest(
       return true;
     }
 
+    // Domaines exclus de l'ingestion automatisée (AFP Factuel / Le Monde) :
+    // arrêt immédiat, avant tout fetch et avant tout repli — y compris
+    // l'extracteur tiers World News, qui ne voit jamais l'URL cible
+    // autrement que comme paramètre ?url= et ne la valide donc pas.
+    if (isBlockedIngestionUrl(targetUrl)) {
+      sendJsonError(
+        res,
+        403,
+        'Domaine exclu de l’ingestion automatisée (AFP Factuel / Le Monde : référence humaine uniquement).'
+      );
+      return true;
+    }
+
     try {
       const parsedTarget = new URL(targetUrl);
       const cacheKey = normalizeScrapeUrlKey(targetUrl);
@@ -2300,7 +2320,10 @@ export async function handleScrapingRequest(
             ? deps.canUseWorldNewsExtractFn()
             : canUseWorldNewsExtract();
           const extractFn = deps?.worldNewsExtractFn || extractArticleWithWorldNews;
-          if (canFallback) {
+          // Défense en profondeur : même si le fetch a renvoyé 402/403/451
+          // au lieu de lever BLOCKED_INGESTION_HOST, un domaine exclu ne
+          // doit jamais être confié à l'extracteur tiers.
+          if (canFallback && !isBlockedIngestionUrl(targetUrl)) {
             console.log(
               `[Scraper] HTTP ${response.status} on ${safeLogUrl} — attempting World News /extract-news fallback`
             );
@@ -2654,13 +2677,17 @@ export async function handleScrapingRequest(
       type AllExtractionMethod = ExtractionMethod | 'worldnews-extract';
       let finalExtractionMethod: AllExtractionMethod = extractionMethod;
 
-      if (content.length < 200 && canUseWorldNewsExtract()) {
+      const canFallbackThin = deps?.canUseWorldNewsExtractFn
+        ? deps.canUseWorldNewsExtractFn()
+        : canUseWorldNewsExtract();
+      const extractFnThin = deps?.worldNewsExtractFn || extractArticleWithWorldNews;
+      if (content.length < 200 && !isBlockedIngestionUrl(targetUrl) && canFallbackThin) {
         console.log(
           `[Scraper] Local extraction < 200 chars (${content.length}) — trying World News /extract-news fallback`
         );
         let wnExtract = getCachedWorldNewsExtract(cacheKey);
         if (!wnExtract) {
-          wnExtract = await extractArticleWithWorldNews(targetUrl, {
+          wnExtract = await extractFnThin(targetUrl, {
             fetchImpl: deps?.fetchImpl,
             lookupImpl: deps?.lookupImpl,
           });
