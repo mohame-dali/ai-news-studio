@@ -416,7 +416,7 @@ export const DownloadModal: FC<Props> = ({
     const summary = extractFirstSentence(metadataFacts[0]?.fact || metadataScript, 200);
     const sourceAttribution = buildSourceAttribution(
       metadataSources,
-      [...new Set(metadataFacts.map((fact) => fact.when).filter(Boolean))]
+      [...new Set(metadataFacts.map((fact) => fact.when).filter((when): when is string => Boolean(when)))]
     );
     return {
       hook,
