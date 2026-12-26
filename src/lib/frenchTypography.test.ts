@@ -243,3 +243,68 @@ describe('préservation des joints U+202F/U+00A0 (câblage Milestone 2 Part C)',
     ]);
   });
 });
+
+describe('preventOrphan — idempotence', () => {
+  it('appliquer deux fois donne le même résultat qu’une fois', () => {
+    const samples = [
+      'Le grand voyage',
+      'Le grand voyage de Pablo',
+      'Victoire ! Bravo',
+      'Bonjour ! Titre : « oui ».',
+      'Le total 12 300',
+    ];
+    for (const s of samples) {
+      const once = preventOrphan(s);
+      assert.equal(preventOrphan(once), once, s);
+    }
+  });
+
+  it('ne mange pas un espace de plus à chaque application', () => {
+    assert.equal(preventOrphan('Le grand voyage'), `Le grand${NB}voyage`);
+    assert.equal(
+      preventOrphan(preventOrphan('Le grand voyage')),
+      `Le grand${NB}voyage`,
+    );
+    assert.equal(
+      preventOrphan('Le grand voyage de Pablo'),
+      `Le grand voyage de${NB}Pablo`,
+    );
+    assert.equal(
+      preventOrphan(preventOrphan('Le grand voyage de Pablo')),
+      `Le grand voyage de${NB}Pablo`,
+    );
+  });
+
+  it('est idempotent sur un texte déjà espacé (U+202F / U+00A0)', () => {
+    const spaced = applyFrenchSpacing('Bonjour ! Titre : « oui » et vraiment ?');
+    assert.equal(
+      spaced,
+      `Bonjour${N}! Titre${NB}: «${NB}oui${NB}» et vraiment${N}?`,
+    );
+    const once = preventOrphan(spaced);
+    assert.equal(
+      once,
+      `Bonjour${N}! Titre${NB}: «${NB}oui${NB}» et${NB}vraiment${N}?`,
+    );
+    assert.equal(preventOrphan(once), once);
+    // L'espacement français survit : pas de joint U+202F re-coupé,
+    // pas d'espace insécable devant « : » transformée en espace ordinaire.
+    assert.equal(stripFrenchSpacing(once), 'Bonjour ! Titre : « oui » et vraiment ?');
+  });
+
+  it('ne corrompt pas un dernier mot qui contient déjà U+00A0', () => {
+    // Séparateur de milliers (« 12 300 ») ou « Titre : » en fin de texte :
+    // le dernier mot est déjà joint, on ne recolle rien — et surtout on ne
+    // remplace pas son espace insécable par une espace ordinaire.
+    assert.equal(preventOrphan(`Le total 12${NB}300`), `Le total 12${NB}300`);
+    assert.equal(
+      preventOrphan(preventOrphan(`Le total 12${NB}300`)),
+      `Le total 12${NB}300`,
+    );
+    assert.equal(preventOrphan(`Le grand Titre${NB}:`), `Le grand Titre${NB}:`);
+    assert.equal(
+      preventOrphan(preventOrphan(`Le grand Titre${NB}:`)),
+      `Le grand Titre${NB}:`,
+    );
+  });
+});

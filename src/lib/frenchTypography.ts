@@ -179,6 +179,15 @@ export function preventOrphan(text: string): string {
   // Découpe sur U+0020 uniquement : ne re-coupe jamais les joints U+202F/U+00A0.
   const words = text.trim().split(/ +/u).filter(Boolean);
   if (words.length < 2) return text;
+  // Idempotence : si le dernier mot est déjà joint au précédent par une
+  // espace insécable — application précédente, ou espacement français déjà
+  // présent (« Titre : », « 12 300 », « « oui » ») — on ne recolle rien :
+  // sinon chaque application mangerait un espace de plus vers la gauche
+  // (« Le grand voyage » -> « Le grand\u00A0voyage » -> « Le\u00A0grand\u00A0voyage »).
+  // On renvoie les mots renormalisés (espaces simples) pour que la sortie
+  // soit un point fixe : appliquer deux fois donne le même résultat qu'une fois.
+  const last = words[words.length - 1];
+  if (last.includes(FRENCH_NBSP)) return words.join(' ');
   return [...words.slice(0, -2), words.slice(-2).join(FRENCH_NBSP)].join(' ');
 }
 
