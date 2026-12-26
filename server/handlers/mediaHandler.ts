@@ -235,6 +235,7 @@ export interface MediaProviderStatus {
 
 const PROVIDER_CACHE_TTL_MS = 15 * 60 * 1000;
 const PIXABAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_PROVIDER_CACHE_ENTRIES = 256;
 const providerSearchCache = new Map<
   string,
   {
@@ -249,6 +250,7 @@ export const OPENVERSE_COOLDOWN_MS = 60_000;
 export const OPENVERSE_MIN_INTERVAL_MS = 1_200;
 export const OPENVERSE_MAX_CONCURRENCY = 2;
 export const OPENVERSE_NEGATIVE_CACHE_TTL_MS = 30_000;
+export const OPENVERSE_MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 
 type OpenverseSearchResult = {
   ok: boolean;
@@ -292,13 +294,46 @@ export function resetOpenverseCooldownForTesting(): void {
   openverseCooldownWarned = false;
 }
 
-function activateOpenverseCooldown(reason: string): void {
+/**
+ * Parse un en-tête HTTP `Retry-After` (RFC 9110 §10.2.3) : délai en secondes
+ * ou date HTTP. Retourne le délai en millisecondes, plafonné à
+ * OPENVERSE_MAX_RETRY_AFTER_MS, ou `null` si l'en-tête est absent, invalide
+ * ou désigne un instant passé (l'appelant retombe alors sur le cooldown
+ * fixe OPENVERSE_COOLDOWN_MS).
+ */
+export function parseOpenverseRetryAfterMs(
+  raw: string | null | undefined,
+  nowMs: number = Date.now()
+): number | null {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (!value) return null;
+  const asSeconds = Number(value);
+  if (Number.isFinite(asSeconds) && asSeconds >= 0) {
+    return Math.min(Math.floor(asSeconds * 1000), OPENVERSE_MAX_RETRY_AFTER_MS);
+  }
+  const asDateMs = Date.parse(value);
+  if (Number.isFinite(asDateMs)) {
+    const delayMs = asDateMs - nowMs;
+    if (delayMs <= 0) return null;
+    return Math.min(delayMs, OPENVERSE_MAX_RETRY_AFTER_MS);
+  }
+  return null;
+}
+
+function activateOpenverseCooldown(reason: string, waitMs: number = OPENVERSE_COOLDOWN_MS): void {
   const now = Date.now();
   const alreadyActive = now < openverseCooldownUntil;
-  openverseCooldownUntil = now + OPENVERSE_COOLDOWN_MS;
+  const effectiveWaitMs = Math.min(
+    Math.max(0, Math.floor(waitMs)),
+    OPENVERSE_MAX_RETRY_AFTER_MS
+  );
+  // Ne jamais raccourcir un refroidissement déjà actif : une 5xx ne doit
+  // pas lever un ban 429 de 23 h.
+  openverseCooldownUntil = Math.max(openverseCooldownUntil, now + effectiveWaitMs);
   if (!alreadyActive || !openverseCooldownWarned) {
     openverseCooldownWarned = true;
-    console.warn(`[Openverse] Fast-fail (${reason}) — mode dégradé activé pour 60 s.`);
+    console.warn(`[Openverse] Fast-fail (${reason}) — mode dégradé activé pour ${Math.ceil(effectiveWaitMs / 1000)} s.`);
   }
 }
 
@@ -379,6 +414,12 @@ function setCachedProviderResults(
   items: NormalizedMediaItem[],
   ttlMs: number = PROVIDER_CACHE_TTL_MS
 ): void {
+  // Plafond FIFO — même motif que setCachedNegativeScrape() dans
+  // scrapingHandler.ts : la Map est sinon non bornée.
+  if (!providerSearchCache.has(cacheKey) && providerSearchCache.size >= MAX_PROVIDER_CACHE_ENTRIES) {
+    const oldestKey = providerSearchCache.keys().next().value;
+    if (oldestKey !== undefined) providerSearchCache.delete(oldestKey);
+  }
   providerSearchCache.set(cacheKey, { items, timestamp: Date.now(), ttlMs });
 }
 
@@ -488,7 +529,15 @@ async function fetchOpenverseQueued(
 
       if (response.status === 429 || response.status >= 500) {
         const reason = `HTTP ${response.status}`;
-        activateOpenverseCooldown(reason);
+        // 429 : honorer Retry-After (secondes ou date HTTP) au lieu du
+        // cooldown fixe de 60 s. Sans en-tête (ou en-tête invalide), on
+        // retombe sur OPENVERSE_COOLDOWN_MS. Jamais de sleep synchrone :
+        // les appels suivants fast-fail sur openverseCooldownUntil.
+        const retryAfterMs =
+          response.status === 429
+            ? parseOpenverseRetryAfterMs(response.headers.get('retry-after'))
+            : null;
+        activateOpenverseCooldown(reason, retryAfterMs ?? OPENVERSE_COOLDOWN_MS);
         return { degraded: true, reason };
       }
 
@@ -3325,7 +3374,9 @@ export async function handleMediaRequest(
           JSON.stringify({
             success: true,
             degraded: true,
-            error: result.error || 'Openverse temporairement indisponible (mode dégradé 60 s).',
+            error:
+              result.error ||
+              `Openverse temporairement indisponible (mode dégradé ${getOpenverseCooldownRemainingSec()} s).`,
             cooldownRemainingSec: getOpenverseCooldownRemainingSec(),
             query,
             count: 0,
