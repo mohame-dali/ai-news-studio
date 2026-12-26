@@ -2048,7 +2048,7 @@ export function loadConfiguredSources(
       url: 'https://www.lemonde.fr/rss/une.xml',
       region: 'france',
       category: 'france',
-      enabled: true,
+      enabled: false, // Ingestion automatisée interdite (ToS) : référence humaine uniquement, voir BLOCKED_INGESTION_HOSTNAMES dans server/safeFetch.ts.
     },
     {
       id: 'bfmtv-news',
