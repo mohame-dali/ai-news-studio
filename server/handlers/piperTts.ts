@@ -513,7 +513,7 @@ function destroyPiperWorker(worker: ActivePiperWorker | null, reason = 'worker t
   }
   rejectPendingPiperWorkerRequest(
     worker,
-    new PiperTtsError(`Worker Piper interrompu : ${reason}`, 'PIPER_PROCESS_FAILED')
+    new PiperTtsError('PIPER_PROCESS_FAILED', `Worker Piper interrompu : ${reason}`)
   );
   killPiperProcessTreeBestEffort(pid, worker.child);
   try {
