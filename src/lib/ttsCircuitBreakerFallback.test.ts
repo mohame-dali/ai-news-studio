@@ -448,4 +448,167 @@ describe("Edge TTS Circuit Breaker, Concurrency Limiter & Automatic Kokoro-82M F
       );
     }
   });
+  it("7. Enforces the synthesis budget — not the 15s connection timeout — via runWithTimeout", async () => {
+    let now = 7_000_000;
+    // EdgeFn that needs 4 s: longer than the 3 s connection timeout but
+    // inside the 8 s synthesis budget passed via the override seam.
+    const started = Date.now();
+    const res = await executeEdgeTtsWithCircuitBreaker(
+      "Synthèse lente mais saine.",
+      "fr-FR-RemyMultilingualNeural",
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+        return makeEdgeOk();
+      },
+      { nowFn: () => now, timeoutMs: 3000, synthesisTimeoutMs: 8000 }
+    );
+    const elapsedMs = Date.now() - started;
+    assert.equal(res.providerUsed, "msedge-tts");
+    assert.ok(
+      elapsedMs >= 3000,
+      `Must outlive the 3s connection timeout (elapsed ${elapsedMs} ms)`
+    );
+    assert.ok(
+      elapsedMs < 8000,
+      `Must resolve before the 8s synthesis budget (elapsed ${elapsedMs} ms)`
+    );
+    assert.equal(isEdgeTtsCircuitOpen(now), false);
+  });
+
+  it("8. A synthesis that never resolves still times out on the synthesis budget and counts toward the threshold", async () => {
+    let now = 8_000_000;
+    const warnLogs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnLogs.push(args.map(String).join(" "));
+    try {
+      await assert.rejects(
+        () =>
+          executeEdgeTtsWithCircuitBreaker(
+            "Synthèse bloquée.",
+            "fr-FR-RemyMultilingualNeural",
+            () => new Promise<TtsCacheEntry>(() => {}),
+            { nowFn: () => now, timeoutMs: 3000, synthesisTimeoutMs: 3000 }
+          ),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.name === "TimeoutError" &&
+          (err as { code?: string }).code === "ETIMEDOUT"
+      );
+      assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 1);
+      assert.equal(getEdgeTtsCircuitStatus(now).lastErrorKind, "timeout");
+      assert.ok(
+        warnLogs.some(
+          (l) => l.includes("failures=1/2") && l.includes("synthesisTimeoutMs=3000")
+        ),
+        `Failure log must carry the counter; got: ${warnLogs.join(" | ")}`
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it("9. A stale in-flight success must NOT clear an already-open circuit", async () => {
+    let now = 9_000_000;
+    let releaseSlow: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const timeoutErr = () =>
+      Object.assign(new Error("connection timed out"), { name: "TimeoutError", code: "ETIMEDOUT" });
+
+    // A: slow success entered before the circuit opens (slot 1).
+    const slowSuccess = executeEdgeTtsWithCircuitBreaker(
+      "Succès lent en vol.",
+      "fr-FR-RemyMultilingualNeural",
+      async () => {
+        await gate;
+        return makeEdgeOk();
+      },
+      { nowFn: () => now }
+    );
+    // B then C: two immediate timeouts (slot 2, then the freed slot).
+    const failB = executeEdgeTtsWithCircuitBreaker(
+      "Timeout B.",
+      "fr-FR-RemyMultilingualNeural",
+      async () => {
+        throw timeoutErr();
+      },
+      { nowFn: () => now }
+    );
+    const failC = executeEdgeTtsWithCircuitBreaker(
+      "Timeout C.",
+      "fr-FR-RemyMultilingualNeural",
+      async () => {
+        throw timeoutErr();
+      },
+      { nowFn: () => now }
+    );
+
+    try {
+      const settled = await Promise.allSettled([failB, failC]);
+      assert.equal(settled[0].status, "rejected");
+      assert.equal(settled[1].status, "rejected");
+      assert.match(
+        String((settled[0] as PromiseRejectedResult).reason),
+        /timed out/i
+      );
+      assert.match(
+        String((settled[1] as PromiseRejectedResult).reason),
+        /timed out/i
+      );
+      // Two consecutive failures: the circuit must be open BEFORE the
+      // slow success lands.
+      assert.equal(isEdgeTtsCircuitOpen(now), true);
+      assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 2);
+
+      releaseSlow!();
+      const recovered = await slowSuccess;
+      assert.equal(recovered.providerUsed, "msedge-tts");
+      // The stale success must NOT have reopened Edge.
+      assert.equal(isEdgeTtsCircuitOpen(now), true);
+      assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 2);
+    } finally {
+      releaseSlow!();
+    }
+  });
+
+  it("10. Logs the Kokoro-82M fallback success explicitly (French, [TTS Handler] prefix)", async () => {
+    let now = 10_000_000;
+    process.env.KOKORO_TTS_URL = "http://127.0.0.1:8880/v1/audio/speech";
+    const wavBuf = buildPcmWav(2.5, 24000);
+    const mockFetch: typeof fetch = async () =>
+      new Response(new Uint8Array(wavBuf), {
+        status: 200,
+        headers: { "Content-Type": "audio/wav" },
+      });
+    const warnLogs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnLogs.push(args.map(String).join(" "));
+    try {
+      const res = await synthesizeSpeechServer({
+        text: "Repli Kokoro réussi après délai Edge.",
+        voice: "fr-FR-RemyMultilingualNeural",
+        nowFn: () => now,
+        fetchImpl: mockFetch,
+        edgeSynthesizer: async () => {
+          throw Object.assign(new Error("Edge TTS connection timed out (15000 ms)"), {
+            name: "TimeoutError",
+            code: "ETIMEDOUT",
+          });
+        },
+      });
+      assert.equal(res.providerUsed, "kokoro");
+      assert.equal(res.fallbackUsed, true);
+      const successLogs = warnLogs.filter((l) =>
+        l.includes("Repli local Kokoro-82M réussi après échec Edge TTS")
+      );
+      assert.equal(
+        successLogs.length,
+        1,
+        `Expected exactly one Kokoro fallback success log; got: ${warnLogs.join(" | ")}`
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+  });
 });

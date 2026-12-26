@@ -483,6 +483,7 @@ export const EDGE_TTS_TIMEOUT_MIN_MS = 3_000;
 export const EDGE_TTS_TIMEOUT_DEFAULT_MS = 15_000;
 export const EDGE_TTS_TIMEOUT_MAX_MS = 60_000;
 export const EDGE_TTS_TIMEOUT_MS = EDGE_TTS_TIMEOUT_DEFAULT_MS;
+export const EDGE_TTS_SYNTHESIS_TIMEOUT_MS = 30_000;
 export const EDGE_TTS_FAILURE_THRESHOLD = 2;
 
 export const KOKORO_COOLDOWN_MS = 60_000;
@@ -906,7 +907,13 @@ function openEdgeTtsCircuit(kind: EdgeTtsErrorKind, reason: string, now = Date.n
   }
 }
 
-function recordEdgeTtsSuccess(): void {
+function recordEdgeTtsSuccess(now = Date.now()): void {
+  // Un succès en vol, entré avant l'ouverture du circuit, ne doit pas
+  // refermer un circuit déjà ouvert : seule l'expiration du cooldown
+  // (60 s) ou un succès après sa fermeture réinitialise le compteur.
+  if (now < edgeCircuitState.openUntil) {
+    return;
+  }
   edgeCircuitState.openUntil = 0;
   edgeCircuitState.consecutiveFailures = 0;
   edgeCircuitState.lastErrorKind = null;
@@ -1008,6 +1015,7 @@ export async function executeEdgeTtsWithCircuitBreaker(
   options: {
     nowFn?: () => number;
     timeoutMs?: number;
+    synthesisTimeoutMs?: number;
     retryDelayMs?: number;
     sleepImpl?: (ms: number) => Promise<void>;
     maxConcurrency?: number;
@@ -1018,6 +1026,14 @@ export async function executeEdgeTtsWithCircuitBreaker(
     options.timeoutMs !== undefined
       ? clampEdgeTimeoutMs(options.timeoutMs)
       : resolveEdgeTtsTimeoutMs();
+  // Délai effectif de synthèse : celui de msedge-tts (synthesisTimeoutMs,
+  // 30 s minimum), et non le délai de connexion (15 s par défaut). Le même
+  // budget borne runWithTimeout : sinon le minuteur externe tue toute
+  // synthèse lente mais saine avant que msedge-tts n'ait pu aboutir.
+  const synthesisTimeoutMs =
+    options.synthesisTimeoutMs !== undefined
+      ? clampEdgeTimeoutMs(options.synthesisTimeoutMs)
+      : Math.max(timeoutMs, EDGE_TTS_SYNTHESIS_TIMEOUT_MS);
   const retryDelayMs = options.retryDelayMs ?? EDGE_TTS_RETRY_DELAY_MS;
   const sleepFn = options.sleepImpl || sleep;
   const maxConcurrency = options.maxConcurrency ?? EDGE_TTS_MAX_CONCURRENCY;
@@ -1054,10 +1070,10 @@ export async function executeEdgeTtsWithCircuitBreaker(
               cleanupFn = fn;
             },
           }),
-          timeoutMs,
+          synthesisTimeoutMs,
           runCleanup
         );
-        recordEdgeTtsSuccess();
+        recordEdgeTtsSuccess(nowFn());
         return res;
       } catch (err) {
         runCleanup();
@@ -1065,8 +1081,9 @@ export async function executeEdgeTtsWithCircuitBreaker(
         const stage = classifyEdgeTtsFailureStage(err);
         const reason = sanitizeLocalServiceError(err, []);
         const { openedCircuit } = recordEdgeTtsFailure(kind, `[${stage}] ${reason}`, nowFn());
+        const failures = getEdgeTtsCircuitStatus(nowFn()).consecutiveFailures;
         console.warn(
-          `[TTS Handler] Edge TTS échec (stage=${stage}, kind=${kind}, timeoutMs=${timeoutMs}${openedCircuit ? ', circuit=OPEN' : ''}): ${reason}`
+          `[TTS Handler] Edge TTS échec (stage=${stage}, kind=${kind}, timeoutMs=${timeoutMs}, synthesisTimeoutMs=${synthesisTimeoutMs}, failures=${failures}/${EDGE_TTS_FAILURE_THRESHOLD}${openedCircuit ? ', circuit=OPEN' : ''}): ${reason}`
         );
 
         if (kind === 'reset' && attempt === 0 && !openedCircuit) {
@@ -2293,7 +2310,7 @@ async function synthesizeWithEdgeTts(
   const tts = new MsEdgeTTS({
     agent: ipv4Agent,
     connectionTimeoutMs: timeoutMs,
-    synthesisTimeoutMs: Math.max(timeoutMs, 30_000),
+    synthesisTimeoutMs: Math.max(timeoutMs, EDGE_TTS_SYNTHESIS_TIMEOUT_MS),
   });
   let audioStreamRef: NodeJS.ReadableStream | null = null;
   let metadataStreamRef: NodeJS.ReadableStream | null = null;
@@ -2619,8 +2636,9 @@ export async function synthesizeSpeechServer(options: {
     } catch (edgeErr) {
       const circuitOpen =
         edgeErr instanceof EdgeTtsCircuitOpenError || isEdgeTtsCircuitOpen(nowFn());
+      const edgeFailures = getEdgeTtsCircuitStatus(nowFn()).consecutiveFailures;
       console.warn(
-        `[TTS Handler] Edge TTS indisponible (circuitOpen=${circuitOpen}), tentative de repli local Kokoro-82M (${DEFAULT_KOKORO_VOICE}).`
+        `[TTS Handler] Edge TTS indisponible (circuitOpen=${circuitOpen}, failures=${edgeFailures}/${EDGE_TTS_FAILURE_THRESHOLD}), tentative de repli local Kokoro-82M (${DEFAULT_KOKORO_VOICE}).`
       );
       try {
         const kokoroFallback = await synthesizeWithKokoro(cleanText, DEFAULT_KOKORO_VOICE, {
@@ -2640,6 +2658,9 @@ export async function synthesizeSpeechServer(options: {
             : 'Edge TTS indisponible, bascule locale automatique vers Kokoro-82M.',
           edgeCircuitOpen: circuitOpen,
         };
+        console.warn(
+          `[TTS Handler] Repli local Kokoro-82M réussi après échec Edge TTS (circuitOpen=${circuitOpen}, durée=${kokoroFallback.durationSec} s).`
+        );
       } catch (kokoroErr) {
         const safeKokoro =
           kokoroErr instanceof KokoroCircuitOpenError
