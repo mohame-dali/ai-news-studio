@@ -1,6 +1,11 @@
 /**
- * AI News Studio — Tests P8 : variété de mise en page dans l'audit de
- * réalisation (`broadcastCraftAudit.ts`).
+ * AI News Studio — Tests P8 : variété des familles de mise en scène dans
+ * l'audit de réalisation (`broadcastCraftAudit.ts`).
+ *
+ * Depuis 69836d38, la mise en page de l'édition est autoritaire pour tous
+ * les `visualType` : l'audit ne prédit plus la mise en page. Le contrôle
+ * P8 porte sur l'alternance des familles de mise en scène (« graphique »
+ * vs « documentaire »), pas sur la mise en page.
  *
  * Vérification locale en attente : `npx tsx --test src/lib/scriptEngine/broadcastCraftAudit.test.ts`.
  */
@@ -18,31 +23,31 @@ function beat(visualType: string, durationSec: number) {
   return { visualType, durationSec, wordCount: Math.round(durationSec * 2.5) };
 }
 
-describe("P8 — variété de mise en page", () => {
-  it("signale deux plans consécutifs avec la même mise en page", () => {
+describe("P8 — variété des familles de mise en scène", () => {
+  it("signale deux plans consécutifs de la même famille de mise en scène", () => {
     const report = auditBroadcastCraft({
       spokenSlots: SLOTS,
       visualSequence: [beat("map", 3), beat("map", 3), beat("documentary", 3)],
     });
-    assert.equal(report.directing.monotonousLayoutRun, true);
-    assert.equal(report.directing.maxConsecutiveSameLayout, 2);
-    assert.equal(report.directing.repeatedLayoutType, "classic-bottom");
+    assert.equal(report.directing.monotonousStagingRun, true);
+    assert.equal(report.directing.maxConsecutiveSameStaging, 2);
+    assert.equal(report.directing.repeatedStagingFamily, "graphique");
     assert.ok(
-      report.directives.some((d) => d.message.includes("mise en page")),
-      "aucun avertissement de mise en page émis"
+      report.directives.some((d) => d.message.includes("famille de mise en scène")),
+      "aucun avertissement de famille de mise en scène émis"
     );
   });
 
-  it("signale une mise en page persistante plus de 5 s dans les 15 premières secondes", () => {
+  it("signale une famille de mise en scène persistante plus de 5 s dans les 15 premières secondes", () => {
     const report = auditBroadcastCraft({
       spokenSlots: SLOTS,
       visualSequence: [beat("quote_card", 6), beat("documentary", 3)],
     });
-    assert.equal(report.directing.longLayoutRunInFirst15Sec, true);
-    assert.equal(report.directing.longLayoutRunType, "classic-bottom");
+    assert.equal(report.directing.longStagingRunInFirst15Sec, true);
+    assert.equal(report.directing.longStagingRunType, "graphique");
   });
 
-  it("ne signale rien quand les mises en page alternent", () => {
+  it("ne signale rien quand les familles de mise en scène alternent", () => {
     const report = auditBroadcastCraft({
       spokenSlots: SLOTS,
       visualSequence: [
@@ -52,18 +57,48 @@ describe("P8 — variété de mise en page", () => {
         beat("documentary", 3),
       ],
     });
-    assert.equal(report.directing.monotonousLayoutRun, false);
-    assert.equal(report.directing.longLayoutRunInFirst15Sec, false);
+    assert.equal(report.directing.monotonousStagingRun, false);
+    assert.equal(report.directing.longStagingRunInFirst15Sec, false);
   });
 
-  it("respecte la mise en page de l'édition pour les plans documentaires", () => {
+  it("signale deux plans documentaires consécutifs, quelle que soit l'édition", () => {
     const report = auditBroadcastCraft({
       spokenSlots: SLOTS,
-      editionLayoutMode: "classic-bottom",
       visualSequence: [beat("documentary", 3), beat("documentary", 3)],
     });
-    assert.equal(report.directing.monotonousLayoutRun, true);
-    assert.equal(report.directing.repeatedLayoutType, "classic-bottom");
+    assert.equal(report.directing.monotonousStagingRun, true);
+    assert.equal(report.directing.repeatedStagingFamily, "documentaire");
+  });
+
+  it("ne prédit plus de mise en page : un plan carte en édition broadcast-split n'est pas classic-bottom", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      visualSequence: [beat("map", 3), beat("documentary", 3)],
+    });
+    assert.equal(report.directing.monotonousStagingRun, false);
+    assert.equal("repeatedLayoutType" in report.directing, false);
+    assert.equal("monotonousLayoutRun" in report.directing, false);
+    assert.equal("longLayoutRunInFirst15Sec" in report.directing, false);
+    assert.ok(
+      report.directives.every(
+        (d) => !d.message.includes("mise en page") && !d.message.includes("classic-bottom") && !d.message.includes("plein écran")
+      ),
+      "l'audit prédit encore une mise en page"
+    );
+  });
+
+  it("signale deux supports graphiques différents consécutifs (carte puis citation)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      visualSequence: [beat("map", 3), beat("quote_card", 3), beat("documentary", 3)],
+    });
+    assert.equal(report.directing.monotonousStagingRun, true);
+    assert.equal(report.directing.maxConsecutiveSameStaging, 2);
+    assert.equal(report.directing.repeatedStagingFamily, "graphique");
+    assert.ok(
+      report.directives.some((d) => d.message.includes("supports graphiques")),
+      "la consigne ne recommande pas d'alterner supports graphiques et plans documentaires"
+    );
   });
 });
 

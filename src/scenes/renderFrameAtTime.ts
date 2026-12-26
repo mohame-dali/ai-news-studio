@@ -510,10 +510,11 @@ export function resolveSegmentVisualType(params: {
  * (Tier 1 carte / scène, Tier 3 viewport documentaire, flashcard).
  * `visualType` reste utilisé pour le routage interne (graphique
  * vérifié `data_chart` en `classic-bottom`), jamais pour changer la
- * mise en page. Déterministe (P0-C). Suivi ouvert : le miroir
- * `resolveBeatLayoutMode` de `broadcastCraftAudit.ts` conserve
- * l’ancienne bascule — à réaligner ou à redéfinir (variété
- * visuelle) dans un lot dédié, avec ses tests P8.
+ * mise en page. Déterministe (P0-C). Suivi fermé (M2C) : l'audit
+ * (`broadcastCraftAudit.ts`) ne prédit plus la mise en page ; le
+ * contrôle de variété porte désormais sur la famille de mise en
+ * scène (`resolveBeatStagingFamily` : « graphique » vs
+ * « documentaire »).
  */
 export function resolveSegmentLayoutMode(
   _visualType: Pass2VisualType,
@@ -1151,9 +1152,8 @@ export function renderFrameAtTime(
   const resolvedScene = rawResolvedScene
     ? sanitizeSceneForCaptionParity(rawResolvedScene, cleanCaption)
     : null;
-  // P8 — Mise en page par plan : le `visualType` du plan décide de la mise
-  // en page de ce segment (plein écran pour carte / citation / chiffre /
-  // typographie cinétique / scène vectorielle, écran partagé sinon).
+  // P8 — Mise en page par plan : la mise en page de l’édition fait foi pour
+  // tous les visualType (69836d38) ; le visualType ne décide plus de la mise en page.
   const segmentVisualType = resolveSegmentVisualType({
     segment: seg,
     resolvedSceneType: resolvedScene?.type ?? null,

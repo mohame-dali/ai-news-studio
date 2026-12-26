@@ -19,10 +19,10 @@ export const HOOK_MAX_WORDS = 14;
 export const SHORT_SENTENCE_MAX_WORDS = 20;
 export const LONG_SENTENCE_MIN_WORDS = 29;
 export const STATIC_BEAT_MAX_SEC = 5.0;
-/** P8 — Fenêtre d'ouverture surveillée pour la variété de mise en page. */
-export const LAYOUT_VARIETY_WINDOW_SEC = 15.0;
-/** P8 — Durée maximale d'une même mise en page dans les 15 premières secondes. */
-export const LAYOUT_VARIETY_MAX_SEC = 5.0;
+/** P8 — Fenêtre d'ouverture surveillée pour la variété des familles de mise en scène. */
+export const STAGING_VARIETY_WINDOW_SEC = 15.0;
+/** P8 — Durée maximale d'une même famille de mise en scène dans les 15 premières secondes. */
+export const STAGING_VARIETY_MAX_SEC = 5.0;
 /** P5 — Débit maximal mesuré : au-delà de 150 mots/min (2,5 mots/s), la voix TTS débite. */
 export const MAX_MEASURED_WPM = 150;
 export const MAX_MEASURED_WPS = 2.5;
@@ -77,13 +77,13 @@ export interface BroadcastCraftReport {
     maxConsecutiveSameVisual: number;
     repeatedVisualType?: string;
     monotonousVisualRun: boolean;
-    /** P8 — Plus longue série de plans consécutifs partageant la même mise en page. */
-    maxConsecutiveSameLayout: number;
-    repeatedLayoutType?: string;
-    monotonousLayoutRun: boolean;
-    /** P8 — Une même mise en page persiste > 5 s dans les 15 premières secondes. */
-    longLayoutRunInFirst15Sec: boolean;
-    longLayoutRunType?: string;
+    /** P8 — Plus longue série de plans consécutifs partageant la même famille de mise en scène. */
+    maxConsecutiveSameStaging: number;
+    repeatedStagingFamily?: string;
+    monotonousStagingRun: boolean;
+    /** P8 — Une même famille de mise en scène persiste > 5 s dans les 15 premières secondes. */
+    longStagingRunInFirst15Sec: boolean;
+    longStagingRunType?: string;
     longStaticBeatsCount: number;
     weakOutroDetected: boolean;
     /** P5 — Plans dont le débit TTS mesuré dépasse 150 mots/min. */
@@ -111,13 +111,6 @@ export interface AuditBroadcastCraftInput {
   closingText?: string;
   visualSequence?: BroadcastVisualBeatInput[];
   profileId?: NewsroomStyleProfile;
-  /**
-   * P8 — Mise en page de l'édition. Les plans `documentary` conservent cette
-   * mise en page ; les autres `visualType` passent en plein écran
-   * (`classic-bottom`), comme dans `resolveSegmentLayoutMode`. Par défaut,
-   * `broadcast-split` (édition en écran partagé, là où la variété compte).
-   */
-  editionLayoutMode?: "broadcast-split" | "classic-bottom";
   /**
    * P10 — Intervalle de re-accroche du preset de format (secondes).
    * `EXPLICATION_150S` : 30 s. L'appelant le passe via
@@ -396,15 +389,21 @@ function normalizeVisualType(raw?: string): string {
 }
 
 /**
- * P8 — Miroir, dans l'audit pur, de `resolveSegmentLayoutMode`
- * (`src/scenes/renderFrameAtTime.ts`). Dupliqué ici pour garder l'audit
- * sans dépendance au moteur de rendu (navigateur, déterministe) : toute
- * évolution du branchement doit être reportée dans les deux fonctions.
+ * P8 — Famille de mise en scène d'un plan, dérivée de son `visualType`.
+ * Depuis 69836d38 (`src/scenes/renderFrameAtTime.ts`), la mise en page de
+ * l'édition est autoritaire pour tous les `visualType` : le moteur ne
+ * bascule plus vers `classic-bottom` pour les supports graphiques, donc
+ * l'audit NE prédit plus la mise en page (l'ancien miroir
+ * `resolveBeatLayoutMode` prédisait `classic-bottom` pour ces plans, ce
+ * que le rendu ne produit plus). Ce qui varie réellement entre deux plans,
+ * dans les deux mises en page, c'est la mise en scène : les supports
+ * graphiques (`map`, `quote_card`, `data_chart`, `kinetic_typography`,
+ * `vector_scene`) sont mis en scène en Tier 1 (graphique vérifié /
+ * flashcard), les plans `documentary` occupent le viewport documentaire.
+ * Le contrôle de variété porte donc sur l'alternance de ces deux
+ * familles, pas sur la mise en page.
  */
-function resolveBeatLayoutMode(
-  visualType: string,
-  editionLayoutMode: "broadcast-split" | "classic-bottom"
-): "broadcast-split" | "classic-bottom" {
+function resolveBeatStagingFamily(visualType: string): "graphique" | "documentaire" {
   const v = normalizeVisualType(visualType);
   if (
     v === "map" ||
@@ -413,9 +412,9 @@ function resolveBeatLayoutMode(
     v === "kinetic_typography" ||
     v === "vector_scene"
   ) {
-    return "classic-bottom";
+    return "graphique";
   }
-  return editionLayoutMode;
+  return "documentaire";
 }
 
 export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastCraftReport {
@@ -463,29 +462,31 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
   const hookTooSlow = hookWordCount > HOOK_MAX_WORDS;
 
   const visualSequence = input.visualSequence ?? [];
-  const editionLayoutMode = input.editionLayoutMode ?? "broadcast-split";
   let maxConsecutiveSameVisual = visualSequence.length > 0 ? 1 : 0;
   let repeatedVisualType: string | undefined;
   let currentRun = 0;
   let prevType = "";
 
-  // P8 — Variété de mise en page : même suivi, mais sur la mise en page
-  // dérivée du `visualType` (plein écran vs écran partagé), et durée
-  // cumulée de chaque série dans les 15 premières secondes.
-  let maxConsecutiveSameLayout = visualSequence.length > 0 ? 1 : 0;
-  let repeatedLayoutType: string | undefined;
-  let currentLayoutRun = 0;
-  let prevLayout: "broadcast-split" | "classic-bottom" | "" = "";
+  // P8 — Variété des familles de mise en scène : même suivi, mais sur la
+  // famille dérivée du `visualType` (support graphique mis en scène en
+  // Tier 1 vs plan documentaire), et durée cumulée de chaque série dans
+  // les 15 premières secondes. Ce n'est pas une prédiction de mise en
+  // page : depuis 69836d38, la mise en page est celle de l'édition pour
+  // tous les plans.
+  let maxConsecutiveSameStaging = visualSequence.length > 0 ? 1 : 0;
+  let repeatedStagingFamily: string | undefined;
+  let currentStagingRun = 0;
+  let prevStaging: "graphique" | "documentaire" | "" = "";
   let elapsedSec = 0;
-  let currentLayoutOverlapSec = 0;
-  let longLayoutRunInFirst15Sec = false;
-  let longLayoutRunType: string | undefined;
-  const closeLayoutRun = () => {
-    if (currentLayoutOverlapSec > LAYOUT_VARIETY_MAX_SEC && !longLayoutRunInFirst15Sec) {
-      longLayoutRunInFirst15Sec = true;
-      longLayoutRunType = prevLayout || undefined;
+  let currentStagingOverlapSec = 0;
+  let longStagingRunInFirst15Sec = false;
+  let longStagingRunType: string | undefined;
+  const closeStagingRun = () => {
+    if (currentStagingOverlapSec > STAGING_VARIETY_MAX_SEC && !longStagingRunInFirst15Sec) {
+      longStagingRunInFirst15Sec = true;
+      longStagingRunType = prevStaging || undefined;
     }
-    currentLayoutOverlapSec = 0;
+    currentStagingOverlapSec = 0;
   };
 
   let longStaticBeatsCount = 0;
@@ -534,18 +535,18 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
       }
     }
 
-    const beatLayout = resolveBeatLayoutMode(vType, editionLayoutMode);
-    if (beatLayout === prevLayout) {
-      currentLayoutRun += 1;
+    const beatStaging = resolveBeatStagingFamily(vType);
+    if (beatStaging === prevStaging) {
+      currentStagingRun += 1;
     } else {
-      closeLayoutRun();
-      prevLayout = beatLayout;
-      currentLayoutRun = 1;
+      closeStagingRun();
+      prevStaging = beatStaging;
+      currentStagingRun = 1;
     }
-    if (currentLayoutRun > maxConsecutiveSameLayout) {
-      maxConsecutiveSameLayout = currentLayoutRun;
-      if (currentLayoutRun >= 2) {
-        repeatedLayoutType = beatLayout;
+    if (currentStagingRun > maxConsecutiveSameStaging) {
+      maxConsecutiveSameStaging = currentStagingRun;
+      if (currentStagingRun >= 2) {
+        repeatedStagingFamily = beatStaging;
       }
     }
     const beatStartSec = elapsedSec;
@@ -554,17 +555,17 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     if (beatRole === "HOOK" || beatRole === "RE_HOOK") {
       hookBeatStartTimes.push(beatStartSec);
     }
-    currentLayoutOverlapSec += Math.max(
+    currentStagingOverlapSec += Math.max(
       0,
-      Math.min(beatEndSec, LAYOUT_VARIETY_WINDOW_SEC) -
+      Math.min(beatEndSec, STAGING_VARIETY_WINDOW_SEC) -
         Math.max(beatStartSec, 0)
     );
     elapsedSec = beatEndSec;
   }
-  closeLayoutRun();
+  closeStagingRun();
 
   const monotonousVisualRun = maxConsecutiveSameVisual >= 2;
-  const monotonousLayoutRun = maxConsecutiveSameLayout >= 2;
+  const monotonousStagingRun = maxConsecutiveSameStaging >= 2;
   const weakOutroDetected =
     bannedOutroHits.length > 0 ||
     WEAK_OUTRO_PATTERNS.some((rx) => rx.test(closingSource));
@@ -678,19 +679,19 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
     });
   }
 
-  if (monotonousLayoutRun && repeatedLayoutType) {
+  if (monotonousStagingRun && repeatedStagingFamily) {
     directives.push({
       category: "realisation",
       severity: "warning",
-      message: `${maxConsecutiveSameLayout} plans consécutifs partagent la même mise en page (« ${repeatedLayoutType} ») : alternez plein écran (carte, citation, chiffre) et écran partagé pour créer une rupture visuelle.`,
+      message: `${maxConsecutiveSameStaging} plans consécutifs restent sur la même famille de mise en scène (« ${repeatedStagingFamily} ») : alternez les supports graphiques (carte, citation, chiffre) et les plans documentaires pour créer une rupture visuelle.`,
     });
   }
 
-  if (longLayoutRunInFirst15Sec && longLayoutRunType) {
+  if (longStagingRunInFirst15Sec && longStagingRunType) {
     directives.push({
       category: "realisation",
       severity: "warning",
-      message: `La mise en page « ${longLayoutRunType} » persiste plus de ${LAYOUT_VARIETY_MAX_SEC} s dans les ${LAYOUT_VARIETY_WINDOW_SEC} premières secondes : changez de mise en page avant ${LAYOUT_VARIETY_MAX_SEC} s pour éviter le décrochage.`,
+      message: `La famille de mise en scène « ${longStagingRunType} » persiste plus de ${STAGING_VARIETY_MAX_SEC} s dans les ${STAGING_VARIETY_WINDOW_SEC} premières secondes : insérez un plan de l'autre famille avant ${STAGING_VARIETY_MAX_SEC} s pour éviter le décrochage.`,
     });
   }
 
@@ -803,11 +804,11 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
       maxConsecutiveSameVisual,
       ...(repeatedVisualType ? { repeatedVisualType } : {}),
       monotonousVisualRun,
-      maxConsecutiveSameLayout,
-      ...(repeatedLayoutType ? { repeatedLayoutType } : {}),
-      monotonousLayoutRun,
-      longLayoutRunInFirst15Sec,
-      ...(longLayoutRunType ? { longLayoutRunType } : {}),
+      maxConsecutiveSameStaging,
+      ...(repeatedStagingFamily ? { repeatedStagingFamily } : {}),
+      monotonousStagingRun,
+      longStagingRunInFirst15Sec,
+      ...(longStagingRunType ? { longStagingRunType } : {}),
       longStaticBeatsCount,
       weakOutroDetected,
       rushedBeatsCount,
