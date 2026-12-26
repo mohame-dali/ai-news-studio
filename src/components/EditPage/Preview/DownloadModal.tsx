@@ -25,6 +25,7 @@ import {
 } from "@/services/videoExportRecorder";
 import {
   buildSynchronizedAudioOnlyExport,
+  resolveEffectiveVoice,
   syncEditionAudioTimeline,
 } from "@/services/ttsService";
 import { generateTikTokMetadata, type ExtractedFact, type TikTokMetadata } from "@/services/ollamaClient";
@@ -84,7 +85,12 @@ import {
   type CarouselFactInput,
   type CarouselFormat,
 } from "@/lib/carouselExporter";
-import { getEditorialStyleTokens, resolveEditorialStylePresetId } from "@/config/motionConfig";
+import {
+  buildProvenanceFilename,
+  buildProvenanceManifest,
+  resolveTtsEngineForVoice,
+} from "@/lib/provenanceManifest";
+import { getEditorialStyleTokens, motionConfig, resolveEditorialStylePresetId } from "@/config/motionConfig";
 import { resolveHookTitleText, resolveHookTitleTokens } from "@/scenes/vox/voxTokens";
 import type { Tab } from "@/types";
 
@@ -823,6 +829,67 @@ export const DownloadModal: FC<Props> = ({
       }
     } finally {
       setIsCarouselExporting(false);
+    }
+  };
+
+  // Fichier de provenance (P11) : sidecar JSON lisible par machine,
+  // exporté à côté de la MP4 et du JSON projet. Contenu réel uniquement
+  // (état de la relecture P0-A, droits médias, voix TTS, mention
+  // article 50 déjà calculée) ; fichier local non signé — aucune
+  // signature cryptographique C2PA n'est revendiquée, ni ici ni dans le JSON.
+  const handleExportProvenance = () => {
+    if (!processedManuscripts || processedManuscripts.length === 0) {
+      message.warning("Aucun contenu disponible pour générer le fichier de provenance.");
+      return;
+    }
+    const exportedAt = new Date().toISOString();
+    const approvals = tabs.flatMap((tab) => {
+      const approval = tab.approval;
+      if (!approval?.approvedBy) return [];
+      return [{
+        storyId: tab.storyId || "",
+        approvedBy: approval.approvedBy,
+        approvedAt: approval.approvedAt,
+      }];
+    });
+    const voice = resolveEffectiveVoice({
+      configVoice: config?.config?.people?.default?.voice,
+    });
+    const manifest = buildProvenanceManifest({
+      editionId: generationId || config?.projectId || "proj-local",
+      title:
+        selectedTitle ||
+        edition?.editionTitle ||
+        processedManuscripts[0]?.meta?.title ||
+        null,
+      exportedAt,
+      review: {
+        status: editorialStatus,
+        canExport: gate.canExport,
+        approvedCount: gate.approvedCount,
+        totalCount: gate.totalCount,
+        approvals,
+      },
+      segments: mediaRights.segments,
+      tts: {
+        engine: resolveTtsEngineForVoice(voice, motionConfig.tts.kokoroDefaultVoice),
+        voice,
+      },
+      aiActDisclosure,
+    });
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = buildProvenanceFilename(manifest.title, { exportedAt, isApproved });
+    a.click();
+    URL.revokeObjectURL(url);
+    if (!isApproved) {
+      message.warning("Fichier de provenance brouillon téléchargé (.json, relecture P0-A non terminée, sidecar local non signé).");
+    } else {
+      message.success("Fichier de provenance téléchargé (.json, sidecar local non signé).");
     }
   };
 
@@ -2132,6 +2199,30 @@ export const DownloadModal: FC<Props> = ({
             onClick={() => void handleExportCarousel()}
           >
             Télécharger le carrousel (.png)
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 mb-3 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+              Provenance de l&apos;export (JSON)
+            </div>
+            <p className="text-[11px] text-gray-600 dark:text-gray-400 mb-0">
+              Fichier provenance.json lisible par machine : identifiant de l&apos;édition, état de la relecture (P0-A), provenance de chaque segment, voix TTS et mention article 50. Sidecar local non signé, sans signature C2PA.
+            </p>
+            {!isApproved && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1 mb-0">
+                Relecture humaine (P0-A) non terminée : le fichier reflète l&apos;état brouillon.
+              </p>
+            )}
+          </div>
+          <Button
+            size="small"
+            icon={<FileTextOutlined />}
+            disabled={!processedManuscripts.length || isProcessing}
+            onClick={handleExportProvenance}
+          >
+            Télécharger provenance.json
           </Button>
         </div>
 
