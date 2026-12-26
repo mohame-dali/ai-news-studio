@@ -2,17 +2,14 @@ import {
   estimateProportionalWordTimings,
   getSubtitleTokens,
 } from "@/lib/wordHighlight";
+// La carte affichage → parlé est définie une seule fois, dans
+// frenchTtsNormalizer.ts (le normaliseur en est l'autre producteur) ;
+// ce module la ré-exporte pour ses consommateurs historiques.
+import type { DisplaySpokenTokenMapping } from "./frenchTtsNormalizer";
 import type { WordCue, WordTimingSpan } from "@/types";
 import type { TimedWord } from "@/lib/wordHighlight";
 
-export interface DisplaySpokenTokenMapping {
-  displayIndex: number;
-  displayToken: string;
-  spokenStartIndex: number;
-  spokenEndIndex: number;
-  spokenTokens: string[];
-  hasPronunciationHint: boolean;
-}
+export type { DisplaySpokenTokenMapping };
 
 export interface ParsedPronunciationText {
   displayText: string;

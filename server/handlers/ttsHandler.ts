@@ -12,6 +12,10 @@ import type {
   WordCue,
   WordTimingSpan,
 } from '../../src/types/index.ts';
+import {
+  normalizeFrenchForTtsWithMap,
+  type DisplaySpokenTokenMapping,
+} from '../../src/lib/frenchTtsNormalizer.ts';
 import { loadEnvFiles } from '../env.ts';
 import {
   PiperTtsError,
@@ -1408,6 +1412,159 @@ export function validateAndNormalizeWordAlignment(options: {
   };
 }
 
+/**
+ * Normalise des caractères lexicaux (minuscules, sans accents, sans ponctuation)
+ * pour comparer des mots parlés et affichés — même règle que
+ * `normalizeLexicalChars` dans `captionTextProcessor.ts`. Dupliqué ici
+ * parce que le serveur tourne sous `node` brut (`npm start` : `node server.ts`)
+ * où l'alias `@/` est irrésolu : `ttsHandler.ts` ne peut pas importer
+ * `captionTextProcessor.ts`.
+ */
+function normalizeSpokenLexicalChars(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+function normalizeSpokenTimingSpans(
+  spans: WordTimingSpan[],
+  audioDuration: number,
+): WordTimingSpan[] {
+  if (!Array.isArray(spans) || spans.length === 0) return [];
+  const cap = roundMs(audioDuration);
+  let prevEnd = 0;
+  const out: WordTimingSpan[] = [];
+  for (const span of spans) {
+    if (!span || typeof span.word !== "string") continue;
+    const word = span.word.trim();
+    if (!word) continue;
+    const safeStart = Math.max(prevEnd, roundMs(Math.max(0, span.startSec)));
+    const safeEnd = Math.max(safeStart, roundMs(Math.max(safeStart, span.endSec)));
+    const startSec = Math.min(cap, safeStart);
+    const endSec = Math.min(cap, Math.max(startSec, safeEnd));
+    prevEnd = endSec;
+    out.push({ word, startSec, endSec });
+  }
+  return out;
+}
+
+function tryLexicalMergeSpokenTimings(
+  targetTokens: string[],
+  rawSpans: WordTimingSpan[],
+): WordTimingSpan[] | null {
+  if (targetTokens.length === 0 || rawSpans.length === 0) return null;
+  const merged: WordTimingSpan[] = [];
+  let rIdx = 0;
+  for (let tIdx = 0; tIdx < targetTokens.length; tIdx++) {
+    const token = targetTokens[tIdx];
+    const targetLex = normalizeSpokenLexicalChars(token);
+    if (rIdx >= rawSpans.length) return null;
+    if (!targetLex) {
+      const span = rawSpans[rIdx];
+      merged.push({ word: token, startSec: span.startSec, endSec: span.endSec });
+      rIdx += 1;
+      continue;
+    }
+    const firstSpan = rawSpans[rIdx];
+    const startSec = firstSpan.startSec;
+    let endSec = firstSpan.endSec;
+    let combinedLex = normalizeSpokenLexicalChars(firstSpan.word);
+    rIdx += 1;
+    while (
+      combinedLex.length < targetLex.length &&
+      rIdx < rawSpans.length &&
+      targetLex.startsWith(combinedLex)
+    ) {
+      endSec = Math.max(endSec, rawSpans[rIdx].endSec);
+      combinedLex += normalizeSpokenLexicalChars(rawSpans[rIdx].word);
+      rIdx += 1;
+    }
+    if (combinedLex !== targetLex) return null;
+    merged.push({ word: token, startSec, endSec: Math.max(startSec, roundMs(endSec)) });
+  }
+  if (rIdx !== rawSpans.length || merged.length !== targetTokens.length) return null;
+  return merged;
+}
+
+function mergeSpokenApostropheSplits(spans: WordTimingSpan[]): WordTimingSpan[] {
+  const result: WordTimingSpan[] = [];
+  for (let i = 0; i < spans.length; i++) {
+    const curr = spans[i];
+    if (
+      i + 1 < spans.length &&
+      /[\p{L}\p{N}]['’-]$/u.test(curr.word)
+    ) {
+      const next = spans[i + 1];
+      result.push({
+        word: `${curr.word}${next.word}`,
+        startSec: curr.startSec,
+        endSec: Math.max(curr.endSec, next.endSec),
+      });
+      i += 1;
+    } else {
+      result.push(curr);
+    }
+  }
+  return result;
+}
+
+/**
+ * Ré-exprime des timings parlés (limites Edge réelles ou estimation) sur les
+ * jetons affichés, via la carte affichage → parlé du normaliseur
+ * (`normalizeFrenchForTtsWithMap`). Renvoie `null` quand les timings ne se
+ * laissent pas réaligner sur la carte : l'appelant retombe alors sur une
+ * estimation sur le texte affiché, jamais sur des timings parlés divergents.
+ * Miroir du chemin 1 de `alignWordTimingsToDisplay` (`captionTextProcessor.ts`),
+ * dupliqué ici pour la même raison que `normalizeSpokenLexicalChars` : le
+ * serveur ne peut pas importer ce module (alias `@/` irrésolu sous `node` brut).
+ */
+export function realignSpokenTimingsToDisplay(
+  displayToSpokenMap: DisplaySpokenTokenMapping[],
+  spokenSpans: WordTimingSpan[],
+  audioDuration: number,
+): WordTimingSpan[] | null {
+  if (!Array.isArray(displayToSpokenMap) || displayToSpokenMap.length === 0) {
+    return null;
+  }
+  if (!Array.isArray(spokenSpans) || spokenSpans.length === 0) return null;
+  const safeDuration =
+    Number.isFinite(audioDuration) && audioDuration > 0
+      ? roundMs(audioDuration)
+      : 0;
+  if (safeDuration <= 0) return null;
+  const flatSpokenTokens = displayToSpokenMap.flatMap((m) => m.spokenTokens);
+  if (flatSpokenTokens.length === 0) return null;
+
+  const normalized = normalizeSpokenTimingSpans(spokenSpans, safeDuration);
+  if (normalized.length === 0) return null;
+  const merged =
+    tryLexicalMergeSpokenTimings(flatSpokenTokens, normalized) ??
+    (normalized.length === flatSpokenTokens.length ? normalized : null) ??
+    (() => {
+      const apostropheMerged = mergeSpokenApostropheSplits(normalized);
+      return apostropheMerged.length === flatSpokenTokens.length
+        ? apostropheMerged
+        : null;
+    })();
+  if (!merged || merged.length !== flatSpokenTokens.length) return null;
+
+  const out: WordTimingSpan[] = [];
+  for (const entry of displayToSpokenMap) {
+    const slice = merged.slice(entry.spokenStartIndex, entry.spokenEndIndex);
+    if (slice.length === 0) return null;
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    out.push({
+      word: entry.displayToken,
+      startSec: first.startSec,
+      endSec: Math.max(first.startSec, last.endSec),
+    });
+  }
+  return out;
+}
+
 export function resolveKokoroConfiguredUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return env.KOKORO_TTS_URL?.trim() || env.KOKORO_BASE_URL?.trim() || undefined;
 }
@@ -2477,6 +2634,17 @@ export async function synthesizeSpeechServer(options: {
   kokoroTimeoutMs?: number;
 }): Promise<TtsCacheEntry & { fromCache?: boolean }> {
   const cleanText = cleanTextForTts(options.text || '');
+  // Carte affichage → parlé : le texte parlé normalisé est envoyé aux moteurs,
+  // le texte affiché (sous-titres, timings) ne change pas. Sans transformation
+  // (aucun nombre, date, devise, pourcentage, sigle), le texte parlé est
+  // identique au texte affiché et le reste du code est inchangé. La clé de
+  // cache reste le texte affiché : la normalisation est déterministe, donc un
+  // même texte affiché donne toujours le même texte parlé.
+  const spokenMap = normalizeFrenchForTtsWithMap(cleanText);
+  const spokenText = spokenMap.spokenText;
+  const hasSpokenMap = spokenMap.displayToSpokenMap.some(
+    (m) => m.hasPronunciationHint,
+  );
   const rawVoice = (options.voice || '').trim();
   const useKokoro = isKokoroVoiceId(rawVoice);
   const piperConfig = getPiperEnvConfig(options.piperEnv);
@@ -2536,7 +2704,7 @@ export async function synthesizeSpeechServer(options: {
           offsetSec: w.offsetSec,
           durationSec: w.durationSec,
         })),
-        cleanText,
+        cleanText: spokenText,
         audioDuration: edgeRes.durationSec,
       }).alignment;
     const ensuredTimings =
@@ -2560,7 +2728,7 @@ export async function synthesizeSpeechServer(options: {
     // CLI Piper emits no word boundaries (`rawBoundaries: []`), so estimated timings
     // drive captions and Vox highlighterSweep synchronization.
     const { wavBuffer, voiceId } = await synthesizeWithPiperWav({
-      text: cleanText,
+      text: spokenText,
       modelPath: piperConfig.modelPath,
       pythonPath: piperConfig.pythonPath,
       timeoutMs: options.piperTimeoutMs,
@@ -2574,7 +2742,7 @@ export async function synthesizeSpeechServer(options: {
         : Math.max(0.5, Math.round((wavBuffer.length / 44100) * 100) / 100);
     const estimated = validateAndNormalizeWordAlignment({
       rawBoundaries: [],
-      cleanText,
+      cleanText: spokenText,
       audioDuration: durationSec,
     });
     resultPayload = {
@@ -2591,7 +2759,7 @@ export async function synthesizeSpeechServer(options: {
     };
   } else if (useKokoro) {
     try {
-      resultPayload = await synthesizeWithKokoro(cleanText, canonicalVoice, {
+      resultPayload = await synthesizeWithKokoro(spokenText, canonicalVoice, {
         fetchImpl: options.fetchImpl,
         pythonRunner: options.pythonRunner,
         nowFn,
@@ -2606,7 +2774,7 @@ export async function synthesizeSpeechServer(options: {
       }
       try {
         const fallback = await executeEdgeTtsWithCircuitBreaker(
-          cleanText,
+          spokenText,
           DEFAULT_EDGE_VOICE,
           edgeFn,
           edgeExecOptions
@@ -2646,7 +2814,7 @@ export async function synthesizeSpeechServer(options: {
   } else {
     try {
       const edgeRes = await executeEdgeTtsWithCircuitBreaker(
-        cleanText,
+        spokenText,
         canonicalVoice,
         edgeFn,
         edgeExecOptions
@@ -2660,7 +2828,7 @@ export async function synthesizeSpeechServer(options: {
         `[TTS Handler] Edge TTS indisponible (circuitOpen=${circuitOpen}, failures=${edgeFailures}/${EDGE_TTS_FAILURE_THRESHOLD}), tentative de repli local Kokoro-82M (${DEFAULT_KOKORO_VOICE}).`
       );
       try {
-        const kokoroFallback = await synthesizeWithKokoro(cleanText, DEFAULT_KOKORO_VOICE, {
+        const kokoroFallback = await synthesizeWithKokoro(spokenText, DEFAULT_KOKORO_VOICE, {
           fetchImpl: options.fetchImpl,
           pythonRunner: options.pythonRunner,
           nowFn,
@@ -2716,6 +2884,58 @@ export async function synthesizeSpeechServer(options: {
           }
         );
       }
+    }
+  }
+
+  // Carte affichage → parlé : les timings du moteur portent sur les mots parlés ;
+  // on les ré-exprime sur les jetons affichés avant de mettre en cache et de
+  // répondre. Si la carte ne permet pas de réaligner (limites moteur
+  // incohérentes avec le texte parlé), on retombe sur une estimation sur le
+  // texte affiché : jamais de timings parlés divergents stockés.
+  if (hasSpokenMap) {
+    const spokenTimings =
+      resultPayload.wordTimings && resultPayload.wordTimings.length > 0
+        ? resultPayload.wordTimings
+        : toWordTimingSpans(resultPayload.words, resultPayload.durationSec);
+    const realigned = realignSpokenTimingsToDisplay(
+      spokenMap.displayToSpokenMap,
+      spokenTimings,
+      resultPayload.durationSec,
+    );
+    if (realigned) {
+      const sourceIsEdge =
+        resultPayload.alignment?.alignmentSource === 'edge_word_boundary';
+      resultPayload = {
+        ...resultPayload,
+        words: realigned.map((span) => ({
+          text: span.word,
+          offsetSec: span.startSec,
+          durationSec: roundMs(Math.max(0, span.endSec - span.startSec)),
+        })),
+        wordTimings: realigned,
+        alignment: resultPayload.alignment
+          ? {
+              ...resultPayload.alignment,
+              words: realigned.map((span) => ({
+                word: span.word,
+                start: span.startSec,
+                end: span.endSec,
+                confidence: sourceIsEdge ? 0.95 : 0.5,
+              })),
+            }
+          : undefined,
+      };
+    } else {
+      const estimated = buildEstimatedSegmentAlignment(
+        cleanText,
+        resultPayload.durationSec,
+      );
+      resultPayload = {
+        ...resultPayload,
+        words: estimated.words,
+        wordTimings: estimated.wordTimings,
+        alignment: estimated.alignment,
+      };
     }
   }
 

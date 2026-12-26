@@ -158,10 +158,15 @@ describe("P1-C Word-Level Audio Alignment", () => {
 
   it("2. Associates Edge WordBoundary alignment cleanly and populates estimated alignment on Kokoro .wav synthesis without breaking TTS", async () => {
     const edgeText = "Le Sénat adopte le budget 2026.";
+    let receivedText = "";
     const edgeResult = await synthesizeSpeechServer({
       text: edgeText,
       voice: "fr-FR-RemyMultilingualNeural",
       edgeSynthesizer: async (cleanText) => {
+        // Le handler envoie le texte parlé normalisé au moteur (carte
+        // affichage → parlé, Milestone 2 partie C item 2c) : le faux moteur
+        // doit donc renvoyer des limites sur les mots parlés, pas sur « 2026. ».
+        receivedText = cleanText;
         const { alignment, words } = validateAndNormalizeWordAlignment({
           cleanText,
           audioDuration: 2.2,
@@ -171,7 +176,9 @@ describe("P1-C Word-Level Audio Alignment", () => {
             { text: "adopte", offsetSec: 0.7, durationSec: 0.45 },
             { text: "le", offsetSec: 1.18, durationSec: 0.15 },
             { text: "budget", offsetSec: 1.35, durationSec: 0.4 },
-            { text: "2026.", offsetSec: 1.78, durationSec: 0.4 },
+            { text: "deux", offsetSec: 1.78, durationSec: 0.12 },
+            { text: "mille", offsetSec: 1.9, durationSec: 0.12 },
+            { text: "vingt-six.", offsetSec: 2.02, durationSec: 0.18 },
           ],
         });
         return {
@@ -190,6 +197,27 @@ describe("P1-C Word-Level Audio Alignment", () => {
     assert.equal(edgeResult.mimeType, "audio/mp3");
     assert.equal(edgeResult.alignment?.alignmentSource, "edge_word_boundary");
     assert.equal(edgeResult.alignment?.words.length, 6);
+
+    // Le moteur a reçu le texte parlé ; le résultat porte les jetons affichés.
+    assert.equal(
+      receivedText,
+      "Le Sénat adopte le budget deux mille vingt-six.",
+    );
+    assert.deepEqual(
+      edgeResult.words.map((w) => w.text),
+      ["Le", "Sénat", "adopte", "le", "budget", "2026."],
+    );
+    assert.deepEqual(
+      edgeResult.wordTimings?.map((s) => [s.word, s.startSec, s.endSec]),
+      [
+        ["Le", 0.02, 0.22],
+        ["Sénat", 0.25, 0.65],
+        ["adopte", 0.7, 1.15],
+        ["le", 1.18, 1.33],
+        ["budget", 1.35, 1.75],
+        ["2026.", 1.78, 2.2],
+      ],
+    );
 
     // Kokoro .wav synthesis returns estimated alignment synchronized to .wav duration
     process.env.KOKORO_TTS_URL = "http://127.0.0.1:8880/synthesize";
