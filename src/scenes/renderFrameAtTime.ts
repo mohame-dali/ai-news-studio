@@ -498,28 +498,28 @@ export function resolveSegmentVisualType(params: {
 
 /**
  * P8 — Mise en page par plan (`visualType` -> `EditorialLayoutMode`).
+ * La mise en page de l’édition est désormais autoritaire pour tous les
+ * `visualType` : l’ancienne bascule forcée vers `classic-bottom` pour
  * `map`, `quote_card`, `data_chart`, `kinetic_typography` et `vector_scene`
- * passent en plein écran (`classic-bottom`) : la carte, la citation, le
- * chiffre clé et la scène vectorielle occupent toute la scène au lieu
- * d'être compressés dans l'étage supérieur du `broadcast-split`.
- * `documentary` conserve la mise en page de l'édition (écran partagé si
- * l'édition est en `broadcast-split`). Déterministe (P0-C).
+ * détournait un rendu `broadcast-split` demandé (explicite ou dérivé de
+ * `TOP_5_24H`) vers le chemin classique — sous-titres en bas
+ * [1590.2..1728] au lieu de la zone centrale [905..1035], et carte
+ * décisive jamais dessinée dans son rectangle partagé — rendant
+ * inatteignables le Tier 1 carte du `broadcast-split` et la flashcard
+ * partagée P4.2. Le rendu partagé met déjà en scène ces plans
+ * (Tier 1 carte / scène, Tier 3 viewport documentaire, flashcard).
+ * `visualType` reste utilisé pour le routage interne (graphique
+ * vérifié `data_chart` en `classic-bottom`), jamais pour changer la
+ * mise en page. Déterministe (P0-C). Suivi ouvert : le miroir
+ * `resolveBeatLayoutMode` de `broadcastCraftAudit.ts` conserve
+ * l’ancienne bascule — à réaligner ou à redéfinir (variété
+ * visuelle) dans un lot dédié, avec ses tests P8.
  */
 export function resolveSegmentLayoutMode(
-  visualType: Pass2VisualType,
+  _visualType: Pass2VisualType,
   editionLayoutMode: EditorialLayoutMode
 ): EditorialLayoutMode {
-  switch (visualType) {
-    case "map":
-    case "quote_card":
-    case "data_chart":
-    case "kinetic_typography":
-    case "vector_scene":
-      return "classic-bottom";
-    case "documentary":
-    default:
-      return editionLayoutMode;
-  }
+  return editionLayoutMode;
 }
 
 
@@ -2680,7 +2680,17 @@ export function renderFrameAtTime(
           resolvedScene,
         })
       : null;
-  const classicChartRendered = verifiedChartData
+  // P4.2 — Le compteur Vox est une seconde présentation de la même valeur que
+  // la carte `keyStatCard` : le dessiner ici afficherait la valeur à tout
+  // instant (hors fenêtre [0,30..0,70] de la carte) et `!classicChartRendered`
+  // empêcherait ensuite la carte décisive de jamais se dessiner en
+  // `classic-bottom`. Quand une carte existe, le compteur s’efface devant
+  // elle ; les barres / la frise (données structurées, sans carte) et le
+  // compteur sans carte continuent de se dessiner.
+  const chartIsKeyStatCounter =
+    verifiedChartData?.kind === "counter" && Boolean(keyStatCard);
+  const classicChartRendered =
+    verifiedChartData && !chartIsKeyStatCounter
     ? drawVoxChart({
         ctx,
         data: verifiedChartData,
