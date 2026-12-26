@@ -81,6 +81,7 @@ import {
   quantizeGraphicTime,
   resolveHookTitleText,
   resolveHookTitleTokens,
+  resolveVoxGraphicProgress,
   VOX_HOOK_TITLE_DURATION_SEC,
   VOX_HOOK_TITLE_FADE_SEC,
   VOX_HOOK_TITLE_PUNCH_SEC,
