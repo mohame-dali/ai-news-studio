@@ -22,10 +22,13 @@
  * les MP4 brouillon). `canExportCoverAsPublished` / `resolveCoverExportMode`
  * sont les seuls gardiens, testés au niveau pur (aucun DOM requis).
  *
- * Module feuille, sans importation à l'exécution : aucune dépendance,
- * aucun aléa (`Math.random()` interdit), aucun accès horloge — le même
- * appel produit toujours les mêmes pixels.
+ * Module feuille : une seule importation, le moteur typographique français
+ * (`./frenchTypography`, lui-même sans import) pour l'espacement et
+ * l'anti-veuve du titre — aucun aléa (`Math.random()` interdit), aucun
+ * accès horloge : le même appel produit toujours les mêmes pixels.
  */
+
+import { applyFrenchSpacing, preventOrphan } from "./frenchTypography";
 
 /** Largeur de l'image de couverture (px). */
 export const COVER_FRAME_WIDTH = 1080;
@@ -96,23 +99,29 @@ export function isRectInside(outer: CoverRect, inner: CoverRect): boolean {
   );
 }
 
+// Découpe sur U+0020 uniquement : ne re-coupe jamais les joints U+202F/U+00A0.
 function splitWords(text: string | undefined | null): string[] {
   if (!text) return [];
-  return text.split(/\s+/).filter(Boolean);
+  return text.split(" ").filter(Boolean);
 }
 
 /**
  * Titre de couverture : l'accroche (déjà max 6 mots côté Pass 2) tronquée
  * à 5 mots, sinon les 5 premiers mots du titre, sinon « À la une ».
  * Aucun mot n'est jamais inventé.
+ *
+ * L'espacement français est appliqué AVANT la troncature : « ! » joint par
+ * U+202F compte pour un seul mot, et les joints survivent dans le titre rendu.
  */
 export function buildCoverHeadline(
   hookText: string | undefined | null,
   fallbackTitle: string | undefined | null
 ): string {
-  const fromHook = splitWords(hookText).slice(0, COVER_HEADLINE_MAX_WORDS).join(" ");
+  const fromHook = splitWords(applyFrenchSpacing(hookText || ""))
+    .slice(0, COVER_HEADLINE_MAX_WORDS)
+    .join(" ");
   if (fromHook) return fromHook;
-  const fromTitle = splitWords(fallbackTitle)
+  const fromTitle = splitWords(applyFrenchSpacing(fallbackTitle || ""))
     .slice(0, COVER_HEADLINE_MAX_WORDS)
     .join(" ");
   if (fromTitle) return fromTitle;
@@ -275,7 +284,9 @@ export function renderCoverFrame(
   canvas: HTMLCanvasElement,
   options: RenderCoverFrameOptions
 ): boolean {
-  const headline = (options.headline || "").trim();
+  // Espacement français + anti-veuve du titre (`applyFrenchSpacing` est
+  // idempotent ; `preventOrphan` s'applique une seule fois, ici, au rendu).
+  const headline = preventOrphan(applyFrenchSpacing((options.headline || "").trim()));
   if (!headline) return false;
   const ctx = canvas.getContext("2d");
   if (!ctx) return false;
@@ -347,7 +358,8 @@ export function renderCoverFrame(
   // Titre : même logique de repli de taille que la carte titre d'accroche
   // (réduction par pas de 0,92 jusqu'à la taille minimale, max 2 lignes).
   const displayText = tokens.uppercase ? headline.toUpperCase() : headline;
-  const words = displayText.split(/\s+/).filter(Boolean);
+  // Découpe sur U+0020 uniquement : les joints U+202F/U+00A0 restent collés.
+  const words = displayText.split(" ").filter(Boolean);
   const baseFontSize = Math.min(width * tokens.fontRatio, height * 0.085);
   const minFontSize = Math.max(12, width * tokens.minFontRatio);
   const wrapLines = (fontSize: number): string[] | null => {

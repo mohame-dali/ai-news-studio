@@ -12,10 +12,12 @@ import {
   canExportCoverAsPublished,
   computeCoverProfileGridRect,
   computeCoverSafeZone,
+  COVER_DEFAULT_TOKENS,
   COVER_FRAME_HEIGHT,
   COVER_FRAME_WIDTH,
   COVER_HEADLINE_FALLBACK,
   isRectInside,
+  renderCoverFrame,
   resolveCoverBadgeLabel,
   resolveCoverExportMode,
 } from "./coverFrame";
@@ -89,7 +91,86 @@ describe("titre de couverture", () => {
   it("n'invente aucun mot : un seul mot source donne un seul mot", () => {
     assert.equal(buildCoverHeadline("", "Séisme"), "Séisme");
   });
+
+  it("applique l'espacement français avant la troncature à 5 mots", () => {
+    // « ! » joint par U+202F compte pour un seul mot : « Paris » survit.
+    assert.equal(
+      buildCoverHeadline("Bravo ! Victoire totale pour Paris", "Titre"),
+      "Bravo\u202F! Victoire totale pour Paris"
+    );
+    assert.equal(
+      buildCoverHeadline("Titre : la suite", ""),
+      "Titre\u00A0: la suite"
+    );
+  });
 });
+
+describe("rendu de la couverture : espacement français (Milestone 2 Part C)", () => {
+  // Contexte 2D simulé : 10 px par caractère, `fillText` enregistré.
+  function createFakeCoverCanvas(width: number, height: number) {
+    const fillTextCalls: string[] = [];
+    const ctx = {
+      fillText(text: string) {
+        fillTextCalls.push(text);
+      },
+      measureText(text: string) {
+        return { width: text.length * 10 };
+      },
+      save() {},
+      restore() {},
+      beginPath() {},
+      roundRect() {},
+      fill() {},
+      fillRect() {},
+      clip() {},
+      drawImage() {},
+      createLinearGradient() {
+        return { addColorStop() {} };
+      },
+    };
+    const canvas = {
+      width,
+      height,
+      getContext() {
+        return ctx;
+      },
+    };
+    return { canvas: canvas as unknown as HTMLCanvasElement, fillTextCalls };
+  }
+
+  it("rend « Victoire ! » avec U+202F devant `!`", () => {
+    const { canvas, fillTextCalls } = createFakeCoverCanvas(1080, 1920);
+    assert.equal(
+      renderCoverFrame(canvas, {
+        headline: "Victoire !",
+        badgeLabel: "ACTUALITÉS",
+        tokens: { ...COVER_DEFAULT_TOKENS, uppercase: false },
+      }),
+      true
+    );
+    const headlineLines = fillTextCalls.filter((t) => t !== "ACTUALITÉS");
+    assert.deepEqual(headlineLines, ["Victoire\u202F!"]);
+  });
+
+  it("ne laisse jamais un mot seul sur la dernière ligne", () => {
+    const { canvas, fillTextCalls } = createFakeCoverCanvas(300, 533);
+    assert.equal(
+      renderCoverFrame(canvas, {
+        headline: "Le grand voyage de Youssef et Pablo !",
+        badgeLabel: "ACTUALITÉS",
+      }),
+      true
+    );
+    const headlineLines = fillTextCalls.filter((t) => t !== "ACTUALITÉS");
+    assert.equal(headlineLines.length, 2);
+    assert.ok(headlineLines.join(" ").includes("\u202F!"), headlineLines.join(" / "));
+    const lastWords = headlineLines[headlineLines.length - 1]
+      .split(/[ \u00A0\u202F]+/)
+      .filter(Boolean);
+    assert.ok(lastWords.length >= 2, headlineLines.join(" / "));
+  });
+});
+
 
 describe("badge rubrique", () => {
   it("dérive le libellé du format éditorial", () => {

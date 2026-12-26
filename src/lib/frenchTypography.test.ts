@@ -216,3 +216,30 @@ describe('opticalPaddingFor / opticalEdgeAdjustments', () => {
     });
   });
 });
+
+describe('préservation des joints U+202F/U+00A0 (câblage Milestone 2 Part C)', () => {
+  const measure = (s: string): number => s.length;
+
+  it('preventOrphan ne re-coupe pas un joint U+202F au milieu du texte', () => {
+    assert.equal(
+      preventOrphan(applyFrenchSpacing('Victoire ! Bravo')),
+      `Victoire${N}!${NB}Bravo`,
+    );
+  });
+
+  it('wrapBalancedHeadline garde un mot joint U+202F sur une seule ligne', () => {
+    const lines = wrapBalancedHeadline(`Bonjour${N}! Le monde`, 12, measure);
+    assert.ok(
+      lines.every((l) => l !== '!' && l !== 'Bonjour'),
+      lines.join(' / '),
+    );
+    assert.equal(lines.join(' '), `Bonjour${N}! Le monde`);
+  });
+
+  it('fixOrphanLines déplace un mot joint sans couper U+202F', () => {
+    assert.deepEqual(fixOrphanLines(['Le grand voyage' + N + '!', 'Pablo']), [
+      'Le grand',
+      `voyage${N}! Pablo`,
+    ]);
+  });
+});

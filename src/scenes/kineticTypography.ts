@@ -65,6 +65,10 @@ export interface SubtitleRenderOptions {
 /**
  * Wraps text into lines constrained by pixel width on the active Canvas 2D font,
  * also capping per-line character count according to motionConfig when appropriate.
+ *
+ * Découpe sur U+0020 uniquement : les joints insécables français U+202F/U+00A0 ne
+ * sont jamais des points de coupure (le moteur typographique français
+ * `src/lib/frenchTypography.ts` s'appuie dessus).
  */
 export function wrapCanvasLines(
   ctx: CanvasRenderingContext2D,
@@ -72,7 +76,7 @@ export function wrapCanvasLines(
   maxWidth: number,
   maxCharsPerLine = Number.POSITIVE_INFINITY
 ): string[] {
-  const tokens = text.trim().split(/\s+/u).filter(Boolean);
+  const tokens = text.trim().split(/ +/u).filter(Boolean); // U+0020 uniquement : préserve U+202F/U+00A0.
   if (tokens.length === 0) return [];
 
   const lines: string[] = [];

@@ -164,7 +164,8 @@ export function wrapBalancedHeadline(
   measure: TextMeasure,
   maxLines: number = 2,
 ): string[] {
-  const words = text.trim().split(/\s+/u).filter(Boolean);
+  // Découpe sur U+0020 uniquement : ne re-coupe jamais les joints U+202F/U+00A0.
+  const words = text.trim().split(/ +/u).filter(Boolean);
   return balanceLines(words, maxWidth, measure, maxLines);
 }
 
@@ -175,7 +176,8 @@ export function wrapBalancedHeadline(
  * si le moteur de découpe respecte l'insécable (voir plan de câblage).
  */
 export function preventOrphan(text: string): string {
-  const words = text.trim().split(/\s+/u).filter(Boolean);
+  // Découpe sur U+0020 uniquement : ne re-coupe jamais les joints U+202F/U+00A0.
+  const words = text.trim().split(/ +/u).filter(Boolean);
   if (words.length < 2) return text;
   return [...words.slice(0, -2), words.slice(-2).join(FRENCH_NBSP)].join(' ');
 }
@@ -193,9 +195,9 @@ export function fixOrphanLines(
   if (lines.length < 2) return [...lines];
   const out = lines.map((l) => l);
   while (out.length >= 2) {
-    const lastWords = out[out.length - 1].trim().split(/\s+/u).filter(Boolean);
+    const lastWords = out[out.length - 1].trim().split(/ +/u).filter(Boolean); // U+0020 uniquement.
     if (lastWords.length >= minLastLineWords) break;
-    const prevWords = out[out.length - 2].trim().split(/\s+/u).filter(Boolean);
+    const prevWords = out[out.length - 2].trim().split(/ +/u).filter(Boolean); // U+0020 uniquement.
     if (prevWords.length <= 1) break;
     const moved = prevWords.pop() as string;
     out[out.length - 2] = prevWords.join(' ');
