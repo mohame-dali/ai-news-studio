@@ -22,6 +22,13 @@ import {
 import { MP3_EXPORT_ROUTE, handleAudioMp3Export } from './mp3ExportHandler.ts';
 import * as batchQueue from '../lib/batchQueue.ts';
 import {
+  buildBatchCacheKey,
+  getCachedSegment,
+  hashFileSha256,
+  hashFilesSha256,
+  setCachedSegment,
+} from '../lib/segmentCache.ts';
+import {
   BadJsonBodyError,
   PayloadTooLargeError,
   acquireTranscodeSlot,
@@ -2596,6 +2603,68 @@ export async function handleTranscodeRequest(
           ? headerExpectedDuration
           : header.expectedDuration;
 
+      // Pilote cache de segments — HUNK TRANSCODEHANDLER-COLLISION.
+      // À appliquer UNIQUEMENT après la piste export (t4), jamais avec
+      // le lot principal : une autre piste possède le câblage
+      // d’achèvement d’export dans ce fichier. Mémoire seule ici : un
+      // re-téléversement identique du même lot (ex. reprise après
+      // coupure réseau) saute le mux FFmpeg. La réutilisation entre
+      // sessions exige un stockage propre au cache (suivi distinct).
+      const batchSegmentId = `${session.batchId}:${batchIndex}`;
+      const frameFiles = (await fs.promises.readdir(segSubDir))
+        .filter((name) => /^frame-\d+\.(?:jpe?g|png|webp)$/i.test(name))
+        .sort()
+        .map((name) => path.join(segSubDir, name));
+      const batchCacheKey = buildBatchCacheKey({
+        batchId: batchSegmentId,
+        approvalFingerprint: header.approvalFingerprint,
+        mediaRightsFingerprint: header.mediaRightsFingerprint,
+        aiReviewFingerprint: header.aiReviewFingerprint,
+        fps: header.fps,
+        width: header.width,
+        height: header.height,
+        frameCount: header.frameCount,
+        expectedDuration,
+        frameFormat: header.frameFormat,
+        backgroundMusicAsset: header.backgroundMusicAsset,
+        musicVolume: header.musicVolume,
+        musicStartOffsetSec: header.musicStartOffsetSec,
+        transitionCueTimestampsSec: header.transitionCueTimestampsSec,
+        audioCueEvents: header.audioCueEvents,
+        synthBedEnabled: header.synthBedEnabled,
+        isDraft: isDraftRoute,
+        audioSha256: await hashFileSha256(audioPath),
+        framesSha256: await hashFilesSha256(frameFiles),
+      });
+      // Le raccourci hit ne s’applique pas aux brouillons : le chemin
+      // brouillon exige le `draftWatermarkMode` vivant du mux.
+      if (!isDraftRoute) {
+        const cachedBatch = getCachedSegment(batchCacheKey);
+        if (cachedBatch && fs.existsSync(cachedBatch.outputPath)) {
+          await fs.promises.copyFile(cachedBatch.outputPath, segmentMp4Path);
+          const cachedProbe = await probeMedia(segmentMp4Path);
+          session.segments.set(batchIndex, {
+            path: segmentMp4Path,
+            duration: cachedProbe.duration,
+          });
+          session.expiresAt = Date.now() + BATCH_SESSION_TTL_MS;
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(
+            JSON.stringify({
+              success: true,
+              batchIndex,
+              duration: cachedProbe.duration,
+              receivedCount: session.segments.size,
+              totalBatches: session.totalBatches,
+              cached: true,
+            })
+          );
+          return true;
+        }
+      }
+
       const backgroundMusicPath = resolveBundledAudioAssetPath(header.backgroundMusicAsset);
 
       const { probe, draftWatermarkMode } = await muxFrameSequenceToMp4({
@@ -2635,6 +2704,20 @@ export async function handleTranscodeRequest(
         });
       if (isDraftRoute && draftWatermarkMode && !session.draftWatermarkMode) {
         session.draftWatermarkMode = draftWatermarkMode;
+      }
+      // Mémorise le lot muxé pour un éventuel re-téléversement identique.
+      // Un échec de mémorisation ne doit jamais faire échouer l’export.
+      try {
+        const segmentBytes = (await fs.promises.stat(segmentMp4Path)).size;
+        setCachedSegment({
+          key: batchCacheKey,
+          segmentId: batchSegmentId,
+          outputPath: segmentMp4Path,
+          bytes: segmentBytes,
+          durationSec: probe.duration,
+        });
+      } catch {
+        // Cache best-effort : l’export a déjà réussi à ce stade.
       }
       session.expiresAt = Date.now() + BATCH_SESSION_TTL_MS;
 
