@@ -1,5 +1,5 @@
 import React, { FC, useState } from "react";
-import { Divider, Flex, Input, Modal, Select, Switch, Typography } from "antd";
+import { Divider, Flex, Input, Modal, Select, Switch, Typography, type SelectProps } from "antd";
 import {
   getScriptEngineFlags,
   saveScriptEngineFlagOverrides,
@@ -103,6 +103,33 @@ export const LocalEnginesSettingsModal: FC<LocalEnginesSettingsModalProps> = ({
     });
   };
 
+  // Props typées du sélecteur de profil de rendu. Le générique ne peut pas
+  // rester sur la balise JSX : le tagger Dyad insère ses attributs après le
+  // nom du composant et corrompt `<Select<BroadcastFinishPresetId>>` en dev
+  // (erreur vite:oxc) ; la balise nue avec ces mêmes props multilignes ne
+  // passe pas non plus le parseur TS/oxc dans ce fichier. L'objet typé
+  // conserve la sécurité de type sans générique JSX.
+  const finishPresetSelectProps: SelectProps<BroadcastFinishPresetId> = {
+    size: "small",
+    className: "w-48 shrink-0",
+    value: resolvedFinish.preset.id,
+    onChange: (presetId) => {
+      const p = BROADCAST_FINISH_PRESETS[presetId];
+      updateFinish({
+        presetId,
+        showChapterRail: p.defaults.showChapterRail,
+        showSourceStamp: p.defaults.showSourceStamp,
+        showTickerStrip: p.defaults.showTickerStrip,
+        enableFilmGrain: p.defaults.enableFilmGrain,
+        enableMicroDrift: p.defaults.enableMicroDrift,
+      });
+    },
+    options: Object.values(BROADCAST_FINISH_PRESETS).map((p) => ({
+      value: p.id,
+      label: p.label,
+    })),
+  };
+
   return (
     <Modal
       open={open}
@@ -167,27 +194,7 @@ export const LocalEnginesSettingsModal: FC<LocalEnginesSettingsModalProps> = ({
                   {resolvedFinish.preset.description}
                 </Text>
               </div>
-              <Select<BroadcastFinishPresetId>
-                size="small"
-                className="w-48 shrink-0"
-                value={resolvedFinish.preset.id}
-                onChange={(presetId) => {
-                  const p = BROADCAST_FINISH_PRESETS[presetId];
-                  updateFinish({
-                    presetId,
-                    showChapterRail: p.defaults.showChapterRail,
-                    showSourceStamp: p.defaults.showSourceStamp,
-                    showTickerStrip: p.defaults.showTickerStrip,
-                    enableFilmGrain: p.defaults.enableFilmGrain,
-                    enableMicroDrift: p.defaults.enableMicroDrift,
-                  });
-                }}
-                options={Object.values(BROADCAST_FINISH_PRESETS).map((p) => ({
-                  value: p.id,
-                  label: p.label,
-                }))}
-                data-testid="broadcast-finish-preset-select"
-              />
+              <Select {...finishPresetSelectProps} data-testid="broadcast-finish-preset-select" />
             </Flex>
 
             <div className="grid grid-cols-2 gap-x-4 gap-y-2 pt-1 text-xs border-t border-slate-100 dark:border-slate-800">
