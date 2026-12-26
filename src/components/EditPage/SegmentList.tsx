@@ -1,5 +1,5 @@
-import React, { FC } from "react";
-import { ManuscriptType, SegmentType } from "@/types";
+import React, { FC, useMemo } from "react";
+import { ManuscriptType, ProcessedManuscript, SegmentType } from "@/types";
 import { Flex, Form, Button } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import Segment from "./Segment";
@@ -19,15 +19,45 @@ import {
 } from "@dnd-kit/sortable";
 import { cameraMovements, moods, textPlacements } from "@/lib/constants";
 import { fr } from "@/lib/i18n";
-import { deriveLocalStaleInfo } from "@/lib/cockpitStale";
+import {
+  buildSegmentInputs,
+  deriveLocalStaleInfo,
+  preferGraphStaleInfo,
+} from "@/lib/cockpitStale";
+import { checkSegmentStale } from "@/lib/staleGraph";
+import { useGlobalState } from "@/state/globalState";
 
 interface Props {
   index: number;
   manuscript: ManuscriptType;
 }
 
-export const SegmentList: FC<Props> = ({ index }) => {
+export const SegmentList: FC<Props> = ({ index, manuscript }) => {
   const form = Form.useFormInstance();
+  // Configuration et manuscrits traités (même store que `PreviewOutput`) :
+  // la voix par défaut et le preset du lecteur sont nécessaires pour
+  // construire les entrées du graphe exactement comme l'enregistreur
+  // d'export ; le segment traité est prioritaire pour le script.
+  const config = useGlobalState((state) => state.config.config);
+  const processedManuscripts = useGlobalState(
+    (state) => state.processedManuscripts
+  );
+  // Segments traités par id (et méta du manuscrit traité qui les porte),
+  // pour construire les entrées du graphe comme l'enregistreur.
+  const processedById = useMemo(() => {
+    const byId = new Map<string, ProcessedManuscript["segments"][number]>();
+    const metaById = new Map<string, ProcessedManuscript["meta"]>();
+    for (const m of processedManuscripts ?? []) {
+      for (const s of m?.segments ?? []) {
+        const id = String(s.id);
+        if (!byId.has(id)) {
+          byId.set(id, s);
+          metaById.set(id, m.meta);
+        }
+      }
+    }
+    return { byId, metaById };
+  }, [processedManuscripts]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -106,6 +136,33 @@ export const SegmentList: FC<Props> = ({ index }) => {
                   const segItem = segmentList[segment.name] || {};
                   const id = segItem.id || `seg-${segmentIdx}`;
                   const position = segmentIdx;
+                  // Fraîcheur : le graphe de dépendances est le producteur
+                  // préféré quand il a enregistré un rendu pour ce segment ;
+                  // sinon la dérivation locale de secours. Les entrées sont
+                  // construites comme l'enregistreur d'export (voir
+                  // `buildSegmentInputs`, `src/lib/cockpitStale.ts`).
+                  const segmentId = String(id);
+                  const staleInfo = preferGraphStaleInfo(
+                    deriveLocalStaleInfo(segItem),
+                    checkSegmentStale(
+                      segmentId,
+                      buildSegmentInputs({
+                        segment: segItem,
+                        processedSegment: processedById.byId.get(segmentId),
+                        meta:
+                          processedById.metaById.get(segmentId) ??
+                          form.getFieldValue([
+                            "tabs",
+                            index,
+                            "manuscript",
+                            "meta",
+                          ]) ??
+                          manuscript.meta,
+                        defaultVoice: config?.people?.default?.voice,
+                        stylePreset: config?.player?.stylePreset,
+                      })
+                    )
+                  );
 
                   return (
                     <Segment
@@ -113,7 +170,7 @@ export const SegmentList: FC<Props> = ({ index }) => {
                       id={id}
                       manuscriptIndex={index}
                       position={position}
-                      staleInfo={deriveLocalStaleInfo(segItem)}
+                      staleInfo={staleInfo}
                       onDuplicate={() => handleDuplicate(position)}
                       onAdd={() => handleAdd(position)}
                       onRemove={() => remove(position)}

@@ -1,19 +1,27 @@
 /**
  * AI News Studio — Cockpit (Milestone 2 Part C, item 1a).
  *
- * Feuille pure, zéro import : contrat de fraîcheur des segments, dérivation
- * locale de secours, éléments de la pellicule de contrôle et géométrie des
- * guides de cadrage. Aucune dépendance d'exécution (ni `@/types`, ni zod,
- * ni `motionConfig`) pour rester testable hors navigateur avec `tsx`.
+ * Feuille pure : contrat de fraîcheur des segments, dérivation locale de
+ * secours, adaptation du graphe de dépendances, éléments de la pellicule
+ * de contrôle et géométrie des guides de cadrage. Zéro import d'exécution
+ * (ni `@/types`, ni zod, ni `motionConfig`) pour rester testable hors
+ * navigateur avec `tsx` ; un seul import de *types* depuis
+ * `./staleGraph` (effacé à la compilation), qui lie à la compilation
+ * le contrat de l'UI à celui du graphe.
  *
  * ## Contrat de fraîcheur (`StaleInfo`)
  *
- * Défini ici, il sera rempli par la piste « graphe de dépendances » quand
- * elle atterrira : la piste graphe compare l'empreinte des entrées d'un
- * segment (texte, média, voix) au moment du rendu (`renderedAt`) avec
- * l'empreinte actuelle (`inputsChangedAt`) et émet un `StaleInfo` par
- * segment. L'interface consommée par l'UI (`CockpitStaleBadge`,
- * `CockpitFilmstrip`) ne change pas : seul le producteur change.
+ * Défini ici, il est rempli par la piste « graphe de dépendances »
+ * (`src/lib/staleGraph.ts`) quand elle a enregistré un rendu pour le
+ * segment, sinon par la dérivation locale ci-dessous. Le graphe compare
+ * l'empreinte des entrées d'un segment (texte, sources, média, voix,
+ * format) au moment du rendu (`renderedAt`) avec l'empreinte actuelle
+ * (`inputsChangedAt`) et émet un `StaleInfo` par segment — avec un
+ * vocabulaire et des horodatages différents de ceux de l'UI, d'où
+ * l'adaptateur `staleInfoFromGraph` (noms `script` → `text`,
+ * `sources` / `preset` ajoutés, ms → ISO). L'interface consommée par
+ * l'UI (`CockpitStaleBadge`, `CockpitFilmstrip`) ne change pas : seul
+ * le producteur change (`preferGraphStaleInfo`).
  *
  * En attendant le graphe, `deriveLocalStaleInfo` approxime la fraîcheur
  * avec ce que le code sait déjà faire : `invalidateSegmentAudioDuration`
@@ -50,14 +58,30 @@
  * via `getSafeZoneRect` (déjà utilisé par `PreviewOutput`).
  */
 
-/** Nature d'une entrée dont la modification rend un segment obsolète. */
-export type StaleInputKind = "text" | "media" | "voice";
+/** Noms d'entrées du graphe (producteur) — voir `staleGraph.ts`. */
+import type {
+  SegmentInputs,
+  StaleInfo as GraphStaleInfo,
+  StaleInputName,
+} from "./staleGraph";
+
+/**
+ * Nature d'une entrée dont la modification rend un segment obsolète
+ * (vocabulaire de l'UI). Le graphe nomme les mêmes entrées
+ * `script` / `sources` / `media` / `voice` / `preset` ; la traduction
+ * est `staleInfoFromGraph` (ci-dessous). `sources` et `preset` n'ont
+ * pas d'équivalent dans la dérivation locale (qui ne voit que le texte)
+ * : elles n'apparaissent que via le graphe.
+ */
+export type StaleInputKind = "text" | "media" | "voice" | "sources" | "preset";
 
 /** Libellés français des natures d'entrée (affichage uniquement). */
 export const STALE_INPUT_LABELS: Record<StaleInputKind, string> = {
   text: "Texte",
   media: "Média",
   voice: "Voix",
+  sources: "Sources",
+  preset: "Format",
 };
 
 /**
@@ -110,7 +134,9 @@ export interface CockpitAudioAlignment {
 export interface CockpitSegmentInput {
   id?: string | number;
   text?: string;
-  texts?: Array<{ text?: string }>;
+  texts?: Array<{ text?: string; displayText?: string }>;
+  mainMedia?: unknown;
+  images?: Array<unknown>;
   audioDuration?: number;
   audioAlignment?: CockpitAudioAlignment | null;
   wordTimings?: CockpitWordSpan[];
@@ -198,6 +224,129 @@ export function deriveLocalStaleInfo(segment: CockpitSegmentInput): StaleInfo {
     renderedAt: null,
     inputsChangedAt: null,
   };
+}
+
+/**
+ * Méta d'un manuscrit, telle qu'utilisée pour construire les entrées du
+ * graphe (`SegmentInputs`) : sources éditoriales, voix et format.
+ * La méta du manuscrit *traité* est préférée quand elle est disponible
+ * (c'est celle que l'enregistreur d'export a vue) ; sinon la méta brute
+ * de l'onglet — le traitement ne réécrit ni `sources` ni
+ * `editorialFormat`, et `voice` n'y diffère que via la résolution
+ * `tab.voice ?? meta.voice ?? voix par défaut` de `fetchData`
+ * (`PreviewOutput`).
+ */
+export interface CockpitSegmentMeta {
+  sources?: unknown;
+  voice?: string | null;
+  editorialFormat?: string | null;
+}
+
+/**
+ * Contexte de construction des entrées d'un segment pour le graphe.
+ * `segment` est le segment brut (formulaire / onglet) ;
+ * `processedSegment` est le segment traité (`processManuscriptLocally`),
+ * prioritaire pour le script : c'est celui que l'enregistreur d'export
+ * a enregistré, et le traitement réécrit `texts` (une seule entrée,
+ * `displayText` issu de `parsePronunciationText`). `defaultVoice` est
+ * la voix par défaut de la configuration (`config.people.default.voice`)
+ * — la même valeur que `ExportOptions.defaultVoice` à l'export ;
+ * `stylePreset` est le preset du lecteur (`config.player.stylePreset`)
+ * — la même valeur que `session.playerConfig.stylePreset` à l'export.
+ */
+export interface CockpitGraphInputsContext {
+  segment: CockpitSegmentInput;
+  processedSegment?: CockpitSegmentInput;
+  meta?: CockpitSegmentMeta | null;
+  defaultVoice?: string | null;
+  stylePreset?: string | null;
+}
+
+/**
+ * Construit les entrées courantes d'un segment pour le graphe de
+ * dépendances, champ pour champ comme `collectBatchSegmentInputs`
+ * (`src/services/videoExportRecorder.ts`) : la comparaison du graphe
+ * (`checkSegmentStale`) ne vaut que si les deux côtés décrivent les
+ * mêmes valeurs. En particulier, la voix ne reprend PAS `tab.voice`
+ * directement : l'enregistreur utilise `defaultVoice ?? meta.voice`,
+ * et c'est cette expression qui est reproduite ici (la voix propre à
+ * chaque story est déjà fondue dans `meta.voice` du manuscrit traité
+ * par `fetchData`). L'identifiant est celui du segment brut (même
+ * repli « inconnu » que `deriveLocalStaleInfo`) : si le segment brut
+ * n'a pas d'`id`, le graphe ne trouvera pas l'enregistrement — on
+ * retombe alors sur la dérivation locale, jamais sur un faux « périmé ».
+ */
+export function buildSegmentInputs(
+  context: CockpitGraphInputsContext
+): SegmentInputs {
+  const scriptSource = context.processedSegment ?? context.segment;
+  const spokenParts = [scriptSource.text ?? ""];
+  for (const line of scriptSource.texts ?? []) {
+    spokenParts.push(line.displayText || line.text || "");
+  }
+  const meta = context.meta ?? null;
+  // Média : le traitement ne réécrit pas le média (`mainMedia` vaut
+  // `mainMedia ?? images[0]`, `images` est reconstruit autour) — le
+  // segment brut donne donc la même valeur que le segment traité, avec
+  // moins de dépendance à la présence du traité.
+  return {
+    segmentId: String(context.segment.id ?? "inconnu"),
+    script: spokenParts.join("\n"),
+    sources: meta?.sources ?? [],
+    media: context.segment.mainMedia ?? context.segment.images?.[0] ?? null,
+    voice: context.defaultVoice ?? meta?.voice ?? "",
+    preset: context.stylePreset ?? meta?.editorialFormat ?? "",
+  };
+}
+
+/** Traduction des noms d'entrées du graphe vers le vocabulaire de l'UI. */
+const GRAPH_TO_UI_INPUT: Record<StaleInputName, StaleInputKind> = {
+  script: "text",
+  sources: "sources",
+  media: "media",
+  voice: "voice",
+  preset: "preset",
+};
+
+/** Horodatage (ms, époque) → date ISO ; `null` (ou invalide) reste `null`. */
+function graphTimestampToIso(ms: number | null): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+/**
+ * Adapte un `StaleInfo` du graphe (`src/lib/staleGraph.ts`, horodatages
+ * en ms, noms d'entrées `script` / `sources` / `media` / `voice` /
+ * `preset`) vers le contrat consommé par l'UI (dates ISO, noms
+ * `text` / `sources` / `media` / `voice` / `preset`). Fonction pure.
+ * L'ordre des entrées est celui du graphe (script, sources, media,
+ * voice, preset), simplement traduit.
+ */
+export function staleInfoFromGraph(graphInfo: GraphStaleInfo): StaleInfo {
+  return {
+    segmentId: graphInfo.segmentId,
+    stale: graphInfo.stale,
+    staleInputs: graphInfo.staleInputs.map((name) => GRAPH_TO_UI_INPUT[name]),
+    renderedAt: graphTimestampToIso(graphInfo.renderedAt),
+    inputsChangedAt: graphTimestampToIso(graphInfo.inputsChangedAt),
+  };
+}
+
+/**
+ * Producteur préféré : le graphe quand il a enregistré un rendu pour le
+ * segment (`renderedAt` non `null`), sinon la dérivation locale de
+ * secours. Le graphe ne sait rien d'un segment jamais exporté dans
+ * cette session — le cockpit doit alors continuer de fonctionner avec
+ * la dérivation locale.
+ */
+export function preferGraphStaleInfo(
+  local: StaleInfo,
+  graphInfo: GraphStaleInfo | null | undefined
+): StaleInfo {
+  if (graphInfo && graphInfo.renderedAt !== null) {
+    return staleInfoFromGraph(graphInfo);
+  }
+  return local;
 }
 
 /** Statut d'un segment à partir de son `StaleInfo` (local ou graphe). */

@@ -26,7 +26,13 @@ import {
 } from "@/config/motionConfig";
 import CockpitSafeZoneOverlay from "./CockpitSafeZoneOverlay";
 import CockpitFilmstrip from "../CockpitFilmstrip";
-import { deriveLocalStaleInfo, type StaleInfo } from "@/lib/cockpitStale";
+import {
+  buildSegmentInputs,
+  deriveLocalStaleInfo,
+  preferGraphStaleInfo,
+  type StaleInfo,
+} from "@/lib/cockpitStale";
+import { checkSegmentStale } from "@/lib/staleGraph";
 
 
 interface Props {
@@ -219,17 +225,44 @@ export const PreviewOutput: React.FC<Props> = ({
   }, [fetchData]);
 
   // Fraîcheur des segments (contrat StaleInfo, src/lib/cockpitStale.ts) :
-  // dérivation locale de secours en attendant le graphe de dépendances.
+  // le graphe de dépendances (`src/lib/staleGraph.ts`) est le producteur
+  // préféré quand il a enregistré un rendu pour le segment ; sinon la
+  // dérivation locale de secours. Les entrées courantes sont construites
+  // exactement comme l'enregistreur d'export (`collectBatchSegmentInputs`,
+  // `src/services/videoExportRecorder.ts`) pour que la comparaison porte
+  // sur les mêmes valeurs ; le segment traité (quand il existe) est
+  // prioritaire pour le script, et sa méta pour la voix / le format.
   const staleById = useMemo<Record<string, StaleInfo>>(() => {
     const next: Record<string, StaleInfo> = {};
+    const processedById = new Map<string, ProcessedManuscript["segments"][number]>();
+    const processedMetaBySegmentId = new Map<string, ProcessedManuscript["meta"]>();
+    for (const manuscript of processedManuscripts ?? []) {
+      for (const segment of manuscript?.segments ?? []) {
+        const id = String(segment.id);
+        if (!processedById.has(id)) {
+          processedById.set(id, segment);
+          processedMetaBySegmentId.set(id, manuscript.meta);
+        }
+      }
+    }
     for (const tab of tabs) {
       for (const segment of tab?.manuscript?.segments ?? []) {
-        const info = deriveLocalStaleInfo(segment);
-        next[info.segmentId] = info;
+        const segmentId = String(segment.id);
+        const inputs = buildSegmentInputs({
+          segment,
+          processedSegment: processedById.get(segmentId),
+          meta: processedMetaBySegmentId.get(segmentId) ?? tab.manuscript.meta,
+          defaultVoice: config?.people?.default?.voice,
+          stylePreset: config?.player?.stylePreset,
+        });
+        next[segmentId] = preferGraphStaleInfo(
+          deriveLocalStaleInfo(segment),
+          checkSegmentStale(segmentId, inputs)
+        );
       }
     }
     return next;
-  }, [tabs]);
+  }, [tabs, processedManuscripts, config]);
 
   const handleSelectFilmstripSegment = useCallback((segmentId: string) => {
     document
