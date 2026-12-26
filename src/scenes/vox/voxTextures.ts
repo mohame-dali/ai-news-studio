@@ -2,6 +2,8 @@
  * AI News Studio — Deterministic Procedural Textures for Vox Explainers (Paper grain, halftone, grid, hatch)
  */
 
+import { createSeededRandom } from "@/lib/seededRandom";
+
 function drawVoxPaperBackgroundProcedural(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -176,11 +178,63 @@ function getCachedVoxPaperBackgroundCanvas(
   }
 }
 
+/**
+ * Grain de papier déterministe (pilote Milestone 2 Part B, item 3b).
+ *
+ * Le fond papier de Vox était déjà déterministe mais statique : aucun
+ * `Math.random()` ni `Date.now()` n'existe dans `src/scenes/vox/` ni dans
+ * les rendus de `src/scenes/` sur main 80509563 (vérifié par recherche) —
+ * il n'y avait donc rien à remplacer. Ce pilote AJOUTE un consommateur
+ * déterministe : positions, tailles et alphas des points de grain
+ * proviennent de `createSeededRandom(seed)` — même graine et mêmes
+ * dimensions donnent la même séquence de points, dans tous les processus.
+ * Le grain n'est jamais mis en cache : il est dessiné après le fond.
+ */
+export function drawSeededFilmGrain(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  seed: string,
+): void {
+  const safeW = Math.max(1, Math.round(width));
+  const safeH = Math.max(1, Math.round(height));
+  if (!seed) return;
+  const rng = createSeededRandom(seed);
+  const count = Math.max(
+    24,
+    Math.min(320, Math.round((safeW * safeH) / 12000)),
+  );
+  ctx.save();
+  for (let i = 0; i < count; i++) {
+    const x = Math.floor(rng.nextRange(0, safeW));
+    const y = Math.floor(rng.nextRange(0, safeH));
+    const alpha = rng.nextRange(0.02, 0.07);
+    const size = rng.pick([1, 1, 2]);
+    ctx.fillStyle = `rgba(0, 0, 0, ${alpha.toFixed(3)})`;
+    ctx.fillRect(x, y, size, size);
+  }
+  ctx.restore();
+}
+
+export interface VoxPaperBackgroundOptions {
+  /**
+   * Graine explicite du grain de papier (par ex. identifiant de segment).
+   * Absente : aucun grain n'est dessiné et les images sont identiques à
+   * avant ce changement. Présente : un grain déterministe est dessiné
+   * APRÈS le fond (jamais dans le cache partagé, dont la clé ne contient
+   * pas la graine) — même graine + mêmes dimensions = mêmes pixels.
+   * Activer le grain sur un site d'appel : passer
+   * `{ grainSeed: segmentId }` en 5e argument de drawVoxPaperBackground.
+   */
+  grainSeed?: string;
+}
+
 export function drawVoxPaperBackground(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  presetId: string
+  presetId: string,
+  options?: VoxPaperBackgroundOptions
 ): void {
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
@@ -189,9 +243,13 @@ export function drawVoxPaperBackground(
     ctx.save();
     ctx.drawImage(cached, 0, 0, safeW, safeH);
     ctx.restore();
-    return;
+  } else {
+    drawVoxPaperBackgroundProcedural(ctx, safeW, safeH, presetId);
   }
-  drawVoxPaperBackgroundProcedural(ctx, safeW, safeH, presetId);
+  // Grain déterministe en option, hors cache : voir drawSeededFilmGrain.
+  if (options?.grainSeed) {
+    drawSeededFilmGrain(ctx, safeW, safeH, options.grainSeed);
+  }
 }
 
 export function drawHalftoneAccentBanner(
