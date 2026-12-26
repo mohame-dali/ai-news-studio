@@ -592,3 +592,103 @@ Parent : `b82fc58f`. Poussés et vérifiés live :
 | Suppressions T6 (re-vérification coordinateur sur miroir 367 fichiers) | VERIFIED | 4 fichiers : références nulles hors d'eux-mêmes ; 0 référence dans les nouveaux fichiers Part C |
 | Suite complète `src/lib/*.test.ts` | PENDING LOCAL VERIFICATION | Non terminée hors-ligne (blocage `topicTracker.test.ts`) — relancer sur Windows |
 | `npx tsc --noEmit`, `oxlint`, `npm run build`, `npm install`, `qa-export.mjs` FFmpeg 8.1.1, smoke cockpit navigateur, double-téléchargement 2a | PENDING LOCAL VERIFICATION | Windows uniquement (`D:\AI-News-Studio\videofy_minimal`, Node v25.4.0) |
+
+## Milestone 2 Part D — erreurs TypeScript + suivis ouverts (2026-12-26)
+
+Parent : `7d5a5e62`. 9 commits, poussés un par un et vérifiés live par le
+coordinateur (diff d'un hunk par fichier, fins de ligne préservées) :
+`ad2ad080` (piperTts), `0727914a` (scrapingHandler), `62f704a9`
+(DownloadModal), `2caae0c0` (renderFrameAtTime), `00b40582`
+(aiActDisclosure), `aa59bb51` (prosodyShaper), `73ae14f6` (topicTracker),
+`9ecb38b5` (circuit Kokoro + test 12), `54636916` (`preventOrphan`
+idempotent + 4 tests), puis ce fichier. Les 8 erreurs signalées par
+l'utilisateur (`tsc --noEmit` / `npm run build` sur Windows) ont été
+re-vérifiées à leur emplacement live avant chaque correctif — les numéros
+de ligne du signalement avaient bougé depuis le HEAD de l'utilisateur.
+
+### Les 8 erreurs TypeScript — emplacement live + correctif
+
+| Erreur | Emplacement live | Cause réelle | Correctif (SHA) |
+|---|---|---|---|
+| TS2345 `PiperTtsError` | `piperTts.ts:516` (live :513–517) | Arguments inversés : `(message, 'PIPER_PROCESS_FAILED')` alors que le constructeur est `(code, message, statusCode = 503)` (:27–37). Les 24 autres sites d'appel ont le bon ordre. | Inversion des deux arguments (`ad2ad080`) |
+| TS2741 `worldNewsQuotaState` | `scrapingHandler.ts:2018` (live :2020–2026) | Le littéral de réinitialisation dans `resetNewsDiscoveryCachesForTesting()` omet `exhaustedAt: number \| null` (type :742–749) — seul littéral incomplet. Effet réel en plus du type : un reset laissait un `exhaustedAt` périmé, faussant le contrôle de cooldown. | Ajout `exhaustedAt: null,` (`0727914a`) |
+| TS2339 `fact.date` | `DownloadModal.tsx:419` (live :419) | `ExtractedFact` (`z.infer`, `ollamaClient.ts:703–715`) n'a que `fact/who/where/when/number` — pas de `date`. | Suppression de `|| fact.date` (`62f704a9`). Sans changement de comportement : `resolveTikTokMetadataFacts` replie déjà tout `item.date` persisté dans `when`. |
+| TS7006 `segment` | `aiActDisclosure.ts:53` (live :53) | L'union `|| []` casse le typage contextuel du `.some()` : `segment` perd son type inféré. | Annotation `(segment: ProcessedManuscript["segments"][number])` (`00b40582`) |
+| TS7006 `d` | `prosodyShaper.ts:157` (live :157) | Le callback de `replace(RegExp)` type ses paramètres après le premier en `...args: any[]`, donc `decPart` est `any` et `.map((d) => …)` ne type pas `d`. | Annotation `(d: string)` (`aa59bb51`) |
+| TS2339 `episodeNumber` | `topicTracker.ts:426,428` | Cause **différente de l'hypothèse** : le narrowing fonctionne ; c'est le type déclaré (`Partial<TrackerItem>`, `episodeNumber?: number`) qui rend la branche chaîne morte (`never`). La branche est un comportement voulu (lignes importées JSON/CSV portant `"3"`), pas du code mort. | Élargissement du type d'entrée : `Omit<Partial<TrackerItem>, "episodeNumber"> & { title: string; episodeNumber?: number \| string }` — `Omit` nécessaire, sinon l'intersection se réduit à `number` (`73ae14f6`). Corps inchangé. |
+| TS2552 `resolveVoxGraphicProgress` | `renderFrameAtTime.ts:1076` (live :1076) | Hypothèse **corrigée** : la fonction **existe** et est exportée (`voxTokens.ts:129–139`, signature identique à l'appel) — seul l'import manquait. Aucune implémentation créée (pas de doublon). | Ajout à l'import `voxTokens` existant, en position alphabétique (`2caae0c0`) |
+
+Note de méthode : la recherche de code GitHub retourne 0 résultat pour ce
+dépôt même pour des identifiants prouvés existants par lecture directe
+(`resolveVoxGraphicProgress`, `batchId`, `hookVariants`) — index vide ou
+périmé. L'existence a été établie par lecture directe du fichier, pas par
+la recherche.
+
+### Circuit Kokoro — ordonnancement causal (`9ecb38b5`)
+
+Même défaut que le circuit Edge (Part B, `135746fe`), même forme de
+correctif : `lastFailureSeq` + `kokoroAttemptSeq` dans l'état du circuit ;
+`recordKokoroSuccess(now, attemptSeq)` ignore un succès en vol si le
+circuit est ouvert ou si `attemptSeq <= lastFailureSeq` ; `recordKokoroFailure`
+enregistre la séquence ; les 4 sites d'appel passent `nowFn(), attemptSeq`.
+Applicable confirmé : la branche HTTP de `synthesizeWithKokoro` n'est pas
+sérialisée par mutex (seule la branche Python l'est), donc un succès Kokoro
+lent en vol pouvait remettre le compteur à zéro. Test 12 ajouté
+(`ttsCircuitBreakerFallback.test.ts`), miroir du test 11 Edge : contrôle
+négatif — le test 12 échoue sur le handler non patché (compteur 0 au lieu
+de 1). Vérification par la piste : 12/12 pass (tsc 7.1.2 + tsx, Node 24,
+hors-ligne).
+
+### `preventOrphan` idempotent (`54636916`)
+
+Garde ajoutée : si le dernier mot contient déjà U+00A0 (application
+précédente, ou espacement français déjà présent — « Titre : », « 12 300 »),
+la fonction renvoie les mots renormalisés sans recoller — sinon chaque
+application mangeait un espace de plus vers la gauche
+(« Le grand voyage » → « Le grand\u00A0voyage » → « Le\u00A0grand\u00A0voyage »).
+Alternative rejetée : découper sur U+00A0 corrompt l'espacement français
+(« Titre\u00A0: » → « Titre : »). 4 tests d'idempotence ajoutés (dont texte
+déjà espacé U+202F/U+00A0 et dernier mot contenant déjà U+00A0).
+Vérification par la piste : 29/29 pass (25 de base + 4 nouveaux).
+
+### Suivis ouverts après Part C — statut vérifié live sur `main` @ `7d5a5e62` (Part D)
+
+Vérification lecture seule (28 fichiers lus live) : les cinq suivis sont
+**tous encore ouverts**. Un seul côté serveur existe déjà (reprise de lots).
+
+| Suivi | Statut | Preuve (live `7d5a5e62`) |
+|---|---|---|
+| Typographie des sous-titres (U+202F/U+00A0 + anti-veuve) | Ouvert — moteur prêt, câblage absent | `frenchTypography.ts:41` (`applyFrenchSpacing`) n'a qu'un seul appelant production, la couverture (`coverFrame.ts:31`, `:120`, `:124`, `:289`). Zéro occurrence dans `kineticTypography.ts`, `renderFrameAtTime.ts`, `wordHighlight.ts`, `captionTextProcessor.ts`, `subtitleSidecar.ts`, `captionChunker.ts`. Prérequis en place (`wrapCanvasLines` découpe sur U+0020 uniquement, `kineticTypography.ts:73-83`). |
+| Reprise client des lots (`batchId` persisté, `resumeBatchId`, `missingIndices`) | Ouvert côté client — serveur prêt | Serveur complet : `batchQueue.ts:548` `resumeJob`, `transcodeHandler.ts:1978` `restoreBatchSessionFromJournal`, `:2106` `resumeBatchId?`, `:2344-2351` réponse `{ batchId, resumed, receivedIndices, missingIndices }`. Client : `batchId` en `useRef` mémoire seule (`DownloadModal.tsx:211`, `:1086-1087`, `:1427-1428`), zéro `localStorage` / `sessionStorage`, zéro `resumeBatchId` / `missingIndices` envoyé ou lu. |
+| `onScreenHook` adaptateur beats → segments | Ouvert — rendu prêt, persistance absente | Les beats portent `onScreenHook` (`pass2BroadcastScript.ts:16`, `:98` ; `schemas.ts:39`). `resolveHookTitleText` le lit en priorité 1 (`voxTokens.ts:109-122`) et la carte P1 est branchée (`renderFrameAtTime.ts:2295`, `:2891`). Mais `segmentSchema` n'a pas de champ `onScreenHook` (`types/index.ts:1440-1487` ; seul `hookVariants` y figure, `:1473`) et aucun code lu n'écrit `hookVariants`. L'adaptateur beats → segments lui-même n'a été localisé dans aucun fichier lu — à identifier avant d'écrire le correctif. |
+| Expéditeur `audioCueEvents` côté éditeur | Ouvert — serveur prêt, envoi absent | Types et filtres prêts (`audioCues.ts:97`, `:134`, `:155`, `:183`) ; serveur consommateur complet (`transcodeHandler.ts:1036-1076`, `:550`, `:618`). Zéro occurrence de `audioCueEvents` dans tout le code client lu. `ExportAudioMixMetadata` (`videoExportRecorder.ts:207-212`) ne prévoit pas le champ, alors que les repères de transition voisins sont bien envoyés (`:1303`, `:1705-1715`). |
+| Flux `chartData` P4 (barres / frise structurées) | Ouvert — rendu prêt, source absente | Les trois modèles sont dessinés (`voxChart.ts:566` barres, `:622` compteur, `:642` frise) mais l'adaptateur ne retourne que `kind: "counter"` (`:366-415`). Aucun champ `chartData` sur le segment ; `simple_chart` ne porte aucun nombre (`schemas.ts:30-36`) ; les nombres du ledger Pass 1 (`schemas.ts:13-17`) n'atteignent pas le rendu. Repli honnête confirmé : retour sur `keyStatCard` (P8), jamais de graphique inventé. |
+
+Prochaines étapes (une ligne par suivi, sans implémentation) :
+
+- **Typographie sous-titres :** dans `drawKineticSubtitles` (`kineticTypography.ts:105`), appliquer `applyFrenchSpacing` après `parsePronunciationText` (`:121`) et avant mesure/découpe, et passer les découpes `line.split(/\s+/u)` (`:278`, `:485`, `:692`, `:2016`) et `getSubtitleTokens` (`wordHighlight.ts:32`) sur U+0020 uniquement ; étendre ensuite `serializeSrt` / `serializeVtt` (`subtitleSidecar.ts:178` / `:197`).
+- **Reprise client des lots :** persister `batchId` (+ `totalBatches`, `expectedTotalDuration`, `isDraft`) en `localStorage` dès la réponse de démarrage (`DownloadModal.tsx:1086`, `:1427`), envoyer `resumeBatchId` au démarrage, et ne rendre / renvoyer que `missingIndices` — ce qui exige une entrée « indices à rendre » dans `renderPreparedBatchesSequentially` (`videoExportRecorder.ts`, qui ne connaît aujourd'hui aucun `batchId`).
+- **`onScreenHook` :** ajouter `onScreenHook: z.string().max(45).optional()` à `segmentSchema` (`types/index.ts:1473`), puis copier le `onScreenHook` du beat `HOOK` vers le premier segment et alimenter `hookVariants` depuis `script.hooks[].text` — dans l'adaptateur beats → segments, à localiser avant d'écrire le correctif (aucun fichier lu ne contient cette construction).
+- **`audioCueEvents` :** ajouter le champ à `ExportAudioMixMetadata` (`videoExportRecorder.ts:207-212`, avec rebasage par lot comme `batchTransitionCues` en `:1705-1707`), puis ajouter la saisie des événements dans l'éditeur (`EditVideo.tsx` ou panneau de segment). Côté serveur, rien à changer.
+- **`chartData` P4 :** étendre `pass2EvidenceBlockSchema` (`schemas.ts:30-36`) et `BroadcastScriptResult` (`pass2BroadcastScript.ts:27-33`) avec un `chartData` structuré optionnel (barres / points datés, chacun lié à un `claimId`, source et date obligatoires), le persister sur le segment, et l'accepter dans `VoxChartDirectorCueInput` (`voxChart.ts:341-349`) via `resolveVerifiedChartData` (`:166`). Le rendu n'a pas besoin de changer.
+
+### Vérification Part D (hors-ligne, Node 24, tsc 7.1.2 + tsx)
+
+| Commande | Verdict | Sortie observée |
+|---|---|---|
+| `ttsCircuitBreakerFallback.test.ts` (piste, copies patchées) | VERIFIED (piste) | 12/12 pass, dont test 12 (Kokoro) ; contrôle négatif : test 12 échoue sur le handler non patché |
+| `frenchTypography.test.ts` (piste, copies patchées) | VERIFIED (piste) | 29/29 pass (25 de base + 4 idempotence) |
+| `oxlint` sur les 7 fichiers touchés (piste) | VERIFIED (piste) | 0 avertissement / erreur |
+| `tsc` sur les fermetures de handlers touchés (piste) | VERIFIED (piste) | 0 erreur ; seule erreur restante vue : `piperTts.ts:516` TS2345, autre item Part D, corrigé ensuite en `ad2ad080` |
+| `npx tsc --noEmit` repo entier, hors-ligne | **NOT RUN — bloqué** | Le contenu du dépôt a échoué à un contrôle de risque d'exécution (scripts npm / hooks lefthook exécutables) : miroir non construit, `npm install` / `tsc` / `oxlint` / tests / `build` non exécutés hors-ligne sans feu vert explicite de l'utilisateur en mots simples (voir `~/workspace/agents/m2d/verify/BASELINE.md` §1). La liste complète des erreurs au-delà des 8 signalées est donc inconnue hors-ligne. |
+| `npm run lint:oxlint` repo entier, hors-ligne | **NOT RUN — bloqué** | Même blocage (voir ci-dessus) |
+| `npm run build`, hors-ligne | **NOT ATTEMPTED** | Même blocage ; exige de toute façon miroir complet + `node_modules` |
+| Suites ciblées `tsx --test` (piper, p39, p41, p42, p43, openverseClient, batchQueue, exportQaGate, segmentCache, staleGraph, cockpitStaleGraph, ttsNormalizerWiring), hors-ligne | **NOT RUN — bloqué** | Même blocage ; fichiers de test confirmés présents à `7d5a5e62` (liste en BASELINE.md §4) |
+| `npx tsc --noEmit`, `npm run lint:oxlint`, `npm run build`, suites ciblées, `qa-export.mjs` FFmpeg 8.1.1 | PENDING LOCAL VERIFICATION | Windows uniquement (`D:\AI-News-Studio\videofy_minimal`, Node v25.4.0) — c'est la seule confirmation complète des 8 correctifs |
+
+Question en mots simples à poser à jacobe avant toute vérification hors-ligne
+du dépôt (voir BASELINE.md §1) : le dépôt contient du code qui s'exécute à
+l'installation / au build (scripts npm, hooks lefthook) ; la vérification
+hors-ligne exige de le copier dans un dossier sandbox puis d'exécuter
+`npm install`, `tsc`, `oxlint`, les suites de tests et le build — faut-il
+aller de l'avant ?
