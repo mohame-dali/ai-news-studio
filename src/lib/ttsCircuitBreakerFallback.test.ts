@@ -611,4 +611,78 @@ describe("Edge TTS Circuit Breaker, Concurrency Limiter & Automatic Kokoro-82M F
       console.warn = origWarn;
     }
   });
+
+  it("11. A stale in-flight success must NOT reset the failure counter before the circuit opens", async () => {
+    let now = 11_000_000;
+    let releaseSlow: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const timeoutErr = () =>
+      Object.assign(new Error("connection timed out"), { name: "TimeoutError", code: "ETIMEDOUT" });
+
+    // A : succès lent entré AVANT le premier échec (slot 1).
+    const slowSuccess = executeEdgeTtsWithCircuitBreaker(
+      "Succès lent en vol.",
+      "fr-FR-RemyMultilingualNeural",
+      async () => {
+        await gate;
+        return makeEdgeOk();
+      },
+      { nowFn: () => now }
+    );
+    // B : timeout immédiat (slot 2) -> failures=1/2, circuit fermé.
+    await assert.rejects(
+      () =>
+        executeEdgeTtsWithCircuitBreaker(
+          "Timeout B.",
+          "fr-FR-RemyMultilingualNeural",
+          async () => {
+            throw timeoutErr();
+          },
+          { nowFn: () => now }
+        ),
+      /timed out/i
+    );
+    assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 1);
+    assert.equal(isEdgeTtsCircuitOpen(now), false);
+
+    // Le succès lent atterrit maintenant : il a démarré avant l'échec,
+    // donc il ne doit PAS remettre le compteur à zéro.
+    releaseSlow!();
+    const recovered = await slowSuccess;
+    assert.equal(recovered.providerUsed, "msedge-tts");
+    assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 1);
+    assert.equal(isEdgeTtsCircuitOpen(now), false);
+
+    // Un timeout de plus est donc le 2e échec consécutif -> circuit ouvert.
+    await assert.rejects(
+      () =>
+        executeEdgeTtsWithCircuitBreaker(
+          "Timeout C.",
+          "fr-FR-RemyMultilingualNeural",
+          async () => {
+            throw timeoutErr();
+          },
+          { nowFn: () => now }
+        ),
+      /timed out/i
+    );
+    assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 2);
+    assert.equal(isEdgeTtsCircuitOpen(now), true);
+
+    // Après expiration du cooldown, un succès FRAIS (démarré après
+    // l'échec) doit de nouveau réinitialiser le compteur.
+    now += EDGE_TTS_COOLDOWN_MS + 1_000;
+    assert.equal(isEdgeTtsCircuitOpen(now), false);
+    const fresh = await executeEdgeTtsWithCircuitBreaker(
+      "Succès frais après cooldown.",
+      "fr-FR-RemyMultilingualNeural",
+      async () => makeEdgeOk(),
+      { nowFn: () => now }
+    );
+    assert.equal(fresh.providerUsed, "msedge-tts");
+    assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 0);
+    assert.equal(isEdgeTtsCircuitOpen(now), false);
+  });
 });

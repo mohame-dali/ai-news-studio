@@ -500,12 +500,14 @@ export const KOKORO_WORKER_STDOUT_MAX_CHARS = 1024 * 1024;
 const edgeCircuitState: {
   openUntil: number;
   consecutiveFailures: number;
+  lastFailureSeq: number;
   lastErrorKind: EdgeTtsErrorKind | null;
   lastErrorReason: string | null;
   warnedOpen: boolean;
 } = {
   openUntil: 0,
   consecutiveFailures: 0,
+  lastFailureSeq: 0,
   lastErrorKind: null,
   lastErrorReason: null,
   warnedOpen: false,
@@ -527,6 +529,7 @@ const kokoroCircuitState: {
 
 let edgeActiveConnections = 0;
 const edgeWaitQueue: Array<() => void> = [];
+let edgeAttemptSeq = 0;
 
 let kokoroActiveCount = 0;
 let kokoroMaxObservedActive = 0;
@@ -577,6 +580,8 @@ export function resetTtsCacheForTesting(): void {
 export function resetEdgeTtsCircuitForTesting(): void {
   edgeCircuitState.openUntil = 0;
   edgeCircuitState.consecutiveFailures = 0;
+  edgeCircuitState.lastFailureSeq = 0;
+  edgeAttemptSeq = 0;
   edgeCircuitState.lastErrorKind = null;
   edgeCircuitState.lastErrorReason = null;
   edgeCircuitState.warnedOpen = false;
@@ -907,11 +912,19 @@ function openEdgeTtsCircuit(kind: EdgeTtsErrorKind, reason: string, now = Date.n
   }
 }
 
-function recordEdgeTtsSuccess(now = Date.now()): void {
+function recordEdgeTtsSuccess(now = Date.now(), attemptSeq = Number.POSITIVE_INFINITY): void {
   // Un succès en vol, entré avant l'ouverture du circuit, ne doit pas
   // refermer un circuit déjà ouvert : seule l'expiration du cooldown
   // (60 s) ou un succès après sa fermeture réinitialise le compteur.
   if (now < edgeCircuitState.openUntil) {
+    return;
+  }
+  // Un succès dont la tentative a démarré avant le dernier échec ne prouve
+  // pas la santé actuelle du service : il ne doit pas effacer la série
+  // d'échecs en cours, sinon des délais répétés n'ouvrent jamais le circuit
+  // sous charge concurrente. Le numéro de séquence (et non l'horloge, figée
+  // dans les tests) ordonne les tentatives de façon causale.
+  if (attemptSeq <= edgeCircuitState.lastFailureSeq) {
     return;
   }
   edgeCircuitState.openUntil = 0;
@@ -924,9 +937,11 @@ function recordEdgeTtsSuccess(now = Date.now()): void {
 function recordEdgeTtsFailure(
   kind: EdgeTtsErrorKind,
   reason: string,
-  now = Date.now()
+  now = Date.now(),
+  attemptSeq = 0
 ): { openedCircuit: boolean } {
   edgeCircuitState.consecutiveFailures += 1;
+  edgeCircuitState.lastFailureSeq = Math.max(edgeCircuitState.lastFailureSeq, attemptSeq);
   edgeCircuitState.lastErrorKind = kind;
   edgeCircuitState.lastErrorReason = reason;
 
@@ -1051,6 +1066,7 @@ export async function executeEdgeTtsWithCircuitBreaker(
 
     let attempt = 0;
     while (true) {
+      const attemptSeq = ++edgeAttemptSeq;
       let cleanupFn: (() => void) | null = null;
       const runCleanup = () => {
         if (!cleanupFn) return;
@@ -1073,14 +1089,14 @@ export async function executeEdgeTtsWithCircuitBreaker(
           synthesisTimeoutMs,
           runCleanup
         );
-        recordEdgeTtsSuccess(nowFn());
+        recordEdgeTtsSuccess(nowFn(), attemptSeq);
         return res;
       } catch (err) {
         runCleanup();
         const kind = classifyEdgeTtsError(err);
         const stage = classifyEdgeTtsFailureStage(err);
         const reason = sanitizeLocalServiceError(err, []);
-        const { openedCircuit } = recordEdgeTtsFailure(kind, `[${stage}] ${reason}`, nowFn());
+        const { openedCircuit } = recordEdgeTtsFailure(kind, `[${stage}] ${reason}`, nowFn(), attemptSeq);
         const failures = getEdgeTtsCircuitStatus(nowFn()).consecutiveFailures;
         console.warn(
           `[TTS Handler] Edge TTS échec (stage=${stage}, kind=${kind}, timeoutMs=${timeoutMs}, synthesisTimeoutMs=${synthesisTimeoutMs}, failures=${failures}/${EDGE_TTS_FAILURE_THRESHOLD}${openedCircuit ? ', circuit=OPEN' : ''}): ${reason}`
@@ -2392,6 +2408,9 @@ async function synthesizeWithEdgeTts(
   await Promise.all([
     new Promise<void>((resolve, reject) => {
       resStream.audioStream.on('end', () => resolve());
+      // 'close' : destroy() sur timeout n'émet ni 'end' ni 'error' ; sans
+      // lui la promesse en vol ne se résout jamais après le nettoyage.
+      resStream.audioStream.on('close', () => resolve());
       resStream.audioStream.on('error', reject);
     }),
     resStream.metadataStream
