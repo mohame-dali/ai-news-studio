@@ -154,7 +154,7 @@ export function normalizeFrenchText(raw: string): string {
     if (decPart) {
       const decimalWords = decPart
         .split("")
-        .map((d) => FRENCH_UNITS[Number.parseInt(d, 10)])
+        .map((d: string) => FRENCH_UNITS[Number.parseInt(d, 10)])
         .join(" ");
       words = `${words} virgule ${decimalWords}`;
     }
