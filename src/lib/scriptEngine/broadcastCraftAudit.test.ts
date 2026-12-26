@@ -207,3 +207,92 @@ describe("P10 — re-accroche (EXPLICATION_150S, 30 s)", () => {
     assert.equal(withoutRoles.directing.maxHookGapSec, undefined);
   });
 });
+
+describe("Audio QC — mesures loudnorm de l'export (qa-export)", () => {
+  const audioQcDirectives = (report: ReturnType<typeof auditBroadcastCraft>) =>
+    report.directives.filter((d) => d.message.includes("LUFS") || d.message.includes("dBTP"));
+
+  it("n'émet aucune consigne audio quand audioQc est absent", () => {
+    const report = auditBroadcastCraft({ spokenSlots: SLOTS });
+    assert.equal(audioQcDirectives(report).length, 0);
+  });
+
+  it("n'émet rien à −14,0 LUFS (cible exacte)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { integratedLufs: -14 },
+    });
+    assert.equal(audioQcDirectives(report).length, 0);
+  });
+
+  it("signale un niveau trop fort (−12,5 LUFS)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { integratedLufs: -12.5 },
+    });
+    const found = audioQcDirectives(report);
+    assert.equal(found.length, 1);
+    assert.equal(found[0].category, "realisation");
+    assert.equal(found[0].severity, "warning");
+    assert.ok(found[0].message.includes("-12.5"), "valeur mesurée absente du message");
+    assert.ok(found[0].message.includes("−14 LUFS"), "cible absente du message");
+  });
+
+  it("signale un niveau trop faible (−16,0 LUFS)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { integratedLufs: -16 },
+    });
+    const found = audioQcDirectives(report);
+    assert.equal(found.length, 1);
+    assert.ok(found[0].message.includes("-16"), "valeur mesurée absente du message");
+  });
+
+  it("signale une crête vraie au-dessus du plafond (−0,5 dBTP)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { truePeakDbtp: -0.5 },
+    });
+    const found = audioQcDirectives(report);
+    assert.equal(found.length, 1);
+    assert.equal(found[0].category, "realisation");
+    assert.equal(found[0].severity, "warning");
+    assert.ok(found[0].message.includes("-0.5"), "valeur mesurée absente du message");
+    assert.ok(found[0].message.includes("−1 dBTP"), "plafond absent du message");
+  });
+
+  it("n'émet rien à −1,0 dBTP (plafond exact, ≤ −1 accepté)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { truePeakDbtp: -1 },
+    });
+    assert.equal(audioQcDirectives(report).length, 0);
+  });
+
+  it("émet deux consignes quand niveau et crête sont hors cible", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { integratedLufs: -12.5, truePeakDbtp: -0.5 },
+    });
+    const found = audioQcDirectives(report);
+    assert.equal(found.length, 2);
+    assert.ok(found.some((d) => d.message.includes("LUFS")), "consigne LUFS absente");
+    assert.ok(found.some((d) => d.message.includes("dBTP")), "consigne dBTP absente");
+  });
+
+  it("ignore lra seul (accepté, sans consigne pour l'instant)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { lra: 8 },
+    });
+    assert.equal(audioQcDirectives(report).length, 0);
+  });
+
+  it("ignore un LUFS NaN (mesure indisponible, pas d'alerte)", () => {
+    const report = auditBroadcastCraft({
+      spokenSlots: SLOTS,
+      audioQc: { integratedLufs: NaN },
+    });
+    assert.equal(audioQcDirectives(report).length, 0);
+  });
+});

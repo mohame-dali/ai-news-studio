@@ -27,6 +27,12 @@ export const LAYOUT_VARIETY_MAX_SEC = 5.0;
 export const MAX_MEASURED_WPM = 150;
 export const MAX_MEASURED_WPS = 2.5;
 
+/** Audio QC (qa-export) — Cible de loudness de l'export : −14 LUFS ± 1. */
+export const AUDIO_QC_TARGET_LUFS = -14;
+export const AUDIO_QC_LUFS_TOLERANCE = 1;
+/** Audio QC (qa-export) — Plafond de crête vraie de l'export : −1 dBTP. */
+export const AUDIO_QC_MAX_TRUE_PEAK_DBTP = -1;
+
 export interface BroadcastVisualBeatInput {
   /** P8 — `visualType` Pass 2 (`visualCue.visualType`) du plan. */
   visualType?: string;
@@ -120,6 +126,19 @@ export interface AuditBroadcastCraftInput {
    * re-accroche (les formats courts n'en ont pas besoin).
    */
   rehookIntervalSec?: number;
+
+  /**
+   * Audio QC (`scripts/qa-export.mjs`) — Mesures loudnorm de l'export :
+   * niveau intégré (LUFS), crête vraie (dBTP) et plage dynamique (LRA).
+   * Absent : aucune vérification audio (l'audit reste purement script).
+   * `lra` est accepté mais ignoré pour l'instant ; un futur seuil pourra
+   * en faire un critère de contrôle.
+   */
+  audioQc?: {
+    integratedLufs?: number;
+    truePeakDbtp?: number;
+    lra?: number;
+  };
 }
 
 const WORD_REGEX = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
@@ -689,6 +708,38 @@ export function auditBroadcastCraft(input: AuditBroadcastCraftInput): BroadcastC
       severity: "warning",
       message: `Débit TTS trop rapide : ${rushedBeatsCount} plan${rushedBeatsCount > 1 ? "s" : ""} dépasse${rushedBeatsCount > 1 ? "nt" : ""} ${MAX_MEASURED_WPM} mots/min (max ${Math.round(maxMeasuredWpm)} mots/min${rushedBeatLabel ? `, plan « ${rushedBeatLabel} »` : ""}) : ralentissez la voix ou coupez le texte du plan.`,
     });
+  }
+
+  // Audio QC (qa-export) — Vérification loudnorm de l'export, non bloquante :
+  // un niveau hors cible ou une crête vraie trop haute se corrige au mixage,
+  // jamais en réécrivant le script. `lra` est accepté mais ignoré pour
+  // l'instant (un futur seuil pourra en faire un critère de contrôle).
+  // Champs absents ou NaN : silencieux (mesure indisponible, pas d'alerte).
+  const audioQc = input.audioQc;
+  if (audioQc) {
+    const { integratedLufs, truePeakDbtp } = audioQc;
+    if (
+      typeof integratedLufs === "number" &&
+      Number.isFinite(integratedLufs) &&
+      Math.abs(integratedLufs - AUDIO_QC_TARGET_LUFS) > AUDIO_QC_LUFS_TOLERANCE
+    ) {
+      directives.push({
+        category: "realisation",
+        severity: "warning",
+        message: `Niveau audio hors cible : ${integratedLufs} LUFS mesurés (cible −14 LUFS ± 1) : renormalisez l'export à −14 LUFS avant diffusion.`,
+      });
+    }
+    if (
+      typeof truePeakDbtp === "number" &&
+      Number.isFinite(truePeakDbtp) &&
+      truePeakDbtp > AUDIO_QC_MAX_TRUE_PEAK_DBTP
+    ) {
+      directives.push({
+        category: "realisation",
+        severity: "warning",
+        message: `Crête vraie trop haute : ${truePeakDbtp} dBTP mesurés (plafond −1 dBTP) : baissez le gain ou limitez l'export pour éviter l'écrêtage.`,
+      });
+    }
   }
 
   if (repeatedHookBeat) {
