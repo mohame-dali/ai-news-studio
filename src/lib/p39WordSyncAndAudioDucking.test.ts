@@ -479,18 +479,34 @@ describe("P3.9 Word-Level Caption Sync & Broadcast Audio Ducking", () => {
     );
 
     // Filtergraph builder: with music vs musicVolume = 0 degradation
+    // P6 : le room tone est activé par défaut et ajoute [room_tone] au mix.
+    // On l'épingle à false ici pour tester le graphe musique + 1 cue seul
+    // (narration + musique duckée + 1 cue = 3 entrées).
     const duckedGraph = buildBroadcastAudioFilterGraph({
       hasMusic: true,
       musicVolume: 0.35,
       expectedDuration: 8.0,
       transitionCueTimestampsSec: [4.0],
+      roomToneEnabled: false,
     });
+    // Comportement par défaut (P6) : le room tone ajoute une 4e entrée.
+    const duckedGraphWithRoomTone = buildBroadcastAudioFilterGraph({
+      hasMusic: true,
+      musicVolume: 0.35,
+      expectedDuration: 8.0,
+      transitionCueTimestampsSec: [4.0],
+    });
+    assert.ok(duckedGraphWithRoomTone.filterComplex);
+    assert.ok(duckedGraphWithRoomTone.filterComplex.includes("[room_tone]"));
+    assert.ok(duckedGraphWithRoomTone.filterComplex.includes("amix=inputs=4:duration=first"));
     assert.ok(duckedGraph.filterComplex);
     assert.ok(duckedGraph.filterComplex.includes("sidechaincompress=threshold=0.02:ratio=6:attack=25:release=350"));
     assert.ok(duckedGraph.filterComplex.includes("amix=inputs=3:duration=first"));
     assert.ok(duckedGraph.filterComplex.includes(EXPORT_LOUDNORM_FILTER));
     assert.equal(duckedGraph.audioMapLabel, "[aout]");
 
+    // Même épingle ici : sans elle, le room tone par défaut (P6) fait
+    // émettre -filter_complex même quand la musique est muette.
     const argsMuted = buildMuxFfmpegArgs({
       framePattern: "/tmp/frame-%06d.jpg",
       audioPath: "/tmp/audio.wav",
@@ -499,10 +515,28 @@ describe("P3.9 Word-Level Caption Sync & Broadcast Audio Ducking", () => {
       expectedDuration: 4.0,
       backgroundMusicPath: validMusicPath,
       musicVolume: 0,
+      roomToneEnabled: false,
     });
     assert.equal(argsMuted.includes("-filter_complex"), false);
     const afIdx = argsMuted.indexOf("-af");
     assert.ok(afIdx >= 0 && argsMuted[afIdx + 1] === EXPORT_LOUDNORM_FILTER);
+    // Comportement par défaut (P6) : même muet, le room tone construit un
+    // graphe narration + room tone, donc -filter_complex est présent.
+    const argsMutedWithRoomTone = buildMuxFfmpegArgs({
+      framePattern: "/tmp/frame-%06d.jpg",
+      audioPath: "/tmp/audio.wav",
+      outputPath: "/tmp/out.mp4",
+      fps: 30,
+      expectedDuration: 4.0,
+      backgroundMusicPath: validMusicPath,
+      musicVolume: 0,
+    });
+    const fcIdx = argsMutedWithRoomTone.indexOf("-filter_complex");
+    assert.ok(fcIdx >= 0);
+    assert.ok(argsMutedWithRoomTone[fcIdx + 1].includes("[room_tone]"));
+    assert.ok(argsMutedWithRoomTone[fcIdx + 1].includes("amix=inputs=2:duration=first"));
+    assert.equal(argsMutedWithRoomTone.includes("-af"), false);
+    assert.ok(argsMutedWithRoomTone.includes("[aout]"));
 
     // Real FFmpeg verification (1.5s video + speech-level narration WAV + ambient-news-bed.wav)
     const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "p39-ffmpeg-duck-"));

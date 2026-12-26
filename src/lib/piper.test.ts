@@ -319,8 +319,17 @@ describe("Piper TTS — worker persistant", () => {
     assert.ok(lastFake);
     // Le texte voyage dans une ligne JSON sur stdin, jamais en argument.
     const written = lastFake!.stdinWrites.join("");
-    assert.ok(written.includes("Deuxième phrase."));
-    assert.ok(written.includes(out2));
+    // Le texte et le chemin voyagent dans une ligne JSON : sur Windows,
+    // JSON.stringify échappe `\` en `\\`, donc une comparaison brute
+    // du flux échouerait sur un chemin comme C:\\Users\\... — on parse
+    // la ligne et on compare les champs décodés.
+    const requestLines = written.split("\n").filter((line) => line.trim().length > 0);
+    assert.ok(requestLines.length > 0, "le worker doit recevoir une ligne JSON");
+    // Deux requêtes transitent par ce worker : la dernière ligne est la
+    // deuxième phrase (out2).
+    const request = JSON.parse(requestLines[requestLines.length - 1]) as { text?: string; out?: string };
+    assert.equal(request.text, "Deuxième phrase.");
+    assert.equal(request.out, out2);
   });
 
   it("8. Le runner injecté garde la priorité sur le worker (comportement existant)", async () => {

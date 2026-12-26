@@ -544,12 +544,26 @@ describe("P4.3 — 3D Orthographic Globe Opener, Tactical Relief Cartography & S
   });
 
   it("5. buildBroadcastAudioFilterGraph synthesizes paired whoosh (110->320Hz, 0.24s) + radar-ping (1320Hz, +0.32s, 0.14s), enforces 32-cue/600s bounds & preserves muted fallback", async () => {
+    // P6 : le room tone est activé par défaut et ajoute [room_tone] au mix.
+    // On l'épingle à false ici pour tester le graphe musique + 2 cues seul
+    // (narration + musique duckée + 2 cues = 4 entrées).
     const graph = buildBroadcastAudioFilterGraph({
       hasMusic: true,
       musicVolume: 0.28,
       expectedDuration: 20,
       transitionCueTimestampsSec: [3.0, 9.5],
+      roomToneEnabled: false,
     });
+    // Comportement par défaut (P6) : le room tone ajoute une 5e entrée.
+    const graphWithRoomTone = buildBroadcastAudioFilterGraph({
+      hasMusic: true,
+      musicVolume: 0.28,
+      expectedDuration: 20,
+      transitionCueTimestampsSec: [3.0, 9.5],
+    });
+    assert.ok(graphWithRoomTone.filterComplex);
+    assert.ok(graphWithRoomTone.filterComplex.includes("[room_tone]"));
+    assert.ok(graphWithRoomTone.filterComplex.includes("amix=inputs=5:duration=first"));
     assert.ok(graph.filterComplex);
     assert.ok(graph.filterComplex.includes("aevalsrc=0.08*(sin(2*PI*(110+210*(t/0.24))*t)"));
     assert.ok(graph.filterComplex.includes(":d=0.24,adelay=3000|3000[whoosh_0]"));
@@ -560,11 +574,25 @@ describe("P4.3 — 3D Orthographic Globe Opener, Tactical Relief Cartography & S
     assert.equal(graph.audioMapLabel, "[aout]");
 
     // Muted + no cues MUST preserve exact narration-only fallback
+    // Même épingle ici : sans elle, le room tone par défaut (P6) construit
+    // un graphe narration + room tone au lieu du repli narration seule.
     const mutedFallback = buildBroadcastAudioFilterGraph({
       hasMusic: false,
       musicVolume: 0,
       expectedDuration: 12,
+      roomToneEnabled: false,
     });
+    // Comportement par défaut (P6) : muet + sans cue = narration + room tone.
+    const mutedWithRoomTone = buildBroadcastAudioFilterGraph({
+      hasMusic: false,
+      musicVolume: 0,
+      expectedDuration: 12,
+    });
+    assert.ok(mutedWithRoomTone.filterComplex);
+    assert.ok(mutedWithRoomTone.filterComplex.includes("[room_tone]"));
+    assert.ok(mutedWithRoomTone.filterComplex.includes("amix=inputs=2:duration=first"));
+    assert.equal(mutedWithRoomTone.audioFilter, undefined);
+    assert.equal(mutedWithRoomTone.audioMapLabel, "[aout]");
     assert.equal(mutedFallback.filterComplex, undefined);
     assert.equal(mutedFallback.audioFilter, EXPORT_LOUDNORM_FILTER);
     assert.equal(mutedFallback.audioMapLabel, "1:a:0");
