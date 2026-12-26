@@ -832,15 +832,18 @@ export const DownloadModal: FC<Props> = ({
     }
   };
 
-  // Fichier de provenance (P11) : sidecar JSON lisible par machine,
-  // exporté à côté de la MP4 et du JSON projet. Contenu réel uniquement
+  // Manifeste de provenance de l'édition courante (P11), ou `null` quand
+  // aucun contenu ne permet de le construire. Contenu réel uniquement
   // (état de la relecture P0-A, droits médias, voix TTS, mention
   // article 50 déjà calculée) ; fichier local non signé — aucune
   // signature cryptographique C2PA n'est revendiquée, ni ici ni dans le JSON.
-  const handleExportProvenance = () => {
+  // Aucune donnée inventée : seuls les champs réels du projet sont repris.
+  const buildCurrentProvenanceManifest = (): {
+    manifest: ReturnType<typeof buildProvenanceManifest>;
+    exportedAt: string;
+  } | null => {
     if (!processedManuscripts || processedManuscripts.length === 0) {
-      message.warning("Aucun contenu disponible pour générer le fichier de provenance.");
-      return;
+      return null;
     }
     const exportedAt = new Date().toISOString();
     const approvals = tabs.flatMap((tab) => {
@@ -877,6 +880,18 @@ export const DownloadModal: FC<Props> = ({
       },
       aiActDisclosure,
     });
+    return { manifest, exportedAt };
+  };
+
+  // Fichier de provenance (P11) : sidecar JSON lisible par machine,
+  // exporté à côté de la MP4 et du JSON projet (bouton manuel).
+  const handleExportProvenance = () => {
+    const built = buildCurrentProvenanceManifest();
+    if (!built) {
+      message.warning("Aucun contenu disponible pour générer le fichier de provenance.");
+      return;
+    }
+    const { manifest, exportedAt } = built;
     const blob = new Blob([JSON.stringify(manifest, null, 2)], {
       type: "application/json",
     });
@@ -890,6 +905,43 @@ export const DownloadModal: FC<Props> = ({
       message.warning("Fichier de provenance brouillon téléchargé (.json, relecture P0-A non terminée, sidecar local non signé).");
     } else {
       message.success("Fichier de provenance téléchargé (.json, sidecar local non signé).");
+    }
+  };
+
+  /**
+   * Pièce jointe automatique (2a) : télécharge `provenance.json` à côté
+   * de la MP4, avec le même nom de base (`video-actualite-broadcast.mp4`
+   * -> `video-actualite-broadcast.provenance.json`).
+   *
+   * Le serveur ne peut pas joindre le sidecar lui-même : la MP4 est
+   * diffusée en un seul fichier (`video/mp4`) depuis un dossier
+   * temporaire supprimé après l'envoi, et le manifeste n'existe que
+   * côté client (construit ici à partir des métadonnées du projet).
+   * L'export sans manifeste est inchangé : la fonction retourne `false`
+   * sans rien télécharger. Ne lève jamais : un échec ne doit pas
+   * remettre en cause la MP4 déjà téléchargée.
+   */
+  const downloadProvenanceSidecar = (mp4Filename: string): boolean => {
+    try {
+      const built = buildCurrentProvenanceManifest();
+      if (!built) return false;
+      const sidecarFilename = mp4Filename.replace(/\.mp4$/i, ".provenance.json");
+      if (sidecarFilename === mp4Filename) return false;
+      const blob = new Blob([JSON.stringify(built.manifest, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = sidecarFilename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      return true;
+    } catch (err) {
+      console.warn("[Provenance] pièce jointe provenance.json ignorée :", err);
+      return false;
     }
   };
 
@@ -1117,6 +1169,9 @@ export const DownloadModal: FC<Props> = ({
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        if (downloadProvenanceSidecar(draftFilename)) {
+          message.info("Fichier de provenance joint à l’export brouillon (même nom, extension .provenance.json, sidecar local non signé).");
+        }
         message.success("Export brouillon téléchargé (_BROUILLON, filigrané et non certifié).");
         return;
       }
@@ -1468,6 +1523,10 @@ export const DownloadModal: FC<Props> = ({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
+
+      if (downloadProvenanceSidecar(finalFilename)) {
+        message.info("Fichier de provenance joint à l’export MP4 (même nom, extension .provenance.json, sidecar local non signé).");
+      }
 
       message.success(fr.download.renderSuccess);
     } catch (err) {
