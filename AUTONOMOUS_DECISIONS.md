@@ -387,3 +387,148 @@ copié nulle part dans ce jalon (ni dans le code, ni dans la
 documentation). La règle U+202F avant `;!?` et U+00A0 avant `:` et dans
 `« »` provient de la spécification polytypo 1.33.1 et de la pratique
 typographique française générale. Aucune table typographique ajoutée.
+
+## Milestone 2 — Part B (2026-12-26)
+
+Parent `80509563`. Commits : `135746fe` (Item 1, TTS), `887a5742` (Items 2a/2b/2c,
+tests), `69836d38` (Items 2d/2e, rendu), `4a489470` (Item 3b, grain),
+`644a9815` (Item 3c, extraction Openverse), `41505add` (Item 3d, typographie),
+plus cette mise à jour. Travail strictement depuis GitHub `main` (le commit
+local `28f86ce` n'existe pas sur `main` : ignoré).
+
+### Item 1 — Re-vérification de `ttsHandler.ts` (`b226845a`)
+
+(a) `metadataStream` dans `Promise.all` — pas de blocage pour l'appelant
+( budget externe 30 s + destruction des flux au timeout), mais la moitié
+métadonnées n'a aucun timeout propre : elle repose entièrement sur le budget
+externe. Défaut latent réel corrigé (`135746fe`, hunk A1) : la promesse audio
+n'écoutait que `end`/`error`, jamais `close` — or `Readable.destroy()` émet
+`close`, donc après un timeout la promesse `edgeFn` orpheline ne se résolvait
+jamais. Correctif d'une ligne : `audioStream.on('close', resolve)`, sans
+effet sur le chemin nominal. Pas de couverture hors-ligne possible
+(`synthesizeWithEdgeTts` non exportée, flux Edge réel requis).
+(b) 3 timeouts avec `circuitOpen=false` malgré le seuil 2 — le correctif
+`b226845a` ne fermait que le cas post-ouverture. Trou restant confirmé et
+reproduit hors-ligne : un succès lent démarré avant les échecs remettait
+`consecutiveFailures` à zéro tant que le circuit était fermé (concurrence
+max 2), donc des timeouts répétés n'ouvraient jamais le circuit. Correctif
+(`135746fe`) : ordonnancement causal par numéro de séquence monotone
+(`attemptSeq`, `lastFailureSeq`) — un succès dont `attemptSeq <=
+lastFailureSeq` est ignoré ; la garde post-ouverture existante est conservée.
+Une v1 par horodatage a été abandonnée (elle cassait le test 3 existant sous
+horloge figée). Test 11 ajouté : 11/11 hors-ligne. Un horodatage périmé ne
+peut pas passer par le site d'appel live (horodatage toujours frais).
+(c) Repli Kokoro-82M : succès journalisé explicitement, `ttsHandler.ts`
+lignes 2661–2663 : `[TTS Handler] Repli local Kokoro-82M réussi après échec
+Edge TTS (circuitOpen=…, durée=… s).` Test 10 l'assert. Asymétrie notée
+(hors scope) : le repli inverse Kokoro → Edge n'a pas de log de succès.
+
+| Référence | Défaut remplacé | Cohésion et vérification |
+|---|---|---|
+| Circuit breaker (séquence monotone) | Succès périmé cassant la série d'échecs avant le seuil | Même disjoncteur, même API ; test 11, 11/11 VERIFIED hors-ligne (Node 24) ; PENDING LOCAL VERIFICATION sur Windows |
+| `on('close')` audio | Promesse `edgeFn` orpheline après timeout | Une ligne, no-op nominal ; sans couverture hors-ligne, à relire contre `msedge-tts` réel |
+
+Suivi ouvert (non corrigé ici) : `recordKokoroSuccess` (l. 686–692)
+réinitialise le circuit Kokoro inconditionnellement — même classe de défaut
+que (b), autre disjoncteur.
+
+### Item 2 — Cinq échecs de tests Windows : causes et correctifs
+
+| Échec | Cause racine | Correctif |
+|---|---|---|
+| `piper.test.ts:323` | Bug du TEST : `written.includes(out2)` cherche des `\` simples alors que le flux JSON-lines contient `\\` (chemins Windows `C:\…`) ; le writer (`piperTts.ts:770`, `JSON.stringify` + `\n`) est correct | Test : parse de la dernière ligne JSON, égalité exacte des champs décodés (`887a5742`) ; 12/12 hors-ligne |
+| `p39:490` `amix=inputs=3` | P6 : room tone activé par défaut (`transcodeHandler.ts:538`) ajoute `[room_tone]` au mix ; les tests pré-P6 comptent sans lui. Source conforme à la décision P6 | Tests : `roomToneEnabled: false` sur les appels historiques + assertions explicites du comportement par défaut (`amix=inputs=4`) (`887a5742`) ; 3/3 hors-ligne, mux FFmpeg réel OK |
+| `p43:558` `amix=inputs=4` | Même cause unique (room tone P6) | Idem (`amix=inputs=5` par défaut) (`887a5742`) ; 5/5 hors-ligne |
+| `p41:617` sous-titres `[1590.2..1728]` | `resolveSegmentLayoutMode` (P8, `renderFrameAtTime.ts:508-524`) forçait tout segment `map`/`quote_card`/`data_chart`/`kinetic_typography`/`vector_scene` vers `classic-bottom`, même en `broadcast-split` — le rendu partagé (grille `905..1035`) n'était jamais atteint ; la grille elle-même était correcte | La mise en page de l'édition est désormais autoritaire pour tous les `visualType` (`69836d38`) ; p41 5/5 hors-ligne |
+| `p42:523` `2,75 %` avec `keyStatCardRender alpha: 0` | Double défaut : (1) même bascule P8 que (d) ; (2) en `classic-bottom`, le compteur Vox (`drawVoxChart`, kind `counter`) est une seconde présentation de la même valeur que la `keyStatCard` — il dessinait `2,75 %` sans fenêtre et `!classicChartRendered` supprimait ensuite la flashcard en permanence | (1) bascule supprimée (même commit) ; (2) compteur borné à la fenêtre de la flashcard (`69836d38`) ; p42 4/4 hors-ligne |
+
+Non-régression (d)/(e) hors-ligne : 167 tests ciblés, 161 passés, 6 échecs
+tous préexistants et identifiés (dont `resolveVoxGraphicProgress` non importé
+— voir suivi ouvert). Suite complète non terminée hors-ligne (journal perdu,
+processus bloqué sur `topicTracker.test.ts`) : à relancer sur Windows.
+
+Suivis ouverts (non corrigés ici) : `resolveVoxGraphicProgress` jamais
+importé dans `renderFrameAtTime.ts:81` mais appelé en `:1074-1076`
+(`ReferenceError` sur presets Vox, `tsc` TS2552, cause de
+`voxExplainer.test.ts:161`) — correctif d'une ligne, hors périmètre 2d/2e ;
+`resolveBeatLayoutMode` (`broadcastCraftAudit.ts:404-418`) conserve
+l'ancienne bascule P8 et diverge désormais du moteur — lot dédié requis
+(redéfinir la « variété de mise en page » de l'audit) ; autres assertions
+`amix=inputs` périmées par la P6 possiblement présentes ailleurs
+(`grep -rn "amix=inputs" src server` à lancer sur Windows).
+
+### Item 3a — Normaliseur TTS : NO-GO (documenté, non branché)
+
+Aucun point de branchement sûr : une seule variable `cleanText` partagée par
+les trois moteurs, le cache et tous les alignements
+(`ttsHandler.ts:2460`) ; les sous-titres/timings sont dérivés de l'entrée de
+synthèse dans la même fonction — il n'existe pas de point « après que
+l'alignement est figé ». Preuve hors-ligne : normaliser seulement la chaîne
+moteur fait rejeter les timings Edge réels par
+`isTimedWordsCompatibleWithText` (`renderFrameAtTime.ts:1203-1206`) et
+décale les estimations Piper/Kokoro (5 segments parlés contre 3 affichés
+pour « 12 mars 2026 »). La voie homologuée existe (`parsePronunciationText`
++ `alignTimedWordsToDisplay`, carte affiché → parlé) mais exige que le
+normaliseur émette la carte — chantier distinct. Le leaf reste non branché ;
+aucun patch `ttsHandler` préparé.
+
+### Item 3b — PRNG : pilote additif en option (grain déterministe)
+
+Fait : aucun `Math.random()` / `Date.now()` à remplacer dans le rendu
+(0 occurrence dans le code de `src/scenes/`, 4 en commentaires) — le rendu
+est déjà déterministe par formules fermées. Pilote (`4a489470`) :
+`drawSeededFilmGrain(ctx, width, height, seed)` dans `voxTextures.ts`
+(+58 lignes, LF), `drawVoxPaperBackground(…, { grainSeed?: string })`,
+désactivé par défaut, jamais dans le cache partagé ; 7 tests de
+déterminisme (`src/lib/voxTextures.seededGrain.test.ts`), 15/15 hors-ligne
+avec la preuve 3a. Activation ultérieure (une ligne par site d'appel,
+`grainSeed: segmentId`) : décision créative, non appliquée.
+
+### Item 3c — `mediaHandler.ts` : plan de découpe + 1re extraction
+
+Plan (6 511 lignes, numérotation d'origine) consigné dans le rapport
+d'investigation (`~/workspace/agents/m2b/item3cd/REPORT.md`) : client
+Openverse (ordre 1, fait), types + cache générique + helpers (ordre 2),
+Wikimedia/NASA/Archive/EU/Pexels/Pixabay/Unsplash/Europeana (ordre 4),
+ComfyUI + fournisseurs IA (ordres 5–6), route `handleMediaRequest` et
+répartiteur IA (ordre 7, derniers). Extraction (`644a9815`) :
+`server/lib/openverseClient.ts` (260 lignes, LF) — constantes, état,
+`parseOpenverseRetryAfterMs`, cooldown, file + déduplication — avec
+ré-exports depuis `mediaHandler.ts` (6 511 → 6 317 lignes, CRLF) pour
+préserver les importateurs existants ; `resetOpenverseClientForTesting()`
+remplace le corps de `resetMediaProviderCachesForTesting()`. Preuve
+d'absence de cycle : `openverseClient.test.ts` 9/9 sans aucun
+`mediaHandler.ts`. Tests hors-ligne : 42/42 (9 + 22 + 11). Une seule erreur
+`tsc` hors-ligne, préexistante, dans un fichier de test exclu
+(`openverseRetryAfter.test.ts:169`, `HeadersInit`).
+
+### Item 3d — Moteur typographique français (salle blanche, non branché)
+
+`src/lib/frenchTypography.ts` (248 lignes, LF) + 22 tests (`41505add`) :
+`applyFrenchSpacing` (U+202F devant `; ! ?`, U+00A0 devant `:` et dans
+`« »`, idempotent, gardes heures/URL/séparateurs), `stripFrenchSpacing`,
+`balanceLines` / `wrapBalancedHeadline` (moindres carrés, dernière ligne
+libre), `preventOrphan` / `fixOrphanLines`, `opticalPaddingFor` /
+`opticalEdgeAdjustments`. Règles issues de la spécification polytypo 1.33.1
+et de la pratique française générale — **aucune table ni texte du Lexique
+de l'Imprimerie nationale** (vérifié). Caractères en échappement explicite
+uniquement (`'\u202F'` / `'\u00A0'`) : un incident de transmission
+(U+202F littéral devenu U+2028) a été détecté par scan et corrigé — 0
+caractère littéral U+2028/U+202F/U+00A0 restant. Non branché : plan de
+câblage consigné (`kineticTypography.ts:69` `wrapCanvasLines` doit d'abord
+découper sur U+0020 uniquement, sinon le joint NBSP est recoupé ; puis
+`applyFrenchSpacing` avant mesure/découpe, `wrapBalancedHeadline` au
+headline stage, marges optiques, tests de non-régression canvas stub).
+
+### Vérification (hors-ligne, Node 24 + tsx, FFmpeg 9.1 Linux)
+
+| Commande | Verdict | Sortie observée |
+|---|---|---|
+| `ttsCircuitBreakerFallback.test.ts` (patché) | VERIFIED | 11/11 pass ; test 11 échoue sur le handler d'origine (compteur 0 au lieu de 1) — défaut reproduit |
+| `piper.test.ts` / `p39…` / `p43…` (patchés) | VERIFIED | 12/12, 3/3, 5/5 pass ; échecs reproduits avant correctif |
+| `p41…` / `p42…` (patchés) | VERIFIED | 5/5, 4/4 pass ; échecs reproduits avant correctif (`[1590.2..1728]`, `2,75 %`) |
+| `voxTextures.seededGrain.test.ts` + preuve 3a | VERIFIED | 15/15 pass (7 grain + 8 preuve) ; référentiels 32/32 |
+| `openverseClient.test.ts` + `frenchTypography.test.ts` + `openverseRetryAfter.test.ts` | VERIFIED | 9/9, 22/22, 11/11 pass — total 42/42 |
+| Sous-ensembles de non-régression (d)/(e) | VERIFIED | 167 tests, 161 passés, 6 échecs préexistants identifiés |
+| Suite complète `src/lib/*.test.ts` | PENDING LOCAL VERIFICATION | Non terminée hors-ligne (journal perdu, blocage `topicTracker.test.ts`) — relancer sur Windows |
+| `npx tsc --noEmit`, `oxlint`, `npm run build`, `npm install`, `qa-export.mjs` FFmpeg 8.1.1 | PENDING LOCAL VERIFICATION | Windows uniquement (`D:\AI-News-Studio\videofy_minimal`, Node v25.4.0) |
