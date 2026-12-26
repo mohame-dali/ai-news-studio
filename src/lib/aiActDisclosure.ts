@@ -50,7 +50,7 @@ export function detectSyntheticVoice(
 ): boolean {
   if (!Array.isArray(manuscripts)) return false;
   return manuscripts.some((manuscript) =>
-    (manuscript?.segments || []).some((segment) => {
+    (manuscript?.segments || []).some((segment: ProcessedManuscript["segments"][number]) => {
       if (!segment || segment.customAudio) return false;
       if (typeof segment.audioDuration === "number" && segment.audioDuration > 0) {
         return true;
