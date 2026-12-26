@@ -1,0 +1,25 @@
+# AI News Studio — hooks Git (Lefthook + lint-staged).
+#
+# Approuvé le 2026-12-26 : lefthook@2.3.3 + lint-staged@17.7.1 (MIT, Node >= 22.22.1).
+# Installation :
+#   npm install --save-dev --save-exact lefthook@2.3.3 lint-staged@17.7.1
+#   npx lefthook install
+# Le script `prepare` de package.json lance `lefthook install` à chaque `npm install`.
+#
+# Budget : pre-commit < 2 s. `tsc --noEmit` ne peut pas se limiter aux fichiers
+# stagés, il tourne donc en pre-push, pas en pre-commit.
+# lint-staged exécute les tâches sur les fichiers stagés uniquement
+# (voir lint-staged.config.mjs) ; aucun `--hide-unstaged` n'est utilisé.
+
+pre-commit:
+  jobs:
+    - name: lint-staged (fichiers stagés uniquement)
+      run: npx lint-staged
+
+pre-push:
+  jobs:
+    - name: tsc --noEmit
+      run: npx tsc --noEmit
+
+    - name: tests unitaires rapides
+      run: npx tsx --test src/lib/*.test.ts

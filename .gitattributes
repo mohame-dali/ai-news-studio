@@ -1,0 +1,12 @@
+# AI News Studio — fins de ligne
+#
+# L'arborescence mélange aujourd'hui CRLF et LF selon les fichiers
+# (ex. server/handlers/scrapingHandler.ts et server/safeFetch.ts en CRLF,
+# src/lib/scriptEngine/broadcastCraftAudit.ts en LF). Aucune règle
+# par extension n'est imposée ici : un `*.ts text eol=lf` renormaliserait
+# des centaines de fichiers déjà suivis. La seule règle est donc de ne
+# rien convertir : chaque fichier conserve ses fins de ligne existantes,
+# et le hook pre-commit (lefthook) refuse un fichier stagé dont les fins
+# de ligne diffèrent de sa forme suivie. Une règle par extension ne pourra
+# être ajoutée qu'après un inventaire complet de l'arborescence.
+* -text
