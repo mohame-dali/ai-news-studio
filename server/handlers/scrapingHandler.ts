@@ -2020,6 +2020,7 @@ export function resetNewsDiscoveryCachesForTesting(): void {
     quotaLeft: null,
     quotaRequest: null,
     exhausted: false,
+    exhaustedAt: null,
     updatedAt: null,
   };
 }
