@@ -375,7 +375,14 @@ function sanitizeUpdatedAt(raw: unknown, strict = false): string {
 }
 
 export function normalizeTrackerItemInput(
-  input: Partial<TrackerItem> & { title: string },
+  // `episodeNumber` accepte aussi une chaîne (« 3 ») : les lignes importées
+  // (JSON / CSV) la portent souvent en texte. `Omit` est nécessaire : sans
+  // lui, l'intersection réduirait le type à `number` et le test
+  // `typeof === "string"` serait mort (`never`, TS2339 sur `.trim()`).
+  input: Omit<Partial<TrackerItem>, "episodeNumber"> & {
+    title: string;
+    episodeNumber?: number | string;
+  },
   options?: { strictImport?: boolean }
 ): TrackerItem {
   const title = (input.title || "").trim();
