@@ -20,6 +20,7 @@ import {
   sanitizeAudioCueEvents,
 } from '../../src/lib/audioCues.ts';
 import { MP3_EXPORT_ROUTE, handleAudioMp3Export } from './mp3ExportHandler.ts';
+import * as batchQueue from '../lib/batchQueue.ts';
 import {
   BadJsonBodyError,
   PayloadTooLargeError,
@@ -1927,6 +1928,9 @@ async function pruneExpiredBatchSessions(nowMs = Date.now()): Promise<void> {
   for (const [batchId, session] of activeBatchSessions.entries()) {
     if (session.expiresAt <= nowMs) {
       await destroyBatchSession(batchId);
+      await batchQueue
+        .updateJobStatus(batchId, 'failed', { lastError: 'Session d’export expirée.' })
+        .catch(() => undefined);
     }
   }
 }
@@ -1953,6 +1957,77 @@ export async function resetTranscodeBatchSessionsForTesting(): Promise<void> {
   for (const id of ids) {
     await destroyBatchSession(id);
   }
+}
+
+/**
+ * Rattache une session de lot interrompue à partir de son journal persisté
+ * (`server/lib/batchQueue.ts`). Vérifie que le journal correspond à la
+ * demande de démarrage (nombre de lots, mode brouillon/certifié, durée) et
+ * reconstruit la carte des segments terminés à partir des fichiers MP4
+ * encore présents sur disque. Retourne les index reçus/manquant pour que
+ * le client ne renvoie que les segments manquants.
+ */
+async function restoreBatchSessionFromJournal(
+  resumeBatchId: string,
+  totalBatches: number,
+  expectedTotalDuration: number,
+  isDraft: boolean
+): Promise<
+  | {
+      ok: true;
+      workDir: string;
+      segments: Map<number, { path: string; duration: number; draftWatermarkMode?: DraftWatermarkMode }>;
+      receivedIndices: number[];
+      missingIndices: number[];
+    }
+  | { ok: false; statusCode: number; error: string }
+> {
+  const resumed = await batchQueue
+    .resumeJob(resumeBatchId, { validateSegmentFiles: true })
+    .catch(() => null);
+  if (!resumed || !resumed.resumable || !resumed.job) {
+    return {
+      ok: false,
+      statusCode: 410,
+      error: `Session d’export multi-lots introuvable ou non reprenable (${resumed?.reason ?? 'introuvable'}). Relancez l’export depuis le début.`,
+    };
+  }
+  const { job } = resumed;
+  if (
+    job.context.totalItems !== totalBatches ||
+    job.context.isDraft !== isDraft ||
+    Math.abs(job.context.expectedTotalDurationSec - expectedTotalDuration) > 0.001
+  ) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'La session à reprendre ne correspond pas à la demande de démarrage (nombre de lots, mode ou durée).',
+    };
+  }
+  const segments = new Map<number, { path: string; duration: number; draftWatermarkMode?: DraftWatermarkMode }>();
+  const receivedIndices: number[] = [];
+  for (const item of job.items) {
+    if (item.status !== 'done' || !item.result?.segmentPath || item.result.durationSec === undefined) continue;
+    // Le journal conserve le mode en texte libre ; seuls les deux modes
+    // connus sont repris (tout autre mode est ignoré, la finalisation
+    // retombe alors sur 'drawbox-fallback').
+    const storedMode = item.result.draftWatermarkMode;
+    const draftWatermarkMode =
+      storedMode === 'drawtext' || storedMode === 'drawbox-fallback' ? storedMode : undefined;
+    segments.set(item.index, {
+      path: item.result.segmentPath,
+      duration: item.result.durationSec,
+      ...(draftWatermarkMode ? { draftWatermarkMode } : {}),
+    });
+    receivedIndices.push(item.index);
+  }
+  receivedIndices.sort((a, b) => a - b);
+  const received = new Set(receivedIndices);
+  const missingIndices: number[] = [];
+  for (let i = 0; i < totalBatches; i++) {
+    if (!received.has(i)) missingIndices.push(i);
+  }
+  return { ok: true, workDir: job.context.workDir, segments, receivedIndices, missingIndices };
 }
 
 function matchesBatchAuthorization(
@@ -2021,6 +2096,8 @@ function matchesBatchAuthorization(
 interface BatchStartPayload extends Partial<ExportFrameBundleMetadata> {
   totalBatches?: number;
   expectedTotalDuration?: number;
+  /** Reprise d'un lot interrompu : `batchId` d'un journal persisté. */
+  resumeBatchId?: string;
   isDraft?: boolean;
   width?: number;
   height?: number;
@@ -2177,6 +2254,24 @@ export async function handleTranscodeRequest(
       return true;
     }
 
+    // Reprise d'un lot interrompu (crash serveur) : résolue avant la
+    // consommation du jeton d'autorisation pour ne pas le brûler sur une
+    // reprise impossible. Le journal rattache le `workDir` et les segments
+    // déjà reçus au lieu de repartir de zéro.
+    const rawResumeBatchId = typeof payload.resumeBatchId === 'string' ? payload.resumeBatchId.trim() : '';
+    const resumedBatch = rawResumeBatchId
+      ? await restoreBatchSessionFromJournal(
+          rawResumeBatchId,
+          totalBatches,
+          expectedTotalDuration,
+          isDraftRoute
+        )
+      : null;
+    if (resumedBatch && !resumedBatch.ok) {
+      sendJsonError(res, resumedBatch.statusCode, resumedBatch.error);
+      return true;
+    }
+
     let authorizedToken: ExportAuthorization | null = null;
     if (!isDraftRoute) {
       const authCheck = verifyAndConsumeExportAuthorization(exportAuthHeader, {
@@ -2193,10 +2288,12 @@ export async function handleTranscodeRequest(
       authorizedToken = authCheck.authorization;
     }
 
-    const batchId = crypto.randomUUID();
-    const workDir = await fs.promises.mkdtemp(
-      path.join(os.tmpdir(), isDraftRoute ? 'ainews-transcode-draft-batch-' : 'ainews-transcode-batch-')
-    );
+    const batchId = resumedBatch?.ok ? rawResumeBatchId : crypto.randomUUID();
+    const workDir = resumedBatch?.ok
+      ? resumedBatch.workDir
+      : await fs.promises.mkdtemp(
+          path.join(os.tmpdir(), isDraftRoute ? 'ainews-transcode-draft-batch-' : 'ainews-transcode-batch-')
+        );
     const nowMs = Date.now();
     activeBatchSessions.set(batchId, {
       batchId,
@@ -2207,11 +2304,29 @@ export async function handleTranscodeRequest(
       authorization: authorizedToken,
       ...(isDraftRoute && typeof payload.width === 'number' ? { draftWidth: payload.width } : {}),
       ...(isDraftRoute && typeof payload.height === 'number' ? { draftHeight: payload.height } : {}),
-      segments: new Map(),
+      segments: resumedBatch?.ok ? resumedBatch.segments : new Map(),
       createdAt: nowMs,
       expiresAt: nowMs + BATCH_SESSION_TTL_MS,
       finalized: false,
     });
+    if (!resumedBatch?.ok) {
+      // Persistance best-effort : un échec du journal ne doit jamais faire
+      // échouer un export (la session en mémoire reste la référence).
+      await batchQueue
+        .createJob({
+          jobId: batchId,
+          totalItems: totalBatches,
+          context: {
+            workDir,
+            totalItems: totalBatches,
+            isDraft: isDraftRoute,
+            expectedTotalDurationSec: expectedTotalDuration,
+          },
+        })
+        .catch((err) => {
+          console.error('[File de lots] Échec de persistance à la création du lot :', err);
+        });
+    }
 
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -2222,6 +2337,13 @@ export async function handleTranscodeRequest(
         batchId,
         totalBatches,
         ...(isDraftRoute ? { isDraft: true } : {}),
+        ...(resumedBatch?.ok
+          ? {
+              resumed: true,
+              receivedIndices: resumedBatch.receivedIndices,
+              missingIndices: resumedBatch.missingIndices,
+            }
+          : {}),
       })
     );
     return true;
@@ -2261,6 +2383,7 @@ export async function handleTranscodeRequest(
         }
       }
       await destroyBatchSession(batchId);
+      await batchQueue.deleteJob(batchId).catch(() => undefined);
     }
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -2363,6 +2486,14 @@ export async function handleTranscodeRequest(
       session.workDir,
       path.join(session.workDir, `segment-${String(batchIndex).padStart(4, '0')}.mp4`)
     );
+
+    // Journal best-effort : marque la tentative (attempts + 1) pour que la
+    // reprise après crash sache que ce segment a été interrompu, pas terminé.
+    await batchQueue
+      .updateItemStatus(session.batchId, batchQueue.formatBatchItemId(batchIndex), 'running')
+      .catch((err) => {
+        console.error('[File de lots] Échec de persistance du segment :', err);
+      });
 
     const abortController = new AbortController();
     const onClientDisconnect = () => {
@@ -2491,6 +2622,17 @@ export async function handleTranscodeRequest(
         duration: probe.duration,
         ...(draftWatermarkMode ? { draftWatermarkMode } : {}),
       });
+      await batchQueue
+        .updateItemStatus(session.batchId, batchQueue.formatBatchItemId(batchIndex), 'done', {
+          result: {
+            durationSec: probe.duration,
+            segmentPath: segmentMp4Path,
+            ...(draftWatermarkMode ? { draftWatermarkMode } : {}),
+          },
+        })
+        .catch((err) => {
+          console.error('[File de lots] Échec de persistance du segment :', err);
+        });
       if (isDraftRoute && draftWatermarkMode && !session.draftWatermarkMode) {
         session.draftWatermarkMode = draftWatermarkMode;
       }
@@ -2512,6 +2654,11 @@ export async function handleTranscodeRequest(
       return true;
     } catch (err) {
       console.error('[FFmpeg Batch Segment Error]:', err);
+      await batchQueue
+        .updateJobStatus(session.batchId, 'failed', {
+          lastError: err instanceof Error ? err.message : 'Échec de la conversion du lot vidéo.',
+        })
+        .catch(() => undefined);
       await cleanupSegmentWorkDir();
       await destroyBatchSession(session.batchId);
       if (
@@ -2689,6 +2836,9 @@ export async function handleTranscodeRequest(
       console.log(
         `[FFmpeg ${isDraftRoute ? 'Draft ' : ''}Batch Concat] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${orderedSegmentPaths.length} segments)`
       );
+      await batchQueue.updateJobStatus(session.batchId, 'done').catch((err) => {
+        console.error('[File de lots] Échec de persistance de la finalisation :', err);
+      });
 
       // Contrôle qualité consultatif (1f) : mesure seule sur le MP4 final,
       // jamais bloquante. Un échec du contrôle ne change pas la sortie.
@@ -2729,6 +2879,11 @@ export async function handleTranscodeRequest(
       return true;
     } catch (err) {
       console.error('[FFmpeg Batch Finalize Error]:', err);
+      await batchQueue
+        .updateJobStatus(session.batchId, 'failed', {
+          lastError: err instanceof Error ? err.message : 'Échec de l’assemblage final MP4.',
+        })
+        .catch(() => undefined);
       await destroyBatchSession(session.batchId);
       if (
         err instanceof PayloadTooLargeError ||
