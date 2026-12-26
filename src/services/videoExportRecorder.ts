@@ -16,6 +16,11 @@ import {
 } from "@/lib/manuscriptProcessor";
 import { getRenderedMedia, isVectorOrDataScene } from "@/lib/renderedMedia";
 import {
+  checkSegmentsStale,
+  recordSegmentInputs,
+  type SegmentInputs,
+} from "@/lib/staleGraph";
+import {
   buildEstimatedAudioAlignment,
   rescaleSegmentAudioAlignment,
 } from "@/lib/wordHighlight";
@@ -1574,6 +1579,48 @@ export async function renderPreparedSinglePass(
 }
 
 /**
+ * Entrées de péremption des segments couverts par un lot d’export, pour
+ * `src/lib/staleGraph.ts` (Milestone 2 Part C, items 1b + 1c).
+ *
+ * Les segments sont ceux dont la plage audio chevauche le lot ; la voix
+ * retenue est la voix par défaut de l’export (ou celle du manuscrit),
+ * le preset celui du lecteur (ou le format éditorial du manuscrit). La
+ * voix propre à chaque story n’est pas visible dans la session
+ * préparée : elle est déjà figée dans l’audio TTS, et reste couverte
+ * côté serveur par l’empreinte d’approbation du lot.
+ */
+function collectBatchSegmentInputs(
+  session: PreparedExportSession,
+  batch: EditionExportBatch
+): SegmentInputs[] {
+  const seen = new Set<string>();
+  const inputs: SegmentInputs[] = [];
+  for (const scheduled of session.audioSchedule.scheduledCues) {
+    if (scheduled.globalEnd <= batch.startSec || scheduled.globalStart >= batch.endSec) {
+      continue;
+    }
+    const key = `${scheduled.tabIndex}:${scheduled.segmentId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const manuscript = session.syncedManuscripts[scheduled.tabIndex];
+    const segment = scheduled.cue.segment;
+    const spokenParts = [segment.text ?? ""];
+    for (const line of segment.texts ?? []) {
+      spokenParts.push(line.displayText || line.text || "");
+    }
+    inputs.push({
+      segmentId: String(scheduled.segmentId),
+      script: spokenParts.join("\n"),
+      sources: manuscript?.meta?.sources ?? [],
+      media: segment.mainMedia ?? segment.images?.[0] ?? null,
+      voice: session.options.defaultVoice ?? manuscript?.meta?.voice ?? "",
+      preset: session.playerConfig?.stylePreset ?? manuscript?.meta?.editorialFormat ?? "",
+    });
+  }
+  return inputs;
+}
+
+/**
  * Renders a long (> 55s) multi-story edition one story/batch at a time,
  * uploading each ANFS batch sequentially and immediately clearing `frameBlobs`
  * from memory so only one batch's frames reside in browser RAM at once.
@@ -1607,6 +1654,19 @@ export async function renderPreparedBatchesSequentially(
     throwIfExportAborted(effectiveSignal);
     const batch = plan.batches[bIdx];
     const batchLabel = `lot ${bIdx + 1}/${plan.batches.length}`;
+
+    // Pilote graphe de péremption (Milestone 2 Part C, items 1b + 1c) :
+    // signale les segments modifiés depuis leur dernier rendu enregistré,
+    // sans changer le rendu lui-même (chaque lot est toujours re-rendu).
+    const batchSegmentInputs = collectBatchSegmentInputs(session, batch);
+    const staleSegmentIds = checkSegmentsStale(batchSegmentInputs)
+      .filter((info) => info.stale)
+      .map((info) => info.segmentId);
+    if (staleSegmentIds.length > 0) {
+      console.info(
+        `[Péremption] ${staleSegmentIds.length} segment(s) modifié(s) depuis le dernier rendu (${batchLabel}) : ${staleSegmentIds.join(", ")} — nouveau rendu.`
+      );
+    }
 
     const frameBlobs = await renderFrameRangeFromPrepared(
       session,
@@ -1680,6 +1740,12 @@ export async function renderPreparedBatchesSequentially(
     });
 
     await onBatchBundleReady(bundleBlob, batch);
+
+    // Le lot est rendu et remis au serveur : ces entrées sont désormais la
+    // référence de fraîcheur des segments du lot (badges du cockpit).
+    for (const inputs of batchSegmentInputs) {
+      recordSegmentInputs(inputs);
+    }
   }
 }
 
