@@ -19,6 +19,7 @@ import {
 } from "@dnd-kit/sortable";
 import { cameraMovements, moods, textPlacements } from "@/lib/constants";
 import { fr } from "@/lib/i18n";
+import { deriveLocalStaleInfo } from "@/lib/cockpitStale";
 
 interface Props {
   index: number;
@@ -112,6 +113,7 @@ export const SegmentList: FC<Props> = ({ index }) => {
                       id={id}
                       manuscriptIndex={index}
                       position={position}
+                      staleInfo={deriveLocalStaleInfo(segItem)}
                       onDuplicate={() => handleDuplicate(position)}
                       onAdd={() => handleAdd(position)}
                       onRemove={() => remove(position)}

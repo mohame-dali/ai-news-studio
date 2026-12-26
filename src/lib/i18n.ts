@@ -136,7 +136,28 @@ export const fr = {
     retry: "Réessayer la génération",
     photoCredit: "📷 Crédit :",
   },
+  cockpit: {
+    enable: "Mode cockpit",
+    enableTooltip: "Afficher le pilotage cockpit : étapes, pellicule de contrôle et badges d'obsolescence",
+    steps: {
+      script: "Script",
+      sources: "Sources",
+      hook: "Accroche",
+      preview: "Aperçu",
+      queue: "File d'attente",
+    },
+    filmstripTitle: "Pellicule de contrôle",
+    sequences: "séquences",
+    toRefresh: "à actualiser",
+    noSequences: "Aucune séquence à contrôler.",
+    staleBadge: "À actualiser",
+    staleTooltip: "Contenu modifié depuis le dernier rendu",
+    safeZoneLabel: "Zone de sécurité",
+    crossCropVertical: "Cadre 16:9",
+    crossCropHorizontal: "Cadre 9:16",
+  },
   download: {
+
     modalTitle: "Exporter & Télécharger la vidéo",
     filenameLabel: "Nom du fichier d'export",
     formatLabel: "Format de production vidéo",

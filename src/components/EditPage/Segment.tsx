@@ -38,6 +38,8 @@ import SceneConfigPanel from "./SceneConfigPanel";
 import SegmentVisualIntelligencePanel from "./SegmentVisualIntelligencePanel";
 import AudioRecorder from "../AudioRecorder/AudioRecorder";
 import { fr } from "@/lib/i18n";
+import CockpitStaleBadge from "./CockpitStaleBadge";
+import type { StaleInfo } from "@/lib/cockpitStale";
 import { AiImageCandidate, AiVisualStatus, MediaAssetType, SegmentType, Tab } from "@/types";
 import { useGlobalState } from "@/state/globalState";
 import {
@@ -71,6 +73,8 @@ interface SegmentProps {
   onRemove: () => void;
   onAdd: () => void;
   manuscriptIndex: number;
+  // Fraîcheur cockpit (contrat StaleInfo) : badge « À actualiser ».
+  staleInfo?: StaleInfo | null;
 }
 
 const HiddenFormField: FC = () => null;
@@ -82,6 +86,7 @@ export const Segment: FC<SegmentProps> = ({
   onAdd,
   onDuplicate,
   onRemove,
+  staleInfo,
 }) => {
   const { message } = App.useApp();
   const {
@@ -403,7 +408,7 @@ export const Segment: FC<SegmentProps> = ({
   };
 
   return (
-    <div ref={setNodeRef} style={style}>
+    <div ref={setNodeRef} style={style} id={`segment-${String(id)}`}>
       <Card
         className="w-full shadow-xs hover:shadow-md transition-shadow"
         styles={{ body: { paddingBottom: 12, paddingTop: 16 } }}
@@ -420,6 +425,7 @@ export const Segment: FC<SegmentProps> = ({
             >
               <Bars3Icon className="w-5 h-5" aria-hidden="true" />
             </div>
+            <CockpitStaleBadge staleInfo={staleInfo} />
 
             {/* Media Thumbnail & Picker */}
             <div className="flex-1 min-w-0 max-w-[200px] sm:flex-none sm:w-[170px] shrink-0">

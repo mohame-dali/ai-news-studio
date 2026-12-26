@@ -1,5 +1,5 @@
 import React, { FC, Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Alert, App, Button, Flex, Form, Spin, Tag, Tooltip, Typography } from "antd";
+import { Alert, App, Button, Flex, Form, Spin, Switch, Tag, Tooltip, Typography } from "antd";
 import {
   ArrowLeftOutlined,
   CheckCircleFilled,
@@ -25,6 +25,7 @@ import PreviewOutput from "./Preview/PreviewOutput";
 import SortableTabs from "../SortableTabs";
 import SegmentList from "./SegmentList";
 import EditorialWorkspace from "./EditorialWorkspace";
+import CockpitStepper from "./CockpitStepper";
 import EditionStoryNav from "./EditionStoryNav";
 
 const LazyEditConfig = lazy(() => import("./EditConfig"));
@@ -126,6 +127,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
   const [loadingGeneration, setLoadingGeneration] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSplitView, setIsSplitView] = useState(false);
+  const [cockpitEnabled, setCockpitEnabled] = useState(false);
   const [revocationNotice, setRevocationNotice] = useState<string | null>(null);
   const [combinedGenerating, setCombinedGenerating] = useState(false);
   const [combinedCancelNotice, setCombinedCancelNotice] = useState<string | null>(null);
@@ -1442,7 +1444,18 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                 Moteurs locaux
               </Button>
             </Tooltip>
+            <Tooltip title={fr.cockpit.enableTooltip}>
+              <label className="flex items-center gap-2 text-xs cursor-pointer whitespace-nowrap">
+                <Switch
+                  size="small"
+                  checked={cockpitEnabled}
+                  onChange={(checked) => setCockpitEnabled(checked)}
+                />
+                {fr.cockpit.enable}
+              </label>
+            </Tooltip>
             <Tooltip title={editTheme ? fr.navigation.backToSegments : fr.navigation.themeConfig}>
+
               <Button
                 type={editTheme ? "primary" : "default"}
                 icon={<SettingOutlined />}
@@ -1568,6 +1581,8 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
           </div>
         )}
 
+        {cockpitEnabled && <CockpitStepper />}
+
         {/* Main Workspace Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left Column: Player & Preview Output */}
@@ -1578,6 +1593,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                 return (
                   <PreviewOutput
                     tabs={currentTabs}
+                    cockpitEnabled={cockpitEnabled}
                     downloadOpen={exportModalOpen}
                     onDownloadOpenChange={setExportModalOpen}
                     onJumpToBlocker={handleJumpToBlocker}
@@ -1646,6 +1662,7 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                           ),
                           children: tab ? (
                             <div data-story-id={uniqueId} className="space-y-4 min-w-0 max-w-full">
+                              <div id="cockpit-sources">
                               <EditorialWorkspace
                                 tab={tab}
                                 storyOrder={isMultiStoryWorkspace ? idx + 1 : undefined}
@@ -1702,10 +1719,13 @@ export const EditPage: FC<Props> = ({ generationParamId, onNavigateHome }) => {
                                 isSplitView={isSplitView}
                                 onToggleSplitView={() => setIsSplitView(!isSplitView)}
                               />
+                              </div>
+                              <div id="cockpit-script">
                               <SegmentList
                                 index={t.name}
                                 manuscript={tab.manuscript}
                               />
+                              </div>
                             </div>
                           ) : null,
                           forceRender: true,

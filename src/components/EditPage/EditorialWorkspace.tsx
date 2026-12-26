@@ -1635,7 +1635,7 @@ export const EditorialWorkspace: FC<Props> = ({
         </Row>
 
         {hookVariants.length > 1 && (
-          <div className="hook-variant-card p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/70 space-y-1.5 min-w-0 max-w-full overflow-hidden">
+          <div id="cockpit-accroche" className="hook-variant-card p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/70 space-y-1.5 min-w-0 max-w-full overflow-hidden">
             <Flex justify="space-between" align="center" wrap="wrap" gap="small" className="min-w-0">
               <Space size={6} className="min-w-0">
                 <ThunderboltOutlined className="text-amber-600 shrink-0" />

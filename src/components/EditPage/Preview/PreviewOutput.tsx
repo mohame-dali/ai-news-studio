@@ -22,9 +22,12 @@ import { fr } from "@/lib/i18n";
 import { getCaptionContrastWarning } from "@/lib/captionContrast";
 import {
   DEFAULT_EDITOR_PREVIEW_TOGGLES,
-  getSafeZoneRect,
   type EditorPreviewToggles,
 } from "@/config/motionConfig";
+import CockpitSafeZoneOverlay from "./CockpitSafeZoneOverlay";
+import CockpitFilmstrip from "../CockpitFilmstrip";
+import { deriveLocalStaleInfo, type StaleInfo } from "@/lib/cockpitStale";
+
 
 interface Props {
   tabs: Tab[];
@@ -36,6 +39,8 @@ interface Props {
   onEnrichWithMultiSources?: (storyId?: string) => Promise<void> | void;
   downloadOpen?: boolean;
   onDownloadOpenChange?: (open: boolean) => void;
+  // Mode cockpit (opt-in, EditPage) : pellicule de contrôle sous l'aperçu.
+  cockpitEnabled?: boolean;
 }
 
 export const PreviewOutput: React.FC<Props> = ({
@@ -44,6 +49,7 @@ export const PreviewOutput: React.FC<Props> = ({
   onEnrichWithMultiSources,
   downloadOpen: controlledDownloadOpen,
   onDownloadOpenChange,
+  cockpitEnabled = false,
 }) => {
   const { message } = App.useApp();
   const [loading, setLoading] = useState(true);
@@ -212,22 +218,25 @@ export const PreviewOutput: React.FC<Props> = ({
     fetchData();
   }, [fetchData]);
 
-  // Rectangle des zones sûres du studio (motionConfig.safeZones, via
-  // getSafeZoneRect), exprimé en pourcentages pour suivre la taille affichée
-  // du lecteur. Aperçu uniquement : aucun blocage d'export, aucune règle
-  // publicitaire Meta 14 % / 35 %.
-  const safeZoneOverlayStyle = useMemo<React.CSSProperties | null>(() => {
-    if (!previewToggles.safeZoneOverlay) return null;
-    const canvasWidth = previewType === "Vertical" ? 1080 : 1920;
-    const canvasHeight = previewType === "Vertical" ? 1920 : 1080;
-    const rect = getSafeZoneRect(canvasWidth, canvasHeight);
-    return {
-      left: `${(rect.left / canvasWidth) * 100}%`,
-      top: `${(rect.top / canvasHeight) * 100}%`,
-      width: `${(rect.width / canvasWidth) * 100}%`,
-      height: `${(rect.height / canvasHeight) * 100}%`,
-    };
-  }, [previewToggles.safeZoneOverlay, previewType]);
+  // Fraîcheur des segments (contrat StaleInfo, src/lib/cockpitStale.ts) :
+  // dérivation locale de secours en attendant le graphe de dépendances.
+  const staleById = useMemo<Record<string, StaleInfo>>(() => {
+    const next: Record<string, StaleInfo> = {};
+    for (const tab of tabs) {
+      for (const segment of tab?.manuscript?.segments ?? []) {
+        const info = deriveLocalStaleInfo(segment);
+        next[info.segmentId] = info;
+      }
+    }
+    return next;
+  }, [tabs]);
+
+  const handleSelectFilmstripSegment = useCallback((segmentId: string) => {
+    document
+      .getElementById(`segment-${segmentId}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, []);
+
 
   const playerConfig = useMemo(
     () => ({
@@ -249,7 +258,7 @@ export const PreviewOutput: React.FC<Props> = ({
   );
 
   return (
-    <div className="sticky top-4 flex flex-col items-center w-full max-w-[480px] mx-auto">
+    <div id="cockpit-preview" className="sticky top-4 flex flex-col items-center w-full max-w-[480px] mx-auto">
       {error && !updating && !loading ? (
         <ErrorCard errorMessage={error} onRetry={() => fetchData()} />
       ) : !(processedManuscripts?.length) && (updating || loading) ? (
@@ -273,15 +282,11 @@ export const PreviewOutput: React.FC<Props> = ({
             }}
           />
 
-          {safeZoneOverlayStyle && (
-            <div aria-hidden="true" className="z-20 pointer-events-none absolute inset-0 rounded-xl">
-              <div className="absolute border-2 border-dashed border-yellow-400" style={safeZoneOverlayStyle}>
-                <span className="absolute -top-5 left-0 text-[10px] font-semibold text-yellow-300 bg-black/70 px-1.5 py-0.5 rounded whitespace-nowrap">
-                  Zone de sécurité
-                </span>
-              </div>
-            </div>
-          )}
+          <CockpitSafeZoneOverlay
+            previewType={previewType}
+            visible={previewToggles.safeZoneOverlay}
+          />
+
 
           {(loading || updating) && (
             <div className="z-30 absolute inset-0 flex justify-center items-center bg-black/60 backdrop-blur-xs rounded-xl">
@@ -339,6 +344,7 @@ export const PreviewOutput: React.FC<Props> = ({
         </Button>
 
         <Button
+          id="cockpit-queue"
           disabled={loading || updating || !!error || !processedManuscripts.length}
           type="primary"
           icon={<DownloadOutlined />}
@@ -348,7 +354,17 @@ export const PreviewOutput: React.FC<Props> = ({
         </Button>
       </div>
 
+      {cockpitEnabled && processedManuscripts.length > 0 && (
+        <CockpitFilmstrip
+          tabs={tabs}
+          processedManuscripts={processedManuscripts}
+          staleById={staleById}
+          onSelectSegment={handleSelectFilmstripSegment}
+        />
+      )}
+
       {!isApproved && blockerSummary.blockers.length > 0 && (
+
         <Alert
           type="warning"
           title={blockerSummary.headline}
