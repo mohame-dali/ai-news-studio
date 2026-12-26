@@ -34,6 +34,11 @@ import {
   sendJsonError,
   verifyAndConsumeExportAuthorization,
 } from '../security.ts';
+import {
+  getQaExportTimeoutMs,
+  qaResultToHeaders,
+  runExportQaAdvisory,
+} from '../lib/exportQaGate.ts';
 
 export const ANFS_MAGIC = 'ANFS';
 const MAX_HEADER_BYTES = 65536;
@@ -2685,11 +2690,25 @@ export async function handleTranscodeRequest(
         `[FFmpeg ${isDraftRoute ? 'Draft ' : ''}Batch Concat] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${orderedSegmentPaths.length} segments)`
       );
 
+      // Contrôle qualité consultatif (1f) : mesure seule sur le MP4 final,
+      // jamais bloquante. Un échec du contrôle ne change pas la sortie.
+      const exportQa = await runExportQaAdvisory(finalOutputPath, {
+        runCommand: activeCommandRunner,
+        timeoutMs: getQaExportTimeoutMs(),
+        abortSignal: abortController.signal,
+      });
+      const exportQaHeaders = qaResultToHeaders(exportQa);
+      console.log(
+        `[QA Export] ${exportQa.status}${exportQa.reasons.length > 0 ? ` — ${exportQa.reasons.join(' ; ')}` : ''}`
+      );
+
       if (!res.headersSent) {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'video/mp4');
         res.setHeader('Content-Length', stat.size);
         res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Qa-Status', exportQaHeaders['X-Qa-Status']);
+        res.setHeader('X-Qa-Reasons', exportQaHeaders['X-Qa-Reasons']);
         res.setHeader(
           'X-Export-Mode',
           isDraftRoute ? 'draft-non-certified' : 'certified'
@@ -2897,11 +2916,25 @@ export async function handleTranscodeRequest(
       `[FFmpeg ${isDraftTranscode ? 'Draft' : 'Frame'} Mux] Verified MP4 H.264/AAC (${probe.duration.toFixed(2)} s, ${header.frameCount} frames @ ${header.fps}fps)`
     );
 
+    // Contrôle qualité consultatif (1f) : mesure seule sur le MP4 final,
+    // jamais bloquante. Un échec du contrôle ne change pas la sortie.
+    const exportQa = await runExportQaAdvisory(outputPath, {
+      runCommand: activeCommandRunner,
+      timeoutMs: getQaExportTimeoutMs(),
+      abortSignal: abortController.signal,
+    });
+    const exportQaHeaders = qaResultToHeaders(exportQa);
+    console.log(
+      `[QA Export] ${exportQa.status}${exportQa.reasons.length > 0 ? ` — ${exportQa.reasons.join(' ; ')}` : ''}`
+    );
+
     if (!res.headersSent) {
       res.statusCode = 200;
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('Content-Length', stat.size);
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Qa-Status', exportQaHeaders['X-Qa-Status']);
+      res.setHeader('X-Qa-Reasons', exportQaHeaders['X-Qa-Reasons']);
       res.setHeader(
         'X-Export-Mode',
         isDraftTranscode ? 'draft-non-certified' : 'certified'
