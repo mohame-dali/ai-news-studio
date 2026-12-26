@@ -192,3 +192,198 @@ audit de rythme visuel (segments plats > 5–6 s) ; enrichissement P11
 (ClaimReview JSON-LD, IPTC Digital Source Type) ; nettoyage des fichiers
 morts (avec vérification de références et file d'attente de confirmation
 Windows) ; cockpit frontend.
+
+---
+
+## Milestone 2 — Partie A : 5 problèmes vérifiés du poste Windows (2026-12-26)
+
+Parent : `a599ef0a`. Commits : `8acfe99b` (problème 1), `37b7a19d`
+(problème 2), `b226845a` (problème 3). Problème 4 : correctif vérifié
+hors-ligne, **push en attente** — l'approbation d'envoi a expiré le
+2026-12-26 (aucune écriture effectuée ; à re-pousser sur demande).
+Problème 5a : vérifié hors-ligne (voir ci-dessous). Toute vérification
+Windows reste « Pending local verification ».
+
+### 1. Bypass World News `/extract-news` — `8acfe99b`
+
+Cause racine : le blocage d'ingestion (`BLOCKED_INGESTION_HOST`,
+`safeFetch.ts`) n'existait que sur le chemin de fetch direct. Les deux
+sites d'appel `/extract-news` dans `handleScrapingRequest`
+(`scrapingHandler.ts`, routes `/api/scrape-url` et `/api/scrape`) ne le
+vérifiaient pas : un 402/403/451 ou un contenu trop court déclenchait
+l'extraction World News, qui envoyait l'URL cible sans validation et
+brûlait du quota (402 observé = quota World News épuisé). Précision :
+une erreur `BLOCKED_INGESTION_HOST` *levée* ne tombait pas dans le
+fallback (le catch externe renvoyait 403) ; le 402 venait d'une réponse
+402/403/451 ou d'un fetch trop court.
+
+Correctif : garde au point d'étranglement dans
+`extractArticleWithWorldNews` (retour `{ ok: false }`), garde d'entrée
+dans `/api/scrape-url` (403 immédiat, message safeFetch exact), et
+garde aux deux sites de fallback (site A : `canFallback &&
+!isBlockedIngestionUrl(targetUrl)` ; site B : même garde + passage par
+les stubs injectés `deps.canUseWorldNewsExtractFn` /
+`deps.worldNewsExtractFn`). Aucun nouvel import. Test :
+`server/scrapingHandler.extract-guard.test.ts` (6 tests, 6/6 hors-ligne).
+
+| Référence | Défaut remplacé | Cohésion et vérification |
+|---|---|---|
+| `safeFetch.ts` — blocage au point d'étranglement unique | Blocage présent seulement sur le fetch direct, absent des fallbacks | Même garde réutilisée aux 3 points ; CRLF préservé (3 401 → 3 428 lignes) ; 6/6 tests hors-ligne (Node 24, tsx) ; oxlint 0 erreur |
+
+### 2. Erreur d'analyse vite:oxc — `<Select<BroadcastFinishPresetId>>` — `37b7a19d`
+
+Cause racine : le tagger Dyad (`@dyad-sh/react-vite-component-tagger`,
+dev uniquement) insère `data-dyad-id` / `data-dyad-name` à la fin du nom
+du nœud JSX en ignorant `node.typeParameters`, ce qui émet du TSX
+invalide. Vérification des 34 fichiers `.tsx` sous `src/` : aucun autre
+site `<Composant<Générique>` JSX ; les 10 autres `<X<…>` sont des
+positions de type (sûres) ; les 38 autres `<Select` sont simples.
+
+**Correctif rejeté (prouvé faux hors-ligne) :** retirer le générique et
+laisser l'inférence faire — la version sans générique échoue à
+l'analyse avec oxlint 1.99.0 ET TypeScript 5.9.3 `transpileModule`
+(« JSX element 'Select' has no corresponding closing tag »). Tout
+générique (`<string>`, `<any>`, `<unknown>`) s'analyse ; sans générique,
+échec — dans le contexte exact de ce fichier (le déclencheur précis du
+parser n'a pas été isolé malgré une bissection poussée ; ne pas
+réessayer de retirer le générique ici).
+
+Correctif appliqué : objet props typé passé par spread —
+`finishPresetSelectProps: SelectProps<BroadcastFinishPresetId>` avant le
+`return`, JSX `<Select {...finishPresetSelectProps}
+data-testid="broadcast-finish-preset-select" />`. L'insertion du tagger
+après le nom `Select` produit alors du JSX valide. Vérifié hors-ligne :
+tsc 5.9.3 transpile 0 erreur ; oxlint 1.99.0 (113 règles) 0 avertissement
+0 erreur. Le `tsc` complet du dépôt reste « Pending local verification ».
+
+| Référence | Défaut remplacé | Cohésion et vérification |
+|---|---|---|
+| `src/components/EditPage/LocalEnginesSettingsModal.tsx` — spread de props typées | Générique JSX inline, incompatible avec la transformation du tagger Dyad | Aucun changement de comportement ; config du tagger intacte ; 281 lignes LF ; vérifié hors-ligne (tsc transpile + oxlint) |
+
+### 3. Timeout Edge TTS + disjoncteur — `b226845a`
+
+Cause racine — **correction de l'hypothèse de l'utilisateur** :
+(a) Deux budgets coexistaient et le plus petit enveloppait le plus
+grand : `runWithTimeout` (15 s, `EDGE_TTS_TIMEOUT_DEFAULT_MS`) entourait
+tout `edgeFn` — `setMetadata`, `toStream` et le `Promise.all` de
+drainage — alors que msedge-tts autorisait 30 s de synthèse
+(`synthesisTimeoutMs: Math.max(timeoutMs, 30_000)`). Le 15 s gagnait
+toujours ; toute synthèse lente mais saine était tuée à 15 s. Le
+`metadataStream` du `Promise.all` (lignes 2375–2387) n'a pas de timeout
+propre — le 15 s en était aussi le garde-fou de facto.
+(b) **Le compteur est innocent** : les timeouts comptent bien
+(`classifyEdgeTtsError` → `'timeout'`, `recordEdgeTtsFailure` incrémente
+inconditionnellement, seuil 2 — prouvé par le test 3 existant). Le vrai
+défaut est côté réinitialisation : `recordEdgeTtsSuccess()` remettait
+le compteur à zéro à *chaque* succès, et un succès en vol entré avant
+l'ouverture du circuit pouvait refermer un circuit déjà ouvert
+(concurrence max 2). Trois timeouts observés avec `circuitOpen=false`
+s'expliquent par un succès intercalé ou un succès en vol tardif (ou un
+redémarrage du serveur de dev — état en mémoire uniquement).
+
+Correctif : nouvelle constante `EDGE_TTS_SYNTHESIS_TIMEOUT_MS =
+30_000` ; `runWithTimeout` applique désormais le budget de synthèse
+`max(timeoutMs, 30 s)` (le 15 s reste le timeout de *connexion*) ;
+`recordEdgeTtsSuccess(now)` ne fait rien tant que le circuit est ouvert
+(la récupération normale après les 60 s de cooldown est inchangée) ;
+les deux lignes de log portent `failures=N/2` ; log explicite de succès
+du repli Kokoro-82M (français, préfixe `[TTS Handler]`). Tests 7–10
+ajoutés à `src/lib/ttsCircuitBreakerFallback.test.ts` (10/10 hors-ligne,
+voir §5a).
+
+| Référence | Défaut remplacé | Cohésion et vérification |
+|---|---|---|
+| `server/handlers/ttsHandler.ts` — budget de synthèse unique, garde de succès | Budget de synthèse de 30 s inatteignable ; succès en vol refermant le circuit | Aucun changement de sémantique du `Promise.all` (borné à 30 s au lieu de 15 s) ; CRLF préservé (2 895 → 2 916 lignes ; test 451 → 614) ; 10/10 tests hors-ligne ; oxlint 0 erreur |
+
+### 4. Openverse 429 — correctif vérifié, push en attente
+
+Cause racine : `fetchOpenverseQueued()` (`mediaHandler.ts:448`)
+appelait `activateOpenverseCooldown()` qui posait aveuglément
+`now + 60_000` sans jamais lire `retry-after`, alors que
+`SafeFetchResponse.headers` (WHATWG `Headers`) était disponible. Avec
+un quota anonyme de 10/jour et `retry-after: 84208` (≈ 23,4 h), le
+serveur brûlait un appel amont toutes les 60 s pendant ~23 h. Le cache
+positif existait déjà (15 min TTL / 30 s négatif) mais la `Map` était
+non bornée et la chaîne client « mode dégradé 60 s » était codée en dur.
+
+Correctif (6 hunks, `mediaHandler.ts` seul, CRLF) : nouveau helper
+exporté pur `parseOpenverseRetryAfterMs` (secondes — entières/décimales
+— ou date HTTP, plafonné à 24 h, `null` si absent/invalide/passé) ;
+`activateOpenverseCooldown(reason, waitMs)` avec règle de
+non-raccourcissement (`Math.max` sur `openverseCooldownUntil`, une 5xx
+ne lève pas un ban 429 de 23 h) et log dynamique en secondes ;
+branche 429 lisant `response.headers.get('retry-after')`, repli 60 s
+si `null` ; **aucun sleep synchrone** (les appels suivants fast-fail
+sur le timestamp enregistré) ; `MAX_PROVIDER_CACHE_ENTRIES = 256` avec
+éviction FIFO (même motif que le cache négatif de scrapingHandler) ;
+chaîne client dynamique via `getOpenverseCooldownRemainingSec()`.
+`retry-after: 0` honoré (plancher de pacing 1 200 ms toujours actif).
+Test : `src/lib/openverseRetryAfter.test.ts` (CRLF, 11 tests, 11/11
+hors-ligne : parser, 429 + 84 208 s sans second appel amont, date HTTP,
+repli 60 s, hit/miss, TTL 15 min / 30 s).
+
+| Référence | Défaut remplacé | Cohésion et vérification |
+|---|---|---|
+| `server/handlers/mediaHandler.ts` — `Retry-After` RFC 9110 §10.2.3 | Cooldown fixe de 60 s ignorant l'en-tête, cache non borné | Appelants existants du cooldown (timeout, erreur réseau) inchangés (paramètre par défaut) ; CRLF préservé (6 460 → 6 511 lignes) ; 11/11 tests hors-ligne ; oxlint 0 erreur |
+
+**Statut du push :** le push du correctif + test (fichiers prêts,
+vérifiés) a été tenté le 2026-12-26 ; l'approbation d'envoi a expiré
+sans réponse (≈ 30 min d'attente) et l'action n'a pas été effectuée.
+À re-pousser sur demande de l'utilisateur — ne pas réessayer sans son
+accord explicite.
+
+### 5. Fermeture des lacunes de tests du Milestone 1
+
+#### 5a. Sorties exactes (hors-ligne, `npx -y tsx --test`, Node v24.22.1)
+
+- `src/lib/frenchTtsNormalizer.test.ts` : **19 tests, 19 pass, 0 fail**
+  (6 suites), code de sortie 0, ~1,1 s.
+- `src/lib/seededRandom.test.ts` : **13 tests, 13 pass, 0 fail**
+  (2 suites), code de sortie 0.
+- Total combiné : **32/32 pass, 0 fail, exit 0.** Aucune correction
+  nécessaire.
+- Nouveaux tests du Milestone 2 Partie A (même méthode) :
+  `ttsCircuitBreakerFallback.test.ts` **10/10 pass, 0 fail, exit 0**
+  (durée 8,5 s ; les tests 7–8 prennent ~4 s et ~3 s de temps réel —
+  délibéré, ils prouvent une frontière temporelle) ;
+  `openverseRetryAfter.test.ts` **11/11 pass, 0 fail, exit 0**
+  (durée 2,4 s ; le test « miss » prend 1,2 s — plancher de pacing
+  Openverse, attendu).
+
+#### 5b. QA gate : manuel jusqu'à la vérification Windows de FFmpeg 8.1.1
+
+Décision du 2026-12-26 : `scripts/qa-export.mjs` reste un **outil
+manuel** ; il n'est pas câblé comme porte d'export dans ce jalon.
+Raison : le chemin d'export n'a pas de point de complétion unique —
+`server/handlers/transcodeHandler.ts` (2 950 lignes) compte au moins
+quatre points de sortie (single-pass, batch finalize, draft finalize,
+export MP3), donc le câblage toucherait 3+ sites d'un handler critique ;
+et le script lui-même n'est vérifié que sur FFmpeg 9.1 Linux, pas sur
+le FFmpeg 8.1.1 du poste Windows (la classe de bogue « étiquette
+dBFS vs dBTP » d'ebur128 a déjà mordu une fois hors-ligne). Câbler
+maintenant un spawn `node` par export, avec parsing JSON et timeout,
+dans un handler sans point d'extension post-export, serait du
+bricolage — pas une porte.
+
+Commande locale exacte (à lancer après chaque export, jusqu'à
+vérification) :
+
+```powershell
+node scripts/qa-export.mjs <un MP4 exporté>
+```
+
+Plan de câblage (Milestone 2 core) : une seule étape consultative
+(non bloquante) aux points de complétion single-pass + batch finalize,
+enregistrant `qa: { status: 'pass' | 'fail' | 'unavailable', reasons: [] }`
+dans le résultat d'export sans modifier la sortie encodée, après que
+FFmpeg 8.1.1 aura passé localement les cinq filtres QC
+(`ebur128`, `loudnorm`, `silencedetect`, `blackdetect`,
+`freezedetect`).
+
+#### 5c. Typographie — salle blanche confirmée
+
+Aucun texte ni tableau du *Lexique de l'Imprimerie nationale* n'a été
+copié nulle part dans ce jalon (ni dans le code, ni dans la
+documentation). La règle U+202F avant `;!?` et U+00A0 avant `:` et dans
+`« »` provient de la spécification polytypo 1.33.1 et de la pratique
+typographique française générale. Aucune table typographique ajoutée.
