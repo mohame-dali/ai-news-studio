@@ -75,6 +75,15 @@ import {
   resolveCoverBadgeLabel,
   resolveCoverExportMode,
 } from "@/lib/coverFrame";
+import {
+  buildCarouselCaption,
+  buildCarouselFilename,
+  buildCarouselSlides,
+  renderCarouselSlide,
+  resolveCarouselDimensions,
+  type CarouselFactInput,
+  type CarouselFormat,
+} from "@/lib/carouselExporter";
 import { getEditorialStyleTokens, resolveEditorialStylePresetId } from "@/config/motionConfig";
 import { resolveHookTitleText, resolveHookTitleTokens } from "@/scenes/vox/voxTokens";
 import type { Tab } from "@/types";
@@ -190,6 +199,8 @@ export const DownloadModal: FC<Props> = ({
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const activeDownloadUrlRef = useRef<string | null>(null);
   const coverPreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const [carouselFormat, setCarouselFormat] = useState<CarouselFormat>("1080x1920");
+  const [isCarouselExporting, setIsCarouselExporting] = useState(false);
   const exportAbortControllerRef = useRef<AbortController | null>(null);
   const activeBatchSessionRef = useRef<{
     batchId: string;
@@ -437,6 +448,44 @@ export const DownloadModal: FC<Props> = ({
       disclosureText: aiActDisclosure.text,
     };
   }, [processedManuscripts, tiktokMetadata?.title, edition?.editionTitle, edition?.broadcastStyle, config?.config?.player, isApproved, aiActDisclosure.text]);
+
+  // Carrousel TikTok Photo Mode (P9) : mêmes faits vérifiés que la
+  // vidéo, aucun texte inventé. Le traitement visuel de chaque fait
+  // est dérivé de ses champs : nombre -> graphique, lieu -> carte,
+  // personne -> document, sinon visuel.
+  const carouselInputs = useMemo(() => {
+    const firstSegment = processedManuscripts[0]?.segments?.[0];
+    const hookText = firstSegment ? resolveHookTitleText(firstSegment) : "";
+    const hook = hookText || extractFirstSentence(metadataScript, 140);
+    const facts: CarouselFactInput[] = metadataFacts.map((fact) => ({
+      fact: fact.fact,
+      source: metadataSources[0],
+      date: fact.when,
+      visualKind: fact.number ? "graphique" : fact.where ? "carte" : fact.who ? "document" : "visuel",
+    }));
+    return {
+      hook,
+      facts,
+      sources: metadataSources,
+      date: metadataFacts.map((fact) => fact.when).find(Boolean),
+      badgeLabel: resolveCoverBadgeLabel(edition?.broadcastStyle),
+      disclosureText: aiActDisclosure.text,
+      isApproved,
+    };
+  }, [processedManuscripts, metadataScript, metadataFacts, metadataSources, edition?.broadcastStyle, aiActDisclosure.text, isApproved]);
+
+  const carouselSlides = useMemo(() => buildCarouselSlides(carouselInputs), [carouselInputs]);
+
+  const carouselCaption = useMemo(
+    () =>
+      buildCarouselCaption({
+        hook: carouselInputs.hook,
+        sources: carouselInputs.sources,
+        date: carouselInputs.date,
+        disclosureText: carouselInputs.disclosureText,
+      }),
+    [carouselInputs]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -731,6 +780,49 @@ export const DownloadModal: FC<Props> = ({
       message.warning("Image de couverture brouillon téléchargée (.png, filigrane « BROUILLON NON CERTIFIÉ »). Export certifié après validation (P0-A).");
     } else {
       message.success("Image de couverture certifiée téléchargée (1080×1920, .png)");
+    }
+  };
+
+  // Carrousel TikTok Photo Mode (P9) : export PNG séquentiel, un
+  // fichier par diapositive (aucun ZIP, aucune nouvelle dépendance).
+  // P0-A : sans validation, seul le brouillon filigrané est exporté ;
+  // le mode certifié exige `isApproved` (même motif que la couverture).
+  const handleExportCarousel = async () => {
+    if (isCarouselExporting) return;
+    if (!processedManuscripts || processedManuscripts.length === 0) {
+      message.warning("Aucun contenu disponible pour générer le carrousel.");
+      return;
+    }
+    if (!carouselSlides) {
+      message.warning("Au moins 3 faits vérifiés et une accroche sont nécessaires pour générer le carrousel (5 à 8 diapositives).");
+      return;
+    }
+    setIsCarouselExporting(true);
+    try {
+      const dimensions = resolveCarouselDimensions(carouselFormat);
+      const baseTitle = selectedTitle || edition?.editionTitle || processedManuscripts[0]?.meta?.title;
+      for (const slide of carouselSlides) {
+        const canvas = document.createElement("canvas");
+        canvas.width = dimensions.width;
+        canvas.height = dimensions.height;
+        if (!renderCarouselSlide(canvas, slide, { tokens: coverInputs.tokens })) {
+          message.error(`Impossible de générer la diapositive ${slide.index + 1} du carrousel.`);
+          return;
+        }
+        const filename = buildCarouselFilename(baseTitle, slide.index, slide.mode);
+        const downloaded = await downloadCoverFramePng(canvas, filename);
+        if (!downloaded) {
+          message.error(`Impossible de générer la diapositive ${slide.index + 1} du carrousel (.png).`);
+          return;
+        }
+      }
+      if (carouselSlides[0]?.mode === "brouillon") {
+        message.warning(`Carrousel brouillon téléchargé (${carouselSlides.length} PNG, filigrane « BROUILLON NON CERTIFIÉ »). Export certifié après validation (P0-A).`);
+      } else {
+        message.success(`Carrousel certifié téléchargé (${carouselSlides.length} PNG, ${dimensions.width}×${dimensions.height})`);
+      }
+    } finally {
+      setIsCarouselExporting(false);
     }
   };
 
@@ -1988,6 +2080,58 @@ export const DownloadModal: FC<Props> = ({
             onClick={() => void handleExportCoverFrame()}
           >
             Télécharger la couverture (.png)
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-start justify-between gap-3 p-2.5 mb-3 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-lg">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+              Carrousel PNG — TikTok Photo Mode ({carouselSlides ? `${carouselSlides.length} diapositives` : "5 à 8 diapositives"})
+            </div>
+            <p className="text-[11px] text-gray-600 dark:text-gray-400 mb-1">
+              Accroche, un fait vérifié par diapositive (15 à 25 mots, source et date visibles), puis sources et « Suite en vidéo ». PNG téléchargés un par un, sans archive ZIP.
+            </p>
+            <Radio.Group
+              size="small"
+              value={carouselFormat}
+              onChange={(event) => setCarouselFormat(event.target.value as CarouselFormat)}
+              disabled={isProcessing || isCarouselExporting}
+              className="mb-1"
+            >
+              <Radio value="1080x1920">1080×1920 (9:16)</Radio>
+              <Radio value="1080x1350">1080×1350 (4:5)</Radio>
+            </Radio.Group>
+            {carouselSlides ? (
+              <p className="text-[11px] text-gray-600 dark:text-gray-400 mb-0 truncate">
+                « {carouselSlides[0]?.headline} » — {carouselSlides.length} diapositives
+              </p>
+            ) : (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-0">
+                Au moins 3 faits vérifiés et une accroche sont nécessaires pour générer le carrousel.
+              </p>
+            )}
+            {!isApproved && carouselSlides && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1 mb-0">
+                Brouillon non certifié : filigrane « BROUILLON NON CERTIFIÉ » et suffixe _BROUILLON. L’export certifié exige la validation (P0-A).
+              </p>
+            )}
+            {carouselSlides && (
+              <div className="flex items-start gap-2 mt-2">
+                <Input.TextArea aria-label="Légende du carrousel" value={carouselCaption} readOnly autoSize={{ minRows: 2, maxRows: 4 }} />
+                <Button size="small" onClick={() => void copyMetadata("Légende du carrousel", carouselCaption)}>
+                  Copier
+                </Button>
+              </div>
+            )}
+          </div>
+          <Button
+            size="small"
+            icon={<FileImageOutlined />}
+            disabled={!carouselSlides || isProcessing || isCarouselExporting}
+            loading={isCarouselExporting}
+            onClick={() => void handleExportCarousel()}
+          >
+            Télécharger le carrousel (.png)
           </Button>
         </div>
 
