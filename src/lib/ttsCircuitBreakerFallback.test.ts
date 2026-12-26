@@ -5,13 +5,17 @@ import {
   EDGE_TTS_COOLDOWN_MS,
   EDGE_TTS_MAX_CONCURRENCY,
   EDGE_TTS_RETRY_DELAY_MS,
+  KOKORO_COOLDOWN_MS,
   TtsUnavailableError,
   classifyEdgeTtsError,
   executeEdgeTtsWithCircuitBreaker,
   getEdgeTtsCircuitStatus,
+  getKokoroCircuitStatus,
   handleTtsRequest,
   isEdgeTtsCircuitOpen,
+  isKokoroCircuitOpen,
   resetEdgeTtsCircuitForTesting,
+  resetKokoroCircuitForTesting,
   resetTtsCacheForTesting,
   synthesizeSpeechServer,
   type TtsCacheEntry,
@@ -64,6 +68,7 @@ describe("Edge TTS Circuit Breaker, Concurrency Limiter & Automatic Kokoro-82M F
     delete process.env.KOKORO_PYTHON_PATH;
     resetTtsCacheForTesting();
     resetEdgeTtsCircuitForTesting();
+    resetKokoroCircuitForTesting();
   });
 
   afterEach(() => {
@@ -74,6 +79,7 @@ describe("Edge TTS Circuit Breaker, Concurrency Limiter & Automatic Kokoro-82M F
     globalThis.fetch = savedFetch;
     resetTtsCacheForTesting();
     resetEdgeTtsCircuitForTesting();
+    resetKokoroCircuitForTesting();
   });
 
   it("1. Classifies ENOTFOUND, EAI_AGAIN, ECONNRESET, ETIMEDOUT and TimeoutError accurately", () => {
@@ -684,5 +690,85 @@ describe("Edge TTS Circuit Breaker, Concurrency Limiter & Automatic Kokoro-82M F
     assert.equal(fresh.providerUsed, "msedge-tts");
     assert.equal(getEdgeTtsCircuitStatus(now).consecutiveFailures, 0);
     assert.equal(isEdgeTtsCircuitOpen(now), false);
+  });
+  it("12. Un succès Kokoro-82M en vol et périmé ne doit pas remettre à zéro le compteur d'échecs avant l'ouverture du circuit", async () => {
+    let now = 12_000_000;
+    process.env.KOKORO_TTS_URL = "http://127.0.0.1:8880/v1/audio/speech";
+    let releaseSlow: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const wavBuf = buildPcmWav(2.5, 24000);
+    let kokoroCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      kokoroCalls += 1;
+      if (kokoroCalls === 1) {
+        // Succès lent en vol : la première tentative Kokoro attend la barrière.
+        await gate;
+      } else if (kokoroCalls <= 3) {
+        // Échecs immédiats ensuite (HTTP 500) : appels B et C.
+        return new Response("Erreur interne", {
+          status: 500,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      // Appel 4 (succès frais après cooldown) : WAV valide.
+      return new Response(new Uint8Array(wavBuf), {
+        status: 200,
+        headers: { "Content-Type": "audio/wav" },
+      });
+    };
+    const edgeTimeout = async () => {
+      throw Object.assign(new Error("Edge TTS connection timed out (15000 ms)"), {
+        name: "TimeoutError",
+        code: "ETIMEDOUT",
+      });
+    };
+    const synthesize = (text: string) =>
+      synthesizeSpeechServer({
+        text,
+        voice: "fr-FR-RemyMultilingualNeural",
+        nowFn: () => now,
+        fetchImpl: mockFetch,
+        edgeSynthesizer: edgeTimeout,
+      });
+
+    try {
+      // A : succès Kokoro lent en vol (Edge échoue d'abord, puis Kokoro attend).
+      const slowSuccess = synthesize("Succès Kokoro lent en vol.");
+      // Laisser A atteindre son appel Kokoro avant de lancer B.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(kokoroCalls, 1);
+
+      // B : échec Kokoro immédiat -> failures=1/2, circuit fermé.
+      await assert.rejects(() => synthesize("Échec Kokoro B."), /Synthèse vocale indisponible/);
+      assert.equal(getKokoroCircuitStatus(now).consecutiveFailures, 1);
+      assert.equal(isKokoroCircuitOpen(now), false);
+
+      // Le succès lent atterrit maintenant : il a démarré avant l'échec,
+      // donc il ne doit PAS remettre le compteur à zéro.
+      releaseSlow!();
+      const recovered = await slowSuccess;
+      assert.equal(recovered.providerUsed, "kokoro");
+      assert.equal(recovered.fallbackUsed, true);
+      assert.equal(getKokoroCircuitStatus(now).consecutiveFailures, 1);
+      assert.equal(isKokoroCircuitOpen(now), false);
+
+      // Un échec de plus est donc le 2e échec consécutif -> circuit ouvert.
+      await assert.rejects(() => synthesize("Échec Kokoro C."), /Synthèse vocale indisponible/);
+      assert.equal(getKokoroCircuitStatus(now).consecutiveFailures, 2);
+      assert.equal(isKokoroCircuitOpen(now), true);
+
+      // Après expiration du cooldown, un succès FRAIS (démarré après
+      // l'échec) doit de nouveau réinitialiser le compteur.
+      now += Math.max(EDGE_TTS_COOLDOWN_MS, KOKORO_COOLDOWN_MS) + 1_000;
+      assert.equal(isKokoroCircuitOpen(now), false);
+      const fresh = await synthesize("Succès Kokoro frais après cooldown.");
+      assert.equal(fresh.providerUsed, "kokoro");
+      assert.equal(getKokoroCircuitStatus(now).consecutiveFailures, 0);
+      assert.equal(isKokoroCircuitOpen(now), false);
+    } finally {
+      releaseSlow!();
+    }
   });
 });

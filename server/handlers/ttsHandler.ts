@@ -520,12 +520,14 @@ const edgeCircuitState: {
 const kokoroCircuitState: {
   openUntil: number;
   consecutiveFailures: number;
+  lastFailureSeq: number;
   lastErrorKind: KokoroErrorKind | null;
   lastErrorReason: string | null;
   warnedOpen: boolean;
 } = {
   openUntil: 0,
   consecutiveFailures: 0,
+  lastFailureSeq: 0,
   lastErrorKind: null,
   lastErrorReason: null,
   warnedOpen: false,
@@ -538,6 +540,7 @@ let edgeAttemptSeq = 0;
 let kokoroActiveCount = 0;
 let kokoroMaxObservedActive = 0;
 const kokoroWaitQueue: Array<() => void> = [];
+let kokoroAttemptSeq = 0;
 
 export function getKokoroConcurrencyStats(): {
   active: number;
@@ -594,6 +597,8 @@ export function resetEdgeTtsCircuitForTesting(): void {
 export function resetKokoroCircuitForTesting(): void {
   kokoroCircuitState.openUntil = 0;
   kokoroCircuitState.consecutiveFailures = 0;
+  kokoroCircuitState.lastFailureSeq = 0;
+  kokoroAttemptSeq = 0;
   kokoroCircuitState.lastErrorKind = null;
   kokoroCircuitState.lastErrorReason = null;
   kokoroCircuitState.warnedOpen = false;
@@ -692,7 +697,21 @@ function openKokoroCircuit(kind: KokoroErrorKind, reason: string, now = Date.now
   }
 }
 
-function recordKokoroSuccess(): void {
+function recordKokoroSuccess(now = Date.now(), attemptSeq = Number.POSITIVE_INFINITY): void {
+  // Un succès en vol, entré avant l'ouverture du circuit, ne doit pas
+  // refermer un circuit déjà ouvert : seule l'expiration du cooldown
+  // (60 s) ou un succès après sa fermeture réinitialise le compteur.
+  if (now < kokoroCircuitState.openUntil) {
+    return;
+  }
+  // Un succès dont la tentative a démarré avant le dernier échec ne prouve
+  // pas la santé actuelle du service : il ne doit pas effacer la série
+  // d'échecs en cours, sinon des délais répétés n'ouvrent jamais le circuit
+  // sous charge concurrente. Le numéro de séquence (et non l'horloge, figée
+  // dans les tests) ordonne les tentatives de façon causale.
+  if (attemptSeq <= kokoroCircuitState.lastFailureSeq) {
+    return;
+  }
   kokoroCircuitState.openUntil = 0;
   kokoroCircuitState.consecutiveFailures = 0;
   kokoroCircuitState.lastErrorKind = null;
@@ -703,9 +722,11 @@ function recordKokoroSuccess(): void {
 function recordKokoroFailure(
   kind: KokoroErrorKind,
   reason: string,
-  now = Date.now()
+  now = Date.now(),
+  attemptSeq = 0
 ): { openedCircuit: boolean } {
   kokoroCircuitState.consecutiveFailures += 1;
+  kokoroCircuitState.lastFailureSeq = Math.max(kokoroCircuitState.lastFailureSeq, attemptSeq);
   kokoroCircuitState.lastErrorKind = kind;
   kokoroCircuitState.lastErrorReason = reason;
 
@@ -2332,6 +2353,8 @@ async function synthesizeWithKokoro(
     throw new KokoroCircuitOpenError(kokoroCircuitState.openUntil - initialNow);
   }
 
+  const attemptSeq = ++kokoroAttemptSeq;
+
   if (ttsUrl) {
     try {
       const parsed = validateSafeLocalEndpoint(ttsUrl);
@@ -2401,7 +2424,7 @@ async function synthesizeWithKokoro(
             : Math.max(1, Math.round((wavBuffer.length / (detectedMime === 'audio/wav' ? 48000 : 6000)) * 100) / 100);
       const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
 
-      recordKokoroSuccess();
+      recordKokoroSuccess(nowFn(), attemptSeq);
       return {
         audioBase64: `data:${detectedMime};base64,${wavBuffer.toString('base64')}`,
         durationSec: estimated.alignment.audioDuration,
@@ -2417,7 +2440,7 @@ async function synthesizeWithKokoro(
     } catch (err) {
       const kind = classifyKokoroError(err);
       const reason = sanitizeLocalServiceError(err, [ttsUrl, pythonPath]);
-      recordKokoroFailure(kind, reason, nowFn());
+      recordKokoroFailure(kind, reason, nowFn(), attemptSeq);
       throw err;
     }
   }
@@ -2447,7 +2470,7 @@ async function synthesizeWithKokoro(
             : Math.max(1, Math.round((wavBuffer.length / (detectedMime === 'audio/wav' ? 48000 : 6000)) * 100) / 100);
         const estimated = buildEstimatedSegmentAlignment(cleanText, durationSec);
 
-        recordKokoroSuccess();
+        recordKokoroSuccess(nowFn(), attemptSeq);
         return {
           audioBase64: `data:${detectedMime};base64,${wavBuffer.toString('base64')}`,
           durationSec: estimated.alignment.audioDuration,
@@ -2463,7 +2486,7 @@ async function synthesizeWithKokoro(
       } catch (err) {
         const kind = classifyKokoroError(err);
         const reason = sanitizeLocalServiceError(err, [ttsUrl, pythonPath]);
-        recordKokoroFailure(kind, reason, nowFn());
+        recordKokoroFailure(kind, reason, nowFn(), attemptSeq);
         throw err;
       }
     });
